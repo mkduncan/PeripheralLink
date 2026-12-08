@@ -72,12 +72,24 @@ struct StudioState {
 
     void init(const std::string& plugin_path) {
         registry = std::make_unique<pl::ProviderRegistry>(diag);
+#ifdef PL_ENABLE_SERIAL
         (void)registry->register_provider(pl::make_serial_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_ETHERNET
         (void)registry->register_provider(pl::make_ethernet_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_USB
         (void)registry->register_provider(pl::make_usb_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_PARALLEL
         (void)registry->register_provider(pl::make_parallel_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_BLUETOOTH
         (void)registry->register_provider(pl::make_bluetooth_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_WIFI
         (void)registry->register_provider(pl::make_wifi_provider_descriptor(sim_hub));
+#endif
         if (!plugin_path.empty() && registry->load_plugin(plugin_path).has_value()) {
             plugin_loaded_name = plugin_path;
         }
@@ -86,8 +98,8 @@ struct StudioState {
 
         /* Execute real live traffic console exchange against PL-REF-LP1 (including real unsolicited event) */
         sim_hub->reference_printer->push_unsolicited_event("PAPER_LOW LEVEL=15");
-        console_lines.push_back("[INFO] Connected to sim-tcp:192.0.2.10:9100 (V1 Reference Printer PL-REF-LP1)");
         if (auto dev = registry->create_from_uri("sim-tcp:192.0.2.10:9100"); dev && (*dev)->open(pl::Deadline::from_ms(500))) {
+            console_lines.push_back("[INFO] Connected to sim-tcp:192.0.2.10:9100 (V1 Reference Printer PL-REF-LP1)");
             pl::DeviceSession sess(**dev, pl::ProfileSessionConfig{pl::LineEnding::CRLF, 15, 500});
             const char* cmds[] = {"@ID?", "@STAT?", "@SET media.darkness=18", "@PRINT 2", "@GET media.darkness"};
             for (const char* c : cmds) {

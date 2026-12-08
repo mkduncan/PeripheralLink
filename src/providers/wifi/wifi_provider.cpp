@@ -161,6 +161,14 @@ int32_t wifi_mgmt_query(PlTransportHandle h, const char* action_c, const char* a
     if (!inst->opened) return PL_ERR_NOT_OPEN;
 
     JsonValue out = JsonValue::object();
+    if (!inst->is_virtual) {
+        /* Never fabricate scan/status/association results for real OS Wi-Fi adapters */
+        if (act == "associate" || act == "disassociate") {
+            return inst->allow_explicit_associate ? PL_ERR_UNSUPPORTED : PL_ERR_PERMISSION_DENIED;
+        }
+        return PL_ERR_UNSUPPORTED;
+    }
+
     if (act == "scan") {
         JsonValue nets = JsonValue::array();
         auto add_n = [&](std::string ssid, std::string bssid, std::string sec, int rssi, int ch) {
@@ -221,6 +229,7 @@ int32_t wifi_discover(void*, const char*, char* out_json, size_t* inout_len) {
         d["transport_kind"] = "wifi";
         d["display_name"] = "PeripheralLink Virtual Wi-Fi Radio (vradio0)";
         d["is_virtual"] = true;
+        d["fidelity"] = "V1";
         arr.push_back(std::move(d));
     }
 #if defined(_WIN32)
@@ -258,6 +267,7 @@ int32_t wifi_discover(void*, const char*, char* out_json, size_t* inout_len) {
                         d["transport_kind"] = "wifi";
                         d["display_name"] = std::string(desc);
                         d["is_virtual"] = false;
+                        d["fidelity"] = "V0";
                         arr.push_back(std::move(d));
                     }
                     pFree(list);

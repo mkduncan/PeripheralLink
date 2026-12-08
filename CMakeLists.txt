@@ -60,27 +60,35 @@ set(PL_CORE_SOURCES
     src/testing/scenario_runner.cpp
 )
 
+set(PL_PROVIDER_DEFS "")
 if(PL_ENABLE_SERIAL)
     list(APPEND PL_CORE_SOURCES src/providers/serial/serial_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_SERIAL=1)
 endif()
 if(PL_ENABLE_ETHERNET)
     list(APPEND PL_CORE_SOURCES src/providers/ethernet/ethernet_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_ETHERNET=1)
 endif()
 if(PL_ENABLE_USB)
     list(APPEND PL_CORE_SOURCES src/providers/usb/usb_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_USB=1)
 endif()
 if(PL_ENABLE_PARALLEL)
     list(APPEND PL_CORE_SOURCES src/providers/parallel/parallel_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_PARALLEL=1)
 endif()
 if(PL_ENABLE_BLUETOOTH)
     list(APPEND PL_CORE_SOURCES src/providers/bluetooth/bluetooth_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_BLUETOOTH=1)
 endif()
 if(PL_ENABLE_WIFI)
     list(APPEND PL_CORE_SOURCES src/providers/wifi/wifi_provider.cpp)
+    list(APPEND PL_PROVIDER_DEFS PL_ENABLE_WIFI=1)
 endif()
 
 add_library(peripherallink STATIC ${PL_CORE_SOURCES})
 add_library(PeripheralLink::SDK ALIAS peripherallink)
+target_compile_definitions(peripherallink PUBLIC ${PL_PROVIDER_DEFS})
 
 target_include_directories(peripherallink
     PUBLIC

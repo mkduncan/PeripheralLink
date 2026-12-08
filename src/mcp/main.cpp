@@ -90,12 +90,24 @@ int main(int argc, char** argv) {
     pl::DiagnosticsBus diag(1024);
     auto sim_hub = pl::SimulationHub::create_default();
     pl::ProviderRegistry registry(diag);
+#ifdef PL_ENABLE_SERIAL
     (void)registry.register_provider(pl::make_serial_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_ETHERNET
     (void)registry.register_provider(pl::make_ethernet_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_USB
     (void)registry.register_provider(pl::make_usb_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_PARALLEL
     (void)registry.register_provider(pl::make_parallel_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_BLUETOOTH
     (void)registry.register_provider(pl::make_bluetooth_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_WIFI
     (void)registry.register_provider(pl::make_wifi_provider_descriptor(sim_hub));
+#endif
 
     auto write_audit = [&](std::string_view tool, std::string_view decision, std::string_view detail) {
         if (cfg.audit_log_path.empty()) return;

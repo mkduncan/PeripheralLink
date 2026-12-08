@@ -81,6 +81,11 @@ public:
     PluginDeviceAdapter(std::shared_ptr<ProviderRegistry::RegisteredEntry> entry,
                         PlTransportHandle handle, DeviceIdentity id)
         : entry_(std::move(entry)), desc_(entry_->desc), handle_(handle), identity_(std::move(id)) {
+        if (desc_.capabilities) {
+            for (size_t i = 0; desc_.capabilities[i] != nullptr; ++i) {
+                instance_caps_.emplace_back(desc_.capabilities[i]);
+            }
+        }
         refresh_identity();
     }
 
@@ -248,7 +253,7 @@ public:
 
     /* IDatagram */
     Result<size_t> send_to(std::span<const std::byte> data, std::string_view peer, Deadline deadline, std::stop_token) override {
-        if (!desc_.datagram_vtable || !desc_.datagram_vtable->send_to) {
+        if (!desc_.datagram_vtable || !desc_.datagram_vtable->send_to || !instance_allows(cap::kDatagram)) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No datagram.send_to", desc_.provider_id, "send_to"));
         }
         if (deadline.expired()) return std::unexpected(Error::make(ErrorCode::Timeout, "Deadline expired", desc_.provider_id, "send_to"));
@@ -261,7 +266,7 @@ public:
     }
 
     Result<std::pair<size_t, std::string>> recv_from(std::span<std::byte> buf, Deadline deadline, std::stop_token) override {
-        if (!desc_.datagram_vtable || !desc_.datagram_vtable->recv_from) {
+        if (!desc_.datagram_vtable || !desc_.datagram_vtable->recv_from || !instance_allows(cap::kDatagram)) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No datagram.recv_from", desc_.provider_id, "recv_from"));
         }
         if (deadline.expired()) return std::unexpected(Error::make(ErrorCode::Timeout, "Deadline expired", desc_.provider_id, "recv_from"));
@@ -551,7 +556,8 @@ public:
 
 private:
     bool instance_allows(std::string_view cap_name) const noexcept {
-        if (instance_caps_.empty()) return true;
+        /* Default-deny when no instance or provider capabilities are declared */
+        if (instance_caps_.empty()) return false;
         for (const auto& c : instance_caps_) {
             if (c == cap_name) return true;
         }
@@ -971,7 +977,7 @@ Result<std::vector<DeviceIdentity>> ProviderRegistry::discover_kind(std::string_
         if (auto* v = item.find("is_bluetooth_serial"); v && v->is_bool()) id.is_bluetooth_serial = v->as_bool();
         if (auto* v = item.find("is_non_peripheral_port"); v && v->is_bool()) id.is_non_peripheral_port = v->as_bool();
         if (auto* v = item.find("fidelity"); v && v->is_string()) id.fidelity = parse_fidelity_str(v->as_string());
-        else id.fidelity = id.is_virtual ? FidelityLevel::V1 : FidelityLevel::V5;
+        else id.fidelity = id.is_virtual ? FidelityLevel::V1 : FidelityLevel::V0;
         if (auto* bs = item.find("bindings"); bs && bs->is_array()) {
             for (const auto& b : bs->as_array()) {
                 if (!b.is_object()) continue;

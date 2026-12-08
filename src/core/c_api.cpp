@@ -25,12 +25,24 @@ struct PlContextOpaque {
 
     PlContextOpaque() : diag(4096), registry(diag), sim_hub(pl::SimulationHub::create_default()) {
         profiles.register_builtin_profiles();
+#ifdef PL_ENABLE_SERIAL
         (void)registry.register_provider(pl::make_serial_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_ETHERNET
         (void)registry.register_provider(pl::make_ethernet_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_USB
         (void)registry.register_provider(pl::make_usb_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_PARALLEL
         (void)registry.register_provider(pl::make_parallel_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_BLUETOOTH
         (void)registry.register_provider(pl::make_bluetooth_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_WIFI
         (void)registry.register_provider(pl::make_wifi_provider_descriptor(sim_hub));
+#endif
     }
 
     void set_err(const pl::Error& e) {

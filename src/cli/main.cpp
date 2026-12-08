@@ -107,12 +107,24 @@ int main(int argc, char** argv) {
     pl::ProfileStore profiles;
     profiles.register_builtin_profiles();
 
+#ifdef PL_ENABLE_SERIAL
     (void)registry.register_provider(pl::make_serial_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_ETHERNET
     (void)registry.register_provider(pl::make_ethernet_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_USB
     (void)registry.register_provider(pl::make_usb_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_PARALLEL
     (void)registry.register_provider(pl::make_parallel_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_BLUETOOTH
     (void)registry.register_provider(pl::make_bluetooth_provider_descriptor(sim_hub));
+#endif
+#ifdef PL_ENABLE_WIFI
     (void)registry.register_provider(pl::make_wifi_provider_descriptor(sim_hub));
+#endif
 
     if (!opt.plugin_path.empty()) {
         auto lr = registry.load_plugin(opt.plugin_path);

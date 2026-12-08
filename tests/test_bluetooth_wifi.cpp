@@ -112,12 +112,39 @@ void test_wifi_provider_and_safety_guard() {
     CHECK(assoc.has_value() && assoc->find("associated")->as_bool());
     (void)(*vwifi)->close();
 
-    /* Non-virtual host Wi-Fi adapter refuses associate unless allow_explicit_associate=true (Section 7.6) */
+    /* Non-virtual host Wi-Fi adapter refuses associate unless allow_explicit_associate=true (Section 7.6),
+     * and never fabricates scan/status/associate results when native Wi-Fi is unimplemented. */
     auto hwifi = reg.create_from_uri("wifi:wlan0");
     CHECK(hwifi && (*hwifi)->open(pl::Deadline::from_ms(500)).has_value());
     auto denied = (*hwifi)->as_management()->query("associate", assoc_args, pl::Deadline::from_ms(500));
     CHECK(!denied.has_value() && denied.error().code == pl::ErrorCode::PermissionDenied);
+    auto native_scan = (*hwifi)->as_management()->query("scan", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+    CHECK(!native_scan.has_value() && native_scan.error().code == pl::ErrorCode::Unsupported);
+    auto native_status = (*hwifi)->as_management()->query("status", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+    CHECK(!native_status.has_value() && native_status.error().code == pl::ErrorCode::Unsupported);
     (void)(*hwifi)->close();
+
+    /* Even with allow_explicit_associate=true, native Wi-Fi associate returns Unsupported instead of faking success */
+    pl::JsonValue explicit_cfg = pl::JsonValue::object();
+    explicit_cfg["adapter"] = "wlan0";
+    explicit_cfg["virtual"] = false;
+    explicit_cfg["allow_explicit_associate"] = true;
+    auto hwifi2 = reg.create_device("wifi", explicit_cfg);
+    CHECK(hwifi2 && (*hwifi2)->open(pl::Deadline::from_ms(500)).has_value());
+    auto native_assoc = (*hwifi2)->as_management()->query("associate", assoc_args, pl::Deadline::from_ms(500));
+    CHECK(!native_assoc.has_value() && native_assoc.error().code == pl::ErrorCode::Unsupported);
+    (void)(*hwifi2)->close();
+
+    /* Discovered non-virtual Wi-Fi entries must never claim V5 */
+    auto discovered_wifi = reg.discover_kind("wifi");
+    CHECK(discovered_wifi.has_value());
+    if (discovered_wifi) {
+        for (const auto& d : *discovered_wifi) {
+            if (!d.is_virtual) {
+                CHECK(d.fidelity != pl::FidelityLevel::V5);
+            }
+        }
+    }
 
     auto rep = pl::run_provider_conformance(reg, "wifi", "sim-wifi:vradio0", "wifi:", false);
     CHECK(rep.all_passed());

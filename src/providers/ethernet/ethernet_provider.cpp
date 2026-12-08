@@ -21,6 +21,12 @@
   constexpr PlSocket kInvalidSocket = INVALID_SOCKET;
   static int64_t last_sock_err() { return static_cast<int64_t>(WSAGetLastError()); }
   static void close_sock(PlSocket s) { if (s != INVALID_SOCKET) closesocket(s); }
+  static int sock_send_nosigpipe(PlSocket s, const uint8_t* data, size_t len) {
+      return ::send(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0);
+  }
+  static int sock_sendto_nosigpipe(PlSocket s, const uint8_t* data, size_t len, const sockaddr* addr, int addrlen) {
+      return ::sendto(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0, addr, addrlen);
+  }
 #else
   #include <arpa/inet.h>
   #include <errno.h>
@@ -35,6 +41,20 @@
   constexpr PlSocket kInvalidSocket = -1;
   static int64_t last_sock_err() { return static_cast<int64_t>(errno); }
   static void close_sock(PlSocket s) { if (s >= 0) ::close(s); }
+  static ssize_t sock_send_nosigpipe(PlSocket s, const uint8_t* data, size_t len) {
+  #if defined(MSG_NOSIGNAL)
+      return ::send(s, reinterpret_cast<const char*>(data), len, MSG_NOSIGNAL);
+  #else
+      return ::send(s, reinterpret_cast<const char*>(data), len, 0);
+  #endif
+  }
+  static ssize_t sock_sendto_nosigpipe(PlSocket s, const uint8_t* data, size_t len, const sockaddr* addr, socklen_t addrlen) {
+  #if defined(MSG_NOSIGNAL)
+      return ::sendto(s, reinterpret_cast<const char*>(data), len, MSG_NOSIGNAL, addr, addrlen);
+  #else
+      return ::sendto(s, reinterpret_cast<const char*>(data), len, 0, addr, addrlen);
+  #endif
+  }
 #endif
 
 namespace pl {
@@ -103,10 +123,10 @@ int32_t eth_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
     if (rest.empty()) return PL_ERR_INVALID_ARG;
 
     JsonValue cfg = JsonValue::object();
-    if (scheme == "udp") cfg["protocol"] = "udp";
+    if (scheme == "udp" || scheme == "sim-udp") cfg["protocol"] = "udp";
     else cfg["protocol"] = "tcp";
 
-    if (scheme == "sim-tcp") {
+    if (scheme == "sim-tcp" || scheme == "sim-udp") {
         cfg["virtual"] = true;
         cfg["sim_mode"] = "reference_printer";
     }
@@ -342,6 +362,9 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
     if (inst->keepalive) {
         setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
     }
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     inst->sock = s;
     inst->opened = true;
@@ -380,7 +403,11 @@ int32_t eth_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     std::lock_guard lk(inst->mu);
     JsonValue j = JsonValue::object();
     j["display_name"] = inst->host + ":" + std::to_string(inst->port);
-    j["topology_key"] = (inst->is_virtual ? "virtual:tcp:" : "native:tcp:") + inst->host + ":" + std::to_string(inst->port);
+    j["topology_key"] = (inst->is_virtual ? "virtual:" : "native:") + inst->protocol + ":" + inst->host + ":" + std::to_string(inst->port);
+    JsonValue caps = JsonValue::array();
+    caps.push_back("device");
+    caps.push_back(inst->protocol == "udp" ? "datagram" : "stream");
+    j["capabilities"] = std::move(caps);
     if (inst->is_virtual && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         j["serial_number"] = inst->pctx->hub->reference_printer->serial_number();
     }
@@ -456,7 +483,7 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
 #endif
         if (pr == 0) continue;
         if (pr < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
-        auto sent = ::send(inst->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0);
+        auto sent = sock_send_nosigpipe(inst->sock, data, len);
         if (sent < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_DISCONNECTED; }
         *out_written = static_cast<size_t>(sent);
         return PL_OK;
@@ -552,15 +579,14 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
             hints.ai_family = AF_UNSPEC;
             hints.ai_socktype = SOCK_DGRAM;
             if (getaddrinfo(hst.c_str(), prt.c_str(), &hints, &res) == 0 && res) {
-                auto rc = ::sendto(inst->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-                                   res->ai_addr, static_cast<int>(res->ai_addrlen));
+                auto rc = sock_sendto_nosigpipe(inst->sock, data, len, res->ai_addr, static_cast<int>(res->ai_addrlen));
                 freeaddrinfo(res);
                 if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
                 return PL_OK;
             }
         }
     }
-    auto rc = ::send(inst->sock, reinterpret_cast<const char*>(data), static_cast<int>(len), 0);
+    auto rc = sock_send_nosigpipe(inst->sock, data, len);
     if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
     return PL_OK;
 }
@@ -646,7 +672,7 @@ int32_t eth_shutdown(void* ctx) {
     return PL_OK;
 }
 
-const char* const kEthSchemes[] = {"tcp", "udp", "sim-tcp", nullptr};
+const char* const kEthSchemes[] = {"tcp", "udp", "sim-tcp", "sim-udp", nullptr};
 const char* const kEthCaps[]    = {"device", "stream", "datagram", nullptr};
 
 const PlDeviceVTableV1   kEthDevVt = {&eth_open, &eth_close, &eth_reset, &eth_get_info, &eth_get_state};

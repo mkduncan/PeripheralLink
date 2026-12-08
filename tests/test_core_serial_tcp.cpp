@@ -543,6 +543,88 @@ void test_silent_peer_liveness_and_first_byte_timeout() {
     pl_context_destroy(ctx);
 }
 
+void test_capability_gating_and_fidelity_defaults() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(4243);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_ethernet_provider_descriptor(hub)).has_value());
+
+    /* TCP instance exposes stream only (NEVER datagram); UDP exposes datagram only (NEVER stream) */
+    auto tcp_dev = reg.create_from_uri("sim-tcp:192.0.2.10:9100");
+    CHECK(tcp_dev.has_value());
+    CHECK((*tcp_dev)->as_stream() != nullptr);
+    CHECK((*tcp_dev)->as_datagram() == nullptr);
+
+    auto udp_dev = reg.create_from_uri("sim-udp:192.0.2.10:9100");
+    CHECK(udp_dev.has_value());
+    CHECK((*udp_dev)->as_datagram() != nullptr);
+    CHECK((*udp_dev)->as_stream() == nullptr);
+
+    /* Synthetic provider with undeclared fidelity and empty capabilities:
+     * (1) non-virtual discovery entry defaults to V0 (NEVER V5);
+     * (2) empty capabilities list default-denies stream even if stream_vtable is non-null. */
+    static const char* const kTestSchemes[] = {"mockcap", nullptr};
+    static const char* const kEmptyCaps[]   = {nullptr};
+    static int dummy_handle = 1;
+    static const PlDeviceVTableV1 kMockDevVt = {
+        [](PlTransportHandle, uint32_t, PlCancelCheckFn, void*, int64_t*) -> int32_t { return PL_OK; },
+        [](PlTransportHandle) -> int32_t { return PL_OK; },
+        nullptr,
+        [](PlTransportHandle, char* out, size_t* len) -> int32_t {
+            const char* j = "{\"display_name\":\"MockCap\"}";
+            size_t n = std::strlen(j);
+            if (*len < n + 1) { *len = n + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+            std::memcpy(out, j, n + 1);
+            *len = n;
+            return PL_OK;
+        },
+        [](PlTransportHandle) -> int32_t { return 1; }
+    };
+    static const PlStreamVTableV1 kMockStrVt = {
+        [](PlTransportHandle, const uint8_t*, size_t, size_t* w, uint32_t, PlCancelCheckFn, void*, int64_t*) -> int32_t { *w = 0; return PL_OK; },
+        [](PlTransportHandle, uint8_t*, size_t, size_t* r, uint32_t, PlCancelCheckFn, void*, int64_t*) -> int32_t { *r = 0; return PL_ERR_TIMEOUT; },
+        nullptr, nullptr, nullptr
+    };
+    PlProviderDescriptorV1 mock{};
+    mock.struct_size = sizeof(PlProviderDescriptorV1);
+    mock.abi_version = PL_EXTENSION_ABI_VERSION;
+    mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
+    mock.transport_kind = "mockcap";
+    mock.display_name = "Mock Capability Provider";
+    mock.version = "0.1.0";
+    mock.uri_schemes = kTestSchemes;
+    mock.capabilities = kEmptyCaps;
+    mock.config_schema_json = "{\"type\":\"object\"}";
+    mock.parse_uri = [](void*, const char*, char* out, size_t* len) -> int32_t {
+        const char* j = "{}";
+        if (*len < 3) { *len = 3; return PL_ERR_BUFFER_TOO_SMALL; }
+        std::memcpy(out, j, 3);
+        *len = 2;
+        return PL_OK;
+    };
+    mock.validate_config = [](void*, const char*, char*, size_t) -> int32_t { return PL_OK; };
+    mock.create_instance = [](void*, const char*, PlTransportHandle* h) -> int32_t { *h = &dummy_handle; return PL_OK; };
+    mock.destroy_instance = [](void*, PlTransportHandle) {};
+    mock.discover = [](void*, const char*, char* out, size_t* len) -> int32_t {
+        const char* j = "[{\"logical_device_id\":\"mock-native-1\",\"topology_key\":\"native:mock:1\",\"display_name\":\"Mock Native\",\"is_virtual\":false}]";
+        size_t n = std::strlen(j);
+        if (*len < n + 1) { *len = n + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+        std::memcpy(out, j, n + 1);
+        *len = n;
+        return PL_OK;
+    };
+    mock.device_vtable = &kMockDevVt;
+    mock.stream_vtable = &kMockStrVt;
+
+    CHECK(reg.register_provider(mock).has_value());
+    auto mock_dev = reg.create_from_uri("mockcap:0");
+    CHECK(mock_dev.has_value());
+    CHECK((*mock_dev)->as_stream() == nullptr);
+    auto mock_disc = reg.discover_kind("mockcap");
+    CHECK(mock_disc.has_value() && mock_disc->size() == 1);
+    CHECK((*mock_disc)[0].fidelity == pl::FidelityLevel::V0);
+}
+
 } // namespace
 
 int main() {
@@ -555,6 +637,7 @@ int main() {
     test_conformance_kit_and_c_abi();
     test_audit_hardening_regressions();
     test_silent_peer_liveness_and_first_byte_timeout();
+    test_capability_gating_and_fidelity_defaults();
 
     if (g_fail > 0) {
         std::cerr << "Core serial/TCP test suite FAILED with " << g_fail << " error(s).\n";
