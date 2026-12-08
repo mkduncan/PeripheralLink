@@ -6,7 +6,7 @@
 flowchart TB
     subgraph Apps["Consumers & Tools"]
         CLI["pl-cli"]
-        Studio["PeripheralLink Studio (Win32/D2D)"]
+        Studio["PeripheralLink Studio (Win32/GDI+)"]
         JNI["Java 8+ JNI Binding"]
         MCP["MCP Virtual-Lab Server"]
         Runner["Multi-Interface Scenario Runner"]
@@ -14,7 +14,7 @@ flowchart TB
     end
 
     subgraph ProjectA["PeripheralLink (Project A — User-Mode C++23 SDK)"]
-        CABI["Stable C ABI (pl_c_api.h)"]
+        CABI["Stable C ABI (include/pl/c_api.h)"]
         Session["Device-Session Layer (3.6) & Connection Policy (9.4)"]
         Profiles["Device Profile Engine (JSON Schema)"]
         Proto["Protocol Modules (Raw/LPD/FTP/TFTP/Telnet/HTTP/SNMP/BLE-Prov/Tier2)"]
@@ -26,7 +26,7 @@ flowchart TB
         OOT["Out-of-Tree Provider Plugin: rfc2217 (.dll/.so)"]
     end
 
-    Contract["PeripheralLink-Contract (Freestanding C11 v1.0.0)"]
+    Contract["PeripheralLink-Contract (Freestanding C11 v0.1.0, PLK1 wire major 1)"]
 
     subgraph ProjectB["PeripheralLink-Virtualization (Project B)"]
         WinDrv["Windows: UMDF2 Serial | KMDF UdeCx USB | VHF HID | NetAdapterCx NIC"]
@@ -61,9 +61,9 @@ No transport is forced into a single byte-stream abstraction. Every open handle 
 | `"raw_frame"` | `IRawFrame` | Raw Ethernet / VLAN (extended) | `send_frame()`, `recv_frame()`, `mtu()`, `vlan_tag()` |
 | `"management"` | `IManagement` | Adapters, Wi-Fi scan/assoc, BT pairing, port ownership, Project B virtual lifecycle | `list_adapters()`, `port_owner()`, `pair()`, `remove_bond()`, `wifi_scan()`, `virtual_create()`, `virtual_remove()` |
 
-Explicit adapters live in `pl::adapters`:
-- `GattByteStreamAdapter`: explicitly layers a byte stream over TX/RX GATT characteristics (never hides `IGattAttribute`).
-- `HttpMessageStreamAdapter`: explicitly tunnels line/command payloads over HTTP CGI/form templates defined by a device profile.
+Explicit adapters (Planned — Not Yet Implemented in `v0.1.0`):
+- `GattByteStreamAdapter` (*planned*): explicitly layers a byte stream over TX/RX GATT characteristics (never hides `IGattAttribute`).
+- `HttpMessageStreamAdapter` (*planned*): explicitly tunnels line/command payloads over HTTP CGI/form templates defined by a device profile.
 
 ## 3. Identity, Multi-Binding Deduplication & Reboot Continuity (Section 9.3)
 
@@ -78,8 +78,8 @@ IP addresses, MAC addresses, COM port names, and USB bus addresses are explicitl
 
 ## 4. Port Ownership & Recovery Separation (Section 9.7)
 
-- **Read-only diagnosis (`diagnose_port_owner`):** always enabled; inspects OS lock/sharing violation (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`), queries Restart Manager / Print Spooler queue bindings on Windows or `/proc/*/fd` on Linux, and reports the owning process name, PID, and service (e.g. `spoolsv.exe` / USB print monitor).
-- **Forcible recovery (`ForceRecoveryPolicy`):** completely separate opt-in privileged module, disabled by default, refuses execution unless explicitly authorized by operator flag + target VM/lab guard, records every action to the audit log, and captures pre-state so stopped services are restored on completion.
+- **Read-only diagnosis (`diagnose_port_owner` — partially implemented / OS lookups planned):** Reports structured error context (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`). Automated Restart Manager / Print Spooler queue ownership lookup on Windows and `/proc/*/fd` owner scanning on Linux are **planned / not yet implemented in `v0.1.0`**.
+- **Forcible recovery (`ForceRecoveryPolicy` — Planned, Not Yet Implemented in `v0.1.0`):** Planned separate opt-in privileged module, disabled by default, refusing execution unless explicitly authorized by operator flag + target VM/lab guard, recording every action to the audit log, and restoring pre-state on completion. No forcible recovery module exists in `v0.1.0`.
 
 ## 5. Structured Diagnostics Bus (Section 9.8)
 

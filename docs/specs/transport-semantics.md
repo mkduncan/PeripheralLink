@@ -163,7 +163,7 @@ On Windows, a USB printer-class device may be bound to the in-box USB printer cl
 
 ### 5.4 BLE Wi-Fi Provisioning Service (`REQ-BT-004`)
 
-PeripheralLink implements Nordic Semiconductor's publicly documented Wi-Fi Provisioning Service:
+PeripheralLink implements the publicly documented Protobuf-over-GATT BLE Wi-Fi Provisioning Service:
 
 - **Primary Service UUID:** `14387800-130c-49e7-b877-2881c89cb258`
 - **Characteristics:**

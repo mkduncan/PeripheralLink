@@ -113,7 +113,7 @@ Target CI pipelines define the following pass/fail gates:
      - Any SNMP OID under `1.3.6.1.4.1.<N>` where `<N> != 32473` (RFC 5612 documentation enterprise number).
      - Any non-RFC-5737 / non-loopback / non-link-local / non-multicast public IPv4 literal or non-RFC-3849 public IPv6 literal.
      - Any MAC OUI outside `00:00:5E:00:53:xx` (RFC 9542 docs) and locally administered `02:50:4C:xx:xx:xx`.
-     - Any real hardware vendor/product name matched by the externalized `--denylist` file (excluding the explicitly documented Nordic Semiconductor BLE Wi-Fi Provisioning Service UUID `14387800-130c-49e7-b877-2881c89cb258` and standard OS/IETF/IEEE/USB-IF/toolchain identifiers).
+     - Any real hardware vendor/product name matched by the externalized `--denylist` file (excluding standard OS/IETF/IEEE/USB-IF/toolchain identifiers and the public Protobuf-over-GATT BLE Wi-Fi Provisioning Service UUID `14387800-130c-49e7-b877-2881c89cb258`).
      - Any private keys (`-----BEGIN ... PRIVATE KEY-----`), API tokens, signing certificates (`.pfx`/`.p12`), or hardcoded real credentials.
 8. **License & Dependency Pinning Gate:** Verifies every dependency against the vetted manifest and verifies `GPL-2.0-only` code stays strictly isolated inside Linux kernel module directories.
 9. **SBOM & Packaging Gate:** Generates CycloneDX 1.5 JSON SBOM and verifies reproducible package install/uninstall smoke test.

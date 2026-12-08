@@ -42,7 +42,7 @@ Every normative requirement has a stable identifier traced from specification ->
 - `REQ-BT-001`: Enumerate adapters, discover devices, manage pairing/bonding including stale-bond replacement, surface pairing security level (unauthenticated/JustWorks vs authenticated/MITM + encryption), and report RSSI/disconnects.
 - `REQ-BT-002`: Classic RFCOMM / SPP (native socket and OS COM port), L2CAP, and SDP.
 - `REQ-BT-003`: Low Energy scanning, advertisement flag parsing (`provisioned`, `wifi_connected`), and GATT attribute transport (`IGattAttribute`: discovery, read, write, notify, indicate, MTU) without hiding GATT behind a forced byte stream.
-- `REQ-BT-004`: Support Nordic Semiconductor's publicly documented BLE Wi-Fi Provisioning Service (`14387800-130c-49e7-b877-2881c89cb258`) with bounded Protobuf codec, one message per GATT write/notify, encryption-triggered pairing, stale-bond recovery, scan/set-config/get-status/forget-config, and explicit security-level warning on unauthenticated links.
+- `REQ-BT-004`: Support the publicly documented Protobuf-over-GATT BLE Wi-Fi Provisioning Service (`14387800-130c-49e7-b877-2881c89cb258`) with bounded Protobuf codec, one message per GATT write/notify, encryption-triggered pairing, stale-bond recovery, scan/set-config/get-status/forget-config, and explicit security-level warning on unauthenticated links.
 - `REQ-WIFI-001`: Adapter discovery, scan results, connection state, security type, RSSI, interface change events via OS APIs; association/disassociation ONLY on explicit caller request; never alter host saved Wi-Fi profiles autonomously.
 - `REQ-WIFI-002`: Reuse Ethernet/IP transports directly over wireless interfaces with zero transport duplication.
 

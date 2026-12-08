@@ -18,7 +18,7 @@ This specification defines an **invented, vendor-neutral generic label-printer m
 | SNMP `sysDescr` | `PeripheralLink Reference Label Printer PL-REF-LP1 FW 1.0.0` | RFC 1213 MIB-II |
 | Test IPv4 / IPv6 | `192.0.2.10` / `2001:db8::10` (or `127.0.0.1` loopback for host V2 runs) | RFC 5737 / RFC 3849 |
 | Test MAC Address | `00:00:5E:00:53:01` (docs) / `02:50:4C:00:00:01` (virtual NIC LAA) | RFC 9542 / IEEE 802 LAA |
-| BLE Provisioning Service | `14387800-130c-49e7-b877-2881c89cb258` (Chars `7801` Version, `7802` Control Point, `7803` Data Out) | Nordic Semiconductor Public Wi-Fi Provisioning Service |
+| BLE Provisioning Service | `14387800-130c-49e7-b877-2881c89cb258` (Chars `7801` Version, `7802` Control Point, `7803` Data Out) | Public Protobuf-over-GATT BLE Wi-Fi Provisioning Service |
 | BLE Device Name | `PL-REF-LP1-PROV` | Synthetic |
 | FTP Test Credentials | Configurable per-instance test token (no hardcoded real vendor default credentials; test fixtures pass explicit runtime token e.g. `testuser`/`testpass-ephemeral`) | Section 2.2 |
 
@@ -37,7 +37,7 @@ One `ReferencePrinterInstance` exposes **ten simultaneous interface bindings** s
 7. **TFTP (RFC 1350)** & **Telnet (RFC 854/855)**: Lightweight firmware/object transfer and interactive Telnet PLDL console with option negotiation (`IAC WILL ECHO`, `IAC WILL SGA`).
 8. **Embedded HTTP Configuration Server**: Form/CGI endpoints (`/status`, `/config`, `/cmd`) with toggleable small fixed-buffer reply truncation unless `X-Chunked: 1` / `TE: chunked` is requested.
 9. **SNMP v1/v2c Agent**: Responds to `GET`, `GETNEXT`, and `SET` on MIB-II `system` (`1.3.6.1.2.1.1.*`) and enterprise tree `1.3.6.1.4.1.32473.1.*` (status, printed label count, media darkness, speed, serial number).
-10. **Bluetooth Classic SPP + BLE Wi-Fi Provisioning Service**: Classic RFCOMM carries PLDL; BLE carries ONLY the Nordic Wi-Fi Provisioning GATT service (`GET_STATUS`, `START_SCAN`, `STOP_SCAN`, `SET_CONFIG`, `FORGET_CONFIG`) updating the printer's shared Wi-Fi state and advertisement flags (`provisioned`, `wifi_connected`).
+10. **Bluetooth Classic SPP + BLE Wi-Fi Provisioning Service**: Classic RFCOMM carries PLDL; BLE carries ONLY the Protobuf-over-GATT BLE Wi-Fi Provisioning service (`GET_STATUS`, `START_SCAN`, `STOP_SCAN`, `SET_CONFIG`, `FORGET_CONFIG`) updating the printer's shared Wi-Fi state and advertisement flags (`provisioned`, `wifi_connected`).
 
 **Shared State Guarantee:** Changing a variable (e.g., `@SET media.darkness=18`) over Serial or HTTP is immediately visible via `@GET media.darkness` over Raw TCP, USB, Telnet, or SNMP! Every reply is returned strictly on the interface on which its command arrived (Section 3.6).
 
