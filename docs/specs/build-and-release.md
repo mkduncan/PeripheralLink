@@ -64,13 +64,13 @@ Every non-core subsystem and every transport provider is independently toggleabl
 
 Aligned with the recorded host toolchain matrix (`docs/VERIFICATION.md`):
 
-| Platform | Architecture | Compilers & Versions | Verified Scope | Notes |
+| Platform | Architecture | Compilers & Versions | Recorded Verification (`docs/VERIFICATION.md`) | Configured (Not Run) / Blocked Scope |
 |---|---|---|---|---|
-| **Windows 10 / 11** | `x86_64` | MSVC `19.51` (VS 2026 `18.11.4`), Clang `23.1.6` (`clang-cl` / `clang++`), Windows SDK `10.0.26100.0`, OpenJDK `21.0.13.1` (`--release 8`) | Full Project A SDK, C ABI, CLI, Studio GUI, JNI (64-bit), libFuzzer, ASan/UBSan, `llvm-cov` | Primary client platform. |
-| **Windows 10 / 11** | `x86` (32-bit) | MSVC `19.51` (`x86` native toolset + ASan `x86`) | Client SDK, C ABI DLL, 32-bit JNI DLL compilation | Note: 32-bit JVM runtime execution requires a 32-bit JRE (absent on host; DLL compiles & links cleanly against JDK headers). |
-| **Linux (Ubuntu 26.04 / WSL2)** | `x86_64` | GCC `15.2.0` (host WSL2), Clang (CI) | Project A SDK, C ABI, CLI, V1/V2/V3 PTY & `netns`/`veth` verification, ASan/UBSan/TSan | Reference platform for virtualization. |
-| **macOS** | `arm64` / `x86_64` | Apple Clang (CI-targeted) | Client SDK & V1/V2 simulation + POSIX PTY (no drivers) | Lowest priority; unverified on current Windows host (`implemented but unverified` until macOS CI runs). |
-| **Windows / Linux** | `arm64` | MSVC ARM64 / GCC ARM64 (CI-targeted) | Portable C11/C++23 codebase (endianness & alignment clean) | Built where practical; no ARM64 hardware on host. |
+| **Windows 10 / 11** | `x86_64` | MSVC `19.51.36263`, Clang `23.1.6`, Windows SDK `10.0.26100.0`, OpenJDK `21.0.13.102` (`--release 8`) | MSVC x64 Release (`8/8` CTest, CLI, Studio build, MCP E2E, 64-bit JNI, `-DPL_ENABLE_WIFI=OFF`); Clang `23.1.6` x64 ASan+UBSan (`8/8` CTest; LSan unavailable on Windows Clang) | **Configured but not run:** `libFuzzer` (`PL_BUILD_FUZZ=ON`), `llvm-cov` (`PL_ENABLE_COVERAGE=ON`), MSVC `/fsanitize=address`, MSVC `/analyze`, `clang-tidy`. **Blocked:** LSan on Windows Clang. |
+| **Windows 10 / 11** | `x86` (32-bit) | MSVC `19.51` (`x86` toolset — configured, not run) | **None recorded** | **Configured but not run (CI has never run):** 32-bit `x86` SDK/C ABI/JNI DLL build and `x86` ASan. **Blocked:** 32-bit JVM runtime JNI execution (no 32-bit JVM on host). |
+| **Linux (Ubuntu 26.04 / WSL2)** | `x86_64` | GCC `15.2.0` (host WSL2 — recorded); Clang (configured in CI workflow only — not run) | GCC `15.2.0` full 4-repo suite (`7/7` SDK C++ suites, Contract, RFC 2217 `.so`, Virtualization driver cores/mock QMP, CLI) + live V3 PTY & two-namespace `veth` | **Configured but not run (CI has never run):** Linux `Clang`, Linux `ASan`/`UBSan`/`TSan`/`LSan`, `gcov`, Linux `libFuzzer`. **Blocked:** Linux V4 kernel modules & live QEMU. |
+| **macOS** | `arm64` / `x86_64` | Apple Clang (CI workflow only — not run) | **None recorded** | **Blocked locally** (no macOS host); CI workflow configured but **CI has never run**. |
+| **Windows / Linux** | `arm64` | MSVC ARM64 / GCC ARM64 (preset/CI workflow only — not run) | **None recorded** | **Blocked locally** (no ARM64 host); presets/CI workflows configured but **CI has never run**. |
 
 ---
 
@@ -96,7 +96,9 @@ Kernel build systems are intentionally decoupled from the user-mode CMake graph 
 
 ## 5. Build & Verification Gates
 
-Every pull request and release tag runs automated CI pipelines with strict pass/fail gates:
+> **Status Note:** This section defines the target CI gate policy. **GitHub Actions CI has never run**; all verification completed to date consists of local runs recorded in `docs/VERIFICATION.md`.
+
+Target CI pipelines define the following pass/fail gates:
 
 1. **Multi-OS & Compiler Matrix Gate:** Build + CTest across Windows (MSVC x64, MSVC x86, Clang x64), Linux (GCC 15 x64, Clang x64), and macOS (client/sim only), including both full and `core-only` presets.
 2. **Warnings-as-Errors & Static Analysis Gate:** Zero warnings (`/W4 /WX`, `-Wall -Wextra -Wpedantic -Werror`), `clang-tidy` (bugprone, cert, concurrency, modernize checks), and MSVC `/analyze`.

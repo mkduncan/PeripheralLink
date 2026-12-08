@@ -6,15 +6,15 @@ PeripheralLink labels every verification result with an explicit fidelity level 
 
 | Level | Meaning | Verified on Current Host? |
 |---|---|---|
-| **V1** | In-process deterministic discrete-event simulation (`SimulationEngine`, `ReferenceLabelPrinter`) | **Yes** — Windows x64/x86 & Linux WSL2 |
-| **V2** | Out-of-process OS transport loopbacks (real Winsock2/POSIX TCP sockets, Mock QMP TCP server, independent Python socket oracle) | **Yes** — Windows x64/x86 & Linux WSL2 |
+| **V1** | In-process deterministic discrete-event simulation (`SimulationEngine`, `ReferenceLabelPrinter`) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
+| **V2** | Out-of-process OS transport loopbacks (real Winsock2/POSIX TCP sockets, Mock QMP TCP server, independent Python socket oracle) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
 | **V3** | OS-visible virtual devices via real OS kernel subsystems (Linux `/dev/pts/*` PTY, Linux `netns`/`veth` isolated virtual NICs; Windows UMDF2/NetAdapterCx drivers) | **Linux: Yes (WSL2 live verified)**; **Windows drivers: Blocked on WDK** (driver cores unit-tested only) |
 | **V4** | Hardware-controller / kernel-stack emulation (Linux `dummy_hcd`/ConfigFS, `hci_vhci`, `mac80211_hwsim`, Windows UdeCx/VHF, QEMU full-system VM) | **Blocked on current host** (no WDK, no QEMU, WSL2 kernel lacks `dummy_hcd`/`hci_vhci`/`mac80211_hwsim`) |
 | **V5** | Physical hardware devices | **Not tested** (no physical hardware connected; Section 2.4 strictly forbids touching host peripherals) |
 
 ## 2. Running the Hardware-Free Verification Lab
 
-### Windows (x64 & x86, Standard User — Zero Drivers Needed)
+### Windows (x64, Standard User — Zero Drivers Needed)
 ```powershell
 # Configure & build MSVC x64 (SDK, CLI, Studio GUI, MCP Server, Java JNI, Tests, Benchmarks)
 cmake -S . -B build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON

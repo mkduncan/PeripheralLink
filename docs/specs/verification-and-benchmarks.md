@@ -5,6 +5,8 @@
 **Status:** Normative  
 **Traces To:** `REQ-TOOL-002`, `REQ-SIM-001..004`, `REQ-ARCH-005`, `REQ-SEC-001`
 
+> **Execution Status Note:** This document specifies the target verification plan (including planned fuzzers, sanitizers, coverage metrics, and multi-platform matrices). For what has actually been executed and recorded — and what is configured-not-run or blocked — see [`docs/VERIFICATION.md`](../VERIFICATION.md).
+
 ---
 
 ## 1. Unified Multi-Fidelity Verification Architecture

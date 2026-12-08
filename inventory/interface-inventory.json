@@ -530,7 +530,7 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Typed write-only IWriteOnlySink spooler RAW client verified at V1; WinSpool OpenPrinterW/StartDocPrinterW/WritePrinter compiled on Windows x64/x86; live queue write untested to avoid touching host printers.",
+      "stage_note": "Typed write-only IWriteOnlySink spooler RAW client verified at V1; WinSpool OpenPrinterW/StartDocPrinterW/WritePrinter compiled on Windows x64; live queue write untested to avoid touching host printers.",
       "evidence": [
         "test_usb (IWriteOnlySink enforcement)"
       ],
@@ -2713,7 +2713,7 @@
     {
       "id": "proto-snmp-v1-v2c",
       "family": "protocol_tier1",
-      "subtype": "SNMPv1 & SNMPv2c GET, GETNEXT, SET with Fuzzed ASN.1 BER Codec",
+      "subtype": "SNMPv1 & SNMPv2c GET, GETNEXT, SET with Bounded ASN.1 BER Codec",
       "semantics": [
         "protocol_module(datagram)"
       ],
