@@ -42,8 +42,8 @@ int main() {
  * Tabs:
  *   0: Device Explorer (separating Physical vs Virtual devices + bindings + fidelity)
  *   1: Schema-Driven Transport Config (generated dynamically from registered provider schemas)
- *   2: Interactive Traffic Console & Virtual-Device Lab (live PLDL commands + trait toggles)
- *   3: Verification & Performance Dashboard (live conformance kit + 10-interface scenario + P50/P95/P99)
+ *   2: Startup Traffic Log & Virtual-Device Lab Snapshot (read-only startup PLDL capture + trait snapshot)
+ *   3: Verification & Performance Dashboard (startup conformance kit + multi-interface scenario + P50/P95/P99)
  *
  * Supports `--capture-screenshots <dir>` to launch the real running Studio window,
  * render all 4 live tabs via authentic Win32 WM_PAINT, and export PNG screenshots
@@ -200,7 +200,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
     const char* tabs[4] = {
         "1. Device Explorer (Physical vs Virtual)",
         "2. Schema-Driven Transport Config",
-        "3. Traffic Console & Virtual Lab",
+        "3. Startup Traffic Log & Lab Snapshot",
         "4. Verification & Performance Dashboard"
     };
     float tx = 20;
@@ -259,7 +259,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
             if (y > body_y + body_h - 70) break;
         }
         if (phys_n == 0) {
-            draw_text(g, "No physical peripherals targeted (Section 2.4 hardware-free default).", rx + 20, y, 12, Color(255, 160, 172, 186));
+            draw_text(g, "No physical peripherals targeted (hardware-free default).", rx + 20, y, 12, Color(255, 160, 172, 186));
         }
     } else if (st.active_tab == 1) {
         /* TAB 1: Schema-Driven Transport Config */
@@ -306,10 +306,10 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
             }
         }
     } else if (st.active_tab == 2) {
-        /* TAB 2: Traffic Console & Virtual-Device Lab */
+        /* TAB 2: Read-Only Startup Traffic Log & Virtual-Device Lab Snapshot */
         float cw = static_cast<float>(W) * 0.58f;
         fill_rounded_card(g, 20, body_y, cw, body_h, Color(255, 13, 17, 24), Color(255, 48, 66, 92));
-        draw_text(g, "LIVE PLDL TRAFFIC CONSOLE (8-Bit Transparent | Idle-Gap Framed)", 34, body_y + 14, 13, Color(255, 112, 224, 174), true);
+        draw_text(g, "STARTUP PLDL TRAFFIC LOG (Read-Only Snapshot | 8-Bit Transparent)", 34, body_y + 14, 13, Color(255, 112, 224, 174), true);
         float y = body_y + 46;
         for (const auto& ln : st.console_lines) {
             Color c = ln.starts_with("TX") ? Color(255, 108, 192, 255)
@@ -367,7 +367,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
         for (const auto& cr : st.conformance_reports) {
             draw_text(g, cr.transport_kind + " (" + cr.provider_id + "): " + std::to_string(cr.passed_count) + " passed, " +
                          std::to_string(cr.failed_count) + " failed",
-                      rx + 18, y, 11.5f, cr.all_passed() ? Color(255, 132, 236, 178) : Color(255, 255, 112, 112), false, L"Consolas");
+                      rx + 14, y, 9.8f, cr.all_passed() ? Color(255, 132, 236, 178) : Color(255, 255, 112, 112), false, L"Consolas");
             y += 24;
         }
 
@@ -395,7 +395,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
     SolidBrush foot_bg(Color(255, 22, 29, 41));
     g.FillRectangle(&foot_bg, 0, H - 26, W, 26);
     std::string host_arch = (sizeof(void*) == 8) ? "Windows x64" : "Windows x86";
-    draw_text(g, "Contract: PLK1 v0.1.0  |  Extension ABI: v1  |  Host: " + host_arch + "  |  Click tabs 1-4 to inspect live panels",
+    draw_text(g, "Contract: PLK1 v0.1.0  |  Extension ABI: v1  |  Host: " + host_arch + "  |  Read-only startup snapshot viewer (click tabs 1-4)",
               16, static_cast<float>(H - 20), 11, Color(255, 136, 154, 178));
 }
 
