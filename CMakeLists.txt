@@ -231,6 +231,7 @@ if(PL_BUILD_TESTS)
 endif()
 
 if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(peripherallink PRIVATE -fsanitize=fuzzer-no-link -fno-omit-frame-pointer)
     if(WIN32)
         target_compile_definitions(peripherallink PUBLIC _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
     endif()

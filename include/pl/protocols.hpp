@@ -138,7 +138,10 @@ struct SnmpMessage {
 
 Result<std::vector<uint8_t>> snmp_encode(const SnmpMessage& msg);
 Result<SnmpMessage> snmp_decode(std::span<const uint8_t> ber);
-Result<std::vector<uint8_t>> snmp_agent_handle(ReferenceLabelPrinter& printer, std::span<const uint8_t> req_ber);
+/* Write (SET) requests are rejected by default unless a non-empty configured_write_community is explicitly supplied and matched. */
+Result<std::vector<uint8_t>> snmp_agent_handle(ReferenceLabelPrinter& printer,
+                                               std::span<const uint8_t> req_ber,
+                                               std::string_view configured_write_community = {});
 
 /* ================= 7. Network Discovery (ARP + SNMP + Opt-In Bounded Active Scan) ================= */
 struct NeighborEntry {

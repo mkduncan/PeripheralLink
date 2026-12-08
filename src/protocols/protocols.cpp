@@ -747,7 +747,9 @@ Result<SnmpMessage> snmp_decode(std::span<const uint8_t> ber) {
     return msg;
 }
 
-Result<std::vector<uint8_t>> snmp_agent_handle(ReferenceLabelPrinter& printer, std::span<const uint8_t> req_ber) {
+Result<std::vector<uint8_t>> snmp_agent_handle(ReferenceLabelPrinter& printer,
+                                               std::span<const uint8_t> req_ber,
+                                               std::string_view configured_write_community) {
     auto req = snmp_decode(req_ber);
     if (!req) return std::unexpected(req.error());
 
@@ -777,7 +779,7 @@ Result<std::vector<uint8_t>> snmp_agent_handle(ReferenceLabelPrinter& printer, s
                 out_vb.value_tag = (nxt->first == "1.3.6.1.2.1.1.2.0") ? 0x06u : 0x04u;
             }
         } else if (req->pdu_type == SnmpPduType::SetRequest) {
-            if (req->community.empty() || req->community == "public") {
+            if (configured_write_community.empty() || req->community != configured_write_community) {
                 resp.error_status = 4; /* readOnly / unauthorized write community */
                 resp.error_index = static_cast<int32_t>(i + 1);
             } else {

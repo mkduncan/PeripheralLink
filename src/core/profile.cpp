@@ -2,28 +2,88 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 namespace pl {
 namespace {
 
-bool regex_matches_safe(const std::string& pat, const std::string& text) {
-    if (pat.empty() || text.empty() || pat.size() > 256) return false;
-    try {
-        std::regex re(pat, std::regex::ECMAScript | std::regex::icase);
-        return std::regex_search(text, re);
-    } catch (...) {
-        return false;
-    }
-}
+constexpr size_t kMaxProfileMatchInput = 65536u;
 
 std::string to_lower_copy(std::string_view sv) {
     std::string out(sv);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
+}
+
+bool linear_icase_branch_match(std::string_view branch, std::string_view text_lower) {
+    if (branch.empty()) return false;
+    bool anchor_start = false;
+    bool anchor_end = false;
+    if (branch.front() == '^') { anchor_start = true; branch.remove_prefix(1); }
+    if (!branch.empty() && branch.back() == '$') { anchor_end = true; branch.remove_suffix(1); }
+    if (branch == ".+") return !text_lower.empty();
+    if (branch == ".*") return true;
+
+    std::vector<std::string> parts;
+    std::string cur;
+    for (size_t i = 0; i < branch.size(); ++i) {
+        if (branch[i] == '\\' && i + 1 < branch.size()) {
+            cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(branch[++i]))));
+        } else if (branch[i] == '.' && i + 1 < branch.size() && (branch[i + 1] == '*' || branch[i + 1] == '+')) {
+            parts.push_back(std::move(cur));
+            cur.clear();
+            ++i;
+        } else {
+            cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(branch[i]))));
+        }
+    }
+    parts.push_back(std::move(cur));
+
+    if (parts.size() == 1) {
+        const std::string& lit = parts[0];
+        if (anchor_start && anchor_end) return text_lower == lit;
+        if (anchor_start) return text_lower.starts_with(lit);
+        if (anchor_end) return text_lower.ends_with(lit);
+        return text_lower.find(lit) != std::string_view::npos;
+    }
+
+    size_t pos = 0;
+    for (size_t idx = 0; idx < parts.size(); ++idx) {
+        const std::string& seg = parts[idx];
+        if (seg.empty()) continue;
+        if (idx == 0 && anchor_start) {
+            if (!text_lower.substr(pos).starts_with(seg)) return false;
+            pos += seg.size();
+        } else if (idx + 1 == parts.size() && anchor_end) {
+            if (text_lower.size() < pos + seg.size()) return false;
+            return text_lower.ends_with(seg);
+        } else {
+            size_t found = text_lower.find(seg, pos);
+            if (found == std::string_view::npos) return false;
+            pos = found + seg.size();
+        }
+    }
+    return true;
+}
+
+/* Linear-time, non-backtracking identification matcher with capped input length (zero std::regex ReDoS). */
+bool regex_matches_safe(const std::string& pat, const std::string& text) {
+    if (pat.empty() || text.empty() || pat.size() > 256u) return false;
+    std::string text_lower = to_lower_copy(std::string_view(text.data(), std::min(text.size(), kMaxProfileMatchInput)));
+    size_t start = 0;
+    while (start <= pat.size()) {
+        size_t bar = pat.find('|', start);
+        std::string_view branch = (bar == std::string::npos)
+                                ? std::string_view(pat).substr(start)
+                                : std::string_view(pat).substr(start, bar - start);
+        if (linear_icase_branch_match(branch, text_lower)) return true;
+        if (bar == std::string::npos) break;
+        start = bar + 1;
+    }
+    return false;
 }
 
 } // namespace

@@ -1,21 +1,87 @@
 #include "pl/connection_policy.hpp"
 
 #include <algorithm>
-#include <regex>
+#include <cctype>
 #include <sstream>
+#include <string_view>
 
 namespace pl {
 namespace {
 
+constexpr size_t kMaxBoundedMatchInput = 65536u;
+constexpr size_t kMaxBoundedPattern    = 256u;
+
+/* Linear-time, non-backtracking pattern matcher (zero recursion, bounded input):
+ * supports '.+', '.*', optional '^'/'$' anchors, '|' alternation, '.*' wildcards,
+ * and backslash-escaped literals. */
+bool linear_branch_match(std::string_view branch, std::string_view text) {
+    if (branch.empty()) return true;
+    bool anchor_start = false;
+    bool anchor_end = false;
+    if (branch.front() == '^') { anchor_start = true; branch.remove_prefix(1); }
+    if (!branch.empty() && branch.back() == '$') { anchor_end = true; branch.remove_suffix(1); }
+    if (branch == ".+") return !text.empty();
+    if (branch == ".*") return true;
+
+    std::vector<std::string> parts;
+    std::string cur;
+    for (size_t i = 0; i < branch.size(); ++i) {
+        if (branch[i] == '\\' && i + 1 < branch.size()) {
+            cur.push_back(branch[++i]);
+        } else if (branch[i] == '.' && i + 1 < branch.size() && (branch[i + 1] == '*' || branch[i + 1] == '+')) {
+            parts.push_back(std::move(cur));
+            cur.clear();
+            ++i;
+        } else {
+            cur.push_back(branch[i]);
+        }
+    }
+    parts.push_back(std::move(cur));
+
+    if (parts.size() == 1) {
+        const std::string& lit = parts[0];
+        if (anchor_start && anchor_end) return text == lit;
+        if (anchor_start) return text.starts_with(lit);
+        if (anchor_end) return text.ends_with(lit);
+        return text.find(lit) != std::string_view::npos;
+    }
+
+    size_t pos = 0;
+    for (size_t idx = 0; idx < parts.size(); ++idx) {
+        const std::string& seg = parts[idx];
+        if (seg.empty()) continue;
+        if (idx == 0 && anchor_start) {
+            if (!text.substr(pos).starts_with(seg)) return false;
+            pos += seg.size();
+        } else if (idx + 1 == parts.size() && anchor_end) {
+            if (text.size() < pos + seg.size()) return false;
+            return text.ends_with(seg);
+        } else {
+            size_t found = text.find(seg, pos);
+            if (found == std::string_view::npos) return false;
+            pos = found + seg.size();
+        }
+    }
+    return true;
+}
+
 bool reply_matches(const std::string& pattern, const std::string& reply) {
     if (reply.empty()) return false;
     if (pattern.empty() || pattern == ".+") return true;
-    try {
-        std::regex re(pattern, std::regex::ECMAScript);
-        return std::regex_search(reply, re);
-    } catch (...) {
-        return reply.find(pattern) != std::string::npos;
+    if (pattern.size() > kMaxBoundedPattern) return false;
+    std::string_view bounded_reply(reply.data(), std::min(reply.size(), kMaxBoundedMatchInput));
+
+    size_t start = 0;
+    while (start <= pattern.size()) {
+        size_t bar = pattern.find('|', start);
+        std::string_view branch = (bar == std::string::npos)
+                                ? std::string_view(pattern).substr(start)
+                                : std::string_view(pattern).substr(start, bar - start);
+        if (linear_branch_match(branch, bounded_reply)) return true;
+        if (bar == std::string::npos) break;
+        start = bar + 1;
     }
+    return false;
 }
 
 bool is_transient_open_error(ErrorCode c) noexcept {

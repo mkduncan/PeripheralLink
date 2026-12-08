@@ -331,10 +331,22 @@ Result<std::string> SimulationEngine::eval_sandbox_script(std::string_view scrip
         }
     }
 
+    constexpr size_t kMaxScriptMemoryBytes = 256u * 1024u;
+    if (script.size() > kMaxScriptMemoryBytes) {
+        return std::unexpected(Error::make(ErrorCode::ResourceLimit, "Sandbox script source exceeds 256 KiB memory cap", "sim", "script"));
+    }
+
     std::istringstream iss{std::string(script)};
     std::string line;
     size_t steps = 0;
     std::map<std::string, std::string> locals = env;
+    size_t total_var_bytes = 0;
+    for (const auto& [k, v] : locals) {
+        total_var_bytes += k.size() + v.size();
+        if (total_var_bytes > kMaxScriptMemoryBytes) {
+            return std::unexpected(Error::make(ErrorCode::ResourceLimit, "Sandbox script initial environment exceeds 256 KiB memory cap", "sim", "script"));
+        }
+    }
     std::string result;
 
     while (std::getline(iss, line)) {
@@ -346,17 +358,27 @@ Result<std::string> SimulationEngine::eval_sandbox_script(std::string_view scrip
         if (start == std::string::npos || line[start] == '#') continue;
         line = line.substr(start);
 
-        auto expand = [&](std::string_view text) {
+        auto expand = [&](std::string_view text) -> Result<std::string> {
             std::string out;
             for (size_t i = 0; i < text.size(); ++i) {
                 if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '{') {
                     auto end = text.find('}', i + 2);
                     if (end != std::string_view::npos) {
                         std::string k(text.substr(i + 2, end - (i + 2)));
-                        if (auto it = locals.find(k); it != locals.end()) out += it->second;
+                        if (auto it = locals.find(k); it != locals.end()) {
+                            if (it->second.size() > kMaxScriptMemoryBytes || out.size() + it->second.size() > kMaxScriptMemoryBytes) {
+                                return std::unexpected(Error::make(ErrorCode::ResourceLimit,
+                                    "Sandbox script expansion exceeded 256 KiB memory cap", "sim", "script"));
+                            }
+                            out += it->second;
+                        }
                         i = end;
                         continue;
                     }
+                }
+                if (out.size() + 1 > kMaxScriptMemoryBytes) {
+                    return std::unexpected(Error::make(ErrorCode::ResourceLimit,
+                        "Sandbox script expansion exceeded 256 KiB memory cap", "sim", "script"));
                 }
                 out.push_back(text[i]);
             }
@@ -366,7 +388,21 @@ Result<std::string> SimulationEngine::eval_sandbox_script(std::string_view scrip
         if (line.starts_with("set ")) {
             auto eq = line.find('=', 4);
             if (eq != std::string::npos) {
-                locals[line.substr(4, eq - 4)] = expand(line.substr(eq + 1));
+                std::string key = line.substr(4, eq - 4);
+                auto val = expand(line.substr(eq + 1));
+                if (!val) return std::unexpected(val.error());
+                size_t old_bytes = 0;
+                if (auto it = locals.find(key); it != locals.end()) {
+                    old_bytes = it->first.size() + it->second.size();
+                }
+                size_t new_bytes = key.size() + val->size();
+                if (new_bytes > kMaxScriptMemoryBytes ||
+                    (total_var_bytes - old_bytes) + new_bytes > kMaxScriptMemoryBytes) {
+                    return std::unexpected(Error::make(ErrorCode::ResourceLimit,
+                        "Sandbox script variable store exceeded 256 KiB memory cap", "sim", "script"));
+                }
+                total_var_bytes = (total_var_bytes - old_bytes) + new_bytes;
+                locals[std::move(key)] = std::move(*val);
             }
         } else if (line.starts_with("if ")) {
             /* syntax: if <var>==<val> return <expr> */
@@ -374,8 +410,10 @@ Result<std::string> SimulationEngine::eval_sandbox_script(std::string_view scrip
             auto ret = line.find(" return ");
             if (eq != std::string::npos && ret != std::string::npos && eq < ret) {
                 std::string k = line.substr(3, eq - 3);
-                std::string expected = expand(line.substr(eq + 2, ret - (eq + 2)));
-                if (locals[k] == expected) {
+                auto expected = expand(line.substr(eq + 2, ret - (eq + 2)));
+                if (!expected) return std::unexpected(expected.error());
+                auto it = locals.find(k);
+                if (it != locals.end() && it->second == *expected) {
                     return expand(line.substr(ret + 8));
                 }
             }

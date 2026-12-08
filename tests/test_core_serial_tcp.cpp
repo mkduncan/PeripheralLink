@@ -681,6 +681,44 @@ void test_c_abi_close_device_before_session_no_uaf() {
     pl_context_destroy(ctx);
 }
 
+void test_security_matcher_and_script_memory_cap() {
+    /* 1. Linear-time non-backtracking matcher handles 1 MiB adversarial device text in < 100ms */
+    pl::DeviceProfile prof;
+    prof.profile_id = "redos-test";
+    prof.name = "ReDoS Guard";
+    prof.is_generic = false;
+    prof.identification.ieee1284_patterns.push_back("(a+)+b");
+    prof.identification.friendly_name_patterns.push_back("^PL-REF-LP1.*READY$");
+
+    pl::DeviceIdentity huge_dev;
+    huge_dev.ieee1284_id.assign(1024u * 1024u, 'a');
+    huge_dev.display_name = "PL-REF-LP1 UNIT READY";
+
+    auto t0 = std::chrono::steady_clock::now();
+    bool matched = prof.matches(huge_dev);
+    auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(matched); /* matches friendly_name_patterns without crashing or hanging on 1 MiB ieee1284_id */
+    CHECK(dt_ms < 200);
+
+    /* Non-matching 1 MiB reply with adversarial backtracking pattern also finishes fast */
+    pl::DeviceIdentity no_match_dev;
+    no_match_dev.ieee1284_id.assign(1024u * 1024u, 'a');
+    t0 = std::chrono::steady_clock::now();
+    bool m2 = prof.matches(no_match_dev);
+    dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    CHECK(!m2 && dt_ms < 200);
+
+    /* 2. Sandbox script exponential memory bomb (set x=${x}${x} x 24) blocked at 256 KiB cap */
+    pl::SimulationEngine eng(99);
+    std::string bomb = "set x=AAAAAAAAAAAAAAAA\n";
+    for (int i = 0; i < 24; ++i) bomb += "set x=${x}${x}\n";
+    bomb += "return ${x}\n";
+    auto bomb_res = eng.eval_sandbox_script(bomb, {});
+    CHECK(!bomb_res.has_value() && bomb_res.error().code == pl::ErrorCode::ResourceLimit);
+}
+
 } // namespace
 
 int main() {
@@ -695,6 +733,7 @@ int main() {
     test_silent_peer_liveness_and_first_byte_timeout();
     test_capability_gating_and_fidelity_defaults();
     test_c_abi_close_device_before_session_no_uaf();
+    test_security_matcher_and_script_memory_cap();
 
     if (g_fail > 0) {
         std::cerr << "Core serial/TCP test suite FAILED with " << g_fail << " error(s).\n";

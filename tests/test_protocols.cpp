@@ -159,20 +159,31 @@ void test_tier1_network_protocols() {
         auto gn_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(gn)));
         CHECK(gn_rep && gn_rep->varbinds[0].oid == "1.3.6.1.2.1.1.2.0");
 
-        /* SET with read-only "public" community MUST be rejected (error_status == 4) */
-        pl::proto::SnmpMessage st_ro;
-        st_ro.community = "public";
-        st_ro.pdu_type = pl::proto::SnmpPduType::SetRequest;
-        st_ro.varbinds.push_back({"1.3.6.1.4.1.32473.1.1.4.0", 0x04, "99"});
-        auto st_ro_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(st_ro)));
-        CHECK(st_ro_rep && st_ro_rep->error_status == 4);
+        /* SET with "public", "private", or any arbitrary community MUST be rejected by default (no write community configured) */
+        for (const char* comm : {"public", "private", "arbitrary-write"}) {
+            pl::proto::SnmpMessage st_ro;
+            st_ro.community = comm;
+            st_ro.pdu_type = pl::proto::SnmpPduType::SetRequest;
+            st_ro.varbinds.push_back({"1.3.6.1.4.1.32473.1.1.4.0", 0x04, "99"});
+            auto st_ro_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(st_ro)));
+            CHECK(st_ro_rep && st_ro_rep->error_status == 4);
+            CHECK(printer->get_variable("media.darkness") == "24");
+        }
+
+        /* SET succeeds ONLY when explicitly configured write community matches */
+        pl::proto::SnmpMessage st_wrong;
+        st_wrong.community = "private";
+        st_wrong.pdu_type = pl::proto::SnmpPduType::SetRequest;
+        st_wrong.varbinds.push_back({"1.3.6.1.4.1.32473.1.1.4.0", 0x04, "88"});
+        auto st_wrong_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(st_wrong), "lab-ephemeral-rw"));
+        CHECK(st_wrong_rep && st_wrong_rep->error_status == 4);
         CHECK(printer->get_variable("media.darkness") == "24");
 
         pl::proto::SnmpMessage st;
-        st.community = "private";
+        st.community = "lab-ephemeral-rw";
         st.pdu_type = pl::proto::SnmpPduType::SetRequest;
         st.varbinds.push_back({"1.3.6.1.4.1.32473.1.1.4.0", 0x04, "16"});
-        auto st_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(st)));
+        auto st_rep = pl::proto::snmp_decode(*pl::proto::snmp_agent_handle(*printer, *pl::proto::snmp_encode(st), "lab-ephemeral-rw"));
         CHECK(st_rep && st_rep->error_status == 0);
         CHECK(printer->get_variable("media.darkness") == "16");
 

@@ -22,6 +22,7 @@ def main():
 
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/custom_noop", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "pl_send_command",
@@ -37,7 +38,18 @@ def main():
         }},
         {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {
             "name": "pl_send_command",
+            "arguments": {"uri": "ble:02:50:4C:00:00:01", "command": "@ID?", "idempotent": True}
+        }},
+        {"jsonrpc": "2.0", "id": 43, "method": "tools/call", "params": {
+            "name": "pl_send_command",
             "arguments": {"uri": "sim-tcp:192.0.2.10:9100", "command": "A" * 600, "idempotent": True}
+        }},
+        {"jsonrpc": "2.0", "id": 44, "method": "tools/call", "params": {
+            "name": "pl_inject_fault",
+            "arguments": {"kind": "not_an_integer"}
+        }},
+        {"jsonrpc": "2.0", "id": 45, "method": "tools/call", "params": {
+            "name": "pl_discover_devices", "arguments": {}
         }},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
             "name": "pl_run_scenario", "arguments": {}
@@ -46,45 +58,63 @@ def main():
             "name": "pl_list_providers", "arguments": {}
         }},
     ]
-    stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-    proc = subprocess.run([mcp_exe, "--quota", "5", "--audit-log", audit_path],
+    oversized_line = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"blob": "X" * 70000}})
+    stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n" + oversized_line + "\n"
+    proc = subprocess.run([mcp_exe, "--quota", "8", "--audit-log", audit_path],
                           input=stdin_payload, text=True, capture_output=True, timeout=15)
     assert proc.returncode == 0, f"MCP exit={proc.returncode} stderr={proc.stderr}"
     lines = [json.loads(l) for l in proc.stdout.strip().splitlines() if l.strip()]
-    assert len(lines) == 8, f"Expected 8 responses, got {len(lines)}"
+    # 12 JSON lines sent minus 1 notification (no reply!) + 1 oversized error = 12 responses
+    assert len(lines) == 12, f"Expected 12 responses, got {len(lines)}"
 
-    # 1. initialize
+    # 1. initialize (notification emitted zero reply so lines[1] is id=2!)
     assert lines[0]["result"]["serverInfo"]["name"] == "peripherallink-mcp"
-    # 2. tools/list
-    assert len(lines[1]["result"]["tools"]) >= 5
+    assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) >= 5
     # 3. virtual send succeeds with untrusted-data wrapper
     r3 = json.loads(lines[2]["result"]["content"][0]["text"])
     assert not lines[2]["result"]["isError"]
     assert "PL-REF-LP1" in r3["untrusted_device_output"]
     assert "UNTRUSTED_DEVICE_DATA" in r3["trust_boundary"]
-    # 4. physical send BLOCKED by default policy!
+    # 4. physical serial blocked
     assert lines[3]["result"]["isError"] is True
     assert "Physical device write blocked" in lines[3]["result"]["content"][0]["text"]
-    # 41. localhost tcp:127.0.0.1:631 ALSO BLOCKED by default policy!
+    # 41. localhost tcp blocked
     assert lines[4]["result"]["isError"] is True
     assert "Physical device write blocked" in lines[4]["result"]["content"][0]["text"]
-    # 42. oversized >512-byte command rejected by inputSchema!
+    # 42. MAC-prefix ble:02:50:4C... blocked (no MAC-prefix bypass!)
     assert lines[5]["result"]["isError"] is True
-    assert "Schema validation failed" in lines[5]["result"]["content"][0]["text"]
-    # 5. scenario succeeds 10/10
-    r5 = json.loads(lines[6]["result"]["content"][0]["text"])
+    assert "Physical device write blocked" in lines[5]["result"]["content"][0]["text"]
+    # 43. oversized >512-byte command rejected by inputSchema
+    assert lines[6]["result"]["isError"] is True
+    assert "Schema validation failed" in lines[6]["result"]["content"][0]["text"]
+    # 44. invalid pl_inject_fault rejected by schema
+    assert lines[7]["result"]["isError"] is True
+    assert "Schema validation failed" in lines[7]["result"]["content"][0]["text"]
+    # 45. discovery output fenced with trust_boundary
+    r45 = json.loads(lines[8]["result"]["content"][0]["text"])
+    assert "UNTRUSTED_DEVICE_DATA" in r45["trust_boundary"]
+    # 5. scenario succeeds 10/10 and fenced
+    r5 = json.loads(lines[9]["result"]["content"][0]["text"])
     assert r5["passed"] == 10 and r5["failed"] == 0 and r5["skipped"] == 0
-    # 6. 6th tool call blocked by quota=5!
-    assert "error" in lines[7] and lines[7]["error"]["code"] == -32001
+    assert "UNTRUSTED_DEVICE_DATA" in r5["trust_boundary"]
+    # 6. 9th tool call blocked by quota=8
+    assert "error" in lines[10] and lines[10]["error"]["code"] == -32001
+    # 99. oversized >64 KiB request line rejected with -32600
+    assert "error" in lines[11] and lines[11]["error"]["code"] == -32600
 
-    # Verify audit log recorded DENIED_PHYSICAL_POLICY and DENIED_QUOTA
+    # Verify audit log recorded DENIED_PHYSICAL_POLICY, DENIED_QUOTA, DENIED_OVERSIZED
     with open(audit_path, "r", encoding="utf-8") as f:
         audit_text = f.read()
     assert "DENIED_PHYSICAL_POLICY" in audit_text
     assert "DENIED_QUOTA" in audit_text
+    assert "DENIED_OVERSIZED" in audit_text
     os.remove(audit_path)
 
-    print("MCP_SERVER_VERIFICATION_PASSED (initialize, tools/list, virtual send + untrusted fence, physical block, 10/10 scenario, quota, audit log)")
+    # Verify invalid --quota is rejected cleanly
+    bad_q = subprocess.run([mcp_exe, "--quota", "abc"], input="", text=True, capture_output=True, timeout=5)
+    assert bad_q.returncode != 0, "Expected non-zero exit for invalid --quota"
+
+    print("MCP_SERVER_VERIFICATION_PASSED (initialize, notification silence, tools/list, virtual send + discovery/scenario fences, MAC-prefix & physical block, fault schema check, 64 KiB line cap, quota, audit log)")
     return 0
 
 if __name__ == "__main__":
