@@ -8,7 +8,7 @@ PeripheralLink labels every verification result with an explicit fidelity level 
 |---|---|---|
 | **V1** | In-process deterministic discrete-event simulation (`SimulationEngine`, `ReferenceLabelPrinter`) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
 | **V2** | Out-of-process OS transport loopbacks (real Winsock2/POSIX TCP sockets, Mock QMP TCP server, independent Python socket oracle) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
-| **V3** | OS-visible virtual devices via real OS kernel subsystems (Linux `/dev/pts/*` PTY, Linux `netns`/`veth` isolated virtual NICs; Windows UMDF2/NetAdapterCx drivers) | **Linux: Yes (WSL2 live verified)**; **Windows drivers: Blocked on WDK** (driver cores unit-tested only) |
+| **V3** | OS-visible virtual devices via real OS kernel subsystems (Linux `/dev/pts/*` PTY, Linux `netns`/`veth` isolated virtual NICs; Windows UMDF2/NetAdapterCx drivers) | **Linux: Yes (WSL2 & CI live verified)**; **Windows drivers: WDK `.obj` compiled in CI, `.sys`/`.dll` link & VM runtime blocked** |
 | **V4** | Hardware-controller / kernel-stack emulation (Linux `dummy_hcd`/ConfigFS, `hci_vhci`, `mac80211_hwsim`, Windows UdeCx/VHF, QEMU full-system VM) | **Blocked on current host** (no WDK, no QEMU, WSL2 kernel lacks `dummy_hcd`/`hci_vhci`/`mac80211_hwsim`) |
 | **V5** | Physical hardware devices | **Not tested** (no physical hardware connected; Section 2.4 strictly forbids touching host peripherals) |
 
@@ -74,5 +74,5 @@ When an owner chooses to test against physical hardware later:
 
 - **Clang ASan exit code `-1073741511` (`0xC0000139`) on Windows:** MSVC's `vcvars64.bat` places an older `clang_rt.asan_dynamic-x86_64.dll` earlier in `PATH` than LLVM 23. Prepend `C:\Program Files\LLVM\bin;C:\Program Files\LLVM\lib\clang\23\lib\windows` to `PATH` *after* calling `vcvars64.bat`.
 - **Clang C++23 OOM under parallel Ninja jobs:** On 16 GiB RAM Windows hosts, avoid running multiple simultaneous Ninja builds; pass `-j 3` to `cmake --build`.
-- **macOS Unverified:** No macOS host was available during this build; POSIX code paths compile on Linux GCC 15.2, while macOS CoreBluetooth/IOKit/CoreWLAN bindings remain unverified (`blocked`).
+- **macOS Hardware Bindings:** Headless SDK/CLI (`8/8` CTest + Python V2 TCP oracle) is verified in CI on `macos-15` (`arm64`, `13.3+`) and `macos-15-intel` (`x86_64`, `11.0+`), while macOS CoreBluetooth/IOKit/CoreWLAN hardware bindings remain unverified (`blocked`).
 - **Windows Native BT/Wi-Fi Controller Virtualization:** Scoped as `experimental` (no in-box Windows virtual HCI or 802.11 PHY). Use V2 user-mode simulation on Windows or V4 Linux/QEMU guests (`PeripheralLink-Virtualization/windows/bt_wifi_experimental/README.md`).

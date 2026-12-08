@@ -9,7 +9,7 @@
 3. **[`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (Virtual Devices & Emulation — pre-1.0 `v0.1.0`):**
    Linux V3 virtual serial PTY bridges and isolated `netns`/`veth` scripts, pre-1.0 Windows WDF driver state-machine cores and INF manifests (**not yet compiled under WDK — WDK build/verification blocked**), preflighted Linux V4 kernel-module orchestrators (`dummy_hcd`, `hci_vhci`, `mac80211_hwsim` — blocked on a dedicated Linux VM), dry-run VM provisioning scripts, and a zero-dependency C++23 QEMU QMP orchestrator tested against a mock QMP server.
 4. **[`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217) (Out-of-Tree Extension Proof — pre-1.0 `v0.1.0`):**
-   Independent RFC 2217 (Telnet Com Port Control Option `0x2C`) remote serial transport provider built solely against `pl/extension_abi.h` (exporting strictly `pl_provider_v1_init`) that loads dynamically into `pl-cli`, Studio, and Java 8+ JNI with zero core SDK edits. (Interoperability is currently self-tested against the provider's own local test server; third-party server testing such as `ser2net` is still open.)
+   Independent RFC 2217 (Telnet Com Port Control Option `0x2C`) remote serial transport provider built solely against `pl/extension_abi.h` (exporting strictly `pl_provider_v1_init`) that loads dynamically into `pl-cli`, Studio, and Java 8+ JNI with zero core SDK edits, verified in CI against both its in-process simulated server and upstream third-party `ser2net 4.6.0` over a Linux kernel PTY (`V3`).
 
 ---
 
