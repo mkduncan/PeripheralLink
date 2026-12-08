@@ -62,7 +62,10 @@ Result<SerialSettings> SerialSettings::from_json(const JsonValue& j) {
         if (d < 5 || d > 8) return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid data_bits", "profile", "parse_serial"));
         s.data_bits = static_cast<uint8_t>(d);
     }
-    if (auto* v = j.find("stop_bits"); v && v->is_int()) s.stop_bits = static_cast<uint8_t>(v->as_int());
+    if (auto* v = j.find("stop_bits")) {
+        if (v->is_int()) s.stop_bits = static_cast<uint8_t>(v->as_int());
+        else if (v->is_double() && v->as_double() > 1.2 && v->as_double() < 1.8) s.stop_bits = 15;
+    }
     if (auto* v = j.find("parity"); v && v->is_string() && !v->as_string().empty()) {
         s.parity = static_cast<char>(std::toupper(static_cast<unsigned char>(v->as_string()[0])));
     }
@@ -147,29 +150,74 @@ Result<DeviceProfile> DeviceProfile::from_json(const JsonValue& j, const JsonVal
     if (auto* v = j.find("schema_version"); v && v->is_string()) p.schema_version = v->as_string();
     if (auto* v = j.find("description"); v && v->is_string()) p.description = v->as_string();
     if (auto* v = j.find("is_generic"); v && v->is_bool()) p.is_generic = v->as_bool();
+    if (auto* v = j.find("category"); v && v->is_string() && v->as_string() == "generic") p.is_generic = true;
+
+    auto parse_u16_id = [](const JsonValue* v) -> uint16_t {
+        if (!v) return 0;
+        if (v->is_int()) return static_cast<uint16_t>(v->as_int());
+        if (v->is_string()) return static_cast<uint16_t>(std::strtoul(v->as_string().c_str(), nullptr, 0));
+        return 0;
+    };
+    auto parse_u8_id = [](const JsonValue* v) -> uint8_t {
+        if (!v) return 0;
+        if (v->is_int()) return static_cast<uint8_t>(v->as_int());
+        if (v->is_string()) return static_cast<uint8_t>(std::strtoul(v->as_string().c_str(), nullptr, 0));
+        return 0;
+    };
 
     if (auto* id = j.find("identification"); id && id->is_object()) {
-        if (auto* arr = id->find("usb_vid_pids"); arr && arr->is_array()) {
+        auto read_vid_pid_array = [&](const JsonValue* arr) {
+            if (!arr || !arr->is_array()) return;
             for (const auto& item : arr->as_array()) {
                 if (!item.is_object()) continue;
-                uint16_t vid = 0, upid = 0;
-                if (auto* x = item.find("vid"); x && x->is_int()) vid = static_cast<uint16_t>(x->as_int());
-                if (auto* x = item.find("pid"); x && x->is_int()) upid = static_cast<uint16_t>(x->as_int());
+                uint16_t vid = parse_u16_id(item.find("vid"));
+                uint16_t upid = parse_u16_id(item.find("pid"));
                 if (vid != 0) p.identification.usb_vid_pids.emplace_back(vid, upid);
             }
-        }
-        auto copy_str_arr = [&](std::string_view field, std::vector<std::string>& dst) {
-            if (auto* arr = id->find(field); arr && arr->is_array()) {
-                for (const auto& it : arr->as_array()) if (it.is_string()) dst.push_back(it.as_string());
+        };
+        auto read_class_array = [&](const JsonValue* arr) {
+            if (!arr || !arr->is_array()) return;
+            for (const auto& item : arr->as_array()) {
+                if (item.is_object()) {
+                    uint8_t cls = parse_u8_id(item.find("class"));
+                    if (cls != 0) p.identification.usb_classes.push_back(cls);
+                } else if (item.is_int()) {
+                    p.identification.usb_classes.push_back(static_cast<uint8_t>(item.as_int()));
+                }
             }
         };
-        copy_str_arr("ieee1284_patterns", p.identification.ieee1284_patterns);
-        copy_str_arr("friendly_name_patterns", p.identification.friendly_name_patterns);
-        copy_str_arr("snmp_enterprise_arcs", p.identification.snmp_enterprise_arcs);
-        copy_str_arr("snmp_descr_patterns", p.identification.snmp_descr_patterns);
-        copy_str_arr("mac_prefixes", p.identification.mac_prefixes);
-        copy_str_arr("ble_service_uuids", p.identification.ble_service_uuids);
-        copy_str_arr("ble_name_patterns", p.identification.ble_name_patterns);
+        read_vid_pid_array(id->find("usb_vid_pids"));
+        read_class_array(id->find("usb_classes"));
+        if (auto* usb = id->find("usb"); usb && usb->is_object()) {
+            read_vid_pid_array(usb->find("vid_pid_pairs"));
+            read_class_array(usb->find("class_triples"));
+        }
+        auto copy_str_arr = [&](const JsonValue* parent, std::string_view field, std::vector<std::string>& dst) {
+            if (!parent || !parent->is_object()) return;
+            if (auto* arr = parent->find(field); arr && arr->is_array()) {
+                for (const auto& it : arr->as_array()) {
+                    if (it.is_string()) dst.push_back(it.as_string());
+                    else if (it.is_object() && it.find("pattern") && it.find("pattern")->is_string()) {
+                        dst.push_back(it.find("pattern")->as_string());
+                    }
+                }
+            }
+        };
+        copy_str_arr(id, "ieee1284_patterns", p.identification.ieee1284_patterns);
+        copy_str_arr(id, "friendly_name_patterns", p.identification.friendly_name_patterns);
+        copy_str_arr(id, "snmp_enterprise_arcs", p.identification.snmp_enterprise_arcs);
+        copy_str_arr(id, "snmp_descr_patterns", p.identification.snmp_descr_patterns);
+        copy_str_arr(id, "mac_prefixes", p.identification.mac_prefixes);
+        copy_str_arr(id, "ble_service_uuids", p.identification.ble_service_uuids);
+        copy_str_arr(id, "ble_name_patterns", p.identification.ble_name_patterns);
+        if (auto* snmp = id->find("snmp"); snmp && snmp->is_object()) {
+            copy_str_arr(snmp, "enterprise_arcs", p.identification.snmp_enterprise_arcs);
+            copy_str_arr(snmp, "sys_descr_patterns", p.identification.snmp_descr_patterns);
+        }
+        if (auto* ble = id->find("ble"); ble && ble->is_object()) {
+            copy_str_arr(ble, "service_uuids", p.identification.ble_service_uuids);
+            copy_str_arr(ble, "name_patterns", p.identification.ble_name_patterns);
+        }
     }
 
     if (auto* ld = j.find("link_defaults"); ld && ld->is_object()) {
@@ -184,6 +232,28 @@ Result<DeviceProfile> DeviceProfile::from_json(const JsonValue& j, const JsonVal
                 if (!s) return std::unexpected(s.error());
                 p.serial_sweep_candidates.push_back(*s);
             }
+        }
+        if (auto* ser = ld->find("serial"); ser && ser->is_object()) {
+            auto s = SerialSettings::from_json(*ser);
+            if (!s) return std::unexpected(s.error());
+            p.default_serial = *s;
+            if (auto* sw = ser->find("sweep_candidates"); sw && sw->is_array()) {
+                for (const auto& c : sw->as_array()) {
+                    auto sc = SerialSettings::from_json(c);
+                    if (!sc) return std::unexpected(sc.error());
+                    p.serial_sweep_candidates.push_back(*sc);
+                }
+            }
+        }
+        if (auto* ports = ld->find("ports"); ports && ports->is_object()) {
+            if (auto* v = ports->find("raw_tcp"); v && v->is_int()) p.default_tcp_port = static_cast<uint16_t>(v->as_int());
+            if (auto* v = ports->find("lpd"); v && v->is_int()) p.default_lpd_port = static_cast<uint16_t>(v->as_int());
+            if (auto* v = ports->find("http"); v && v->is_int()) p.default_http_port = static_cast<uint16_t>(v->as_int());
+            if (auto* v = ports->find("snmp"); v && v->is_int()) p.default_snmp_port = static_cast<uint16_t>(v->as_int());
+        }
+        if (auto* tos = ld->find("timeouts"); tos && tos->is_object()) {
+            if (auto* v = tos->find("connect_ms"); v && v->is_int()) p.connect_timeout_ms = static_cast<uint32_t>(v->as_int());
+            if (auto* v = tos->find("read_ms"); v && v->is_int()) p.io_timeout_ms = static_cast<uint32_t>(v->as_int());
         }
         if (auto* v = ld->find("default_tcp_port"); v && v->is_int()) p.default_tcp_port = static_cast<uint16_t>(v->as_int());
         if (auto* v = ld->find("default_lpd_port"); v && v->is_int()) p.default_lpd_port = static_cast<uint16_t>(v->as_int());
@@ -205,6 +275,7 @@ Result<DeviceProfile> DeviceProfile::from_json(const JsonValue& j, const JsonVal
         if (auto* v = se->find("echo_enabled"); v && v->is_bool()) p.session.echo_enabled = v->as_bool();
         if (auto* v = se->find("probe_command"); v && v->is_string()) p.session.probe_command = v->as_string();
         if (auto* v = se->find("probe_reply_pattern"); v && v->is_string()) p.session.probe_reply_pattern = v->as_string();
+        if (auto* v = se->find("probe_reply_regex"); v && v->is_string()) p.session.probe_reply_pattern = v->as_string();
         if (auto* v = se->find("liveness_command"); v && v->is_string()) p.session.liveness_command = v->as_string();
         if (auto* v = se->find("liveness_interval_ms"); v && v->is_int()) p.session.liveness_interval_ms = static_cast<uint32_t>(v->as_int());
         if (auto* v = se->find("download_chunk_bytes"); v && v->is_int()) p.session.download_chunk_bytes = static_cast<uint32_t>(v->as_int());
@@ -220,6 +291,13 @@ Result<DeviceProfile> DeviceProfile::from_json(const JsonValue& j, const JsonVal
         if (auto* v = hm->find("method"); v && v->is_string()) p.http_mapping.method = v->as_string();
         if (auto* v = hm->find("command_field"); v && v->is_string()) p.http_mapping.command_field = v->as_string();
         if (auto* v = hm->find("request_chunked"); v && v->is_bool()) p.http_mapping.request_chunked = v->as_bool();
+        if (auto* ch = hm->find("chunked_header"); ch && ch->is_object()) {
+            if (auto* n = ch->find("name"); n && n->is_string()) p.http_mapping.chunked_header_name = n->as_string();
+            if (auto* val = ch->find("value"); val && val->is_string()) p.http_mapping.chunked_header_value = val->as_string();
+        }
+        if (auto* fb = hm->find("fixed_buffer_workaround"); fb && fb->is_object()) {
+            if (auto* rc = fb->find("request_chunked_encoding"); rc && rc->is_bool()) p.http_mapping.request_chunked = rc->as_bool();
+        }
     }
 
     return p;

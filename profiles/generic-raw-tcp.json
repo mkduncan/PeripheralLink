@@ -5,14 +5,19 @@
   "name": "Generic Raw TCP Peripheral",
   "description": "Vendor-neutral raw TCP port 9100 profile.",
   "category": "generic",
-  "is_generic": true,
+  "identification": {},
   "link_defaults": {
-    "default_tcp_port": 9100,
-    "default_lpd_port": 515,
-    "default_http_port": 80,
-    "default_snmp_port": 161,
-    "connect_timeout_ms": 3000,
-    "io_timeout_ms": 2000
+    "ports": {
+      "raw_tcp": 9100,
+      "lpd": 515,
+      "http": 80,
+      "snmp": 161
+    },
+    "timeouts": {
+      "connect_ms": 3000,
+      "read_ms": 2000,
+      "write_ms": 2000
+    }
   },
   "session": {
     "line_ending": "CRLF",
@@ -20,7 +25,7 @@
     "reply_hard_cap_ms": 2000,
     "echo_enabled": false,
     "probe_command": "",
-    "probe_reply_pattern": ".+",
+    "probe_reply_regex": ".+",
     "liveness_command": "",
     "download_chunk_bytes": 1024,
     "download_pace_ms": 0

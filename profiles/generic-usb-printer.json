@@ -5,13 +5,17 @@
   "name": "Generic USB Printer Class Peripheral",
   "description": "Vendor-neutral USB Printer Class (0x07/0x01/0x02) profile.",
   "category": "generic",
-  "is_generic": true,
   "identification": {
-    "usb_classes": [{ "class": 7, "subclass": 1, "protocol": 2 }]
+    "usb": {
+      "class_triples": [{ "class": 7, "subclass": 1, "protocol": 2 }]
+    }
   },
   "link_defaults": {
-    "connect_timeout_ms": 3000,
-    "io_timeout_ms": 2000
+    "timeouts": {
+      "connect_ms": 3000,
+      "read_ms": 2000,
+      "write_ms": 2000
+    }
   },
   "session": {
     "line_ending": "CRLF",
@@ -19,7 +23,7 @@
     "reply_hard_cap_ms": 2000,
     "echo_enabled": false,
     "probe_command": "",
-    "probe_reply_pattern": ".+",
+    "probe_reply_regex": ".+",
     "liveness_command": "",
     "download_chunk_bytes": 1024,
     "download_pace_ms": 0

@@ -219,6 +219,15 @@ if(PL_BUILD_TESTS)
     add_executable(pl_benchmark benchmarks/pl_benchmark.cpp)
     target_link_libraries(pl_benchmark PRIVATE peripherallink)
     pl_apply_flags(pl_benchmark)
+
+    set(Python3_FIND_STRATEGY LOCATION)
+    set(Python3_FIND_REGISTRY NEVER)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME schema_validation
+                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate_schemas.py"
+                         --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
 endif()
 
 if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")

@@ -5,18 +5,27 @@
   "name": "Generic Serial Peripheral",
   "description": "Vendor-neutral serial peripheral profile with standard baud sweep.",
   "category": "generic",
-  "is_generic": true,
+  "identification": {},
   "link_defaults": {
-    "default_serial": { "baud_rate": 9600, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" },
-    "serial_sweep_candidates": [
-      { "baud_rate": 9600, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" },
-      { "baud_rate": 19200, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" },
-      { "baud_rate": 38400, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" },
-      { "baud_rate": 57600, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" },
-      { "baud_rate": 115200, "data_bits": 8, "stop_bits": 1, "parity": "N", "flow_control": "none" }
-    ],
-    "connect_timeout_ms": 3000,
-    "io_timeout_ms": 2000
+    "serial": {
+      "baud_rate": 9600,
+      "data_bits": 8,
+      "stop_bits": 1,
+      "parity": "none",
+      "flow_control": "none",
+      "sweep_candidates": [
+        { "baud_rate": 9600, "data_bits": 8, "stop_bits": 1, "parity": "none", "flow_control": "none" },
+        { "baud_rate": 19200, "data_bits": 8, "stop_bits": 1, "parity": "none", "flow_control": "none" },
+        { "baud_rate": 38400, "data_bits": 8, "stop_bits": 1, "parity": "none", "flow_control": "none" },
+        { "baud_rate": 57600, "data_bits": 8, "stop_bits": 1, "parity": "none", "flow_control": "none" },
+        { "baud_rate": 115200, "data_bits": 8, "stop_bits": 1, "parity": "none", "flow_control": "none" }
+      ]
+    },
+    "timeouts": {
+      "connect_ms": 3000,
+      "read_ms": 2000,
+      "write_ms": 2000
+    }
   },
   "session": {
     "line_ending": "CRLF",
@@ -24,7 +33,7 @@
     "reply_hard_cap_ms": 2000,
     "echo_enabled": false,
     "probe_command": "",
-    "probe_reply_pattern": ".+",
+    "probe_reply_regex": ".+",
     "liveness_command": "",
     "download_chunk_bytes": 1024,
     "download_pace_ms": 0

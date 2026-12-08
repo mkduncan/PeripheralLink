@@ -67,9 +67,33 @@ void test_json_and_schema_bounds() {
 void test_external_profile_loading() {
     pl::ProfileStore store;
     store.register_builtin_profiles();
-    std::string prof_path = std::string(PL_SOURCE_DIR) + "/profiles/reference-label-printer.json";
-    auto id = store.load_profile_file(prof_path);
-    CHECK(id.has_value() && *id == "pl-ref-lp1");
+    std::string prof_dir = std::string(PL_SOURCE_DIR) + "/profiles";
+    auto id_ref = store.load_profile_file(prof_dir + "/reference-label-printer.json");
+    CHECK(id_ref.has_value() && *id_ref == "pl-ref-lp1");
+    auto ref_p = store.get("pl-ref-lp1");
+    CHECK(ref_p.has_value() && !ref_p->is_generic);
+    CHECK(ref_p->identification.usb_vid_pids.size() == 1 &&
+          ref_p->identification.usb_vid_pids[0].first == 0x1209u &&
+          ref_p->identification.usb_vid_pids[0].second == 0x0001u);
+    CHECK(ref_p->serial_sweep_candidates.size() == 5 && ref_p->default_tcp_port == 9100);
+    CHECK(ref_p->session.probe_reply_pattern == "PL-REF-LP1" && ref_p->http_mapping.enabled);
+
+    auto id_ser = store.load_profile_file(prof_dir + "/generic-serial.json");
+    CHECK(id_ser.has_value() && *id_ser == "generic-serial");
+    auto ser_p = store.get("generic-serial");
+    CHECK(ser_p.has_value() && ser_p->is_generic && ser_p->default_serial.baud_rate == 9600 &&
+          ser_p->serial_sweep_candidates.size() == 5);
+
+    auto id_tcp = store.load_profile_file(prof_dir + "/generic-raw-tcp.json");
+    CHECK(id_tcp.has_value() && *id_tcp == "generic-raw-tcp");
+    auto tcp_p = store.get("generic-raw-tcp");
+    CHECK(tcp_p.has_value() && tcp_p->is_generic && tcp_p->default_tcp_port == 9100);
+
+    auto id_usb = store.load_profile_file(prof_dir + "/generic-usb-printer.json");
+    CHECK(id_usb.has_value() && *id_usb == "generic-usb-printer");
+    auto usb_p = store.get("generic-usb-printer");
+    CHECK(usb_p.has_value() && usb_p->is_generic && !usb_p->identification.usb_classes.empty() &&
+          usb_p->identification.usb_classes[0] == 7u);
 
     /* Load an external custom profile from temp directory outside repo (Section 4.5) */
     auto ext_path = std::filesystem::temp_directory_path() / "pl_external_custom_profile.json";
