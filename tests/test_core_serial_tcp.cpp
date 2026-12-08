@@ -717,6 +717,23 @@ void test_security_matcher_and_script_memory_cap() {
     bomb += "return ${x}\n";
     auto bomb_res = eng.eval_sandbox_script(bomb, {});
     CHECK(!bomb_res.has_value() && bomb_res.error().code == pl::ErrorCode::ResourceLimit);
+
+    /* 3. Repeated JsonValue::Object moves inside reallocating JsonValue::Array (regression for libc++ incomplete-map UB) */
+    pl::JsonValue arr = pl::JsonValue::array();
+    for (int i = 0; i < 64; ++i) {
+        pl::JsonValue obj = pl::JsonValue::object();
+        obj["manufacturer"] = "PeripheralLink Reference Lab";
+        obj["index"] = i;
+        pl::JsonValue nested = pl::JsonValue::object();
+        nested["label"] = "item-" + std::to_string(i);
+        obj["nested"] = std::move(nested);
+        arr.push_back(std::move(obj));
+    }
+    pl::JsonValue arr_copy = arr;
+    pl::JsonValue arr_moved = std::move(arr);
+    std::string dumped = arr_moved.dump();
+    auto reparsed = pl::parse_json(dumped);
+    CHECK(reparsed.has_value() && *reparsed == arr_copy && reparsed->as_array().size() == 64u);
 }
 
 } // namespace

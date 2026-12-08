@@ -564,6 +564,62 @@ void validate_node(const JsonValue& root_schema,
 
 } // namespace
 
+JsonValue::ObjectBox::ObjectBox() : ptr(std::make_unique<Object>()) {}
+JsonValue::ObjectBox::ObjectBox(Object o) : ptr(std::make_unique<Object>(std::move(o))) {}
+JsonValue::ObjectBox::ObjectBox(const ObjectBox& other)
+    : ptr(std::make_unique<Object>(other.ptr ? *other.ptr : Object{})) {}
+JsonValue::ObjectBox& JsonValue::ObjectBox::operator=(const ObjectBox& other) {
+    if (this != &other) {
+        ptr = std::make_unique<Object>(other.ptr ? *other.ptr : Object{});
+    }
+    return *this;
+}
+JsonValue::ObjectBox::ObjectBox(ObjectBox&&) noexcept = default;
+JsonValue::ObjectBox& JsonValue::ObjectBox::operator=(ObjectBox&&) noexcept = default;
+JsonValue::ObjectBox::~ObjectBox() = default;
+bool JsonValue::ObjectBox::operator==(const ObjectBox& other) const {
+    if (ptr && other.ptr) return *ptr == *other.ptr;
+    const Object empty;
+    return (ptr ? *ptr : empty) == (other.ptr ? *other.ptr : empty);
+}
+
+JsonValue::JsonValue(Object o) : data_(ObjectBox(std::move(o))) {}
+
+JsonValue JsonValue::object() {
+    return JsonValue(Object{});
+}
+
+const JsonValue::Object& JsonValue::as_object() const {
+    static const Object kEmpty;
+    if (!is_object()) return kEmpty;
+    const auto& box = std::get<ObjectBox>(data_);
+    return box.ptr ? *box.ptr : kEmpty;
+}
+
+JsonValue::Object& JsonValue::as_object_mut() {
+    auto& box = std::get<ObjectBox>(data_);
+    if (!box.ptr) box.ptr = std::make_unique<Object>();
+    return *box.ptr;
+}
+
+bool JsonValue::contains(std::string_view key) const {
+    if (!is_object()) return false;
+    const auto& obj = as_object();
+    return obj.find(key) != obj.end();
+}
+
+const JsonValue* JsonValue::find(std::string_view key) const {
+    if (!is_object()) return nullptr;
+    const auto& obj = as_object();
+    auto it = obj.find(key);
+    return it == obj.end() ? nullptr : &it->second;
+}
+
+JsonValue& JsonValue::operator[](std::string key) {
+    if (!is_object()) data_ = ObjectBox{};
+    return as_object_mut()[std::move(key)];
+}
+
 std::string JsonValue::dump(int indent) const {
     std::string out;
     dump_impl(*this, indent, 0, out);

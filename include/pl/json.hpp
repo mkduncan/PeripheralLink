@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -33,9 +35,33 @@ public:
     using String  = std::string;
     using Array   = std::vector<JsonValue>;
     using Object  = std::map<std::string, JsonValue, std::less<>>;
-    using Storage = std::variant<Null, Bool, Int, Double, String, Array, Object>;
+
+private:
+    /* Heap-boxed Object avoids instantiating std::map<std::string, IncompleteType>
+     * directly inside std::variant (undefined behavior in C++17/20/23 that corrupts
+     * libc++ std::__tree parent pointers across moves/reallocations). */
+    struct ObjectBox {
+        std::unique_ptr<Object> ptr;
+        ObjectBox();
+        explicit ObjectBox(Object o);
+        ObjectBox(const ObjectBox& other);
+        ObjectBox& operator=(const ObjectBox& other);
+        ObjectBox(ObjectBox&&) noexcept;
+        ObjectBox& operator=(ObjectBox&&) noexcept;
+        ~ObjectBox();
+        [[nodiscard]] bool operator==(const ObjectBox& other) const;
+    };
+
+public:
+    using Storage = std::variant<Null, Bool, Int, Double, String, Array, ObjectBox>;
 
     JsonValue() noexcept : data_(Null{}) {}
+    JsonValue(const JsonValue&) = default;
+    JsonValue& operator=(const JsonValue&) = default;
+    JsonValue(JsonValue&&) noexcept = default;
+    JsonValue& operator=(JsonValue&&) noexcept = default;
+    ~JsonValue() = default;
+
     JsonValue(std::nullptr_t) noexcept : data_(Null{}) {}
     JsonValue(bool b) noexcept : data_(b) {}
     JsonValue(int32_t v) noexcept : data_(static_cast<int64_t>(v)) {}
@@ -46,9 +72,9 @@ public:
     JsonValue(std::string_view s) : data_(String(s)) {}
     JsonValue(std::string s) : data_(std::move(s)) {}
     JsonValue(Array a) : data_(std::move(a)) {}
-    JsonValue(Object o) : data_(std::move(o)) {}
+    JsonValue(Object o);
 
-    static JsonValue object() { return JsonValue(Object{}); }
+    static JsonValue object();
     static JsonValue array() { return JsonValue(Array{}); }
 
     [[nodiscard]] bool is_null()   const noexcept { return std::holds_alternative<Null>(data_); }
@@ -58,7 +84,7 @@ public:
     [[nodiscard]] bool is_number() const noexcept { return is_int() || is_double(); }
     [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<String>(data_); }
     [[nodiscard]] bool is_array()  const noexcept { return std::holds_alternative<Array>(data_); }
-    [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data_); }
+    [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<ObjectBox>(data_); }
 
     [[nodiscard]] bool as_bool(bool def = false) const noexcept {
         return is_bool() ? std::get<Bool>(data_) : def;
@@ -82,27 +108,12 @@ public:
         return is_array() ? std::get<Array>(data_) : kEmpty;
     }
     [[nodiscard]] Array& as_array_mut() { return std::get<Array>(data_); }
-    [[nodiscard]] const Object& as_object() const {
-        static const Object kEmpty;
-        return is_object() ? std::get<Object>(data_) : kEmpty;
-    }
-    [[nodiscard]] Object& as_object_mut() { return std::get<Object>(data_); }
+    [[nodiscard]] const Object& as_object() const;
+    [[nodiscard]] Object& as_object_mut();
 
-    [[nodiscard]] bool contains(std::string_view key) const {
-        if (!is_object()) return false;
-        const auto& obj = std::get<Object>(data_);
-        return obj.find(key) != obj.end();
-    }
-    [[nodiscard]] const JsonValue* find(std::string_view key) const {
-        if (!is_object()) return nullptr;
-        const auto& obj = std::get<Object>(data_);
-        auto it = obj.find(key);
-        return it == obj.end() ? nullptr : &it->second;
-    }
-    JsonValue& operator[](std::string key) {
-        if (!is_object()) data_ = Object{};
-        return std::get<Object>(data_)[std::move(key)];
-    }
+    [[nodiscard]] bool contains(std::string_view key) const;
+    [[nodiscard]] const JsonValue* find(std::string_view key) const;
+    JsonValue& operator[](std::string key);
     void push_back(JsonValue v) {
         if (!is_array()) data_ = Array{};
         std::get<Array>(data_).push_back(std::move(v));
