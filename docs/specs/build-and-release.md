@@ -42,7 +42,7 @@ Every non-core subsystem and every transport provider is independently toggleabl
 | CMake Option | Default (`standard`) | Default (`core-only`) | Controls |
 |---|---:|---:|---|
 | `PL_BUILD_CLI` | `ON` | `ON` | `pl-cli` executable |
-| `PL_BUILD_GUI` | `ON` (Windows) | `OFF` | PeripheralLink Studio native Win32/Direct2D GUI |
+| `PL_BUILD_GUI` | `ON` (Windows) | `OFF` | PeripheralLink Studio native Win32/GDI+ GUI |
 | `PL_BUILD_JAVA_BINDING` | `ON` (if JDK found) | `OFF` | `peripherallink_jni` + `--release 8` JAR |
 | `PL_BUILD_MCP_SERVER` | `ON` | `OFF` | Optional MCP virtual-lab stdio server |
 | `PL_BUILD_QEMU_BACKEND` | `ON` | `OFF` | QEMU QMP orchestration adapter |
@@ -66,11 +66,11 @@ Aligned with the recorded host toolchain matrix (`docs/VERIFICATION.md`):
 
 | Platform | Architecture | Compilers & Versions | Recorded Verification (`docs/VERIFICATION.md`) | Configured (Not Run) / Blocked Scope |
 |---|---|---|---|---|
-| **Windows 10 / 11** | `x86_64` | MSVC `19.51.36263`, Clang `23.1.6`, Windows SDK `10.0.26100.0`, OpenJDK `21.0.13.102` (`--release 8`) | MSVC x64 Release (`8/8` CTest, CLI, Studio build, MCP E2E, 64-bit JNI, `-DPL_ENABLE_WIFI=OFF`); Clang `23.1.6` x64 ASan+UBSan (`8/8` CTest; LSan unavailable on Windows Clang) | **Configured but not run:** `libFuzzer` (`PL_BUILD_FUZZ=ON`), `llvm-cov` (`PL_ENABLE_COVERAGE=ON`), MSVC `/fsanitize=address`, MSVC `/analyze`, `clang-tidy`. **Blocked:** LSan on Windows Clang. |
-| **Windows 10 / 11** | `x86` (32-bit) | MSVC `19.51` (`x86` toolset — configured, not run) | **None recorded** | **Configured but not run (CI has never run):** 32-bit `x86` SDK/C ABI/JNI DLL build and `x86` ASan. **Blocked:** 32-bit JVM runtime JNI execution (no 32-bit JVM on host). |
-| **Linux (Ubuntu 26.04 / WSL2)** | `x86_64` | GCC `15.2.0` (host WSL2 — recorded); Clang (configured in CI workflow only — not run) | GCC `15.2.0` full 4-repo suite (`7/7` SDK C++ suites, Contract, RFC 2217 `.so`, Virtualization driver cores/mock QMP, CLI) + live V3 PTY & two-namespace `veth` | **Configured but not run (CI has never run):** Linux `Clang`, Linux `ASan`/`UBSan`/`TSan`/`LSan`, `gcov`, Linux `libFuzzer`. **Blocked:** Linux V4 kernel modules & live QEMU. |
-| **macOS** | `arm64` / `x86_64` | Apple Clang (CI workflow only — not run) | **None recorded** | **Blocked locally** (no macOS host); CI workflow configured but **CI has never run**. |
-| **Windows / Linux** | `arm64` | MSVC ARM64 / GCC ARM64 (preset/CI workflow only — not run) | **None recorded** | **Blocked locally** (no ARM64 host); presets/CI workflows configured but **CI has never run**. |
+| **Windows 10 / 11** | `x86_64` | MSVC `19.51.36263` (local) / `19.52.37029` (CI), Clang `23.1.6` (local), Windows SDK `10.0.26100.0`, OpenJDK `17` (CI) / `21` (local) (`--release 8`) | MSVC x64 Release (local + CI: `8/8` CTest, CLI, Studio build & screenshot capture, MCP E2E, Python V2 TCP oracle, 64-bit JNI, `-DPL_ENABLE_WIFI=OFF`); MSVC x64 Win7 Legacy (`6.01` subsystem, CI `8/8` + MCP + V2 TCP); Clang `23.1.6` x64 ASan+UBSan local (`8/8` CTest; LSan unavailable on Windows Clang) | **Configured but not run:** `llvm-cov` (`PL_ENABLE_COVERAGE=ON`), MSVC `/fsanitize=address`, MSVC `/analyze`, `clang-tidy`. **Blocked:** Win7 bare-OS VM runtime; LSan on Windows Clang. |
+| **Windows 10 / 11** | `x86` (32-bit) | MSVC `19.52.37029` (`x86` toolset, CI) | MSVC x86 Modern & Win7 Legacy (`6.01` subsystem, `/MT`, `/arch:SSE2`) in CI (`8/8` CTest, MCP E2E, Python V2 TCP oracle) | **Configured but not run:** `x86` ASan, `winvista-x86-legacy`, `winxp-x86-legacy` (`v141_xp`/MinGW-w64). **Blocked:** 32-bit JVM runtime JNI execution; Win7/XP bare-OS VM runtime. |
+| **Linux (Ubuntu 24.04 CI / 26.04 WSL2)** | `x86_64` | GCC `15.2.0` (local WSL2), GCC `13.3.0` (CI), Clang `19.1.1` (CI) | Local WSL2 GCC `15.2.0` full 4-repo suite + live V3 PTY & two-namespace `veth`; CI GCC `13.3.0` (`linux-x64-modern` & `linux-x64-legacy` static, `8/8` CTest + V2 TCP oracle); CI Clang `19.1.1` ASan+UBSan (`8/8` + V2 TCP oracle) & 3-target libFuzzer smoke (`20,000` runs each, `0` crashes) | **Configured but not run:** TSan, `gcov`/`llvm-cov`, sustained multi-hour libFuzzer corpus. **Blocked:** Linux V4 kernel modules & live QEMU. |
+| **macOS 15** | `arm64` / `x86_64` | AppleClang `17.0.0` (CI `macos-15` & `macos-15-intel`) | CI `macos-arm64-modern` (`arm64`, `13.3+`) and `macos-x86_64-legacy` (`x86_64`, `11.0+`): `8/8` CTest + Python V2 TCP oracle headless | **Configured but not run:** `macos-universal` fat binary. **Blocked / Unsupported:** macOS CoreBluetooth/IOKit/CoreWLAN hardware bindings; macOS `10.15` Catalina (`std::stop_token` requires `11.0+` under Xcode 16.4 SDK). |
+| **Windows / Linux** | `arm64` | Linux `aarch64` GCC cross-preset only (not run); Windows ARM64 not in presets or CI | **None recorded** | **Configured but not run:** `linux-aarch64` cross-preset. **Not configured / Blocked:** Windows ARM64 (no preset, no CI job, no ARM64 host). |
 
 ---
 
@@ -96,7 +96,7 @@ Kernel build systems are intentionally decoupled from the user-mode CMake graph 
 
 ## 5. Build & Verification Gates
 
-> **Status Note:** This section defines the target CI gate policy. **GitHub Actions CI has never run**; all verification completed to date consists of local runs recorded in `docs/VERIFICATION.md`.
+> **Status Note:** This section defines the target CI gate policy. Standard free GitHub-hosted CI runs covering the Windows (`x64`/`x86`, Modern & Win7 `6.01`), Linux (GCC Modern/Static, Clang 19 ASan+UBSan & 3-target libFuzzer smoke), and macOS 15 (`arm64` `13.3+` & `x86_64` `11.0+`) matrix plus full-history hygiene are recorded in `docs/VERIFICATION.md`; static analysis (`clang-tidy`, `/analyze`), TSan, `llvm-cov`, SBOM/release packaging, and privileged VM/WDK/KVM gates remain unrun/blocked.
 
 Target CI pipelines define the following pass/fail gates:
 
