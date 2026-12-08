@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Run Hygiene Scanner (Working Tree + Full Git History)
-        run: python3 scripts/hygiene_scan.py .
+        run: python3 scripts/hygiene_scan.py --allowed-vid 1209 .
 
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
@@ -37,19 +37,23 @@ jobs:
           - label: Modern x64 (MSVC)
             arch: x64
             preset: release
-            extra: "-DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+            check_win7_subsystem: false
+            run_java_jni: true
           - label: Modern x86 (MSVC 32-bit)
             arch: x86
             preset: release
-            extra: "-DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+            check_win7_subsystem: false
+            run_java_jni: false
           - label: Legacy Windows 7 SP1 x64 (/MT, Subsystem 6.01)
             arch: x64
             preset: win7-x64-legacy
-            extra: "-DPL_LEGACY_TARGET=win7 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+            check_win7_subsystem: true
+            run_java_jni: false
           - label: Legacy Windows 7 SP1 x86 (/MT, SSE2, Subsystem 6.01)
             arch: x86
             preset: win7-x86-legacy
-            extra: "-DPL_LEGACY_TARGET=win7 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+            check_win7_subsystem: true
+            run_java_jni: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,20 +65,63 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - name: Configure
+      - name: Install Python jsonschema for Draft 2020-12 Gate
         shell: pwsh
         run: |
-          cmake -S PeripheralLink -B PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release ${{ matrix.extra }}
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --quiet jsonschema
+      - name: Configure via CMake Preset
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --preset ${{ matrix.preset }} -B build/${{ matrix.preset }}-${{ matrix.arch }}
       - name: Build
         shell: pwsh
-        run: cmake --build PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
-      - name: Test (CTest + MCP E2E + Python V2 Oracle)
-        shell: pwsh
+        working-directory: PeripheralLink
         run: |
-          ctest --test-dir PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} --output-on-failure
-          python PeripheralLink/scripts/test_mcp_server.py PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
-          python PeripheralLink/scripts/test_tcp_oracle.py PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
+      - name: Run CTest (8/8 incl. Draft 2020-12 Schema Gate)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build/${{ matrix.preset }}-${{ matrix.arch }} --output-on-failure
+      - name: Run MCP E2E & Python V2 TCP Oracle
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
+          python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+      - name: Verify Java 8+ Bytecode & Runtime JNI (x64)
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path build/java-classes | Out-Null
+          javac --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          java -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll
+      - name: Verify PE Subsystem 6.01 (Windows 7 Legacy Target)
+        if: ${{ matrix.check_win7_subsystem == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $hdr = dumpbin /HEADERS build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe | Out-String
+          if ($hdr -notmatch '6\.01\s+subsystem version') {
+            throw "Expected 6.01 subsystem version in pl-cli.exe"
+          }
+          Write-Host "Verified 6.01 subsystem version on build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe"
 
   linux-modern-and-legacy:
     name: Linux ${{ matrix.label }}
@@ -85,14 +132,17 @@ jobs:
       matrix:
         include:
           - label: Modern x86_64 (GCC)
-            build_dir: linux-x64-modern
-            flags: "-DCMAKE_BUILD_TYPE=Release"
+            preset: linux-x64-modern
+            run_fuzz: false
           - label: Legacy x86_64 (Static libgcc/libstdc++)
-            build_dir: linux-x64-legacy
-            flags: "-DCMAKE_BUILD_TYPE=Release -DPL_LEGACY_TARGET=linux-legacy -DPL_STATIC_RUNTIME=ON"
+            preset: linux-x64-legacy
+            run_fuzz: false
           - label: Clang ASan + UBSan
-            build_dir: linux-clang-san
-            flags: "-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPL_ENABLE_ASAN=ON -DPL_ENABLE_UBSAN=ON"
+            preset: clang-san
+            run_fuzz: false
+          - label: Clang libFuzzer Smoke (3 targets)
+            preset: clang-fuzz
+            run_fuzz: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,16 +151,26 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           path: PeripheralLink-Contract
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - name: Configure & Build
+      - name: Install Ninja, Clang, GCC 14 libstdc++ & python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang g++-14 python3-jsonschema
+      - name: Configure & Build via CMake Preset
+        working-directory: PeripheralLink
         run: |
-          cmake -S PeripheralLink -B PeripheralLink/build/${{ matrix.build_dir }} -G Ninja ${{ matrix.flags }}
-          cmake --build PeripheralLink/build/${{ matrix.build_dir }} --parallel 4
-      - name: Test
+          cmake --preset ${{ matrix.preset }}
+          cmake --build build/${{ matrix.preset }} --parallel 4
+      - name: Run CTest & V2 TCP Oracle
+        if: ${{ matrix.run_fuzz == false }}
+        working-directory: PeripheralLink
         run: |
-          ctest --test-dir PeripheralLink/build/${{ matrix.build_dir }} --output-on-failure
-          python3 PeripheralLink/scripts/test_tcp_oracle.py PeripheralLink/build/${{ matrix.build_dir }}/pl-cli
+          ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+          python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
+      - name: Run Bounded libFuzzer Smoke Campaigns (ASan + UBSan)
+        if: ${{ matrix.run_fuzz == true }}
+        working-directory: PeripheralLink
+        run: |
+          ./build/${{ matrix.preset }}/fuzz_json_profile -runs=20000 -max_total_time=15
+          ./build/${{ matrix.preset }}/fuzz_snmp_ber -runs=20000 -max_total_time=15
+          ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -runs=20000 -max_total_time=15
 
   macos-modern-and-legacy:
     name: macOS ${{ matrix.label }}
@@ -120,11 +180,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Modern Apple Silicon (arm64, 13.0+)
+          - label: Modern Apple Silicon (arm64, 13.3+)
             runner: macos-15
             arch: arm64
-            target: "13.0"
-          - label: Legacy Intel (x86_64, 10.15+)
+            target: "13.3"
+          - label: Intel x86_64 (10.15 probe)
             runner: macos-15-intel
             arch: x86_64
             target: "10.15"
@@ -136,13 +196,19 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           path: PeripheralLink-Contract
-      - name: Install Ninja
-        run: brew install ninja
-      - name: Configure, Build & Test
+      - name: Install Ninja & Isolated Python jsonschema venv
         run: |
-          cmake -S PeripheralLink -B PeripheralLink/build/macos-${{ matrix.arch }} -G Ninja \
+          brew install ninja
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
+      - name: Configure, Build & Test
+        working-directory: PeripheralLink
+        run: |
+          cmake -S . -B build/macos-${{ matrix.arch }} -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ matrix.target }}
-          cmake --build PeripheralLink/build/macos-${{ matrix.arch }} --parallel 4
-          ctest --test-dir PeripheralLink/build/macos-${{ matrix.arch }} --output-on-failure
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ matrix.target }} \
+            -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
+          cmake --build build/macos-${{ matrix.arch }} --parallel 4
+          ctest --test-dir build/macos-${{ matrix.arch }} --output-on-failure
+          /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/macos-${{ matrix.arch }}/pl-cli

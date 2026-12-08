@@ -76,6 +76,17 @@
       }
     },
     {
+      "name": "linux-x64-modern",
+      "displayName": "Modern Linux x86_64 (Release, CLI + Tests)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_BUILD_GUI": "OFF",
+        "PL_BUILD_MCP": "ON",
+        "PL_BUILD_JAVA": "OFF"
+      }
+    },
+    {
       "name": "linux-x64-legacy",
       "displayName": "Legacy Linux x86_64 (Static libgcc/libstdc++ for older distro runtimes)",
       "inherits": "base",
@@ -160,6 +171,19 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_C_COMPILER": "clang",
         "CMAKE_CXX_COMPILER": "clang++",
+        "PL_ENABLE_ASAN": "ON",
+        "PL_ENABLE_UBSAN": "ON"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "displayName": "Clang libFuzzer + ASan + UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "PL_BUILD_FUZZ": "ON",
         "PL_ENABLE_ASAN": "ON",
         "PL_ENABLE_UBSAN": "ON"
       }
