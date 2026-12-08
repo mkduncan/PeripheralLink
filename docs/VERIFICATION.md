@@ -1,12 +1,20 @@
 # Verification Ledger — `PeripheralLink` (`v0.1.0`)
 
-Every test, build, sanitizer, schema, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees. Local runs replace cloud CI workflows.
+Every test, build, sanitizer, schema, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees. On `2026-12-08`, GitHub Actions was re-enabled on `mkduncan/PeripheralLink` (`gh api repos/mkduncan/PeripheralLink/actions/permissions` -> `"enabled": true`) on standard free GitHub-hosted runners only.
 
 **Host Machine:** Windows 10 Pro x64 (`Intel Core i5-1135G7`, 4C/8T) + WSL2 Ubuntu 26.04 LTS (`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`). All timings are host-specific and provisional.
 
 ---
 
-## 1. Recorded Clean-Tree Verification Runs (`2026-12-07`, Commit `c1a19d5`)
+## 1. Recorded GitHub Actions CI Runs (`2026-12-08`, Standard Free Hosted Runners)
+
+| Run | Branch / Commit | Workflow / Jobs | Toolchain & Runners | Date | Counts (Pass / Fail / Skip) | Fidelity Established | CI Run URL |
+|---|---|---|---|---|---|---|---|
+| **Baseline CI (`ci.yml`) — FAILED** | `ci/baseline` (`188340d`; code identical to published `main` `6ab22ae`, workflow-only trigger/timeout & retired `macos-13`/`macos-14` -> `macos-15-intel`/`macos-15` diff) | 10 jobs: Hygiene (`PASS`), Linux Modern GCC (`PASS`, `8/8` CTest + TCP oracle), Linux Legacy Static GCC (`PASS`, `8/8` CTest + TCP oracle), 4 Windows MSVC jobs (`7/8` CTest — `schema_validation` **FAILED** due to missing `jsonschema`, masked as green by `pwsh` exit-code overwrite!), Linux Clang 18 ASan+UBSan (**FAILED**: `no template named 'expected' in namespace 'std'`), macOS `macos-15` arm64 & `macos-15-intel` x86_64 (**BOTH FAILED**: AppleClang `17.0.0` `no type named 'stop_token' in namespace 'std'`) | `ubuntu-latest`, `ubuntu-24.04` (GCC + Clang `18.1.3`), `windows-latest` (MSVC `19.52.37029` x64 & x86), `macos-15` & `macos-15-intel` (AppleClang `17.0.0`) | 2026-12-08 | **3 truly passed / 7 failed** (3 hard job failures + 4 masked Windows `schema_validation` failures) | **V1 / V2** on Linux GCC x86_64 only; Windows/Clang/macOS CI fixes required before merge | https://github.com/mkduncan/PeripheralLink/actions/runs/48174964667 |
+
+---
+
+## 2. Recorded Local Clean-Tree Verification Runs (`2026-12-07`, Commit `c1a19d5`)
 
 | Run | Commit | Command | Toolchain & Version | Machine / Env | Date | Duration | Counts (Pass / Fail / Skip) | Fidelity Established | Log Path (local, gitignored) |
 |---|---|---|---|---|---|---|---|---|---|
@@ -21,7 +29,7 @@ Every test, build, sanitizer, schema, oracle, and hygiene run cited for `Periphe
 
 ---
 
-## 2. Conformance Defect Reproduction & Revert Proofs (Scratch Worktrees)
+## 3. Conformance Defect Reproduction & Revert Proofs (Scratch Worktrees)
 
 Each conformance fix was reproduced before patching and validated by reverting only the production code change in a detached scratch worktree while retaining the new guarding test:
 
@@ -35,7 +43,7 @@ Each conformance fix was reproduced before patching and validated by reverting o
 
 ---
 
-## 3. Blocked & Unverified Runs (Explicit)
+## 4. Blocked & Unverified Runs (Explicit)
 
 | Target / Run | Status | Reason Blocked / Missing Prerequisite |
 |---|---|---|
