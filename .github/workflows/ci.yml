@@ -185,12 +185,10 @@ jobs:
         include:
           - label: Modern Apple Silicon (arm64, 13.3+)
             runner: macos-15
-            arch: arm64
-            target: "13.3"
+            preset: macos-arm64-modern
           - label: Legacy Intel (x86_64, 11.0+)
             runner: macos-15-intel
-            arch: x86_64
-            target: "11.0"
+            preset: macos-x86_64-legacy
     steps:
       - uses: actions/checkout@v4
         with:
@@ -204,18 +202,10 @@ jobs:
           brew install ninja
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet jsonschema
-      - name: Configure, Build & Test
+      - name: Configure, Build & Test (Preset)
         working-directory: PeripheralLink
         run: |
-          cmake -S . -B build/macos-${{ matrix.arch }} -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ matrix.target }} \
-            -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
-          cmake --build build/macos-${{ matrix.arch }} --parallel 4
-          if ! ctest --test-dir build/macos-${{ matrix.arch }} --output-on-failure; then
-            echo "=== Capturing macOS crash backtrace via lldb ==="
-            lldb --batch -o "run" -o "bt 25" -- ./build/macos-${{ matrix.arch }}/test_usb || true
-            exit 1
-          fi
-          /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/macos-${{ matrix.arch }}/pl-cli
+          cmake --preset ${{ matrix.preset }} -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
+          cmake --build build/${{ matrix.preset }} --parallel 4
+          ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+          /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
