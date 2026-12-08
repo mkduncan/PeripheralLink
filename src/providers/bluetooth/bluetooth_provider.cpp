@@ -272,8 +272,8 @@ int32_t bt_gatt_discover(PlTransportHandle h, char* out_json, size_t* inout_len,
 
     JsonValue svcs = JsonValue::array();
     JsonValue prov = JsonValue::object();
-    prov["uuid"] = std::string(proto::kNordicWifiProvServiceUuid);
-    prov["name"] = "Nordic Wi-Fi Provisioning Service";
+    prov["uuid"] = std::string(proto::kWifiProvServiceUuid);
+    prov["name"] = "BLE Wi-Fi Provisioning Service (Protobuf-over-GATT)";
     JsonValue chars = JsonValue::array();
     auto add_c = [&](std::string_view uuid, std::string props) {
         JsonValue c = JsonValue::object();
@@ -282,9 +282,9 @@ int32_t bt_gatt_discover(PlTransportHandle h, char* out_json, size_t* inout_len,
         c["requires_encryption"] = true;
         chars.push_back(std::move(c));
     };
-    add_c(proto::kNordicWifiProvVersionUuid, "read");
-    add_c(proto::kNordicWifiProvCtrlPtUuid, "write,indicate");
-    add_c(proto::kNordicWifiProvDataOutUuid, "notify");
+    add_c(proto::kWifiProvVersionUuid, "read");
+    add_c(proto::kWifiProvCtrlPtUuid, "write,indicate");
+    add_c(proto::kWifiProvDataOutUuid, "notify");
     prov["characteristics"] = std::move(chars);
     svcs.push_back(std::move(prov));
 
@@ -316,7 +316,7 @@ int32_t bt_gatt_read(PlTransportHandle h, const char* svc_uuid, const char* char
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (int32_t sec = bt_gatt_ensure_encrypted_locked(inst); sec != PL_OK) return sec;
 
-    if (std::string_view(char_uuid) == proto::kNordicWifiProvVersionUuid) {
+    if (std::string_view(char_uuid) == proto::kWifiProvVersionUuid) {
         uint8_t ver[4] = {0x01, 0x00, 0x00, 0x00}; /* Version 1 */
         if (*inout_len < sizeof(ver)) return PL_ERR_BUFFER_TOO_SMALL;
         std::memcpy(out_buf, ver, sizeof(ver));
@@ -334,8 +334,8 @@ int32_t bt_gatt_write(PlTransportHandle h, const char* svc_uuid, const char* cha
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (int32_t sec = bt_gatt_ensure_encrypted_locked(inst); sec != PL_OK) return sec;
 
-    if (std::string_view(svc_uuid) == proto::kNordicWifiProvServiceUuid &&
-        std::string_view(char_uuid) == proto::kNordicWifiProvCtrlPtUuid) {
+    if (std::string_view(svc_uuid) == proto::kWifiProvServiceUuid &&
+        std::string_view(char_uuid) == proto::kWifiProvCtrlPtUuid) {
         if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine &&
             inst->pctx->hub->engine->faults().check_and_fire(FaultKind::ProvisioningTimeout, inst->address, "bluetooth",
                                                              inst->pctx->hub->engine->now_ns(), nullptr, "prov timeout")) {
@@ -345,9 +345,9 @@ int32_t bt_gatt_write(PlTransportHandle h, const char* svc_uuid, const char* cha
             std::vector<std::vector<uint8_t>> data_notifs;
             auto ctrl_reply = proto::handle_wifi_prov_peripheral_write(
                 *inst->pctx->hub->reference_printer, std::span<const uint8_t>(data, len), data_notifs);
-            inst->gatt_notifs.emplace_back(std::string(proto::kNordicWifiProvCtrlPtUuid), std::move(ctrl_reply));
+            inst->gatt_notifs.emplace_back(std::string(proto::kWifiProvCtrlPtUuid), std::move(ctrl_reply));
             for (auto& dn : data_notifs) {
-                inst->gatt_notifs.emplace_back(std::string(proto::kNordicWifiProvDataOutUuid), std::move(dn));
+                inst->gatt_notifs.emplace_back(std::string(proto::kWifiProvDataOutUuid), std::move(dn));
             }
             return PL_OK;
         }

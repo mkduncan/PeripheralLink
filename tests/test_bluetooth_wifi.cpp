@@ -38,9 +38,9 @@ void test_ble_wifi_provisioning_end_to_end() {
     auto mgmt_blocked = (*ble_dev)->as_management()->query("ble_prov_get_status", pl::JsonValue::object(), pl::Deadline::from_ms(500));
     CHECK(!mgmt_blocked.has_value() && mgmt_blocked.error().code == pl::ErrorCode::Security);
 
-    /* Discover Nordic Wi-Fi Provisioning Service UUID 14387800-130c-49e7-b877-2881c89cb258 */
+    /* Discover BLE Wi-Fi Provisioning Service UUID 14387800-130c-49e7-b877-2881c89cb258 */
     auto svcs = gatt->discover_services(pl::Deadline::from_ms(500));
-    CHECK(svcs.has_value() && svcs->as_array()[0].find("uuid")->as_string() == pl::proto::kNordicWifiProvServiceUuid);
+    CHECK(svcs.has_value() && svcs->as_array()[0].find("uuid")->as_string() == pl::proto::kWifiProvServiceUuid);
 
     /* Before provisioning: adv flags == 0x00 (unprovisioned, disconnected) */
     auto flags0 = pl::proto::parse_wifi_prov_adv_flags(hub->reference_printer->ble_advertisement_flags());
@@ -159,6 +159,6 @@ int main() {
         std::cerr << "Bluetooth & Wi-Fi tests FAILED (" << g_fail << ")\n";
         return 1;
     }
-    std::cout << "Bluetooth & Wi-Fi tests PASSED (Classic SPP, BLE GATT, Nordic Wi-Fi Provisioning Protobuf, stale bond recovery, JustWorks warning, Wi-Fi guard, Conformance Kit).\n";
+    std::cout << "Bluetooth & Wi-Fi tests PASSED (Classic SPP, BLE GATT, BLE Wi-Fi Provisioning Protobuf, stale bond recovery, JustWorks warning, Wi-Fi guard, Conformance Kit).\n";
     return 0;
 }

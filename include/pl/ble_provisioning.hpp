@@ -14,8 +14,7 @@
 namespace pl::proto {
 
 /*
- * Nordic Semiconductor Publicly Documented BLE Wi-Fi Provisioning Service
- * (from public nRF Connect SDK documentation).
+ * Publicly Documented Protobuf-over-GATT BLE Wi-Fi Provisioning Service.
  *
  * Service UUID:       14387800-130c-49e7-b877-2881c89cb258
  * Version Char:       14387801-130c-49e7-b877-2881c89cb258
@@ -29,10 +28,10 @@ namespace pl::proto {
  * and unauthenticated_warning to the caller!
  */
 
-inline constexpr std::string_view kNordicWifiProvServiceUuid = "14387800-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kNordicWifiProvVersionUuid = "14387801-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kNordicWifiProvCtrlPtUuid  = "14387802-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kNordicWifiProvDataOutUuid = "14387803-130c-49e7-b877-2881c89cb258";
+inline constexpr std::string_view kWifiProvServiceUuid = "14387800-130c-49e7-b877-2881c89cb258";
+inline constexpr std::string_view kWifiProvVersionUuid = "14387801-130c-49e7-b877-2881c89cb258";
+inline constexpr std::string_view kWifiProvCtrlPtUuid  = "14387802-130c-49e7-b877-2881c89cb258";
+inline constexpr std::string_view kWifiProvDataOutUuid = "14387803-130c-49e7-b877-2881c89cb258";
 
 enum class WifiProvOpCode : uint32_t {
     GetStatus    = 0,

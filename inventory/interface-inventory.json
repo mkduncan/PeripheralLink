@@ -1660,7 +1660,7 @@
     {
       "id": "bt-ble-wifi-prov",
       "family": "bluetooth",
-      "subtype": "BLE Wi-Fi Provisioning Service (Nordic public UUID 14387800-130c-49e7-b877-2881c89cb258)",
+      "subtype": "BLE Wi-Fi Provisioning Service (public Protobuf-over-GATT UUID 14387800-130c-49e7-b877-2881c89cb258)",
       "semantics": [
         "device",
         "gatt_attribute",
@@ -2813,7 +2813,7 @@
     {
       "id": "proto-ble-wifi-prov",
       "family": "protocol_tier1",
-      "subtype": "BLE Wi-Fi Provisioning Bounded Protobuf Codec & State Machine (Nordic Public Spec)",
+      "subtype": "BLE Wi-Fi Provisioning Bounded Protobuf Codec & State Machine (Public Protobuf-over-GATT Spec)",
       "semantics": [
         "protocol_module(gatt_attribute)"
       ],
@@ -2826,7 +2826,7 @@
       "privileges": "standard_user",
       "dependencies": [
         "IGattAttribute",
-        "Nordic Public Wi-Fi Provisioning Protobuf Wire Schema"
+        "Public BLE Wi-Fi Provisioning Protobuf Wire Schema"
       ],
       "fidelity_targets": {
         "windows": "V2",

@@ -344,14 +344,14 @@ Result<WifiProvResponse> BleWifiProvisioningClient::transact(const WifiProvReque
     if (!wire) return std::unexpected(wire.error());
 
     /* One whole protobuf message per GATT write */
-    auto w = gatt_.write_char(kNordicWifiProvServiceUuid, kNordicWifiProvCtrlPtUuid,
+    auto w = gatt_.write_char(kWifiProvServiceUuid, kWifiProvCtrlPtUuid,
                               std::span<const std::byte>(reinterpret_cast<const std::byte*>(wire->data()), wire->size()),
                               true, deadline);
     if (!w && w.error().code == ErrorCode::Security) {
         /* Section 3.5: stale bond recovery — replace bond and retry once! */
         auto rb = gatt_.replace_bond(deadline);
         if (!rb) return std::unexpected(rb.error());
-        w = gatt_.write_char(kNordicWifiProvServiceUuid, kNordicWifiProvCtrlPtUuid,
+        w = gatt_.write_char(kWifiProvServiceUuid, kWifiProvCtrlPtUuid,
                              std::span<const std::byte>(reinterpret_cast<const std::byte*>(wire->data()), wire->size()),
                              true, deadline);
     }
@@ -362,7 +362,7 @@ Result<WifiProvResponse> BleWifiProvisioningClient::transact(const WifiProvReque
     for (int tries = 0; tries < 16 && !deadline.expired(); ++tries) {
         auto notif = gatt_.poll_notification(deadline);
         if (!notif) return std::unexpected(notif.error());
-        if (notif->characteristic_uuid != kNordicWifiProvCtrlPtUuid) {
+        if (notif->characteristic_uuid != kWifiProvCtrlPtUuid) {
             continue;
         }
         auto resp = wifi_prov_decode_response(
