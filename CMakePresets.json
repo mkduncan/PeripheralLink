@@ -135,13 +135,13 @@
     },
     {
       "name": "macos-x86_64-legacy",
-      "displayName": "Legacy macOS Intel x86_64 (Deployment Target 10.15 Catalina)",
+      "displayName": "Legacy macOS Intel x86_64 (Deployment Target 11.0 Big Sur; minimum for C++20 stop_token)",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "PL_LEGACY_TARGET": "macos-legacy",
         "CMAKE_OSX_ARCHITECTURES": "x86_64",
-        "CMAKE_OSX_DEPLOYMENT_TARGET": "10.15"
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0"
       }
     },
     {
