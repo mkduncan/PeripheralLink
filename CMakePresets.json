@@ -1,0 +1,191 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "debug",
+      "displayName": "Modern Debug",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "release",
+      "displayName": "Modern Release (Windows 10/11 / Linux / macOS)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_BUILD_GUI": "ON",
+        "PL_BUILD_MCP": "ON",
+        "PL_BUILD_JAVA": "ON"
+      }
+    },
+    {
+      "name": "win7-x64-legacy",
+      "displayName": "Legacy Windows 7 SP1 x64 (/MT, _WIN32_WINNT=0x0601, Subsystem 6.01)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "win7",
+        "PL_STATIC_RUNTIME": "ON",
+        "PL_BUILD_GUI": "ON",
+        "PL_BUILD_MCP": "ON",
+        "PL_BUILD_JAVA": "ON"
+      }
+    },
+    {
+      "name": "win7-x86-legacy",
+      "displayName": "Legacy Windows 7 SP1 x86 32-bit (/MT, SSE2, _WIN32_WINNT=0x0601, Subsystem 6.01)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "win7",
+        "PL_STATIC_RUNTIME": "ON",
+        "PL_BUILD_GUI": "ON",
+        "PL_BUILD_MCP": "ON",
+        "PL_BUILD_JAVA": "ON"
+      }
+    },
+    {
+      "name": "winvista-x86-legacy",
+      "displayName": "Legacy Windows Vista SP2 x86 (/MT, _WIN32_WINNT=0x0600, Subsystem 6.00)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "winvista",
+        "PL_STATIC_RUNTIME": "ON",
+        "PL_BUILD_GUI": "OFF",
+        "PL_BUILD_MCP": "OFF"
+      }
+    },
+    {
+      "name": "winxp-x86-legacy",
+      "displayName": "Legacy Windows XP SP3 x86 (requires v141_xp or MinGW-w64 win32 toolchain; _WIN32_WINNT=0x0501)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "winxp",
+        "PL_STATIC_RUNTIME": "ON",
+        "PL_BUILD_GUI": "OFF",
+        "PL_BUILD_MCP": "OFF",
+        "PL_BUILD_JAVA": "ON"
+      }
+    },
+    {
+      "name": "linux-x64-legacy",
+      "displayName": "Legacy Linux x86_64 (Static libgcc/libstdc++ for older distro runtimes)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "linux-legacy",
+        "PL_STATIC_RUNTIME": "ON"
+      }
+    },
+    {
+      "name": "linux-i686-legacy",
+      "displayName": "Legacy Linux 32-bit i686 (requires g++-multilib / i686 cross-toolchain)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "linux-legacy",
+        "PL_STATIC_RUNTIME": "ON",
+        "CMAKE_C_FLAGS": "-m32",
+        "CMAKE_CXX_FLAGS": "-m32"
+      }
+    },
+    {
+      "name": "linux-armhf-legacy",
+      "displayName": "Legacy Linux 32-bit ARMv7 hard-float (requires arm-linux-gnueabihf-gcc/g++)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "linux-legacy",
+        "CMAKE_SYSTEM_NAME": "Linux",
+        "CMAKE_SYSTEM_PROCESSOR": "armv7l",
+        "CMAKE_C_COMPILER": "arm-linux-gnueabihf-gcc",
+        "CMAKE_CXX_COMPILER": "arm-linux-gnueabihf-g++"
+      }
+    },
+    {
+      "name": "linux-aarch64",
+      "displayName": "Linux ARM64 / aarch64 (requires aarch64-linux-gnu-gcc/g++)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_SYSTEM_NAME": "Linux",
+        "CMAKE_SYSTEM_PROCESSOR": "aarch64",
+        "CMAKE_C_COMPILER": "aarch64-linux-gnu-gcc",
+        "CMAKE_CXX_COMPILER": "aarch64-linux-gnu-g++"
+      }
+    },
+    {
+      "name": "macos-x86_64-legacy",
+      "displayName": "Legacy macOS Intel x86_64 (Deployment Target 10.15 Catalina)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_LEGACY_TARGET": "macos-legacy",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "10.15"
+      }
+    },
+    {
+      "name": "macos-universal",
+      "displayName": "Modern macOS Universal (arm64 + x86_64, Deployment Target 12.0+)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "12.0"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "MSVC AddressSanitizer",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "PL_ENABLE_ASAN": "ON"
+      }
+    },
+    {
+      "name": "clang-san",
+      "displayName": "Clang ASan + UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "PL_ENABLE_ASAN": "ON",
+        "PL_ENABLE_UBSAN": "ON"
+      }
+    },
+    {
+      "name": "coverage",
+      "displayName": "Clang LLVM Source-Based Coverage",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "PL_ENABLE_COVERAGE": "ON"
+      }
+    },
+    {
+      "name": "core-only",
+      "displayName": "Minimal Core SDK Only (Embedded / Headless)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PL_BUILD_CLI": "OFF",
+        "PL_BUILD_GUI": "OFF",
+        "PL_BUILD_JAVA": "OFF",
+        "PL_BUILD_MCP": "OFF"
+      }
+    }
+  ]
+}

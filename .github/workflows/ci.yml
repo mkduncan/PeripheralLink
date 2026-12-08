@@ -1,0 +1,139 @@
+name: PeripheralLink CI (Modern & Legacy Matrix)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene & Allowlist Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Hygiene Scanner (Working Tree + Full Git History)
+        run: python3 scripts/hygiene_scan.py .
+
+  windows-modern-and-legacy:
+    name: Windows ${{ matrix.label }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Modern x64 (MSVC)
+            arch: x64
+            preset: release
+            extra: "-DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+          - label: Modern x86 (MSVC 32-bit)
+            arch: x86
+            preset: release
+            extra: "-DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+          - label: Legacy Windows 7 SP1 x64 (/MT, Subsystem 6.01)
+            arch: x64
+            preset: win7-x64-legacy
+            extra: "-DPL_LEGACY_TARGET=win7 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+          - label: Legacy Windows 7 SP1 x86 (/MT, SSE2, Subsystem 6.01)
+            arch: x86
+            preset: win7-x86-legacy
+            extra: "-DPL_LEGACY_TARGET=win7 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S PeripheralLink -B PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release ${{ matrix.extra }}
+      - name: Build
+        shell: pwsh
+        run: cmake --build PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
+      - name: Test (CTest + MCP E2E + Python V2 Oracle)
+        shell: pwsh
+        run: |
+          ctest --test-dir PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }} --output-on-failure
+          python PeripheralLink/scripts/test_mcp_server.py PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
+          python PeripheralLink/scripts/test_tcp_oracle.py PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+
+  linux-modern-and-legacy:
+    name: Linux ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Modern x86_64 (GCC)
+            build_dir: linux-x64-modern
+            flags: "-DCMAKE_BUILD_TYPE=Release"
+          - label: Legacy x86_64 (Static libgcc/libstdc++)
+            build_dir: linux-x64-legacy
+            flags: "-DCMAKE_BUILD_TYPE=Release -DPL_LEGACY_TARGET=linux-legacy -DPL_STATIC_RUNTIME=ON"
+          - label: Clang ASan + UBSan
+            build_dir: linux-clang-san
+            flags: "-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPL_ENABLE_ASAN=ON -DPL_ENABLE_UBSAN=ON"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure & Build
+        run: |
+          cmake -S PeripheralLink -B PeripheralLink/build/${{ matrix.build_dir }} -G Ninja ${{ matrix.flags }}
+          cmake --build PeripheralLink/build/${{ matrix.build_dir }} --parallel 4
+      - name: Test
+        run: |
+          ctest --test-dir PeripheralLink/build/${{ matrix.build_dir }} --output-on-failure
+          python3 PeripheralLink/scripts/test_tcp_oracle.py PeripheralLink/build/${{ matrix.build_dir }}/pl-cli
+
+  macos-modern-and-legacy:
+    name: macOS ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Modern Apple Silicon (arm64, 13.0+)
+            runner: macos-14
+            arch: arm64
+            target: "13.0"
+          - label: Legacy Intel (x86_64, 10.15+)
+            runner: macos-13
+            arch: x86_64
+            target: "10.15"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Configure, Build & Test
+        run: |
+          cmake -S PeripheralLink -B PeripheralLink/build/macos-${{ matrix.arch }} -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ matrix.target }}
+          cmake --build PeripheralLink/build/macos-${{ matrix.arch }} --parallel 4
+          ctest --test-dir PeripheralLink/build/macos-${{ matrix.arch }} --output-on-failure

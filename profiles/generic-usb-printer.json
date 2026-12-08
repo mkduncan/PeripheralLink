@@ -1,0 +1,27 @@
+{
+  "$schema": "../schemas/device-profile.schema.json",
+  "schema_version": "1.0.0",
+  "profile_id": "generic-usb-printer",
+  "name": "Generic USB Printer Class Peripheral",
+  "description": "Vendor-neutral USB Printer Class (0x07/0x01/0x02) profile.",
+  "category": "generic",
+  "is_generic": true,
+  "identification": {
+    "usb_classes": [{ "class": 7, "subclass": 1, "protocol": 2 }]
+  },
+  "link_defaults": {
+    "connect_timeout_ms": 3000,
+    "io_timeout_ms": 2000
+  },
+  "session": {
+    "line_ending": "CRLF",
+    "idle_gap_ms": 50,
+    "reply_hard_cap_ms": 2000,
+    "echo_enabled": false,
+    "probe_command": "",
+    "probe_reply_pattern": ".+",
+    "liveness_command": "",
+    "download_chunk_bytes": 1024,
+    "download_pace_ms": 0
+  }
+}

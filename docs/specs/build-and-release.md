@@ -1,0 +1,143 @@
+# Build System, Compiler Matrix, CI Gates & Release Specification
+
+**Document ID:** `PL-SPEC-BUILD-001`  
+**Version:** `1.0.0`  
+**Status:** Normative  
+**Traces To:** `REQ-VIRT-001`, `REQ-SEC-001`, `REQ-TOOL-004`
+
+---
+
+## 1. Repository & Package Dependency Graph
+
+Three independently versioned repositories consume one canonical freestanding contract without duplication (`REQ-VIRT-001`):
+
+1. **`PeripheralLink-Contract`** (`v1.0.0`, CMake package `PeripheralLinkContract`): freestanding C11 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only), zero dependencies.
+2. **`PeripheralLink`** (`v1.0.0`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI, Studio GUI, Java JNI binding, optional MCP server. Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 1.0 CONFIG REQUIRED)` (with optional `PL_CONTRACT_DIR` sibling override for unified workspace builds — never copied).
+3. **`PeripheralLink-Virtualization`** (`v1.0.0`, Project B): Windows drivers (WDK), Linux adapters/modules (Kbuild + CMake user-mode), QEMU QMP orchestration. Consumes the exact same `PeripheralLinkContract` package.
+4. **`PeripheralLink-Provider-Rfc2217`** (`v1.0.0`, Out-of-Tree Extension Proof): Compiles exclusively against installed/exported `PeripheralLink` public headers (`pl/extension_abi.h`, `pl/c_api.h`).
+
+---
+
+## 2. CMake Presets & Modular Build Toggles
+
+Requires **CMake >= 3.28** (host verified: `4.4.4`) and **Ninja** (host verified: `1.13.2`). All standard configurations are defined in `CMakePresets.json`:
+
+| Preset Name | Compiler / Generator | Purpose & Key Flags |
+|---|---|---|
+| **`debug`** | MSVC x64 / GCC x64 (Ninja) | Unoptimized debug symbols, lock-order debug assertions, `/W4 /WX` or `-Wall -Wextra -Wpedantic -Werror`. |
+| **`release`** | MSVC x64 / GCC x64 (Ninja) | Optimized (`/O2` / `-O3`), debug info retained for crash symbolization, LTO optional. |
+| **`asan`** | MSVC x64 (`cl`) & Clang 23 (`clang-cl`/`clang++`) / GCC | AddressSanitizer (`/fsanitize=address` or `-fsanitize=address -fno-omit-frame-pointer`), leak detection on Linux. |
+| **`ubsan`** | Clang 23 / GCC | UndefinedBehaviorSanitizer (`-fsanitize=undefined,address -fno-sanitize-recover=all`). |
+| **`tsan`** | Linux GCC 15 / Clang | ThreadSanitizer (`-fsanitize=thread`) for concurrency & lock-ordering tests. |
+| **`fuzz`** | Clang 23 (Windows & Linux) | libFuzzer + ASan + UBSan (`-fsanitize=fuzzer,address,undefined`), builds all 8 fuzz targets (`PL_BUILD_FUZZERS=ON`). |
+| **`coverage`** | Clang 23 (`llvm-cov`) / GCC (`gcov`) | Source-based line & branch coverage (`-fprofile-instr-generate -fcoverage-mapping`), generates `llvm-cov` JSON + HTML summaries. |
+| **`benchmark`** | MSVC x64 / Clang 23 / GCC 15 | Optimized Release (`-O3` / `/O2`), assertions off, `PL_BUILD_BENCHMARKS=ON`, deterministic harness. |
+| **`win32-x86`** | MSVC 32-bit `x86` | 32-bit Windows client SDK, stable C ABI DLL, and 32-bit Java JNI DLL (`peripherallink_jni.dll`, Section 9.9 & 10.6). |
+| **`core-only`** | Any compiler | Minimal core SDK build proving clean modularity: GUI, JNI, MCP, QEMU, and Project B client disabled. |
+
+### 2.1 Modular CMake Options
+
+Every non-core subsystem and every transport provider is independently toggleable:
+
+| CMake Option | Default (`standard`) | Default (`core-only`) | Controls |
+|---|---:|---:|---|
+| `PL_BUILD_CLI` | `ON` | `ON` | `pl-cli` executable |
+| `PL_BUILD_GUI` | `ON` (Windows) | `OFF` | PeripheralLink Studio native Win32/Direct2D GUI |
+| `PL_BUILD_JAVA_BINDING` | `ON` (if JDK found) | `OFF` | `peripherallink_jni` + `--release 8` JAR |
+| `PL_BUILD_MCP_SERVER` | `ON` | `OFF` | Optional MCP virtual-lab stdio server |
+| `PL_BUILD_QEMU_BACKEND` | `ON` | `OFF` | QEMU QMP orchestration adapter |
+| `PL_BUILD_VIRT_CLIENT` | `ON` | `OFF` | Project B management client |
+| `PL_BUILD_TESTS` | `ON` | `ON` | Unit, compatibility, differential & conformance suites |
+| `PL_BUILD_FUZZERS` | `OFF` (`ON` in `fuzz`) | `OFF` | libFuzzer binaries |
+| `PL_BUILD_BENCHMARKS` | `OFF` (`ON` in `benchmark`) | `OFF` | Benchmark binaries |
+| `PL_ENABLE_PROVIDER_SERIAL` | `ON` | `ON` | Built-in Serial provider |
+| `PL_ENABLE_PROVIDER_USB` | `ON` | `OFF` | Built-in USB provider |
+| `PL_ENABLE_PROVIDER_PARALLEL` | `ON` | `OFF` | Built-in Parallel provider |
+| `PL_ENABLE_PROVIDER_BLUETOOTH` | `ON` | `OFF` | Built-in Bluetooth Classic & LE provider |
+| `PL_ENABLE_PROVIDER_ETHERNET` | `ON` | `ON` | Built-in Ethernet/IP provider |
+| `PL_ENABLE_PROVIDER_WIFI` | `ON` | `OFF` | Built-in Wi-Fi management provider |
+| `PL_WIN7_COMPAT` | `OFF` | `OFF` | Extended target: `_WIN32_WINNT=0x0601`, delay-loads Win8+/Win10+ BLE/WinRT APIs and reports `ErrorCode::Unsupported` cleanly while preserving Serial, USBPRINT, WinUSB, Spooler, Parallel, TCP/UDP, and Classic BT. |
+
+---
+
+## 3. Supported Compiler & Platform Matrix
+
+Aligned with the recorded host toolchain matrix (`docs/VERIFICATION.md`):
+
+| Platform | Architecture | Compilers & Versions | Verified Scope | Notes |
+|---|---|---|---|---|
+| **Windows 10 / 11** | `x86_64` | MSVC `19.51` (VS 2026 `18.11.4`), Clang `23.1.6` (`clang-cl` / `clang++`), Windows SDK `10.0.26100.0`, OpenJDK `21.0.13.1` (`--release 8`) | Full Project A SDK, C ABI, CLI, Studio GUI, JNI (64-bit), libFuzzer, ASan/UBSan, `llvm-cov` | Primary client platform. |
+| **Windows 10 / 11** | `x86` (32-bit) | MSVC `19.51` (`x86` native toolset + ASan `x86`) | Client SDK, C ABI DLL, 32-bit JNI DLL compilation | Note: 32-bit JVM runtime execution requires a 32-bit JRE (absent on host; DLL compiles & links cleanly against JDK headers). |
+| **Linux (Ubuntu 26.04 / WSL2)** | `x86_64` | GCC `15.2.0` (host WSL2), Clang (CI) | Project A SDK, C ABI, CLI, V1/V2/V3 PTY & `netns`/`veth` verification, ASan/UBSan/TSan | Reference platform for virtualization. |
+| **macOS** | `arm64` / `x86_64` | Apple Clang (CI-targeted) | Client SDK & V1/V2 simulation + POSIX PTY (no drivers) | Lowest priority; unverified on current Windows host (`implemented but unverified` until macOS CI runs). |
+| **Windows / Linux** | `arm64` | MSVC ARM64 / GCC ARM64 (CI-targeted) | Portable C11/C++23 codebase (endianness & alignment clean) | Built where practical; no ARM64 hardware on host. |
+
+---
+
+## 4. WDK & Kbuild Integration Boundaries (Project B)
+
+Kernel build systems are intentionally decoupled from the user-mode CMake graph so user-mode builds succeed cleanly without kernel toolchains installed:
+
+### 4.1 Windows Drivers (`PeripheralLink-Virtualization/windows/`)
+- **Toolchain:** Microsoft WDK `10.0.26100` + MSBuild (`.vcxproj` / `.sln` + `.inx`/`.inf` + `stampinf` + `inf2cat` + WPP/ETW manifest compilation).
+- **Drivers:**
+  - `pl_vserial_umdf` — UMDF 2 virtual paired COM driver (`SerCx2` / VirtualSerial2 model).
+  - `pl_vusb_udecx` — KMDF + UdeCx virtual USB host controller & virtual Printer/CDC/HID/Vendor/Composite devices.
+  - `pl_vhid_vhf` — KMDF + VHF virtual HID test fixture.
+  - `pl_vnet_netadaptercx` — KMDF + NetAdapterCx virtual network adapter with impairment hooks.
+- **Contract Inclusion:** Consumes `PeripheralLink-Contract/include/` headers strictly in freestanding C11 mode (`/TC` or C11 kernel subset) — zero C++ runtime, zero hosted headers.
+- **Host Status:** WDK is absent on the current host; MSBuild driver compilation, test-signing, and Driver Verifier execution are explicitly marked **`blocked (WDK & disposable test-signing VM required)`** and documented with complete VM build scripts.
+
+### 4.2 Linux Virtualization & Kernel Modules (`PeripheralLink-Virtualization/linux/`)
+- **User-Mode Orchestration (MIT License):** CMake C++23/C11 adapters driving built-in kernel subsystems first (`PTY`, `netns`/`veth`/`TUN`/`tc netem`, `dummy_hcd` + Gadget ConfigFS + FunctionFS + USB/IP, `hci_vhci`, `mac80211_hwsim` + `hostapd`/`wpa_supplicant`, `parport`/`ppdev`).
+- **Optional Out-of-Tree Kernel Modules (`GPL-2.0-only`):** Built solely via standard Linux **Kbuild** (`make -C /lib/modules/$(uname -r)/build M=$(pwd) modules`), declaring `MODULE_LICENSE("GPL")`, target kernel series `6.x` (no assumed in-kernel ABI stability), and strictly isolated from MIT user-mode targets so no GPL-only kernel symbol license violation can occur.
+
+---
+
+## 5. Build & Verification Gates
+
+Every pull request and release tag runs automated CI pipelines with strict pass/fail gates:
+
+1. **Multi-OS & Compiler Matrix Gate:** Build + CTest across Windows (MSVC x64, MSVC x86, Clang x64), Linux (GCC 15 x64, Clang x64), and macOS (client/sim only), including both full and `core-only` presets.
+2. **Warnings-as-Errors & Static Analysis Gate:** Zero warnings (`/W4 /WX`, `-Wall -Wextra -Wpedantic -Werror`), `clang-tidy` (bugprone, cert, concurrency, modernize checks), and MSVC `/analyze`.
+3. **Sanitizer Gate:** Full test suite passing cleanly under ASan (Windows + Linux), UBSan (Clang + Linux), and TSan (Linux).
+4. **Fuzzing Smoke Gate:** Every libFuzzer target executes its regression corpus plus a bounded mutation budget (e.g., 30 seconds / 50,000 runs per target) with zero crashes, leaks, or UB.
+5. **Contract Compatibility Gate:** `PeripheralLink-Contract` byte-for-byte conformance vectors and negative overflow/malformed-header suite MUST pass across both C11 and C++23 consumers.
+6. **Out-of-Tree Extension Gate:** Builds `PeripheralLink-Provider-Rfc2217` strictly against the installed `PeripheralLink` CMake package and runs `pl_provider_conformance` dynamically.
+7. **Automated Vendor-Name, Real-Identifier & Secret Scan Gate (Working Tree + Full Git History):**
+   - Runs `scripts/hygiene_scan.py` (with an external private `--denylist <path>` or `PL_HYGIENE_DENYLIST` file kept outside the public repository) over **every tracked file, every commit diff in `git log --all -p`, commit messages, and author/committer identities**.
+   - **Fails immediately** on:
+     - Any USB VID matching `0x[0-9A-Fa-f]{4}` outside the configured allowlist (`--allowed-vid`).
+     - Any SNMP OID under `1.3.6.1.4.1.<N>` where `<N> != 32473` (RFC 5612 documentation enterprise number).
+     - Any non-RFC-5737 / non-loopback / non-link-local / non-multicast public IPv4 literal or non-RFC-3849 public IPv6 literal.
+     - Any MAC OUI outside `00:00:5E:00:53:xx` (RFC 9542 docs) and locally administered `02:50:4C:xx:xx:xx`.
+     - Any real hardware vendor/product name matched by the externalized `--denylist` file (excluding the explicitly documented Nordic Semiconductor BLE Wi-Fi Provisioning Service UUID `14387800-130c-49e7-b877-2881c89cb258` and standard OS/IETF/IEEE/USB-IF/toolchain identifiers).
+     - Any private keys (`-----BEGIN ... PRIVATE KEY-----`), API tokens, signing certificates (`.pfx`/`.p12`), or hardcoded real credentials.
+8. **License & Dependency Pinning Gate:** Verifies every dependency against the vetted manifest and verifies `GPL-2.0-only` code stays strictly isolated inside Linux kernel module directories.
+9. **SBOM & Packaging Gate:** Generates CycloneDX 1.5 JSON SBOM and verifies reproducible package install/uninstall smoke test.
+10. **Hosted-CI Honesty Rule:** Privileged virtualization, WDK kernel driver loading, Driver Verifier, KASAN/lockdep, and QEMU V4 suites execute ONLY on isolated self-hosted VM runners (`self-hosted-vm-win-wdk`, `self-hosted-vm-linux-kvm`). Standard hosted CI workflows MUST NEVER claim to have executed kernel/driver tests they skipped.
+
+---
+
+## 6. Release Packaging, SBOM, Checksums & Honest Signing Disclaimers
+
+### 6.1 Versioning & Artifact Layout
+
+- Each repository uses independent Semantic Versioning (`MAJOR.MINOR.PATCH`).
+- Release archives contain:
+  - Compiled shared/static libraries, public C++23 & C11 headers, exported `PeripheralLinkConfig.cmake` & `PeripheralLinkContractConfig.cmake`
+  - `pl-cli`, `pl-sim-daemon`, `PeripheralLinkStudio` (Windows), `peripherallink_jni` (x64 & x86) + `peripherallink-java.jar`
+  - Built-in device schemas, generic profiles, reference-device (`PL-REF-LP1`) profile & scenarios
+  - Driver source/INF packages (Project B) + QEMU guest build/fetch scripts (never redistributing proprietary or third-party OS images)
+  - Documented `install` and `uninstall` procedures
+  - **`sbom.cdx.json`** (CycloneDX 1.5 JSON SBOM listing exact versions, licenses, and hashes)
+  - **`SHA256SUMS.txt`** covering every artifact in the release
+  - **`LICENSE` / `release/NOTICE.txt`** (MIT License across all four repositories; any future out-of-tree Linux `.ko` calling `EXPORT_SYMBOL_GPL` must be separately licensed `GPL-2.0-only`).
+- **Zero Secrets Invariant:** No signing keys, passwords, certificates, or non-public internal records may ever enter any archive, repository commit, or log.
+
+### 6.2 Honest Signing & Certification Disclaimers
+
+PeripheralLink and PeripheralLink-Virtualization explicitly disclose:
+1. **No Driver Signing Obtained:** Windows drivers in `PeripheralLink-Virtualization` are **unsigned source/test artifacts**. Neither EV Authenticode code signing, Microsoft Attestation Signing, nor WHQL/HLK certification has been obtained. Installing Windows drivers requires a **disposable test VM with test-signing enabled** using locally generated ephemeral test certificates, or future owner-obtained production signing prior to any non-VM deployment.
+2. **No Hardware/Standards Certification Claimed:** No USB-IF compliance certification, Bluetooth SIG qualification, Wi-Fi Alliance certification, or regulatory RF approval is claimed.
+3. **No Publication Without Owner Approval:** All commits and release packages remain strictly local until reviewed and published by the repository owner (Section 2.3 & 18.3).

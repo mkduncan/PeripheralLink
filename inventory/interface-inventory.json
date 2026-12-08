@@ -1,0 +1,3550 @@
+{
+  "schema_version": "1.0.0",
+  "release": "0.1.0",
+  "generated_at": "2026-12-07T07:02:47Z",
+  "status_vocabulary": {
+    "canonical": [
+      "verified",
+      "implemented but unverified",
+      "experimental",
+      "blocked",
+      "deferred"
+    ],
+    "architectural_non_target_marker": "not_applicable",
+    "policy": "Every evaluated target uses strictly five canonical statuses (verified, implemented but unverified, experimental, blocked, deferred). Fidelity levels outside a backend-specific item's architectural scope (for example, V4 USB controller emulation on V3-only VHF or PTY) are marked 'not_applicable'."
+  },
+  "stage_note": "Pre-1.0 (v0.1.0) interface inventory. Every evaluated cell uses canonical statuses (verified, implemented but unverified, experimental, blocked, deferred) plus 'not_applicable' for architecturally out-of-scope fidelity cells.",
+  "entries": [
+    {
+      "id": "serial-rs232",
+      "family": "serial",
+      "subtype": "RS-232 (3-wire & full-wire, baud sweep, flow control, modem lines)",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 Comm API",
+        "POSIX termios"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V4",
+        "macos": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 verified and Linux V3 PTY (/dev/pts/* with stty, Python termios, pl-cli) verified; Windows UMDF V3 blocked on WDK; V4/V5 blocked.",
+      "evidence": [
+        "test_core_serial_tcp",
+        "PeripheralLink-Virtualization/scripts/verify_linux_v3.sh"
+      ],
+      "limitations": "Software simulation cannot verify electrical RS-232 voltage levels (+/-12V), cable capacitance, or transceiver noise; macOS unverified on current host.",
+      "blockers": [
+        "No physical serial hardware (V5)",
+        "WDK absent on host (Windows V3)",
+        "QEMU absent on host (V4)",
+        "No macOS host available"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "serial-rs422",
+      "family": "serial",
+      "subtype": "RS-422 differential full-duplex serial",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 Comm API",
+        "POSIX termios"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 options and policy verified (see docs/VERIFICATION.md); native OS V2/V3/V5 hardware behaviors unverified or blocked.",
+      "evidence": [
+        "test_core_serial_tcp (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Differential signaling, termination resistors, and common-mode rejection cannot be verified in software.",
+      "blockers": [
+        "No physical RS-422 hardware (V5)",
+        "WDK absent on host (Windows V3)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "serial-rs485",
+      "family": "serial",
+      "subtype": "RS-485 half-duplex direction control & addressed multidrop",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 Comm API (RTS_CONTROL_TOGGLE)",
+        "Linux TIOCSRS485"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 options and policy verified (see docs/VERIFICATION.md); native OS V2/V3/V5 hardware behaviors unverified or blocked.",
+      "evidence": [
+        "test_core_serial_tcp (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "PTYs do not emulate physical half-duplex RS-485 bus contention or hardware RTS turnaround timing; Linux TIOCSRS485 requires hardware UART driver support.",
+      "blockers": [
+        "No physical RS-485 hardware (V5)",
+        "WDK absent on host (Windows V3)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "serial-bt-com",
+      "family": "serial",
+      "subtype": "Bluetooth Serial Port (OS-mapped COM / RFCOMM TTY; skip sweep, slow open)",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 SetupDi / Comm API",
+        "Linux BlueZ rfcomm / sysfs"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 options and policy verified (see docs/VERIFICATION.md); native OS V2/V3/V5 hardware behaviors unverified or blocked.",
+      "evidence": [
+        "test_core_serial_tcp (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Line settings are ignored by OS Bluetooth serial ports; open latency may span multiple seconds while RF link forms.",
+      "blockers": [
+        "No physical Bluetooth serial hardware (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)",
+        "Windows native BT virtualization experimental/blocked"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "serial-pty",
+      "family": "serial",
+      "subtype": "POSIX Pseudo-Terminal paired virtual serial (/dev/ptmx -> /dev/pts/*)",
+      "semantics": [
+        "device",
+        "stream",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "POSIX openpty / grantpt / unlockpt / ptsname",
+        "termios"
+      ],
+      "fidelity_targets": {
+        "linux": "V3",
+        "macos": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "verified",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      },
+      "stage_note": "Live Linux V3 PTY verified (/dev/pts/* via pl_pty_bridge, stty, Python termios, pl-cli; see docs/VERIFICATION.md). macOS unverified.",
+      "evidence": [
+        "PeripheralLink-Virtualization/scripts/verify_linux_v3.sh"
+      ],
+      "limitations": "PTYs do not reproduce hardware UART baud pacing (without broker throttling), physical modem lines (CTS/DSR/DCD/RI), or UART framing/parity error interrupts.",
+      "blockers": [
+        "No macOS host available (macOS V3 unverified)"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "verified",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "serial-win-umdf",
+      "family": "serial",
+      "subtype": "Windows UMDF 2 Virtual Serial COM Driver (pl_vserial_umdf)",
+      "semantics": [
+        "device",
+        "stream",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "Windows Driver Kit (WDK)",
+        "UMDF 2.x",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "windows": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      },
+      "stage_note": "In-process C11 state-machine core unit-tested only; Windows WDF driver is NOT YET WDK-BUILDABLE (WDK compilation, InfVerif, and Driver Verifier blocked).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Requires test-signing inside a disposable Windows VM (never on developer host) or WHQL/EV signing for production.",
+      "blockers": [
+        "Windows Driver Kit (WDK) absent on host",
+        "No disposable test-signing Windows VM provisioned (non-admin host)"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "serial-qemu-uart",
+      "family": "serial",
+      "subtype": "QEMU Emulated 16550A / PL011 UART Controller (isa-serial / pci-serial)",
+      "semantics": [
+        "device",
+        "stream",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "QEMU",
+        "QMP JSON socket",
+        "Guest stock serial driver"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Timing across QEMU VM boundary is non-deterministic; captured rather than asserted deterministic.",
+      "blockers": [
+        "QEMU binaries and guest images absent on Windows host and WSL2"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "usb-printer-class",
+      "family": "usb",
+      "subtype": "USB Printer Class (0x07/0x01/0x02 bidirectional, GET_DEVICE_ID, GET_PORT_STATUS, SOFT_RESET)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB Printer Class 1.1",
+        "IEEE 1284-2000",
+        "WinUSB / USBPRINT / usbfs"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Physical USB electrical signaling, VBUS droop, and real silicon USB PHY timing cannot be verified without hardware.",
+      "blockers": [
+        "No physical USB printer hardware (V5)",
+        "WDK absent on host (Windows UdeCx V4)",
+        "dummy_hcd / ConfigFS gadget unavailable in default WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-win-usbprint",
+      "family": "usb",
+      "subtype": "Windows USBPRINT In-Box Class Driver Interface Path (GUID_DEVINTERFACE_USBPRINT)",
+      "semantics": [
+        "device",
+        "stream",
+        "usb_endpoint"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "SetupAPI",
+        "CM_Get_Parent",
+        "IOCTL_USBPRINT_GET_1284_ID / GET_LPT_STATUS / SOFT_RESET"
+      ],
+      "fidelity_targets": {
+        "windows": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "USBPRINT access path implemented with SetupAPI/IOCTL definitions and V1 simulated verification; live usbprint.sys binding requires WDK UdeCx VM (V4) or physical hardware (V5).",
+      "evidence": [
+        "test_usb (V1 multi-binding dedup & IOCTLs)"
+      ],
+      "limitations": "Print spooler port monitor may hold exclusive handle on real printers; SDK diagnoses ownership without stopping host services.",
+      "blockers": [
+        "No physical USB printer hardware (V5)",
+        "WDK/VM absent to load virtual UdeCx printer under usbprint.sys (V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-generic-winusb-libusb",
+      "family": "usb",
+      "subtype": "Generic USB Bulk/Control/Interrupt Path (WinUSB / libusb / Linux usbfs)",
+      "semantics": [
+        "device",
+        "usb_endpoint"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Windows WinUSB (winusb.h)",
+        "Linux usbfs (usbdevfs.h) / libusb"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Generic bulk/control/interrupt USB path verified at V1; OS WinUSB/usbfs binding blocked on WDK UdeCx / Linux dummy_hcd.",
+      "evidence": [
+        "test_usb"
+      ],
+      "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
+      "blockers": [
+        "No physical USB hardware (V5)",
+        "WDK absent (Windows V4)",
+        "Linux dummy_hcd/usbip unavailable in default WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-win-spooler-raw",
+      "family": "usb",
+      "subtype": "Windows OS Print Spooler RAW Queue Path (Write-Only Sink)",
+      "semantics": [
+        "device",
+        "write_only_sink"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 Print Spooler API (winspool.h: OpenPrinterW, StartDocPrinterW, WritePrinter)"
+      ],
+      "fidelity_targets": {
+        "windows": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Typed write-only IWriteOnlySink spooler RAW client verified at V1; WinSpool OpenPrinterW/StartDocPrinterW/WritePrinter compiled on Windows x64/x86; live queue write untested to avoid touching host printers.",
+      "evidence": [
+        "test_usb (IWriteOnlySink enforcement)"
+      ],
+      "limitations": "Strictly write-only (cannot probe or read replies); compile-time and runtime typed as IWriteOnlySink.",
+      "blockers": [
+        "No physical printer queue target approved for write tests (V5)",
+        "Virtual UdeCx printer spooler binding blocked on WDK (V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-cdc-acm",
+      "family": "usb",
+      "subtype": "USB CDC-ACM Virtual Serial Class (0x02/0x02, alternative serial personality)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB CDC 1.2 / PSTN 1.2",
+        "usbser.sys / cdc_acm / termios"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "OS class driver exposes CDC-ACM as a COM/ttyACM port; virtual attach requires UdeCx or dummy_hcd.",
+      "blockers": [
+        "No physical USB CDC-ACM hardware (V5)",
+        "WDK absent (Windows V4)",
+        "dummy_hcd unavailable in default WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-hid",
+      "family": "usb",
+      "subtype": "USB Human Interface Device Class (0x03, Interrupt IN/OUT, Feature/Input/Output Reports)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "message"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB HID 1.11",
+        "Windows hidsdi.h / hid.lib",
+        "Linux hidraw / UHID"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Windows restricts raw exclusive access to system keyboard/mouse top-level HID collections; vendor/test HID usages avoid system-reserved collections.",
+      "blockers": [
+        "No physical USB HID hardware (V5)",
+        "WDK absent (Windows VHF V3 / UdeCx V4)",
+        "/dev/uhid and dummy_hcd absent in default WSL2 (Linux V3/V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-vendor-bulk",
+      "family": "usb",
+      "subtype": "USB Vendor-Defined Bulk Class (0xFF, profile-described endpoints)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "WinUSB / libusb / usbfs",
+        "Device Profile Schema"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Requires WinUSB or usbfs binding on real OS; no product-specific bulk endpoints hardcoded.",
+      "blockers": [
+        "No physical vendor-bulk hardware (V5)",
+        "WDK absent (Windows UdeCx V4)",
+        "FunctionFS / Raw Gadget unavailable in default WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-composite",
+      "family": "usb",
+      "subtype": "USB Composite Multi-Interface Device (IAD / multi-function, e.g. Printer + CDC-ACM)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB 2.0 IAD ECN",
+        "usbccgp.sys / Linux usbcore"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "OS composite parent driver splits child interfaces into separate PnP nodes requiring topology correlation.",
+      "blockers": [
+        "No physical composite USB hardware (V5)",
+        "WDK absent (Windows UdeCx V4)",
+        "ConfigFS composite gadget unavailable in default WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-usbtmc",
+      "family": "usb",
+      "subtype": "USB Test & Measurement Class (USBTMC 0xFE/0x03)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "message"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB-IF USBTMC 1.0",
+        "WinUSB / usbfs"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V2",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "USBTMC URI scheme exists; no automated USBTMC framing test in suite.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "Extended class; SCPI instrument command language is separately deferred in Tier 3.",
+      "blockers": [
+        "No physical USBTMC instrument hardware (V5)",
+        "WDK / Linux kernel gadget blocked on host (V3/V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-hub",
+      "family": "usb",
+      "subtype": "USB Hub Class (0x09) Topology Enumeration & Port Status",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "management"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB 2.0/3.2 Hub Class",
+        "SetupAPI / IOCTL_USB_GET_NODE_INFORMATION / sysfs"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Multi-port UdeCx driver-core hub state machine unit-tested in-process; SDK native hub enumeration unverified.",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only)"
+      ],
+      "limitations": "Port power cycling on physical hubs is never executed autonomously on host.",
+      "blockers": [
+        "No approved physical hub port-cycle target (V5)",
+        "WDK / Linux virtual hub kernel path blocked on host (V3/V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-msc-fixture",
+      "family": "usb",
+      "subtype": "USB Mass Storage Class (0x08 BOT) Virtual Test Fixture Only",
+      "semantics": [
+        "device",
+        "usb_endpoint"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "USB MSC Bulk-Only Transport 1.0"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Strictly a virtual test fixture for descriptor/BOT/stall verification; not a general block-storage client.",
+      "blockers": [
+        "WDK / Linux mass_storage gadget blocked on host (V3/V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-isochronous",
+      "family": "usb",
+      "subtype": "USB Isochronous Transfer Scheduling & Packet Descriptors",
+      "semantics": [
+        "device",
+        "usb_endpoint"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "WinUSB Isoch / Linux usbfs USBDEVFS_URB_TYPE_ISO"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Optional extended isochronous audio/video USB transfer mode explicitly deferred (not required by compatibility baseline).",
+      "evidence": [],
+      "limitations": "Software simulation cannot reproduce real hardware USB bus microframe clock drift.",
+      "blockers": [
+        "No physical isochronous USB hardware (V5)",
+        "WDK / Linux dummy_hcd blocked on host (V3/V4)"
+      ],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "usb-win-udecx",
+      "family": "usb",
+      "subtype": "Windows KMDF UdeCx Virtual USB Host Controller & Devices (pl_vusb_udecx)",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "Windows Driver Kit (WDK)",
+        "KMDF",
+        "UdeCx (udecx.h)",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "windows": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "In-process C11 state-machine core unit-tested only; Windows WDF driver is NOT YET WDK-BUILDABLE (WDK compilation, InfVerif, and Driver Verifier blocked).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Requires WDK + disposable test-signing Windows VM for kernel binary build, install, and usbprint.sys binding verification.",
+      "blockers": [
+        "Windows Driver Kit (WDK) absent on host",
+        "No disposable test-signing Windows VM provisioned"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "usb-win-vhf",
+      "family": "usb",
+      "subtype": "Windows Virtual HID Framework (VHF) Virtual HID Device (pl_vhid_vhf; V3 only, NOT USB emulation)",
+      "semantics": [
+        "device",
+        "message",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "Windows Driver Kit (WDK)",
+        "KMDF",
+        "VHF (vhf.h)",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "windows": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      },
+      "stage_note": "In-process C11 state-machine core unit-tested only; Windows WDF driver is NOT YET WDK-BUILDABLE (WDK compilation, InfVerif, and Driver Verifier blocked).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Bypasses USB host controller stack (usbhub3.sys/hidusb.sys); does not test USB descriptors, URBs, or USB stalls.",
+      "blockers": [
+        "Windows Driver Kit (WDK) absent on host",
+        "No disposable test-signing Windows VM provisioned"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "usb-linux-dummy-hcd",
+      "family": "usb",
+      "subtype": "Linux dummy_hcd + USB Gadget ConfigFS / FunctionFS / Raw Gadget + UHID",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux"
+      ],
+      "privileges": "root_kernel_module",
+      "dependencies": [
+        "Linux dummy_hcd",
+        "libcomposite / ConfigFS",
+        "FunctionFS",
+        "Raw Gadget",
+        "UHID"
+      ],
+      "fidelity_targets": {
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "POSIX orchestrator (linux/usb/pl_usb_virt.sh) and ConfigFS guide verified with sh -n and WSL2 preflight (clean exit 3); dummy_hcd/ConfigFS/UHID absent in default WSL2 kernel.",
+      "evidence": [
+        "PeripheralLink-Virtualization/linux/usb/pl_usb_virt.sh (WSL2 sh -n + preflight PASS)"
+      ],
+      "limitations": "UHID is V3 HID-only (not USB bus emulation); dummy_hcd/ConfigFS/FunctionFS provide V4 USB bus emulation on full Linux kernels/VMs.",
+      "blockers": [
+        "dummy_hcd, ConfigFS gadget, and /dev/uhid unavailable in default WSL2 kernel without custom kernel or Linux VM"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "usb-usbip-qemu",
+      "family": "usb",
+      "subtype": "USB/IP (usbip_vhci_hcd) & QEMU xHCI / usb-redir Emulated USB Bus",
+      "semantics": [
+        "device",
+        "usb_endpoint",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "root_or_vm",
+      "dependencies": [
+        "Linux usbip_vhci_hcd",
+        "USB/IP wire protocol",
+        "QEMU qemu-xhci / usb-redir"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "WSL2 compiles CONFIG_USBIP_VHCI_HCD=m but lacks usbip userspace utilities and kernel headers; QEMU absent on host.",
+      "blockers": [
+        "QEMU binaries absent on host (V4)",
+        "usbip userspace tools and privileged vhci attach absent in WSL2"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "parallel-lpt-forward",
+      "family": "parallel",
+      "subtype": "Native Parallel LPT Forward Channel (Write-Only Sink, Bounded/Cancellable BUSY)",
+      "semantics": [
+        "device",
+        "write_only_sink"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Win32 CreateFileW(\\\\.\\LPTn) OVERLAPPED + CancelIoEx",
+        "Linux /dev/lp* / ppdev"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 forward-only IWriteOnlySink and stuck-BUSY deadline verified (see docs/VERIFICATION.md); OS LPT/ppdev V4/V5 blocked.",
+      "evidence": [
+        "test_parallel_scenarios (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Forward-only channel cannot verify replies; no native host virtual LPT driver on Windows 10/11; unrestricted raw port I/O (inb/outb) is strictly forbidden.",
+      "blockers": [
+        "No physical LPT hardware (V5)",
+        "No supported Windows 10/11 virtual LPT class extension (Windows V3)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-ieee1284-nibble",
+      "family": "parallel",
+      "subtype": "IEEE 1284 Nibble Reverse Mode & Device ID Retrieval",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IEEE Std 1284-2000",
+        "Linux ppdev (PPNEGOT IEEE1284_MODE_NIBBLE)"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "IEEE 1284 Nibble mode exists as string option only; no reverse-channel automated test.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "Windows user-mode Win32 LPT handles do not expose arbitrary IEEE 1284 nibble negotiation; full negotiation is exposed on Linux ppdev and V1/V2/V4 emulation.",
+      "blockers": [
+        "No physical IEEE 1284 parallel hardware (V5)",
+        "QEMU absent on host (Linux guest V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-ieee1284-byte",
+      "family": "parallel",
+      "subtype": "IEEE 1284 Byte (PS/2 Bidirectional) Reverse Mode",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IEEE Std 1284-2000",
+        "Linux ppdev (IEEE1284_MODE_BYTE)"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "IEEE 1284 Byte mode exists as string option only; no reverse-channel automated test.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "Requires hardware/emulated bidirectional port support; not exposed via generic Windows user-mode LPT handle.",
+      "blockers": [
+        "No physical parallel hardware (V5)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-ieee1284-ecp",
+      "family": "parallel",
+      "subtype": "IEEE 1284 Extended Capabilities Port (ECP) Mode",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IEEE Std 1284-2000",
+        "Linux ppdev (IEEE1284_MODE_ECP)"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "IEEE 1284 ECP mode exists as string option only; no reverse-channel automated test.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "ECP FIFO/DMA hardware timing cannot be reproduced without physical or emulated ECP silicon; Windows user-mode API does not expose ECP mode control.",
+      "blockers": [
+        "No physical ECP parallel hardware (V5)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-ieee1284-epp",
+      "family": "parallel",
+      "subtype": "IEEE 1284 Enhanced Parallel Port (EPP) Mode",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IEEE Std 1284-2000",
+        "Linux ppdev (IEEE1284_MODE_EPP)"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "IEEE 1284 EPP mode exists as string option only; no reverse-channel automated test.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "EPP address/data strobe cycles require parport/ppdev or emulated controller; unavailable via generic Windows Win32 LPT handle.",
+      "blockers": [
+        "No physical EPP parallel hardware (V5)",
+        "QEMU absent on host (V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-linux-ppdev",
+      "family": "parallel",
+      "subtype": "Linux parport / ppdev Character Device Interface (/dev/parport*)",
+      "semantics": [
+        "device",
+        "write_only_sink",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux"
+      ],
+      "privileges": "standard_user_lp_group",
+      "dependencies": [
+        "Linux parport_pc",
+        "ppdev (linux/ppdev.h)"
+      ],
+      "fidelity_targets": {
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Linux ppdev client path implemented in parallel_provider.cpp and guest recipe enables parport_pc/ppdev; /dev/parport* absent in WSL2.",
+      "evidence": [
+        "test_parallel_scenarios",
+        "qemu/scripts/build_guest_image.sh"
+      ],
+      "limitations": "Default WSL2 kernel exposes no /dev/parport* devices.",
+      "blockers": [
+        "No /dev/parport* in WSL2 and QEMU absent on host (V3/V4)",
+        "No physical parallel hardware (V5)"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "parallel-qemu-parport",
+      "family": "parallel",
+      "subtype": "QEMU Emulated ISA/PCI Parallel Controller (isa-parallel / pci-parallel)",
+      "semantics": [
+        "device",
+        "write_only_sink",
+        "stream",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "QEMU",
+        "QMP JSON socket",
+        "Guest parport_pc / parport.sys"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Guest OS scheduling jitter affects strobe timing across VM boundary.",
+      "blockers": [
+        "QEMU binaries and guest images absent on host"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "bt-classic-rfcomm-spp",
+      "family": "bluetooth",
+      "subtype": "Bluetooth Classic RFCOMM & Serial Port Profile (SPP native socket & COM)",
+      "semantics": [
+        "device",
+        "stream",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Winsock2 AF_BTH / BTHPROTO_RFCOMM (ws2bth.h)",
+        "bluetoothapis.h",
+        "Linux AF_BLUETOOTH / BlueZ"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "evidence": [
+        "test_bluetooth_wifi (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Software simulation cannot model 2.4 GHz RF interference, baseband hopping, or antenna path loss.",
+      "blockers": [
+        "No physical Bluetooth peripheral approved for tests (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)",
+        "Windows native BT virtualization experimental/blocked"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-classic-l2cap",
+      "family": "bluetooth",
+      "subtype": "Bluetooth Classic L2CAP Channels",
+      "semantics": [
+        "device",
+        "datagram",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Linux BTPROTO_L2CAP",
+        "Windows L2CAP profile/simulation bridge"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "L2CAP option declared; no automated L2CAP test and native BT open returns NOT_FOUND.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "Windows user-mode Winsock does not provide direct raw L2CAP sockets without kernel profile driver (BRB); clearly reported on Windows.",
+      "blockers": [
+        "No physical Bluetooth L2CAP device (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-classic-sdp",
+      "family": "bluetooth",
+      "subtype": "Bluetooth Classic Service Discovery Protocol (SDP)",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Winsock WSALookupServiceBegin (BTH)",
+        "BlueZ D-Bus / SDP"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "SDP option declared; no automated SDP test and native BT open returns NOT_FOUND.",
+      "evidence": [
+        "None (untested)"
+      ],
+      "limitations": "Virtual SDP verification against OS Bluetooth stack requires Linux hci_vhci or experimental Windows BT driver.",
+      "blockers": [
+        "No physical Bluetooth SDP target (V5)",
+        "/dev/vhci absent in default WSL2 kernel (V4)"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-le-gatt",
+      "family": "bluetooth",
+      "subtype": "Bluetooth Low Energy GAP Scan, Adv Parsing & GATT Attribute Transport (IGattAttribute)",
+      "semantics": [
+        "device",
+        "gatt_attribute",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Windows WinRT BluetoothLE / bluetoothleapis.h",
+        "Linux BlueZ D-Bus GATT"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "evidence": [
+        "test_bluetooth_wifi (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Windows 7 SP1 compatibility build delay-loads WinRT BLE and reports BLE unavailable; RF propagation not simulated.",
+      "blockers": [
+        "No physical BLE peripheral hardware (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)",
+        "Windows native BT virtualization experimental/blocked"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-ble-wifi-prov",
+      "family": "bluetooth",
+      "subtype": "BLE Wi-Fi Provisioning Service (Nordic public UUID 14387800-130c-49e7-b877-2881c89cb258)",
+      "semantics": [
+        "device",
+        "gatt_attribute",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IGattAttribute",
+        "Bounded Protobuf Wire Codec",
+        "SMP Encryption / Stale-Bond Recovery"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "evidence": [
+        "test_bluetooth_wifi (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Unauthenticated Just-Works pairing exposes Wi-Fi credentials to active MITM attackers; SDK surfaces SMP security level and warns explicitly.",
+      "blockers": [
+        "No physical BLE provisioning device (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-hid-hogp",
+      "family": "bluetooth",
+      "subtype": "Bluetooth HID (Classic HID & HID over GATT Profile / HoGP)",
+      "semantics": [
+        "device",
+        "gatt_attribute",
+        "message"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Bluetooth HID 1.1 / HoGP 1.0",
+        "IGattAttribute / L2CAP"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Extended Bluetooth HID / HOGP profile explicitly deferred beyond core RFCOMM/L2CAP/SDP/GATT/BLE-Prov baseline.",
+      "evidence": [],
+      "limitations": "OS HID stacks often claim HoGP devices exclusively; software simulation validates GATT HID report map and report transfers.",
+      "blockers": [
+        "No physical Bluetooth HID hardware (V5)",
+        "/dev/vhci absent in default WSL2 kernel (Linux V4)"
+      ],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "bt-linux-hci-vhci",
+      "family": "bluetooth",
+      "subtype": "Linux Virtual HCI Controller (hci_vhci /dev/vhci + BlueZ + btsnoop)",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux"
+      ],
+      "privileges": "root_kernel_module",
+      "dependencies": [
+        "Linux hci_vhci",
+        "BlueZ bluetoothd",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "POSIX orchestrator (linux/bluetooth/pl_bt_virt.sh) verified with sh -n and WSL2 preflight (exit 3); /dev/vhci and btvirt absent in default WSL2 kernel.",
+      "evidence": [
+        "PeripheralLink-Virtualization/linux/bluetooth/pl_bt_virt.sh (WSL2 sh -n + preflight PASS)"
+      ],
+      "limitations": "Requires /dev/vhci kernel module and BlueZ daemon inside a full Linux VM/host.",
+      "blockers": [
+        "/dev/vhci absent in default WSL2 kernel and bluetoothctl/BlueZ not installed"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "bt-win-native-virt",
+      "family": "bluetooth",
+      "subtype": "Windows Native Bluetooth Controller Virtualization (Experimental KMDF BTH Transport)",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "experimental",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "WDK",
+        "KMDF",
+        "bthport.sys H4 transport interfaces"
+      ],
+      "fidelity_targets": {
+        "windows": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "experimental",
+        "V4": "experimental",
+        "V5": "not_applicable"
+      },
+      "stage_note": "Time-boxed experimental research complete (windows/bt_wifi_experimental/README.md); Windows has no in-box virtual HCI; supported paths are V2 Windows sim and V4 Linux/QEMU.",
+      "evidence": [
+        "PeripheralLink-Virtualization/windows/bt_wifi_experimental/README.md"
+      ],
+      "limitations": "Windows provides no lightweight user-configurable virtual Bluetooth controller equivalent to Linux hci_vhci; requires full WDK BTH transport miniport.",
+      "blockers": [
+        "WDK and disposable test-signing Windows VM absent on host",
+        "Experimental OS driver scope"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "experimental",
+        "V4": "experimental",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "eth-ipv4-ipv6",
+      "family": "ethernet_ip",
+      "subtype": "IPv4 & IPv6 Addressing, Interface Enumeration, Local Bind & Bracketed Literals",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Winsock2 / IP Helper (iphlpapi.h)",
+        "POSIX getifaddrs / Linux rtnetlink"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "IPv4/IPv6 literal parsing (V1) and Linux V3 two-namespace veth IPv4 verified (see docs/VERIFICATION.md); IPv6 zone IDs and V4/V5 blocked.",
+      "evidence": [
+        "test_core_serial_tcp",
+        "verify_linux_v3.sh (see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Host routing tables and physical NIC bridges are never modified without explicit owner approval.",
+      "blockers": [
+        "No physical network peripheral verified (V5)",
+        "QEMU NIC V4 blocked on QEMU",
+        "Windows NetAdapterCx blocked on WDK",
+        "No macOS host available"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "eth-tcp",
+      "family": "ethernet_ip",
+      "subtype": "TCP Client & Server (non-blocking connect, keepalive, single-conn lock, IP relocation)",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Winsock2 TCP",
+        "POSIX sockets"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Raw TCP verified at V1 (sim), V2 (out-of-process Python loopback oracle), and Linux V3 (two-namespace veth); see docs/VERIFICATION.md.",
+      "evidence": [
+        "test_core_serial_tcp",
+        "scripts/test_tcp_oracle.py",
+        "verify_linux_v3.sh"
+      ],
+      "limitations": "Packet loss beneath TCP manifests as latency/retransmission rather than dropped application bytes; physical PHY/switch faults not modeled.",
+      "blockers": [
+        "No physical TCP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on QEMU"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "eth-udp",
+      "family": "ethernet_ip",
+      "subtype": "UDP Unicast, Broadcast & Multicast Datagrams",
+      "semantics": [
+        "device",
+        "datagram"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Winsock2 UDP",
+        "POSIX sockets"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 codec/simulator tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network verification pending.",
+      "evidence": [
+        "test_core_serial_tcp / test_protocols / test_tier2_extensions (V1",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Broadcast/multicast tests confined strictly to loopback and isolated virtual namespaces.",
+      "blockers": [
+        "No physical UDP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on QEMU"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "eth-raw-vlan",
+      "family": "ethernet_ip",
+      "subtype": "Raw Ethernet L2 Frames & IEEE 802.1Q VLAN Tagging",
+      "semantics": [
+        "device",
+        "raw_frame"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "root_or_cap_net_raw",
+      "dependencies": [
+        "Linux AF_PACKET / SOCK_RAW",
+        "Windows Npcap / NetAdapterCx L2 path"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 codec/simulator tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network verification pending.",
+      "evidence": [
+        "test_core_serial_tcp / test_protocols / test_tier2_extensions (V1",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Requires CAP_NET_RAW on Linux or packet driver on Windows; never transmits raw frames onto host physical LAN.",
+      "blockers": [
+        "Non-admin host without Npcap/NetAdapterCx (Windows V3)",
+        "CAP_NET_RAW inside isolated netns requires privileged/userns support",
+        "No physical L2 hardware (V5)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "eth-arp-discovery",
+      "family": "ethernet_ip",
+      "subtype": "Passive Neighbor/ARP Cache MAC-Prefix Lookup & Bounded Opt-In Active Subnet Probing",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Windows GetIpNetTable2",
+        "Linux /proc/net/arp / rtnetlink RTM_GETNEIGH",
+        "SNMP / Raw TCP probe"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 codec/simulator tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network verification pending.",
+      "evidence": [
+        "test_core_serial_tcp / test_protocols / test_tier2_extensions (V1",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Never scans host LAN or external networks; active probes run only against isolated virtual test subnets.",
+      "blockers": [
+        "No physical network peripherals scanned (V5)",
+        "QEMU V4 blocked on QEMU"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "eth-win-netadaptercx",
+      "family": "ethernet_ip",
+      "subtype": "Windows NetAdapterCx Virtual Network Adapter (pl_vnet_netadaptercx)",
+      "semantics": [
+        "device",
+        "raw_frame",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "Windows Driver Kit (WDK)",
+        "KMDF",
+        "NetAdapterCx 2.x",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "windows": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      },
+      "stage_note": "In-process C11 state-machine core unit-tested only; Windows WDF driver is NOT YET WDK-BUILDABLE (WDK compilation, InfVerif, and Driver Verifier blocked).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Strictly isolated virtual adapter; never bridges to physical NIC or modifies default gateway.",
+      "blockers": [
+        "Windows Driver Kit (WDK) absent on host",
+        "No disposable test-signing Windows VM provisioned"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "eth-linux-netns-veth-tun",
+      "family": "ethernet_ip",
+      "subtype": "Linux Network Namespaces, veth Pairs, Bridges, TUN/TAP & tc netem Impairments",
+      "semantics": [
+        "device",
+        "raw_frame",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux"
+      ],
+      "privileges": "root_or_userns_cap_net_admin",
+      "dependencies": [
+        "Linux netns (CLONE_NEWNET)",
+        "veth",
+        "/dev/net/tun",
+        "iproute2 (ip, tc netem)"
+      ],
+      "fidelity_targets": {
+        "linux": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "verified",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      },
+      "stage_note": "Linux V3 two-namespace veth pair (198.51.100.1/24 <-> 198.51.100.2/24) verified via independent Python socket oracle and pl-cli (see docs/VERIFICATION.md).",
+      "evidence": [
+        "PeripheralLink-Virtualization/scripts/verify_linux_v3.sh (see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Isolated namespaces only; host routing table untouched; tc netem impairment precision bounded by kernel timer tick.",
+      "blockers": [
+        "If unprivileged user namespaces are restricted on a host, netem/veth tests require root inside a disposable Linux VM"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "verified",
+        "V4": "not_applicable",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "eth-qemu-nic",
+      "family": "ethernet_ip",
+      "subtype": "QEMU Emulated Ethernet Controllers (e1000e / virtio-net-pci)",
+      "semantics": [
+        "device",
+        "raw_frame",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "QEMU",
+        "QMP JSON socket",
+        "Guest e1000e / virtio-net driver"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "evidence": [
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Isolated QEMU socket/user networking only; never bridged to physical host interfaces.",
+      "blockers": [
+        "QEMU binaries and guest images absent on host"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "verified",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "wifi-discovery-scan-assoc",
+      "family": "wifi",
+      "subtype": "Wi-Fi Adapter Discovery, Scan, Connection State, Security/RSSI & Opt-In Association",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Windows Native Wifi (wlanapi.h)",
+        "Linux nl80211 / cfg80211 Generic Netlink"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 read-only adapter/scan/association verified; native Windows wlanapi enumerates adapters only (native scan/associate unimplemented); Linux hwsim V4 blocked.",
+      "evidence": [
+        "test_bluetooth_wifi (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Software simulation cannot verify RF multipath, channel noise floor, or regulatory domain hardware enforcement.",
+      "blockers": [
+        "No approved physical Wi-Fi association test target (V5)",
+        "mac80211_hwsim userspace tools absent in WSL2 (Linux V4)",
+        "Windows native Wi-Fi virtualization experimental/blocked"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "wifi-ap-mode",
+      "family": "wifi",
+      "subtype": "Wi-Fi Access Point / SoftAP Mode",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "root_or_admin_vm",
+      "dependencies": [
+        "Linux hostapd + nl80211",
+        "Windows Wi-Fi Direct / Hosted Network APIs where exposed"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 AP entry tested; live Linux hostapd/hwsim V4 script preflighted (exit 3) and blocked on Linux VM.",
+      "evidence": [
+        "test_bluetooth_wifi",
+        "PeripheralLink-Virtualization/linux/wifi/pl_wifi_virt.sh"
+      ],
+      "limitations": "Modern Windows versions removed legacy Hosted Network AP on many adapters; AP virtualization is primarily targeted on Linux mac80211_hwsim.",
+      "blockers": [
+        "hostapd and privileged mac80211_hwsim absent in WSL2 (Linux V4)",
+        "No physical AP test target (V5)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "wifi-linux-hwsim",
+      "family": "wifi",
+      "subtype": "Linux mac80211_hwsim Virtual Radios + hostapd / wpa_supplicant",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "core",
+      "platforms": [
+        "linux"
+      ],
+      "privileges": "root_kernel_module",
+      "dependencies": [
+        "Linux mac80211_hwsim",
+        "nl80211",
+        "hostapd",
+        "wpa_supplicant",
+        "PeripheralLink-Contract v0.1.0"
+      ],
+      "fidelity_targets": {
+        "linux": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      },
+      "stage_note": "POSIX orchestrator (linux/wifi/pl_wifi_virt.sh) verified with sh -n and WSL2 preflight (exit 3); root/hostapd/wpa_supplicant/iw absent in WSL2.",
+      "evidence": [
+        "PeripheralLink-Virtualization/linux/wifi/pl_wifi_virt.sh (WSL2 sh -n + preflight PASS)"
+      ],
+      "limitations": "Although WSL2 kernel has CONFIG_MAC80211_HWSIM=m, hostapd and wpa_supplicant are absent and module loading requires a privileged Linux VM.",
+      "blockers": [
+        "hostapd and wpa_supplicant absent in WSL2",
+        "Privileged Linux VM required to load mac80211_hwsim and manage virtual PHYs safely"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "not_applicable",
+        "V4": "blocked",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "wifi-win-native-virt",
+      "family": "wifi",
+      "subtype": "Windows Native Wi-Fi Radio Virtualization (Experimental WDI / WiFiCx Miniport)",
+      "semantics": [
+        "device",
+        "management"
+      ],
+      "classification": "experimental",
+      "platforms": [
+        "windows"
+      ],
+      "privileges": "admin_vm_test_signing",
+      "dependencies": [
+        "WDK",
+        "NetAdapterCx / WiFiCx"
+      ],
+      "fidelity_targets": {
+        "windows": "V4"
+      },
+      "status_by_fidelity": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "experimental",
+        "V4": "experimental",
+        "V5": "not_applicable"
+      },
+      "stage_note": "Time-boxed experimental study complete (windows/bt_wifi_experimental/README.md); Windows has no in-box virtual 802.11 PHY; use V2 sim or V4 Linux/QEMU.",
+      "evidence": [
+        "PeripheralLink-Virtualization/windows/bt_wifi_experimental/README.md"
+      ],
+      "limitations": "Windows WiFiCx requires implementing extensive 802.11 OID/task handlers in kernel mode with no in-box virtual radio simulator.",
+      "blockers": [
+        "WDK and disposable test-signing Windows VM absent on host",
+        "Experimental OS driver scope"
+      ],
+      "status": {
+        "V1": "not_applicable",
+        "V2": "not_applicable",
+        "V3": "experimental",
+        "V4": "experimental",
+        "V5": "not_applicable"
+      }
+    },
+    {
+      "id": "proto-raw-tcp",
+      "family": "protocol_tier1",
+      "subtype": "Raw Socket Printing / Bidirectional TCP Command Stream (default port 9100)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP)",
+        "Device-Session Layer"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Raw TCP 9100 verified at V1 (sim), V2 (out-of-process Python loopback oracle), and Linux V3 (two-namespace veth); see docs/VERIFICATION.md.",
+      "evidence": [
+        "test_core_serial_tcp",
+        "scripts/test_tcp_oracle.py",
+        "verify_linux_v3.sh"
+      ],
+      "limitations": "Unencrypted by default unless layered over TLS; physical printer verification requires hardware.",
+      "blockers": [
+        "No physical network printer hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-lpd",
+      "family": "protocol_tier1",
+      "subtype": "LPD / LPR Line Printer Daemon Protocol (RFC 1179, default port 515)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP)",
+        "RFC 1179"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "RFC 1179 specifies privileged source ports 721-731 historically; modern peripherals and simulator accept unprivileged client ports and configurable bind ports.",
+      "blockers": [
+        "No physical LPD printer hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-ftp",
+      "family": "protocol_tier1",
+      "subtype": "FTP File Transfer Protocol (RFC 959, '/' path separator, PASV/EPSV)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP)",
+        "RFC 959"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Plaintext FTP credentials are redacted from logs and never hardcoded with real vendor defaults.",
+      "blockers": [
+        "No physical FTP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-tftp",
+      "family": "protocol_tier1",
+      "subtype": "TFTP Trivial File Transfer Protocol (RFC 1350 + RFC 2347/2348 blksize)",
+      "semantics": [
+        "protocol_module(datagram)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP)",
+        "RFC 1350",
+        "RFC 2347/2348"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Unauthenticated UDP protocol; bounded block count and retransmit caps prevent amplification/infinite loops.",
+      "blockers": [
+        "No physical TFTP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-telnet",
+      "family": "protocol_tier1",
+      "subtype": "Telnet Console with IAC Option Negotiation (RFC 854, 855, 857, 858)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP)",
+        "RFC 854/855"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Unencrypted protocol; option negotiation state machine strictly bounded against IAC loops.",
+      "blockers": [
+        "No physical Telnet peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-http",
+      "family": "protocol_tier1",
+      "subtype": "HTTP/1.1 Configuration Client & Embedded Reference Server (chunked & fixed-buffer modes)",
+      "semantics": [
+        "protocol_module(message)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP/TLS)",
+        "RFC 9110/9112"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Embedded reference server targets HTTP/1.1 peripheral configuration workflows, not general web hosting.",
+      "blockers": [
+        "No physical HTTP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-snmp-v1-v2c",
+      "family": "protocol_tier1",
+      "subtype": "SNMPv1 & SNMPv2c GET, GETNEXT, SET with Fuzzed ASN.1 BER Codec",
+      "semantics": [
+        "protocol_module(datagram)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP)",
+        "RFC 1157",
+        "RFC 3416",
+        "ITU-T X.690 BER",
+        "RFC 1213 MIB-II"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "SNMPv1/v2c community strings are unencrypted; use SNMPv3 (Tier 2) where authentication/privacy are required.",
+      "blockers": [
+        "No physical SNMP peripheral hardware (V5)",
+        "QEMU NIC V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-usb-printer-1284",
+      "family": "protocol_tier1",
+      "subtype": "USB Printer Class Control Requests & IEEE 1284 Device ID Parser/Builder",
+      "semantics": [
+        "protocol_module(usb_endpoint)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IUsbEndpoint",
+        "USB Printer Class 1.1",
+        "IEEE Std 1284-2000"
+      ],
+      "fidelity_targets": {
+        "windows": "V4",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "evidence": [
+        "test_usb (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "V4 kernel-level USB control-request verification requires UdeCx (WDK VM) or dummy_hcd (Linux VM).",
+      "blockers": [
+        "No physical USB printer hardware (V5)",
+        "WDK / Linux dummy_hcd blocked on host (V3/V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-ble-wifi-prov",
+      "family": "protocol_tier1",
+      "subtype": "BLE Wi-Fi Provisioning Bounded Protobuf Codec & State Machine (Nordic Public Spec)",
+      "semantics": [
+        "protocol_module(gatt_attribute)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IGattAttribute",
+        "Nordic Public Wi-Fi Provisioning Protobuf Wire Schema"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V4",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "evidence": [
+        "test_bluetooth_wifi (V1 simulated",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "One whole Protobuf message per GATT write/notify; sensitive Wi-Fi passphrases redacted from diagnostics.",
+      "blockers": [
+        "No physical BLE provisioning hardware (V5)",
+        "/dev/vhci absent in WSL2 (Linux V4)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-custom-toolkit",
+      "family": "protocol_tier1",
+      "subtype": "User-Defined Protocol Toolkit (Line-Oriented, Framed-Binary, Request/Response)",
+      "semantics": [
+        "protocol_module(stream|datagram|message)"
+      ],
+      "classification": "core",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream",
+        "IDatagram",
+        "IMessage",
+        "Device-Session Layer"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Framing bounds (max frame length, checksums, timeouts) are strictly enforced to prevent memory exhaustion.",
+      "blockers": [
+        "No physical hardware verification (V5)",
+        "QEMU/WDK V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-tls",
+      "family": "protocol_tier2",
+      "subtype": "TLS 1.2 / 1.3 Secure Transport Wrapper (strict certificate validation)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "Windows Schannel (schannel.h)",
+        "Linux OpenSSL / Mbed TLS"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "TLS policy/capability descriptor only (available=false); live Schannel/OpenSSL socket handshake is not yet implemented.",
+      "evidence": [
+        "test_tier2_extensions (policy guard unit test only)"
+      ],
+      "limitations": "Never silently disables certificate validation; self-signed test fixtures must explicitly pass a pinned test CA.",
+      "blockers": [
+        "No physical TLS peripheral hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "implemented but unverified",
+        "V2": "implemented but unverified",
+        "V3": "implemented but unverified",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-snmp-v3",
+      "family": "protocol_tier2",
+      "subtype": "SNMPv3 USM Authentication & Privacy (RFC 3414)",
+      "semantics": [
+        "protocol_module(datagram)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP)",
+        "RFC 3414",
+        "CNG / OpenSSL HMAC-SHA256 / AES-CFB128"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Legacy MD5/DES USM modes are disabled or deprecated in favor of SHA-256/AES-128.",
+      "blockers": [
+        "No physical SNMPv3 peripheral hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-mdns-dnssd",
+      "family": "protocol_tier2",
+      "subtype": "mDNS & DNS-SD Zero-Configuration Discovery (RFC 6762 / RFC 6763)",
+      "semantics": [
+        "protocol_module(datagram)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP multicast 224.0.0.251:5353 / [ff02::fb]:5353)",
+        "RFC 6762/6763"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Active multicast tests run only inside isolated virtual networks or loopback.",
+      "blockers": [
+        "No physical mDNS peripheral hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-ipp",
+      "family": "protocol_tier2",
+      "subtype": "Internet Printing Protocol (IPP/1.1-2.0, RFC 8010 / RFC 8011)",
+      "semantics": [
+        "protocol_module(message)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "HTTP/1.1 module",
+        "RFC 8010/8011 binary IPP codec"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Implements core IPP operations for peripheral discovery and printing rather than full IPP Everywhere enterprise spooler policies.",
+      "blockers": [
+        "No physical IPP printer hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-rfc2217",
+      "family": "protocol_tier2",
+      "subtype": "RFC 2217 Telnet Com Port Control Option (Out-of-Tree Extension Proof Provider)",
+      "semantics": [
+        "device",
+        "stream"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "PeripheralLink Extension ABI v1 (pl_provider_v1_init)",
+        "RFC 2217 (Telnet Option 44)"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "verified",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "Out-of-tree PeripheralLink-Provider-Rfc2217 plugin verified at V1 (sim) and V2 (self-tested local loopback TCP) with zero core SDK edits; third-party RFC 2217 server interop (V3/V5) untested/blocked.",
+      "evidence": [
+        "PeripheralLink-Provider-Rfc2217/docs/VERIFICATION.md",
+        "test_tier2_extensions",
+        "PeripheralLinkJavaTest"
+      ],
+      "limitations": "Must compile and pass full Provider Conformance Kit strictly against public extension ABI with zero core edits.",
+      "blockers": [
+        "No physical RFC 2217 serial-server hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-ssdp",
+      "family": "protocol_tier2",
+      "subtype": "Simple Service Discovery Protocol (SSDP / UPnP HTTPMU 239.255.255.250:1900)",
+      "semantics": [
+        "protocol_module(datagram)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP multicast)",
+        "UPnP Device Architecture 1.1"
+      ],
+      "fidelity_targets": {
+        "windows": "V3",
+        "linux": "V3",
+        "macos": "V2"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "SSDP XML device description fetches enforce strict URL/subnet confinement to prevent SSRF.",
+      "blockers": [
+        "No physical SSDP peripheral hardware (V5)",
+        "QEMU V4 blocked on host"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-lldp",
+      "family": "protocol_tier2",
+      "subtype": "Link Layer Discovery Protocol (IEEE 802.1AB, EtherType 0x88CC)",
+      "semantics": [
+        "protocol_module(raw_frame)"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "root_or_cap_net_raw",
+      "dependencies": [
+        "IRawFrame",
+        "IEEE 802.1AB TLV parser"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "verified",
+        "V2": "verified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      },
+      "stage_note": "In-process V1 protocol codec/session unit tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network integration unverified.",
+      "evidence": [
+        "test_protocols / test_tier2_extensions (V1 unit tests",
+        "see docs/VERIFICATION.md)"
+      ],
+      "limitations": "Live OS L2 frame reception requires CAP_NET_RAW or packet capture driver; passive decode only on host.",
+      "blockers": [
+        "Requires privileged raw Ethernet interface for live V3/V4",
+        "No physical managed switch / LLDP peripheral (V5)"
+      ],
+      "status": {
+        "V1": "verified",
+        "V2": "implemented but unverified",
+        "V3": "blocked",
+        "V4": "blocked",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-modbus",
+      "family": "protocol_tier3",
+      "subtype": "Modbus RTU, ASCII & TCP (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (Serial/TCP)",
+        "Custom Protocol Toolkit"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended protocol deferred; cleanly addable out-of-tree via Extension ABI v1.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; not presented as supported.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-mqtt",
+      "family": "protocol_tier3",
+      "subtype": "MQTT Publish/Subscribe Messaging (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream (TCP/TLS)"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended protocol deferred; cleanly addable out-of-tree via Extension ABI v1.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; not presented as supported.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-coap",
+      "family": "protocol_tier3",
+      "subtype": "Constrained Application Protocol (CoAP, RFC 7252) (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(datagram|message)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IDatagram (UDP)",
+        "IMessage"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended protocol deferred; cleanly addable out-of-tree via Extension ABI v1.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; not presented as supported.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-websockets",
+      "family": "protocol_tier3",
+      "subtype": "WebSockets (RFC 6455) (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(stream|message)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "HTTP/1.1 Upgrade",
+        "IStream (TCP/TLS)"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended protocol deferred; cleanly addable out-of-tree via Extension ABI v1.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; not presented as supported.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-receipt-pos",
+      "family": "protocol_tier3",
+      "subtype": "Generic Receipt/POS Command Language (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(stream)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream",
+        "External Device Profile"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended generic command protocol deferred; external device profiles supported.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; users needing product command sets define external profiles and Custom Protocol Toolkit rules.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-scpi",
+      "family": "protocol_tier3",
+      "subtype": "SCPI Standard Commands for Programmable Instruments (Tier 3 Disposition: Deferred)",
+      "semantics": [
+        "protocol_module(stream|message)"
+      ],
+      "classification": "deferred",
+      "platforms": [
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "privileges": "standard_user",
+      "dependencies": [
+        "IStream / USBTMC",
+        "Custom Protocol Toolkit"
+      ],
+      "fidelity_targets": {},
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 optional extended instrumentation protocol deferred; external device profiles supported.",
+      "evidence": [],
+      "limitations": "Not implemented in this release; line-oriented query/response structure is directly compatible with Custom Protocol Toolkit.",
+      "blockers": [],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    },
+    {
+      "id": "proto-dhcp-isolated",
+      "family": "protocol_tier3",
+      "subtype": "Isolated-Network DHCP Server/Lease Simulator (RFC 2131; Disposition: Extended for Isolated Test Nets Only)",
+      "semantics": [
+        "protocol_module(datagram)",
+        "management"
+      ],
+      "classification": "extended",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "privileges": "standard_user_or_isolated_netns",
+      "dependencies": [
+        "IDatagram (UDP)",
+        "RFC 2131",
+        "RFC 5737 192.0.2.0/24"
+      ],
+      "fidelity_targets": {
+        "windows": "V2",
+        "linux": "V3"
+      },
+      "status_by_fidelity": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      },
+      "stage_note": "Tier 3 isolated lab DHCP server deferred; Linux V3 netns uses static RFC 5737 TEST-NET-2 addressing.",
+      "evidence": [],
+      "limitations": "Strictly prohibited from binding to physical host networks; operates exclusively in V1/V2 simulator and isolated Linux netns test topologies.",
+      "blockers": [
+        "QEMU V4 isolated guest network blocked on QEMU"
+      ],
+      "status": {
+        "V1": "deferred",
+        "V2": "deferred",
+        "V3": "deferred",
+        "V4": "deferred",
+        "V5": "blocked"
+      }
+    }
+  ],
+  "summary_counts_by_fidelity": {
+    "V1": {
+      "verified": 49,
+      "not_applicable": 16,
+      "deferred": 9
+    },
+    "V2": {
+      "verified": 45,
+      "not_applicable": 7,
+      "implemented but unverified": 13,
+      "deferred": 9
+    },
+    "V3": {
+      "verified": 18,
+      "blocked": 35,
+      "not_applicable": 7,
+      "implemented but unverified": 3,
+      "deferred": 9,
+      "experimental": 2
+    },
+    "V4": {
+      "blocked": 59,
+      "not_applicable": 5,
+      "deferred": 8,
+      "experimental": 2
+    },
+    "V5": {
+      "blocked": 59,
+      "not_applicable": 15
+    }
+  }
+}

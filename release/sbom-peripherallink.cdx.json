@@ -1,0 +1,63 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:751662d0-1a34-58b8-aec4-58b1589f8536",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-08T00:42:59Z",
+    "tools": [
+      {
+        "vendor": "PeripheralLink",
+        "name": "generate_release_sbom.py",
+        "version": "0.1.0"
+      }
+    ],
+    "component": {
+      "type": "application",
+      "name": "PeripheralLink",
+      "version": "0.1.0",
+      "description": "Vendor-neutral hardware connectivity SDK, deterministic simulator, CLI, Studio viewer, Java 8+ JNI binding, and MCP virtual-lab server (pre-1.0).",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "peripherallink:license_status",
+          "value": "MIT"
+        },
+        {
+          "name": "peripherallink:signing_status",
+          "value": "UNSIGNED_SOURCE_RELEASE"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "PeripheralLink-Contract",
+      "version": "0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "type": "operating-system",
+      "name": "Windows System Libraries (Win32, Winsock2, WinSpool, SetupAPI, IPHelper, GDI+; dynamic WlanAPI & CancelIoEx)",
+      "version": "6.01-10.0"
+    },
+    {
+      "type": "operating-system",
+      "name": "POSIX / Linux C Library (libc, libpthread, libdl)",
+      "version": "glibc/musl"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:8cd1cfcb-b6b4-539a-8c2b-aea9a3ed50d7",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-08T00:42:59Z",
+    "tools": [
+      {
+        "vendor": "PeripheralLink",
+        "name": "generate_release_sbom.py",
+        "version": "0.1.0"
+      }
+    ],
+    "component": {
+      "type": "library",
+      "name": "PeripheralLink-Provider-Rfc2217",
+      "version": "0.1.0",
+      "description": "Out-of-tree RFC 2217 remote serial transport provider built solely against PeripheralLink Extension ABI v1 (pre-1.0).",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "peripherallink:license_status",
+          "value": "MIT"
+        },
+        {
+          "name": "peripherallink:signing_status",
+          "value": "UNSIGNED_SOURCE_RELEASE"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "PeripheralLink Extension ABI Header (pl/extension_abi.h)",
+      "version": "0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    }
+  ]
+}

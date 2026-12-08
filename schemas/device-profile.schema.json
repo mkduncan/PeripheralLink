@@ -1,0 +1,849 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://peripherallink.example/schemas/v1.0.0/device-profile.schema.json",
+  "title": "PeripheralLink Device Profile",
+  "description": "Versioned, vendor-neutral device profile schema describing identification rules, link defaults, session framing behaviour, and optional HTTP command mapping. Shipped profiles contain only generic rules or synthetic test-designated identifiers (pid.codes test range 0x1209:0x0001-0x000F for private testing only — not unique, never for physical hardware redistribution; PEN 32473; RFC 5737/3849/9542); real product profiles live outside the repository.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "profile_id",
+    "name",
+    "identification",
+    "link_defaults",
+    "session"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Optional JSON Schema reference URI."
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer 1.x version of the device-profile schema (e.g. '1.0.0')."
+    },
+    "profile_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$",
+      "description": "Globally unique, lowercase identifier for this profile (e.g. 'io.github.mkduncan.peripherallink.reference-label-printer')."
+    },
+    "name": {
+      "$ref": "#/$defs/safe_short_string",
+      "description": "Human-readable display name for this profile."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "Human-readable description of the device class or model family matched by this profile."
+    },
+    "category": {
+      "type": "string",
+      "enum": ["generic", "reference", "user_defined"],
+      "default": "user_defined",
+      "description": "Origin classification: 'generic' (class-level shipped profile), 'reference' (PL-REF-LP1 reference model), or 'user_defined' (loaded from outside the repository)."
+    },
+    "extends": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$",
+      "description": "Optional base profile_id whose defaults are inherited before applying overrides from this profile."
+    },
+    "identification": {
+      "type": "object",
+      "description": "Rules used by discovery and auto-detection to match a physical, virtual, or simulated device to this profile.",
+      "additionalProperties": false,
+      "properties": {
+        "usb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vid_pid_pairs": {
+              "type": "array",
+              "maxItems": 64,
+              "description": "USB Vendor/Product ID pairs. Shipped profiles use only pid.codes private test IDs (VID 0x1209, PID 0x0001-0x000F; for private testing only, not unique, must not be redistributed on physical hardware).",
+              "items": {
+                "type": "object",
+                "required": ["vid"],
+                "additionalProperties": false,
+                "properties": {
+                  "vid": {
+                    "$ref": "#/$defs/uint16_id"
+                  },
+                  "pid": {
+                    "$ref": "#/$defs/uint16_id",
+                    "description": "Optional Product ID; omitting matches any PID under the specified VID."
+                  },
+                  "interface_number": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                }
+              }
+            },
+            "class_triples": {
+              "type": "array",
+              "maxItems": 32,
+              "description": "USB interface or device class/subclass/protocol triples (e.g. Printer Class 0x07/0x01/0x02).",
+              "items": {
+                "type": "object",
+                "required": ["class"],
+                "additionalProperties": false,
+                "properties": {
+                  "class": {
+                    "$ref": "#/$defs/uint8_id"
+                  },
+                  "subclass": {
+                    "$ref": "#/$defs/uint8_id"
+                  },
+                  "protocol": {
+                    "$ref": "#/$defs/uint8_id"
+                  }
+                }
+              }
+            },
+            "manufacturer_patterns": {
+              "$ref": "#/$defs/regex_pattern_list"
+            },
+            "product_patterns": {
+              "$ref": "#/$defs/regex_pattern_list"
+            },
+            "serial_patterns": {
+              "$ref": "#/$defs/regex_pattern_list"
+            }
+          }
+        },
+        "ieee1284_patterns": {
+          "type": "array",
+          "maxItems": 32,
+          "description": "IEEE Std 1284-2000 Device ID matching rules (applied to full ID string or specific key:value fields such as MFG, MDL, CMD, CLS).",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/regex_string"
+              },
+              {
+                "type": "object",
+                "required": ["pattern"],
+                "additionalProperties": false,
+                "properties": {
+                  "field": {
+                    "type": "string",
+                    "enum": ["RAW", "MFG", "MDL", "CMD", "CLS", "DES", "SN"],
+                    "default": "RAW"
+                  },
+                  "pattern": {
+                    "$ref": "#/$defs/regex_string"
+                  },
+                  "case_insensitive": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "required": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "device_interface_classes": {
+          "type": "array",
+          "maxItems": 32,
+          "description": "OS device-interface class GUIDs (e.g. Windows GUID_DEVINTERFACE_USBPRINT '{28D78FAD-5A12-11D1-AE5B-0000F803A8C2}') or POSIX subsystem class names.",
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^(\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[a-z0-9_.-]{1,64})$"
+          }
+        },
+        "friendly_name_patterns": {
+          "$ref": "#/$defs/regex_pattern_list",
+          "description": "Regex patterns matching OS-reported device or port friendly names."
+        },
+        "exclude_friendly_name_patterns": {
+          "$ref": "#/$defs/regex_pattern_list",
+          "description": "Optional patterns identifying non-peripheral ports (e.g. management-engine serial-over-LAN or print-monitor virtual ports) to deprioritize."
+        },
+        "snmp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enterprise_arcs": {
+              "type": "array",
+              "maxItems": 32,
+              "description": "SNMP sysObjectID OID prefixes under 1.3.6.1.4.1 (primary network identity per Section 3.4; shipped profiles use RFC 5612 documentation PEN 32473).",
+              "items": {
+                "type": "string",
+                "maxLength": 128,
+                "pattern": "^1\\.3\\.6\\.1\\.4\\.1\\.[0-9]+(\\.[0-9]+)*$"
+              }
+            },
+            "sys_descr_patterns": {
+              "$ref": "#/$defs/regex_pattern_list",
+              "description": "Fallback regex patterns matched against MIB-II sysDescr (1.3.6.1.2.1.1.1.0)."
+            },
+            "sys_name_patterns": {
+              "$ref": "#/$defs/regex_pattern_list"
+            },
+            "read_community": {
+              "$ref": "#/$defs/no_ctrl_string_64",
+              "description": "Optional SNMP v1/v2c read community string for discovery probes. Never store real product credentials in shipped profiles."
+            }
+          }
+        },
+        "mac_prefixes": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "IEEE 802 MAC OUI/prefix strings used with neighbor/ARP-cache discovery (shipped profiles use RFC 9542 '00:00:5E:00:53' or LAA '02:50:4C').",
+          "items": {
+            "type": "string",
+            "pattern": "^([0-9A-Fa-f]{2}[:-]){2,5}[0-9A-Fa-f]{2}$"
+          }
+        },
+        "ble": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "service_uuids": {
+              "type": "array",
+              "maxItems": 32,
+              "description": "BLE GATT service UUIDs (16-bit, 32-bit, or 128-bit lowercase/uppercase hyphenated). Includes Nordic public Wi-Fi Provisioning Service '14387800-130c-49e7-b877-2881c89cb258' where applicable.",
+              "items": {
+                "$ref": "#/$defs/ble_uuid"
+              }
+            },
+            "name_patterns": {
+              "$ref": "#/$defs/regex_pattern_list",
+              "description": "Regex patterns matched against GAP Complete/Shortened Local Name."
+            },
+            "manufacturer_data_prefixes": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9A-Fa-f]{2,64}$"
+              }
+            },
+            "provisioning_service": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional BLE Wi-Fi Provisioning GATT descriptor.",
+              "required": [
+                "service_uuid",
+                "control_point_char_uuid",
+                "data_out_char_uuid"
+              ],
+              "properties": {
+                "service_uuid": {
+                  "$ref": "#/$defs/ble_uuid"
+                },
+                "version_char_uuid": {
+                  "$ref": "#/$defs/ble_uuid"
+                },
+                "control_point_char_uuid": {
+                  "$ref": "#/$defs/ble_uuid"
+                },
+                "data_out_char_uuid": {
+                  "$ref": "#/$defs/ble_uuid"
+                },
+                "require_encryption": {
+                  "type": "boolean",
+                  "default": true
+                },
+                "adv_flag_provisioned_mask": {
+                  "$ref": "#/$defs/uint8_id",
+                  "default": 1
+                },
+                "adv_flag_connected_mask": {
+                  "$ref": "#/$defs/uint8_id",
+                  "default": 2
+                }
+              }
+            }
+          }
+        },
+        "mdns_service_types": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^_[a-z0-9-]+\\._(tcp|udp)(\\.[a-z0-9-]+)*\\.?$"
+          }
+        }
+      }
+    },
+    "link_defaults": {
+      "type": "object",
+      "description": "Per-transport default connection settings, serial sweep candidates, network ports, and bounded timeouts.",
+      "additionalProperties": false,
+      "properties": {
+        "serial": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baud_rate": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 12000000,
+              "default": 115200
+            },
+            "data_bits": {
+              "type": "integer",
+              "enum": [5, 6, 7, 8],
+              "default": 8
+            },
+            "parity": {
+              "type": "string",
+              "enum": ["none", "even", "odd", "mark", "space"],
+              "default": "none"
+            },
+            "stop_bits": {
+              "type": "number",
+              "enum": [1, 1.5, 2],
+              "default": 1
+            },
+            "flow_control": {
+              "type": "string",
+              "enum": ["none", "rtscts", "dtrdsr", "xonxoff"],
+              "default": "none"
+            },
+            "duplex": {
+              "type": "string",
+              "enum": ["full", "half"],
+              "default": "full"
+            },
+            "dtr_on_open": {
+              "type": "boolean",
+              "default": true
+            },
+            "rts_on_open": {
+              "type": "boolean",
+              "default": true
+            },
+            "rs485": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "rts_on_send": {
+                  "type": "boolean",
+                  "default": true
+                },
+                "rts_after_send": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "delay_before_send_us": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000,
+                  "default": 0
+                },
+                "delay_after_send_us": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000,
+                  "default": 0
+                },
+                "rx_during_tx": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "node_address": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              }
+            },
+            "skip_sweep_on_bluetooth": {
+              "type": "boolean",
+              "default": true,
+              "description": "Skip serial settings sweep on OS Bluetooth COM ports per Section 3.2."
+            },
+            "bluetooth_open_timeout_ms": {
+              "type": "integer",
+              "minimum": 500,
+              "maximum": 60000,
+              "default": 10000
+            },
+            "allow_send_only_fallback": {
+              "type": "boolean",
+              "default": true,
+              "description": "Allow clean-open connection marked 'unverified' when no probe reply arrives (Section 3.2 & 9.4)."
+            },
+            "sweep_candidates": {
+              "type": "array",
+              "maxItems": 64,
+              "description": "Ordered candidate serial line settings tried by the connection policy after the caller's requested settings.",
+              "items": {
+                "type": "object",
+                "required": ["baud_rate"],
+                "additionalProperties": false,
+                "properties": {
+                  "baud_rate": {
+                    "type": "integer",
+                    "minimum": 50,
+                    "maximum": 12000000
+                  },
+                  "data_bits": {
+                    "type": "integer",
+                    "enum": [5, 6, 7, 8],
+                    "default": 8
+                  },
+                  "parity": {
+                    "type": "string",
+                    "enum": ["none", "even", "odd", "mark", "space"],
+                    "default": "none"
+                  },
+                  "stop_bits": {
+                    "type": "number",
+                    "enum": [1, 1.5, 2],
+                    "default": 1
+                  },
+                  "flow_control": {
+                    "type": "string",
+                    "enum": ["none", "rtscts", "dtrdsr", "xonxoff"],
+                    "default": "none"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ports": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Default TCP/UDP service ports for IP-connected peripherals (Ethernet and Wi-Fi).",
+          "properties": {
+            "raw_tcp": { "$ref": "#/$defs/port_number", "default": 9100 },
+            "lpd": { "$ref": "#/$defs/port_number", "default": 515 },
+            "lpd_default_queue": {
+              "$ref": "#/$defs/no_ctrl_string_64",
+              "default": "raw"
+            },
+            "ftp": { "$ref": "#/$defs/port_number", "default": 21 },
+            "tftp": { "$ref": "#/$defs/port_number", "default": 69 },
+            "telnet": { "$ref": "#/$defs/port_number", "default": 23 },
+            "http": { "$ref": "#/$defs/port_number", "default": 80 },
+            "https": { "$ref": "#/$defs/port_number", "default": 443 },
+            "snmp": { "$ref": "#/$defs/port_number", "default": 161 },
+            "ipp": { "$ref": "#/$defs/port_number", "default": 631 },
+            "rfc2217": { "$ref": "#/$defs/port_number", "default": 2217 }
+          }
+        },
+        "usb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preferred_access_order": {
+              "type": "array",
+              "maxItems": 8,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "usbprint",
+                  "winusb",
+                  "libusb",
+                  "usbfs",
+                  "cdc_acm",
+                  "spooler_raw"
+                ]
+              },
+              "default": ["usbprint", "winusb", "libusb", "spooler_raw"]
+            },
+            "ignore_soft_reset_stall": {
+              "type": "boolean",
+              "default": true,
+              "description": "Treat EP0 STALL on USB Printer Class SOFT_RESET (0x21/0x02) as normal (Section 3.1)."
+            },
+            "post_enum_retry_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30000,
+              "default": 2000
+            },
+            "post_enum_retry_interval_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 5000,
+              "default": 100
+            },
+            "bulk_out_endpoint": {
+              "$ref": "#/$defs/uint8_id"
+            },
+            "bulk_in_endpoint": {
+              "$ref": "#/$defs/uint8_id"
+            }
+          }
+        },
+        "parallel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["forward_only", "compatibility", "nibble", "byte", "ecp", "epp"],
+              "default": "forward_only"
+            },
+            "busy_timeout_ms": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 60000,
+              "default": 5000
+            }
+          }
+        },
+        "timeouts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connect_ms": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 120000,
+              "default": 5000
+            },
+            "read_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 120000,
+              "default": 3000
+            },
+            "write_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 120000,
+              "default": 5000
+            },
+            "drain_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 120000,
+              "default": 5000
+            },
+            "retry_max_attempts": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20,
+              "default": 3
+            },
+            "retry_base_backoff_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 10000,
+              "default": 100
+            },
+            "retry_max_backoff_ms": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 60000,
+              "default": 2000
+            }
+          }
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "description": "Device-session layer behaviour applicable across all bidirectional transports.",
+      "additionalProperties": false,
+      "required": [
+        "line_ending",
+        "idle_gap_ms",
+        "reply_hard_cap_ms"
+      ],
+      "properties": {
+        "line_ending": {
+          "type": "string",
+          "enum": ["CR", "LF", "CRLF"],
+          "default": "CRLF"
+        },
+        "byte_transparent": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserves arbitrary 8-bit binary payloads (0x00..0xFF) within the line-oriented session."
+        },
+        "idle_gap_ms": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 10000,
+          "default": 50,
+          "description": "Inter-byte silence interval in milliseconds that terminates collection of an unterminated reply."
+        },
+        "reply_hard_cap_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 300000,
+          "default": 5000,
+          "description": "Absolute upper-bound deadline in milliseconds for reply collection regardless of continuous traffic."
+        },
+        "max_reply_bytes": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 16777216,
+          "default": 1048576,
+          "description": "Maximum buffered reply size in bytes before bounded truncation error."
+        },
+        "echo_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the device echoes received commands prior to emitting its reply."
+        },
+        "strip_echo": {
+          "type": "boolean",
+          "default": true,
+          "description": "When echo_enabled is true, strip the echoed command line from the collected reply."
+        },
+        "unsolicited_prefix": {
+          "$ref": "#/$defs/no_ctrl_string_64",
+          "description": "Optional prefix identifying asynchronous unsolicited status lines (e.g. '!EVENT ')."
+        },
+        "probe_command": {
+          "$ref": "#/$defs/no_ctrl_string_256",
+          "description": "Read-only query used during serial sweep and link verification (e.g. '@ID?'). Must never mutate device state."
+        },
+        "probe_reply_regex": {
+          "$ref": "#/$defs/regex_string",
+          "description": "Regular expression that a valid reply to probe_command must match."
+        },
+        "liveness_command": {
+          "$ref": "#/$defs/no_ctrl_string_256",
+          "description": "Read-only query executed periodically to verify session liveness (e.g. '@STAT?')."
+        },
+        "liveness_reply_regex": {
+          "$ref": "#/$defs/regex_string"
+        },
+        "liveness_interval_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000,
+          "default": 5000,
+          "description": "Periodic liveness check interval in ms (0 disables periodic probing)."
+        },
+        "download_chunk_bytes": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 65536,
+          "default": 1024,
+          "description": "Chunk size in bytes for paced binary/firmware downloads (Section 3.6 recommends ~1 KB)."
+        },
+        "download_pace_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000,
+          "default": 0,
+          "description": "Optional inter-chunk pacing delay in milliseconds during bulk downloads."
+        },
+        "download_no_midstream_flush": {
+          "type": "boolean",
+          "default": true,
+          "description": "Forbids flushing or resetting the transport mid-download (Section 3.6)."
+        },
+        "reboot_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000,
+          "default": 10000,
+          "description": "Expected wait window after bulk download or @RESET before reconnection attempts begin."
+        },
+        "reboot_reenum_timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Upper bound waiting for the device to re-enumerate (including under a rotated serial number on the same topology)."
+        },
+        "reject_control_chars_in_fields": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reject CR, LF, NUL, and C0 control characters in caller-supplied interpolated command or header fields (Section 9.5)."
+        }
+      }
+    },
+    "http_mapping": {
+      "type": "object",
+      "description": "Optional HTTP request mapping for devices that expose CGI or form endpoints for commands and configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "base_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$",
+          "default": "/cmd"
+        },
+        "method": {
+          "type": "string",
+          "enum": ["GET", "POST", "PUT"],
+          "default": "POST"
+        },
+        "content_type": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(;\\s*[A-Za-z0-9-]+=[A-Za-z0-9._-]+)*$",
+          "default": "application/x-www-form-urlencoded"
+        },
+        "command_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]*$",
+          "description": "Template with {{command}} placeholder (e.g. 'cmd={{command}}'). Interpolated values are validated against control characters."
+        },
+        "status_path": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$"
+        },
+        "config_path": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$"
+        },
+        "chunked_header": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "value"],
+          "description": "Header requesting chunked transfer encoding from embedded HTTP servers to avoid fixed-buffer reply truncation.",
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9-]+$"
+            },
+            "value": {
+              "$ref": "#/$defs/no_ctrl_string_64"
+            }
+          }
+        },
+        "fixed_buffer_workaround": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Workaround controls for embedded HTTP servers that truncate replies exceeding a small static response buffer (Section 3.4).",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "threshold_bytes": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 65536,
+              "default": 256
+            },
+            "request_chunked_encoding": {
+              "type": "boolean",
+              "default": true
+            },
+            "extra_headers": {
+              "type": "object",
+              "maxProperties": 16,
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9-]{1,64}$"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/no_ctrl_string_256"
+              }
+            }
+          }
+        },
+        "reply_extract_regex": {
+          "$ref": "#/$defs/regex_string",
+          "description": "Optional regex with capture group 1 to extract command output from an HTML/form response body."
+        }
+      }
+    },
+    "extensions": {
+      "type": "object",
+      "maxProperties": 32,
+      "description": "Optional namespace for out-of-tree transport provider profile metadata keyed by provider_id.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "maxProperties": 64
+      }
+    }
+  },
+  "$defs": {
+    "safe_short_string": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+    },
+    "no_ctrl_string_64": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+    },
+    "no_ctrl_string_256": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+    },
+    "regex_string": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+    },
+    "regex_pattern_list": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/regex_string"
+      }
+    },
+    "uint8_id": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{2}$"
+        }
+      ]
+    },
+    "uint16_id": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{4}$"
+        }
+      ]
+    },
+    "port_number": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "ble_uuid": {
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{4}|[0-9A-Fa-f]{8}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "library_name": "PeripheralLink Synthetic Device-Model Library (Section 10.3)",
+  "models": [
+    { "definition_id": "serial-echo", "transport": "serial", "uri": "sim-serial:echo@115200,8N1,none", "description": "Deterministic serial byte echo node" },
+    { "definition_id": "serial-rs485-multidrop", "transport": "serial", "uri": "sim-serial:multidrop@38400,8N1,none", "rs485_address": 1, "description": "Addressed RS-485 half-duplex multidrop node" },
+    { "definition_id": "serial-send-only", "transport": "serial", "uri": "sim-serial:send-only@9600,8N1,none", "description": "Write-only silent serial device testing unverified fallback" },
+    { "definition_id": "usb-printer-class", "transport": "usb", "uri": "sim-usb:usbprint:ref-lp1", "vid": 4617, "pid": 1, "description": "USB Printer Class 0x07/0x01/0x02 bidirectional printer (pid.codes private test ID 0x1209:0x0001; not unique, private testing only)" },
+    { "definition_id": "usb-cdc-acm", "transport": "usb", "uri": "sim-usb:cdc:ref-lp1", "vid": 4617, "pid": 2, "description": "USB CDC-ACM virtual serial personality (pid.codes private test ID 0x1209:0x0002; private testing only)" },
+    { "definition_id": "usb-hid-sensor", "transport": "usb", "uri": "sim-usb:hid:test", "vid": 4617, "pid": 3, "description": "USB HID interrupt/feature report test device (pid.codes private test ID 0x1209:0x0003; private testing only)" },
+    { "definition_id": "usb-vendor-bulk", "transport": "usb", "uri": "sim-usb:vendor:test", "vid": 4617, "pid": 4, "description": "Profile-described vendor-defined bulk device (pid.codes private test ID 0x1209:0x0004; private testing only)" },
+    { "definition_id": "usb-composite-printer-cdc", "transport": "usb", "uri": "sim-usb:composite:ref", "vid": 4617, "pid": 5, "description": "Composite Printer + CDC-ACM multi-interface USB device (pid.codes private test ID 0x1209:0x0005; private testing only)" },
+    { "definition_id": "usb-msc-fixture", "transport": "usb", "uri": "sim-usb:msc:fixture", "vid": 4617, "pid": 7, "description": "Virtual Mass Storage CBW/CSW test fixture (pid.codes private test ID 0x1209:0x0007; private testing only)" },
+    { "definition_id": "parallel-forward-sink", "transport": "parallel", "uri": "sim-parallel:LPT1", "description": "IEEE 1284 forward-only sink with configurable BUSY fault" },
+    { "definition_id": "bt-spp-and-gatt-prov", "transport": "bluetooth", "uri": "ble:02:50:4C:00:00:01", "description": "Bluetooth Classic SPP + BLE Nordic Wi-Fi Provisioning peripheral" },
+    { "definition_id": "tcp-udp-snmp-responder", "transport": "ethernet", "uri": "sim-tcp:192.0.2.10:9100", "snmp_oid": "1.3.6.1.4.1.32473.1.1", "description": "IPv4/IPv6 TCP+UDP+SNMPv1/v2c+LPD+FTP+HTTP discovery responder" }
+  ]
+}

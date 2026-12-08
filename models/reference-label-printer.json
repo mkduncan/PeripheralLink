@@ -1,0 +1,33 @@
+{
+  "$schema": "../schemas/device-definition.schema.json",
+  "schema_version": "1.0.0",
+  "definition_id": "pl-ref-lp1-multi-interface",
+  "seed": 1347177265,
+  "limits": { "max_memory_bytes": 4194304, "max_script_steps": 256, "max_queue_depth": 256, "max_parse_depth": 64 },
+  "identity": {
+    "manufacturer": "PeripheralLink Reference Lab",
+    "model": "PL-REF-LP1",
+    "serial_number": "PLREF-000001",
+    "usb_vid": 4617,
+    "usb_pid": 1,
+    "snmp_sys_object_id": "1.3.6.1.4.1.32473.1.1",
+    "mac_address": "00:00:5E:00:53:01"
+  },
+  "transports": {
+    "serial": { "enabled": true, "baud_rate": 115200, "framing": "8N1", "flow_control": "none" },
+    "usb": { "enabled": true, "class": "printer", "vid": 4617, "pid": 1, "ep0_max_packet": 8, "bulk_max_packet": 64 },
+    "parallel": { "enabled": true, "mode": "compat_forward" },
+    "tcp": { "enabled": true, "port": 9100, "single_connection_only": false },
+    "lpd": { "enabled": true, "port": 515 },
+    "ftp": { "enabled": true, "port": 21 },
+    "http": { "enabled": true, "port": 80, "fixed_buffer_bytes": 0 },
+    "snmp": { "enabled": true, "port": 161, "enterprise_oid": "1.3.6.1.4.1.32473.1.1" },
+    "bt_classic": { "enabled": true, "spp_channel": 1 },
+    "ble_gatt": { "enabled": true, "service_uuid": "14387800-130c-49e7-b877-2881c89cb258", "require_encryption": true }
+  },
+  "initial_state": { "media.darkness": "12", "media.speed": "4", "paper": "OK", "cover": "CLOSED" },
+  "script": {
+    "sandbox_policy": { "allow_filesystem": false, "allow_network": false, "allow_subprocess": false, "deterministic_clock_only": true },
+    "hooks": { "on_probe": "return PL-REF-LP1 FW=1.0.0 SN=${serial_number} PROTO=PLDL-1" }
+  }
+}

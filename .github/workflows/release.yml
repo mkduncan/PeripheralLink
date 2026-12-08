@@ -1,0 +1,61 @@
+name: PeripheralLink Release Packaging (SBOMs & Checksums)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package-artifacts:
+    name: Build Unsigned Release Artifacts & CycloneDX SBOMs
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          path: PeripheralLink-Virtualization
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          path: PeripheralLink-Provider-Rfc2217
+          fetch-depth: 0
+      - name: Full-History Hygiene Gate
+        shell: pwsh
+        run: python PeripheralLink/scripts/hygiene_scan.py PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build Modern x64 + Win7 Legacy x64 + Contract + RFC2217
+        shell: pwsh
+        run: |
+          cmake -S PeripheralLink-Contract -B PeripheralLink-Contract/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Contract/build/msvc-x64
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Provider-Rfc2217/build/msvc-x64
+          cmake -S PeripheralLink -B PeripheralLink/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON
+          cmake --build PeripheralLink/build/msvc-x64
+          ctest --test-dir PeripheralLink/build/msvc-x64 --output-on-failure
+          cmake -S PeripheralLink -B PeripheralLink/build/win7-x64-legacy -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_LEGACY_TARGET=win7 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON
+          cmake --build PeripheralLink/build/win7-x64-legacy
+          ctest --test-dir PeripheralLink/build/win7-x64-legacy --output-on-failure
+      - name: Generate CycloneDX 1.5 SBOMs, SHA256SUMS.txt & NOTICE.txt
+        shell: pwsh
+        run: python PeripheralLink/scripts/generate_release_sbom.py --workspace . --out-dir release-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peripherallink-release-sboms-and-checksums
+          path: release-bundle/

@@ -1,0 +1,811 @@
+#include "pl/providers.hpp"
+#include "pl/win_compat.hpp"
+#include "pl_contract/pl_contract_defs.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #include <setupapi.h>
+  #include <devguid.h>
+  #include <winspool.h>
+#else
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <poll.h>
+  #include <termios.h>
+  #include <unistd.h>
+  #include <sys/ioctl.h>
+#endif
+
+namespace pl {
+
+std::shared_ptr<SimulationHub> SimulationHub::create_default(uint64_t seed) {
+    auto hub = std::make_shared<SimulationHub>();
+    hub->engine = std::make_shared<SimulationEngine>(seed, SimTimeMode::Virtual);
+    hub->reference_printer = std::make_shared<ReferenceLabelPrinter>("PLREF-000001");
+    return hub;
+}
+
+JsonValue PortOwnershipDiagnosis::to_json() const {
+    JsonValue j = JsonValue::object();
+    j["port_name"] = port_name;
+    j["held_by_other_process"] = held_by_other_process;
+    j["owner_pid"] = static_cast<int64_t>(owner_pid);
+    j["owner_process"] = owner_process;
+    j["owner_service"] = owner_service;
+    j["diagnostic_detail"] = diagnostic_detail;
+    return j;
+}
+
+PortOwnershipDiagnosis diagnose_port_ownership(std::string_view port_name, int64_t os_error) {
+    PortOwnershipDiagnosis d;
+    d.port_name = std::string(port_name);
+#if defined(_WIN32)
+    if (os_error == ERROR_ACCESS_DENIED || os_error == ERROR_SHARING_VIOLATION) {
+        d.held_by_other_process = true;
+        d.diagnostic_detail = "Port open denied by OS (Win32 error " + std::to_string(os_error) +
+                              "); likely held by another process, print spooler, or port monitor.";
+        /* Read-only check whether any installed Windows printer queue binds this port */
+        DWORD needed = 0, returned = 0;
+        EnumPrintersA(PRINTER_ENUM_LOCAL, nullptr, 2, nullptr, 0, &needed, &returned);
+        if (needed > 0 && needed < 2u * 1024u * 1024u) {
+            std::vector<uint8_t> buf(needed);
+            if (EnumPrintersA(PRINTER_ENUM_LOCAL, nullptr, 2, buf.data(), needed, &needed, &returned)) {
+                const auto* infos = reinterpret_cast<const PRINTER_INFO_2A*>(buf.data());
+                for (DWORD i = 0; i < returned; ++i) {
+                    if (infos[i].pPortName && std::string_view(infos[i].pPortName).find(port_name) != std::string_view::npos) {
+                        d.owner_process = "spoolsv.exe";
+                        d.owner_service = "Spooler";
+                        d.diagnostic_detail = "Port is bound to OS print queue '" +
+                            std::string(infos[i].pPrinterName ? infos[i].pPrinterName : "") +
+                            "' (Spooler port monitor). Use printqueue: transport or release queue.";
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        d.diagnostic_detail = "No active lock detected (read-only diagnostic).";
+    }
+#else
+    if (os_error == EBUSY || os_error == EACCES) {
+        d.held_by_other_process = true;
+        d.diagnostic_detail = "Port access denied or busy (errno=" + std::to_string(os_error) +
+                              "); check group permissions (dialout/uucp) or owning process via /proc/*/fd.";
+    } else {
+        d.diagnostic_detail = "No active lock detected (read-only diagnostic).";
+    }
+#endif
+    return d;
+}
+
+namespace {
+
+constexpr const char* kSerialConfigSchema = R"json({
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["port"],
+  "properties": {
+    "port": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "baud_rate": { "type": "integer", "minimum": 50, "maximum": 12000000 },
+    "data_bits": { "type": "integer", "minimum": 5, "maximum": 8 },
+    "stop_bits": { "type": "integer", "enum": [1, 2, 15] },
+    "parity": { "type": "string", "enum": ["N", "E", "O", "M", "S", "n", "e", "o", "m", "s"] },
+    "flow_control": { "type": "string", "enum": ["none", "rtscts", "dtrdsr", "xonxoff"] },
+    "rs485": { "type": "boolean" },
+    "half_duplex": { "type": "boolean" },
+    "rs485_address": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "virtual": { "type": "boolean" },
+    "sim_mode": { "type": "string", "enum": ["none", "reference_printer", "echo", "send_only", "multidrop"] },
+    "bt_serial": { "type": "boolean" }
+  },
+  "additionalProperties": true
+})json";
+
+struct SerialProviderCtx {
+    std::shared_ptr<SimulationHub> hub;
+};
+
+struct SerialInstance {
+    SerialProviderCtx* pctx{nullptr};
+    std::string port;
+    SerialSettings settings{};
+    bool is_virtual{false};
+    bool is_bt_serial{false};
+    std::string sim_mode{"none"};
+    uint8_t rs485_address{0};
+
+    std::mutex mu;
+    bool opened{false};
+    bool faulted{false};
+    std::deque<uint8_t> sim_rx_buf;
+    uint32_t modem_lines{PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_CTS | PL_MODEM_DSR};
+    uint32_t line_errors{0};
+
+#if defined(_WIN32)
+    HANDLE win_handle{INVALID_HANDLE_VALUE};
+#else
+    int posix_fd{-1};
+#endif
+};
+
+int32_t serial_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len) {
+    if (!uri_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
+    std::string_view uri(uri_c);
+    if (contains_control_chars(uri)) return PL_ERR_INVALID_ARG;
+
+    /* Grammar: serial:<port>[@<baud>[,<8N1>[,<flow>]]]  OR  sim-serial:<name>[@...] */
+    auto colon = uri.find(':');
+    if (colon == std::string_view::npos) return PL_ERR_INVALID_ARG;
+    std::string scheme(uri.substr(0, colon));
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string_view rest = uri.substr(colon + 1);
+    while (rest.starts_with("//")) rest.remove_prefix(2);
+    if (rest.empty()) return PL_ERR_INVALID_ARG;
+
+    JsonValue cfg = JsonValue::object();
+    if (scheme == "sim-serial" || rest.starts_with("sim:")) {
+        cfg["virtual"] = true;
+        cfg["sim_mode"] = "reference_printer";
+        if (rest.starts_with("sim:")) rest.remove_prefix(4);
+    }
+
+    auto at = rest.find('@');
+    std::string port(at == std::string_view::npos ? rest : rest.substr(0, at));
+    if (port.empty()) return PL_ERR_INVALID_ARG;
+    cfg["port"] = port;
+
+    if (port == "echo" || port == "sim-echo") { cfg["virtual"] = true; cfg["sim_mode"] = "echo"; }
+    else if (port == "send-only" || port == "sim-send-only") { cfg["virtual"] = true; cfg["sim_mode"] = "send_only"; }
+    else if (port == "multidrop" || port == "sim-multidrop") { cfg["virtual"] = true; cfg["sim_mode"] = "multidrop"; cfg["rs485"] = true; }
+    else if (port.starts_with("ref") || port.starts_with("vcom")) { cfg["virtual"] = true; cfg["sim_mode"] = "reference_printer"; }
+
+    if (at != std::string_view::npos) {
+        std::string params(rest.substr(at + 1));
+        std::istringstream iss(params);
+        std::string tok;
+        int idx = 0;
+        while (std::getline(iss, tok, ',')) {
+            if (idx == 0 && !tok.empty()) {
+                long baud = std::strtol(tok.c_str(), nullptr, 10);
+                if (baud < 50 || baud > 12000000) return PL_ERR_INVALID_ARG;
+                cfg["baud_rate"] = static_cast<int64_t>(baud);
+            } else if (idx == 1 && tok.size() >= 3) {
+                int db = tok[0] - '0';
+                char par = static_cast<char>(std::toupper(static_cast<unsigned char>(tok[1])));
+                int sb = (tok.substr(2) == "1.5") ? 15 : (tok[2] - '0');
+                if (db < 5 || db > 8) return PL_ERR_INVALID_ARG;
+                if (par != 'N' && par != 'E' && par != 'O' && par != 'M' && par != 'S') return PL_ERR_INVALID_ARG;
+                cfg["data_bits"] = static_cast<int64_t>(db);
+                cfg["parity"] = std::string(1, par);
+                cfg["stop_bits"] = static_cast<int64_t>(sb);
+            } else if (idx == 2 && !tok.empty()) {
+                std::string fc = tok;
+                std::transform(fc.begin(), fc.end(), fc.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (fc != "none" && fc != "rtscts" && fc != "dtrdsr" && fc != "xonxoff") return PL_ERR_INVALID_ARG;
+                cfg["flow_control"] = fc;
+            }
+            ++idx;
+        }
+    }
+
+    std::string dumped = cfg.dump();
+    if (dumped.size() + 1 > *inout_len) {
+        *inout_len = dumped.size() + 1;
+        return PL_ERR_BUFFER_TOO_SMALL;
+    }
+    std::memcpy(out_json, dumped.data(), dumped.size() + 1);
+    *inout_len = dumped.size();
+    return PL_OK;
+}
+
+int32_t serial_validate_config(void*, const char* json_cfg, char* err_buf, size_t err_cap) {
+    auto j = parse_json(json_cfg ? json_cfg : "");
+    if (!j || !j->is_object()) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid JSON");
+        return PL_ERR_SCHEMA_INVALID;
+    }
+    auto* port = j->find("port");
+    if (!port || !port->is_string() || port->as_string().empty() || contains_control_chars(port->as_string())) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid or missing port");
+        return PL_ERR_INVALID_ARG;
+    }
+    return PL_OK;
+}
+
+int32_t serial_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handle) {
+    if (!ctx || !json_cfg || !out_handle) return PL_ERR_INVALID_ARG;
+    auto j = parse_json(json_cfg);
+    if (!j || !j->is_object()) return PL_ERR_SCHEMA_INVALID;
+
+    auto* inst = new SerialInstance();
+    inst->pctx = static_cast<SerialProviderCtx*>(ctx);
+    inst->port = j->find("port")->as_string();
+    if (auto s = SerialSettings::from_json(*j); s) inst->settings = *s;
+    if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
+    if (auto* v = j->find("sim_mode"); v && v->is_string()) {
+        inst->sim_mode = v->as_string();
+        if (inst->sim_mode != "none") inst->is_virtual = true;
+    }
+    if (auto* v = j->find("bt_serial"); v && v->is_bool()) inst->is_bt_serial = v->as_bool();
+    if (auto* v = j->find("rs485_address"); v && v->is_int()) inst->rs485_address = static_cast<uint8_t>(v->as_int());
+    *out_handle = inst;
+    return PL_OK;
+}
+
+void serial_destroy(void*, PlTransportHandle h) {
+    delete static_cast<SerialInstance*>(h);
+}
+
+int32_t serial_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    if (inst->opened) return PL_ERR_ALREADY_OPEN;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+    if (inst->is_virtual) {
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
+            auto& fi = inst->pctx->hub->engine->faults();
+            int64_t now = inst->pctx->hub->engine->now_ns();
+            if (fi.check_and_fire(FaultKind::PortHeldByOtherProcess, inst->port, "serial", now, nullptr, "port busy")) {
+                if (out_os_err) *out_os_err = 32; /* ERROR_SHARING_VIOLATION */
+                return PL_ERR_BUSY;
+            }
+            if (fi.check_and_fire(FaultKind::PermissionDenied, inst->port, "serial", now, nullptr, "access denied")) {
+                if (out_os_err) *out_os_err = 5;
+                return PL_ERR_PERMISSION_DENIED;
+            }
+            if (fi.check_and_fire(FaultKind::DeviceAbsent, inst->port, "serial", now, nullptr, "absent")) {
+                return PL_ERR_NOT_FOUND;
+            }
+        }
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+            auto traits = inst->pctx->hub->reference_printer->traits();
+            if (traits.serial_bt_slow_open_ms > 0) {
+                uint32_t wait = std::min(traits.serial_bt_slow_open_ms, deadline_ms);
+                if (traits.serial_bt_slow_open_ms > deadline_ms) return PL_ERR_TIMEOUT;
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+                inst->is_bt_serial = true;
+            }
+            if (traits.serial_floating_cts_deadlock) {
+                inst->modem_lines &= ~PL_MODEM_CTS;
+            } else {
+                inst->modem_lines |= PL_MODEM_CTS;
+            }
+        }
+        inst->sim_rx_buf.clear();
+        inst->opened = true;
+        inst->faulted = false;
+        return PL_OK;
+    }
+
+#if defined(_WIN32)
+    std::string win_path = inst->port.starts_with("\\\\.\\") ? inst->port : ("\\\\.\\" + inst->port);
+    HANDLE fh = CreateFileA(win_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) return PL_ERR_BUSY;
+        if (err == ERROR_FILE_NOT_FOUND) return PL_ERR_NOT_FOUND;
+        return PL_ERR_IO;
+    }
+    DCB dcb{};
+    dcb.DCBlength = sizeof(DCB);
+    if (GetCommState(fh, &dcb)) {
+        dcb.BaudRate = inst->settings.baud_rate;
+        dcb.ByteSize = inst->settings.data_bits;
+        dcb.StopBits = (inst->settings.stop_bits == 2) ? TWOSTOPBITS
+                     : (inst->settings.stop_bits == 15 ? ONE5STOPBITS : ONESTOPBIT);
+        dcb.Parity = (inst->settings.parity == 'E') ? EVENPARITY
+                   : (inst->settings.parity == 'O') ? ODDPARITY
+                   : (inst->settings.parity == 'M') ? MARKPARITY
+                   : (inst->settings.parity == 'S') ? SPACEPARITY : NOPARITY;
+        dcb.fOutxCtsFlow = (inst->settings.flow_control == "rtscts") ? TRUE : FALSE;
+        dcb.fRtsControl  = (inst->settings.flow_control == "rtscts") ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
+        dcb.fOutxDsrFlow = (inst->settings.flow_control == "dtrdsr") ? TRUE : FALSE;
+        dcb.fDtrControl  = (inst->settings.flow_control == "dtrdsr") ? DTR_CONTROL_HANDSHAKE : DTR_CONTROL_ENABLE;
+        dcb.fOutX = dcb.fInX = (inst->settings.flow_control == "xonxoff") ? TRUE : FALSE;
+        SetCommState(fh, &dcb);
+    }
+    COMMTIMEOUTS to{};
+    to.ReadIntervalTimeout = 10;
+    to.ReadTotalTimeoutConstant = std::min(deadline_ms, 500u);
+    to.WriteTotalTimeoutConstant = std::min(deadline_ms, 2000u);
+    SetCommTimeouts(fh, &to);
+    inst->win_handle = fh;
+    inst->opened = true;
+    return PL_OK;
+#else
+    int fd = ::open(inst->port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        if (out_os_err) *out_os_err = errno;
+        if (errno == EACCES) return PL_ERR_PERMISSION_DENIED;
+        if (errno == EBUSY) return PL_ERR_BUSY;
+        if (errno == ENOENT) return PL_ERR_NOT_FOUND;
+        return PL_ERR_IO;
+    }
+    struct termios tio{};
+    if (tcgetattr(fd, &tio) == 0) {
+        cfmakeraw(&tio);
+        speed_t spd = B115200;
+        switch (inst->settings.baud_rate) {
+            case 9600: spd = B9600; break;
+            case 19200: spd = B19200; break;
+            case 38400: spd = B38400; break;
+            case 57600: spd = B57600; break;
+            default: spd = B115200; break;
+        }
+        cfsetispeed(&tio, spd);
+        cfsetospeed(&tio, spd);
+        tio.c_cflag &= ~CSIZE;
+        tio.c_cflag |= (inst->settings.data_bits == 7) ? CS7 : CS8;
+        if (inst->settings.stop_bits == 2) tio.c_cflag |= CSTOPB; else tio.c_cflag &= ~CSTOPB;
+        if (inst->settings.parity == 'E') { tio.c_cflag |= PARENB; tio.c_cflag &= ~PARODD; }
+        else if (inst->settings.parity == 'O') { tio.c_cflag |= (PARENB | PARODD); }
+        else { tio.c_cflag &= ~PARENB; }
+        if (inst->settings.flow_control == "rtscts") tio.c_cflag |= CRTSCTS; else tio.c_cflag &= ~CRTSCTS;
+        if (inst->settings.flow_control == "xonxoff") tio.c_iflag |= (IXON | IXOFF); else tio.c_iflag &= ~(IXON | IXOFF);
+        tio.c_cflag |= (CLOCAL | CREAD);
+        tcsetattr(fd, TCSANOW, &tio);
+    }
+    inst->posix_fd = fd;
+    inst->opened = true;
+    return PL_OK;
+#endif
+}
+
+int32_t serial_close(PlTransportHandle h) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_OK;
+    if (!inst->is_virtual) {
+#if defined(_WIN32)
+        if (inst->win_handle != INVALID_HANDLE_VALUE) {
+            win_compat::cancel_io_ex(inst->win_handle, nullptr);
+            CloseHandle(inst->win_handle);
+            inst->win_handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (inst->posix_fd >= 0) {
+            ::close(inst->posix_fd);
+            inst->posix_fd = -1;
+        }
+#endif
+    }
+    inst->opened = false;
+    return PL_OK;
+}
+
+int32_t serial_reset(PlTransportHandle h, uint32_t, int64_t*) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    inst->sim_rx_buf.clear();
+    inst->line_errors = 0;
+    return PL_OK;
+}
+
+int32_t serial_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    JsonValue j = JsonValue::object();
+    j["display_name"] = inst->port;
+    j["topology_key"] = (inst->is_virtual ? "virtual:serial:" : "native:serial:") + inst->port;
+    j["settings"] = inst->settings.format();
+    j["is_bluetooth_serial"] = inst->is_bt_serial;
+    j["modem_lines"] = static_cast<int64_t>(inst->modem_lines);
+    j["line_errors"] = static_cast<int64_t>(inst->line_errors);
+    if (inst->is_virtual && inst->sim_mode == "reference_printer" && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+        j["serial_number"] = inst->pctx->hub->reference_printer->serial_number();
+        j["ieee1284_id"] = inst->pctx->hub->reference_printer->ieee1284_device_id();
+    }
+    std::string s = j.dump();
+    if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+    std::memcpy(out_json, s.data(), s.size() + 1);
+    *inout_len = s.size();
+    return PL_OK;
+}
+
+int32_t serial_get_state(PlTransportHandle h) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return 0;
+    std::lock_guard lk(inst->mu);
+    if (inst->faulted) return 3;
+    return inst->opened ? 1 : 0;
+}
+
+int32_t serial_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* out_written,
+                     uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst || !out_written) return PL_ERR_INVALID_ARG;
+    if (len > 0 && !data) return PL_ERR_INVALID_ARG;
+    *out_written = 0;
+
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_ERR_NOT_OPEN;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+    if (inst->is_virtual) {
+        /* Section 3.2 trait: Floating CTS with RTS/CTS flow control -> bounded deadlock diagnosis */
+        bool cts_deadlock = false;
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+            auto traits = inst->pctx->hub->reference_printer->traits();
+            if (traits.serial_floating_cts_deadlock && inst->settings.flow_control == "rtscts") {
+                cts_deadlock = true;
+            }
+        }
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
+            auto& fi = inst->pctx->hub->engine->faults();
+            int64_t now = inst->pctx->hub->engine->now_ns();
+            if (fi.check_and_fire(FaultKind::FloatingCtsDeadlock, inst->port, "serial", now, nullptr, "CTS floating")) {
+                cts_deadlock = true;
+            }
+            if (fi.check_and_fire(FaultKind::SurpriseRemoval, inst->port, "serial", now, nullptr, "removed")) {
+                inst->opened = false;
+                inst->faulted = true;
+                return PL_ERR_DEVICE_REMOVED;
+            }
+            FaultRule matched;
+            if (fi.check_and_fire(FaultKind::PartialWrite, inst->port, "serial", now, &matched, "partial write")) {
+                size_t cap = matched.limit_bytes > 0 ? std::min<size_t>(len, matched.limit_bytes) : std::max<size_t>(1, len / 2);
+                len = cap;
+            }
+        }
+        if (cts_deadlock) {
+            inst->modem_lines &= ~PL_MODEM_CTS;
+            return PL_ERR_FLOW_DEADLOCK;
+        }
+
+        if (inst->sim_mode == "echo") {
+            inst->sim_rx_buf.insert(inst->sim_rx_buf.end(), data, data + len);
+            *out_written = len;
+            return PL_OK;
+        }
+        if (inst->sim_mode == "send_only") {
+            *out_written = len;
+            return PL_OK;
+        }
+        if (inst->sim_mode == "multidrop") {
+            /* RS-485 addressed multidrop: frame starts with 0xAA <addr> <payload> */
+            if (len >= 2 && data[0] == 0xAAu && data[1] == inst->rs485_address) {
+                std::string ack = "ACK_ADDR_" + std::to_string(inst->rs485_address) + "\n";
+                inst->sim_rx_buf.insert(inst->sim_rx_buf.end(), ack.begin(), ack.end());
+            }
+            *out_written = len;
+            return PL_OK;
+        }
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+            auto traits = inst->pctx->hub->reference_printer->traits();
+            /* Wrong line settings trait (Section 3.2): garble/drop until host sweeps to expected baud/framing */
+            if (traits.serial_wrong_line_settings &&
+                (inst->settings.baud_rate != traits.serial_expected_settings.baud_rate ||
+                 inst->settings.data_bits != traits.serial_expected_settings.data_bits ||
+                 inst->settings.parity != traits.serial_expected_settings.parity)) {
+                inst->line_errors |= PL_SERERR_FRAMING;
+                *out_written = len;
+                return PL_OK; /* Garbled on wire -> no valid reply */
+            }
+            auto resp = inst->pctx->hub->reference_printer->feed_bytes("serial", std::span<const uint8_t>(data, len));
+            if (inst->pctx->hub->engine &&
+                inst->pctx->hub->engine->faults().check_and_fire(FaultKind::AcceptNeverReply, inst->port, "serial",
+                                                                 inst->pctx->hub->engine->now_ns(), nullptr, "silent")) {
+                *out_written = len;
+                return PL_OK;
+            }
+            inst->sim_rx_buf.insert(inst->sim_rx_buf.end(), resp.bytes.begin(), resp.bytes.end());
+        }
+        *out_written = len;
+        return PL_OK;
+    }
+
+#if defined(_WIN32)
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    DWORD written = 0;
+    BOOL ok = WriteFile(inst->win_handle, data, static_cast<DWORD>(len), &written, &ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            DWORD w = WaitForSingleObject(ov.hEvent, deadline_ms);
+            if (w == WAIT_TIMEOUT) {
+                win_compat::cancel_io_ex(inst->win_handle, &ov);
+                DWORD drained = 0;
+                (void)GetOverlappedResult(inst->win_handle, &ov, &drained, TRUE);
+                CloseHandle(ov.hEvent);
+                return PL_ERR_TIMEOUT;
+            }
+            if (!GetOverlappedResult(inst->win_handle, &ov, &written, FALSE)) {
+                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
+                CloseHandle(ov.hEvent);
+                return PL_ERR_IO;
+            }
+        } else {
+            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+            CloseHandle(ov.hEvent);
+            return PL_ERR_IO;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    *out_written = written;
+    return PL_OK;
+#else
+    struct pollfd pfd{inst->posix_fd, POLLOUT, 0};
+    int prc = ::poll(&pfd, 1, static_cast<int>(deadline_ms));
+    if (prc == 0) return PL_ERR_TIMEOUT;
+    if (prc < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
+    ssize_t w = ::write(inst->posix_fd, data, len);
+    if (w < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
+    *out_written = static_cast<size_t>(w);
+    return PL_OK;
+#endif
+}
+
+int32_t serial_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read,
+                    uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst || !out_read) return PL_ERR_INVALID_ARG;
+    if (cap > 0 && !buf) return PL_ERR_INVALID_ARG;
+    *out_read = 0;
+
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_ERR_NOT_OPEN;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+    if (inst->is_virtual) {
+        if (inst->sim_rx_buf.empty()) {
+            /* Pull unsolicited events from reference printer if enabled */
+            if (inst->sim_mode == "reference_printer" && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+                auto traits = inst->pctx->hub->reference_printer->traits();
+                if (traits.session_unsolicited_events) {
+                    auto evs = inst->pctx->hub->reference_printer->drain_unsolicited();
+                    std::string eol(line_ending_bytes(traits.session_line_ending));
+                    for (const auto& ev : evs) {
+                        std::string line = "!EVENT " + ev + eol;
+                        inst->sim_rx_buf.insert(inst->sim_rx_buf.end(), line.begin(), line.end());
+                    }
+                }
+            }
+        }
+        if (inst->sim_rx_buf.empty()) {
+            if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
+            return PL_ERR_TIMEOUT;
+        }
+        size_t n = std::min(cap, inst->sim_rx_buf.size());
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
+            FaultRule matched;
+            if (inst->pctx->hub->engine->faults().check_and_fire(FaultKind::PartialRead, inst->port, "serial",
+                                                                 inst->pctx->hub->engine->now_ns(), &matched, "partial read")) {
+                size_t lim = matched.limit_bytes > 0 ? matched.limit_bytes : 1u;
+                n = std::min(n, lim);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            buf[i] = inst->sim_rx_buf.front();
+            inst->sim_rx_buf.pop_front();
+        }
+        *out_read = n;
+        return PL_OK;
+    }
+
+#if defined(_WIN32)
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    DWORD nread = 0;
+    BOOL ok = ReadFile(inst->win_handle, buf, static_cast<DWORD>(cap), &nread, &ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            DWORD w = WaitForSingleObject(ov.hEvent, deadline_ms);
+            if (w == WAIT_TIMEOUT) {
+                win_compat::cancel_io_ex(inst->win_handle, &ov);
+                DWORD drained = 0;
+                (void)GetOverlappedResult(inst->win_handle, &ov, &drained, TRUE);
+                CloseHandle(ov.hEvent);
+                return PL_ERR_TIMEOUT;
+            }
+            if (!GetOverlappedResult(inst->win_handle, &ov, &nread, FALSE)) {
+                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
+                CloseHandle(ov.hEvent);
+                return PL_ERR_IO;
+            }
+        } else {
+            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+            CloseHandle(ov.hEvent);
+            return PL_ERR_IO;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    if (nread == 0) return PL_ERR_TIMEOUT;
+    *out_read = nread;
+    return PL_OK;
+#else
+    struct pollfd pfd{inst->posix_fd, POLLIN, 0};
+    int prc = ::poll(&pfd, 1, static_cast<int>(deadline_ms));
+    if (prc == 0) return PL_ERR_TIMEOUT;
+    if (prc < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
+    ssize_t r = ::read(inst->posix_fd, buf, cap);
+    if (r < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
+    if (r == 0) return PL_ERR_DISCONNECTED;
+    *out_read = static_cast<size_t>(r);
+    return PL_OK;
+#endif
+}
+
+int32_t serial_drain(PlTransportHandle h, uint32_t, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_ERR_NOT_OPEN;
+    if (inst->is_virtual) {
+        if ((inst->modem_lines & PL_MODEM_CTS) == 0 && inst->settings.flow_control == "rtscts") {
+            return PL_ERR_FLOW_DEADLOCK;
+        }
+        return PL_OK;
+    }
+#if defined(_WIN32)
+    FlushFileBuffers(inst->win_handle);
+#else
+    tcdrain(inst->posix_fd);
+#endif
+    return PL_OK;
+}
+
+int32_t serial_flush(PlTransportHandle h, int64_t*) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    if (inst->is_virtual) { inst->sim_rx_buf.clear(); return PL_OK; }
+#if defined(_WIN32)
+    if (inst->win_handle != INVALID_HANDLE_VALUE) PurgeComm(inst->win_handle, PURGE_RXCLEAR | PURGE_TXCLEAR);
+#else
+    if (inst->posix_fd >= 0) tcflush(inst->posix_fd, TCIOFLUSH);
+#endif
+    return PL_OK;
+}
+
+int32_t serial_available(PlTransportHandle h, size_t* out_bytes) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    if (inst->is_virtual) { *out_bytes = inst->sim_rx_buf.size(); return PL_OK; }
+    *out_bytes = 0;
+    return PL_OK;
+}
+
+int32_t serial_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
+    auto* pctx = static_cast<SerialProviderCtx*>(ctx);
+    JsonValue arr = JsonValue::array();
+
+    /* Always expose the virtual reference printer serial endpoint when simulation hub is active */
+    if (pctx && pctx->hub && pctx->hub->reference_printer) {
+        JsonValue d = JsonValue::object();
+        d["logical_device_id"] = "sim-ref-lp1";
+        d["topology_key"] = "virtual:ref-lp1";
+        d["transport_kind"] = "serial";
+        d["display_name"] = "PL-REF-LP1 (Simulated Serial)";
+        d["manufacturer"] = "PeripheralLink Reference Lab";
+        d["model"] = "PL-REF-LP1";
+        d["serial_number"] = pctx->hub->reference_printer->serial_number();
+        d["is_virtual"] = true;
+        JsonValue bs = JsonValue::array();
+        JsonValue b = JsonValue::object();
+        b["scheme"] = "sim-serial";
+        b["locator"] = "ref-lp1@115200,8N1,none";
+        b["driver_binding"] = "v1-simulator";
+        b["is_virtual"] = true;
+        b["priority"] = 50;
+        JsonValue caps = JsonValue::array();
+        caps.push_back("device"); caps.push_back("stream");
+        b["capabilities"] = std::move(caps);
+        bs.push_back(std::move(b));
+        d["bindings"] = std::move(bs);
+        arr.push_back(std::move(d));
+    }
+
+#if defined(_WIN32)
+    /* Read-only Win32 COM port registry enumeration (never opens physical ports!) */
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        char val_name[256];
+        char val_data[256];
+        for (DWORD idx = 0;; ++idx) {
+            DWORD name_len = sizeof(val_name), data_len = sizeof(val_data), type = 0;
+            LONG rc = RegEnumValueA(hkey, idx, val_name, &name_len, nullptr, &type,
+                                    reinterpret_cast<LPBYTE>(val_data), &data_len);
+            if (rc != ERROR_SUCCESS) break;
+            if (type == REG_SZ) {
+                std::string dev_key(val_name);
+                std::string com_name(val_data);
+                bool is_bt = dev_key.find("BthModem") != std::string::npos || dev_key.find("BTHENUM") != std::string::npos;
+                bool is_non_periph = dev_key.find("SerialOverLan") != std::string::npos ||
+                                     dev_key.find("SOL") != std::string::npos ||
+                                     dev_key.find("OutOfBand") != std::string::npos ||
+                                     dev_key.find("PrintMonitor") != std::string::npos;
+                JsonValue d = JsonValue::object();
+                d["logical_device_id"] = "native-serial-" + com_name;
+                d["topology_key"] = "native:serial:" + dev_key;
+                d["transport_kind"] = "serial";
+                d["display_name"] = com_name + " (" + dev_key + ")";
+                d["is_virtual"] = false;
+                d["is_bluetooth_serial"] = is_bt;
+                d["is_non_peripheral_port"] = is_non_periph;
+                JsonValue bs = JsonValue::array();
+                JsonValue b = JsonValue::object();
+                b["scheme"] = "serial";
+                b["locator"] = com_name;
+                b["driver_binding"] = is_bt ? "bt-spp-com" : "win32-serial";
+                b["is_virtual"] = false;
+                b["priority"] = is_non_periph ? 900 : (is_bt ? 300 : 100);
+                bs.push_back(std::move(b));
+                d["bindings"] = std::move(bs);
+                arr.push_back(std::move(d));
+            }
+        }
+        RegCloseKey(hkey);
+    }
+#endif
+
+    std::string s = arr.dump();
+    if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+    std::memcpy(out_json, s.data(), s.size() + 1);
+    *inout_len = s.size();
+    return PL_OK;
+}
+
+int32_t serial_shutdown(void* ctx) {
+    delete static_cast<SerialProviderCtx*>(ctx);
+    return PL_OK;
+}
+
+const char* const kSerialSchemes[] = {"serial", "sim-serial", nullptr};
+const char* const kSerialCaps[]    = {"device", "stream", nullptr};
+
+const PlDeviceVTableV1 kSerialDevVt = {&serial_open, &serial_close, &serial_reset, &serial_get_info, &serial_get_state};
+const PlStreamVTableV1 kSerialStrVt = {&serial_write, &serial_read, &serial_drain, &serial_flush, &serial_available};
+
+} // namespace
+
+PlProviderDescriptorV1 make_serial_provider_descriptor(std::shared_ptr<SimulationHub> sim_hub) {
+    auto* ctx = new SerialProviderCtx{std::move(sim_hub)};
+    PlProviderDescriptorV1 d{};
+    d.struct_size = sizeof(PlProviderDescriptorV1);
+    d.abi_version = PL_EXTENSION_ABI_VERSION;
+    d.provider_id = "io.github.mkduncan.peripherallink.serial";
+    d.transport_kind = "serial";
+    d.display_name = "Serial (RS-232/422/485, Virtual COM, PTY, Sim)";
+    d.version = "0.1.0";
+    d.uri_schemes = kSerialSchemes;
+    d.capabilities = kSerialCaps;
+    d.config_schema_json = kSerialConfigSchema;
+    d.supported_fidelity_mask = PL_FIDELITY_V1 | PL_FIDELITY_V2 | PL_FIDELITY_V3;
+    d.provider_ctx = ctx;
+    d.parse_uri = &serial_parse_uri;
+    d.validate_config = &serial_validate_config;
+    d.create_instance = &serial_create;
+    d.destroy_instance = &serial_destroy;
+    d.discover = &serial_discover;
+    d.shutdown = &serial_shutdown;
+    d.device_vtable = &kSerialDevVt;
+    d.stream_vtable = &kSerialStrVt;
+    return d;
+}
+
+} // namespace pl

@@ -1,0 +1,1207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://peripherallink.example/schemas/v1.0.0/device-definition.schema.json",
+  "title": "PeripheralLink Simulation Device Definition",
+  "description": "Versioned JSON Schema Draft 2020-12 for simulated and virtual peripheral device models. Supports multi-transport shared state, composition via 'extends', deterministic seeding, bounded resources, USB descriptors, GATT databases, state machines, constrained sandboxed scripts, timing and fault models, and embedded test expectations.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "definition_id",
+    "name",
+    "identity",
+    "transports"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer 1.x version of the device-definition schema (supports deterministic migration across minor revisions)."
+    },
+    "definition_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$",
+      "description": "Unique identifier for this device model definition (e.g. 'io.github.mkduncan.peripherallink.model.ref-label-printer')."
+    },
+    "name": {
+      "$ref": "#/$defs/safe_short_string"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024
+    },
+    "extends": {
+      "description": "Optional composition: one base definition_id or an ordered list of up to 8 base definitions merged left-to-right before applying this document.",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,127}$"
+          }
+        }
+      ]
+    },
+    "seed": {
+      "description": "Deterministic PRNG seed (uint64 integer or hex/decimal string) governing simulation tie-breaking and probabilistic fault activation.",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "string",
+          "pattern": "^(0x[0-9A-Fa-f]{1,16}|[0-9]{1,20})$"
+        }
+      ],
+      "default": 1337
+    },
+    "limits": {
+      "type": "object",
+      "description": "Strict upper bounds enforced by the loader and discrete-event simulator to mitigate malicious or runaway device definitions.",
+      "additionalProperties": false,
+      "properties": {
+        "max_memory_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 268435456,
+          "default": 16777216
+        },
+        "max_script_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000,
+          "default": 100000
+        },
+        "max_script_wall_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000,
+          "default": 1000
+        },
+        "max_queue_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 1024
+        },
+        "max_stored_objects": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096,
+          "default": 256
+        },
+        "max_object_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777216,
+          "default": 2097152
+        },
+        "max_connections_total": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096,
+          "default": 64
+        },
+        "max_parse_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "description": "Synthetic hardware and protocol identity shared across all exposed transports. Shipped definitions must use only test-designated identifiers (pid.codes test range 0x1209:0x0001-0x000F for private testing only — not unique, never for physical hardware redistribution; PEN 32473; RFC 5737/3849/9542).",
+      "required": ["manufacturer", "model", "serial_number"],
+      "additionalProperties": false,
+      "properties": {
+        "manufacturer": { "$ref": "#/$defs/safe_short_string" },
+        "model": { "$ref": "#/$defs/safe_short_string" },
+        "serial_number": { "$ref": "#/$defs/safe_short_string" },
+        "rotated_serial_on_fw_reboot": {
+          "$ref": "#/$defs/safe_short_string",
+          "description": "Optional alternate serial number presented after firmware download reboot to test topology continuity (Section 3.6 & 9.3)."
+        },
+        "firmware_version": {
+          "$ref": "#/$defs/safe_short_string",
+          "default": "1.0.0"
+        },
+        "command_language": {
+          "$ref": "#/$defs/safe_short_string",
+          "default": "PLDL-1"
+        },
+        "ieee1284_id": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+        },
+        "snmp_sys_object_id": {
+          "type": "string",
+          "pattern": "^1\\.3\\.6\\.1\\.4\\.1\\.[0-9]+(\\.[0-9]+)*$"
+        },
+        "snmp_sys_descr": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^[^\\x00-\\x1F\\x7F]*$"
+        },
+        "mac_address": {
+          "type": "string",
+          "pattern": "^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
+        },
+        "hostname": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+        },
+        "topology_key": {
+          "$ref": "#/$defs/safe_short_string",
+          "description": "Synthetic bus/topology anchor preserved across multi-binding deduplication and post-download reboots."
+        }
+      }
+    },
+    "transports": {
+      "type": "object",
+      "description": "All interface endpoints exposed simultaneously by this single logical device over shared internal state.",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "serial": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "baud_rate": { "type": "integer", "minimum": 50, "maximum": 12000000, "default": 115200 },
+            "data_bits": { "type": "integer", "enum": [5, 6, 7, 8], "default": 8 },
+            "parity": { "type": "string", "enum": ["none", "even", "odd", "mark", "space"], "default": "none" },
+            "stop_bits": { "type": "number", "enum": [1, 1.5, 2], "default": 1 },
+            "flow_control": { "type": "string", "enum": ["none", "rtscts", "dtrdsr", "xonxoff"], "default": "none" },
+            "duplex": { "type": "string", "enum": ["full", "half"], "default": "full" },
+            "rs485_multidrop": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "node_address": { "type": "integer", "minimum": 0, "maximum": 255, "default": 1 },
+                "turnaround_delay_us": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 500 }
+              }
+            },
+            "modem_lines": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cts": { "type": "boolean", "default": true },
+                "dsr": { "type": "boolean", "default": true },
+                "dcd": { "type": "boolean", "default": false },
+                "ri": { "type": "boolean", "default": false },
+                "floating_cts_deadlock": { "type": "boolean", "default": false }
+              }
+            },
+            "enforce_line_settings": {
+              "type": "boolean",
+              "default": false,
+              "description": "When true, frames arriving with mismatched baud/framing are corrupted or dropped until host sweeps to match."
+            },
+            "send_only_silent": { "type": "boolean", "default": false },
+            "bt_slow_open_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 0 }
+          }
+        },
+        "usb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "speed": {
+              "type": "string",
+              "enum": ["low", "full", "high", "super"],
+              "default": "full"
+            },
+            "post_enum_silence_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 30000,
+              "default": 0
+            },
+            "device_descriptor": {
+              "type": "object",
+              "required": ["idVendor", "idProduct"],
+              "additionalProperties": false,
+              "properties": {
+                "bcdUSB": { "$ref": "#/$defs/uint16_id", "default": "0x0200" },
+                "bDeviceClass": { "$ref": "#/$defs/uint8_id", "default": 0 },
+                "bDeviceSubClass": { "$ref": "#/$defs/uint8_id", "default": 0 },
+                "bDeviceProtocol": { "$ref": "#/$defs/uint8_id", "default": 0 },
+                "bMaxPacketSize0": { "type": "integer", "enum": [8, 16, 32, 64, 9], "default": 8 },
+                "idVendor": { "$ref": "#/$defs/uint16_id" },
+                "idProduct": { "$ref": "#/$defs/uint16_id" },
+                "bcdDevice": { "$ref": "#/$defs/uint16_id", "default": "0x0100" },
+                "iManufacturer": { "type": "integer", "minimum": 0, "maximum": 255, "default": 1 },
+                "iProduct": { "type": "integer", "minimum": 0, "maximum": 255, "default": 2 },
+                "iSerialNumber": { "type": "integer", "minimum": 0, "maximum": 255, "default": 3 }
+              }
+            },
+            "string_descriptors": {
+              "type": "object",
+              "maxProperties": 32,
+              "propertyNames": {
+                "pattern": "^[1-9][0-9]{0,2}$"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 126
+              }
+            },
+            "bos_descriptor": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "capabilities_hex": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": { "$ref": "#/$defs/hex_bytes" }
+                }
+              }
+            },
+            "configurations": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "required": ["bConfigurationValue", "interfaces"],
+                "additionalProperties": false,
+                "properties": {
+                  "bConfigurationValue": { "type": "integer", "minimum": 1, "maximum": 255 },
+                  "iConfiguration": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
+                  "bmAttributes": { "$ref": "#/$defs/uint8_id", "default": "0xC0" },
+                  "bMaxPower": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 },
+                  "iads": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "description": "Optional Interface Association Descriptors for composite USB devices.",
+                    "items": {
+                      "type": "object",
+                      "required": ["bFirstInterface", "bInterfaceCount", "bFunctionClass", "bFunctionSubClass", "bFunctionProtocol"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "bFirstInterface": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "bInterfaceCount": { "type": "integer", "minimum": 1, "maximum": 255 },
+                        "bFunctionClass": { "$ref": "#/$defs/uint8_id" },
+                        "bFunctionSubClass": { "$ref": "#/$defs/uint8_id" },
+                        "bFunctionProtocol": { "$ref": "#/$defs/uint8_id" },
+                        "iFunction": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 }
+                      }
+                    }
+                  },
+                  "interfaces": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "required": ["bInterfaceNumber", "bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol", "endpoints"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "bInterfaceNumber": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "bAlternateSetting": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
+                        "bInterfaceClass": { "$ref": "#/$defs/uint8_id" },
+                        "bInterfaceSubClass": { "$ref": "#/$defs/uint8_id" },
+                        "bInterfaceProtocol": { "$ref": "#/$defs/uint8_id" },
+                        "iInterface": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
+                        "class_descriptors_hex": {
+                          "type": "array",
+                          "maxItems": 16,
+                          "items": { "$ref": "#/$defs/hex_bytes" }
+                        },
+                        "hid_report_descriptor_hex": {
+                          "$ref": "#/$defs/hex_bytes"
+                        },
+                        "endpoints": {
+                          "type": "array",
+                          "maxItems": 16,
+                          "items": {
+                            "type": "object",
+                            "required": ["bEndpointAddress", "bmAttributes", "wMaxPacketSize"],
+                            "additionalProperties": false,
+                            "properties": {
+                              "bEndpointAddress": { "$ref": "#/$defs/uint8_id" },
+                              "bmAttributes": { "$ref": "#/$defs/uint8_id" },
+                              "wMaxPacketSize": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                              "bInterval": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "printer_class": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "ieee1284_id": { "type": "string", "maxLength": 1024 },
+                "port_status_byte": { "$ref": "#/$defs/uint8_id", "default": "0x18" },
+                "stall_soft_reset": { "type": "boolean", "default": false }
+              }
+            },
+            "cdc_alt_personality": { "type": "boolean", "default": false },
+            "multi_binding_sim": { "type": "boolean", "default": false }
+          }
+        },
+        "parallel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "forward_only": { "type": "boolean", "default": true },
+            "supported_modes": {
+              "type": "array",
+              "maxItems": 5,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["compatibility", "nibble", "byte", "ecp", "epp"]
+              },
+              "default": ["compatibility"]
+            },
+            "ieee1284_id": { "type": "string", "maxLength": 1024 },
+            "status_lines": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "busy": { "type": "boolean", "default": false },
+                "ack": { "type": "boolean", "default": true },
+                "paper_out": { "type": "boolean", "default": false },
+                "select": { "type": "boolean", "default": true },
+                "fault": { "type": "boolean", "default": false }
+              }
+            },
+            "stuck_busy": { "type": "boolean", "default": false },
+            "strobe_delay_us": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 10 }
+          }
+        },
+        "tcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "ipv6_bind_address": { "$ref": "#/$defs/ip_address" },
+            "port": { "$ref": "#/$defs/port_number", "default": 9100 },
+            "max_connections": { "type": "integer", "minimum": 1, "maximum": 1024, "default": 1 },
+            "single_connection_rejection": {
+              "type": "string",
+              "enum": ["refuse", "close_immediately", "hold_silent"],
+              "default": "close_immediately"
+            },
+            "keepalive": { "type": "boolean", "default": true }
+          }
+        },
+        "udp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 9101 },
+            "broadcast_enabled": { "type": "boolean", "default": false },
+            "multicast_groups": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/ip_address" }
+            },
+            "max_datagram_bytes": { "type": "integer", "minimum": 64, "maximum": 65507, "default": 1472 }
+          }
+        },
+        "lpd": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 515 },
+            "accept_any_queue": { "type": "boolean", "default": true },
+            "allowed_queues": {
+              "type": "array",
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/safe_short_string" }
+            },
+            "execute_data_as_command_stream": { "type": "boolean", "default": true }
+          }
+        },
+        "ftp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 21 },
+            "path_separator": { "const": "/" },
+            "auth_required": { "type": "boolean", "default": true },
+            "credential_source": {
+              "type": "string",
+              "enum": ["runtime_ephemeral", "env_var"],
+              "default": "runtime_ephemeral",
+              "description": "Credentials are supplied at runtime or via test env var; never embed real vendor default credentials."
+            },
+            "virtual_directories": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9_./-]{0,63}$"
+              },
+              "default": ["/objects", "/firmware"]
+            },
+            "passive_port_min": { "$ref": "#/$defs/port_number", "default": 50000 },
+            "passive_port_max": { "$ref": "#/$defs/port_number", "default": 50100 }
+          }
+        },
+        "tftp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 69 },
+            "block_size_default": { "type": "integer", "minimum": 8, "maximum": 65464, "default": 512 },
+            "allow_blksize_option": { "type": "boolean", "default": true },
+            "allow_write": { "type": "boolean", "default": true }
+          }
+        },
+        "telnet": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 23 },
+            "will_echo": { "type": "boolean", "default": false },
+            "will_sga": { "type": "boolean", "default": true },
+            "rfc2217_enabled": { "type": "boolean", "default": false }
+          }
+        },
+        "http": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 80 },
+            "tls_enabled": { "type": "boolean", "default": false },
+            "fixed_buffer_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536,
+              "default": 0,
+              "description": "When >0, truncates non-chunked HTTP responses beyond this byte count unless chunked encoding is requested (Section 3.4)."
+            },
+            "chunked_request_header": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]{1,64}$",
+              "default": "X-Chunked"
+            },
+            "endpoints": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["path", "methods", "handler"],
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "^/[A-Za-z0-9._~!$&'()*+,;=:@/%-]{0,255}$"
+                  },
+                  "methods": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE"] }
+                  },
+                  "handler": {
+                    "type": "string",
+                    "enum": ["status", "config", "command", "static"]
+                  },
+                  "content_type": { "type": "string", "maxLength": 128 }
+                }
+              }
+            }
+          }
+        },
+        "snmp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bind_address": { "$ref": "#/$defs/ip_address", "default": "192.0.2.10" },
+            "port": { "$ref": "#/$defs/port_number", "default": 161 },
+            "versions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["v1", "v2c", "v3"] },
+              "default": ["v1", "v2c"]
+            },
+            "read_community": { "$ref": "#/$defs/safe_short_string", "default": "public" },
+            "write_community": { "$ref": "#/$defs/safe_short_string", "default": "test-write" },
+            "enterprise_oid": {
+              "type": "string",
+              "pattern": "^1\\.3\\.6\\.1\\.4\\.1\\.[0-9]+(\\.[0-9]+)*$",
+              "default": "1.3.6.1.4.1.32473.1.1"
+            },
+            "mib_objects": {
+              "type": "array",
+              "maxItems": 128,
+              "items": {
+                "type": "object",
+                "required": ["oid", "asn1_type", "access"],
+                "additionalProperties": false,
+                "properties": {
+                  "oid": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){2,32}$" },
+                  "asn1_type": {
+                    "type": "string",
+                    "enum": ["INTEGER", "OCTET_STRING", "OBJECT_IDENTIFIER", "COUNTER32", "GAUGE32", "TIMETICKS", "IPADDRESS"]
+                  },
+                  "access": { "type": "string", "enum": ["read_only", "read_write"] },
+                  "state_var": { "type": "string", "maxLength": 64 },
+                  "static_value": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
+                }
+              }
+            }
+          }
+        },
+        "bt_classic": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bd_addr": {
+              "type": "string",
+              "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
+              "default": "02:50:4C:00:01:01"
+            },
+            "device_name": { "$ref": "#/$defs/safe_short_string" },
+            "discoverable": { "type": "boolean", "default": true },
+            "pairable": { "type": "boolean", "default": true },
+            "pairing_mode": {
+              "type": "string",
+              "enum": ["just_works", "numeric_comparison", "passkey", "reject"],
+              "default": "just_works"
+            },
+            "open_delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 500 },
+            "rfcomm_channels": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "required": ["channel", "service_name"],
+                "additionalProperties": false,
+                "properties": {
+                  "channel": { "type": "integer", "minimum": 1, "maximum": 30 },
+                  "service_name": { "$ref": "#/$defs/safe_short_string" },
+                  "service_uuid": { "$ref": "#/$defs/ble_uuid", "default": "00001101-0000-1000-8000-00805f9b34fb" }
+                }
+              }
+            },
+            "l2cap_psms": {
+              "type": "array",
+              "maxItems": 8,
+              "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
+        },
+        "ble_gatt": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "bd_addr": {
+              "type": "string",
+              "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
+              "default": "02:50:4C:00:02:01"
+            },
+            "device_name": { "$ref": "#/$defs/safe_short_string" },
+            "mtu_default": { "type": "integer", "minimum": 23, "maximum": 517, "default": 247 },
+            "mtu_max": { "type": "integer", "minimum": 23, "maximum": 517, "default": 517 },
+            "require_encryption": { "type": "boolean", "default": true },
+            "stale_bond_fault": { "type": "boolean", "default": false },
+            "pairing_security_level": {
+              "type": "integer",
+              "enum": [1, 2, 3, 4],
+              "default": 2,
+              "description": "Bluetooth SMP security level: 1=none, 2=unauthenticated encryption (Just Works), 3=authenticated MITM, 4=LE Secure Connections authenticated."
+            },
+            "rssi_dbm": { "type": "integer", "minimum": -120, "maximum": 20, "default": -55 },
+            "advertising": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "interval_ms": { "type": "integer", "minimum": 20, "maximum": 10240, "default": 100 },
+                "connectable": { "type": "boolean", "default": true },
+                "service_uuids": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": { "$ref": "#/$defs/ble_uuid" }
+                },
+                "service_data_hex": { "$ref": "#/$defs/hex_bytes" },
+                "adv_flags": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "BLE Wi-Fi Provisioning advertisement flags.",
+                  "properties": {
+                    "provisioned": { "type": "boolean", "default": false },
+                    "wifi_connected": { "type": "boolean", "default": false }
+                  }
+                }
+              }
+            },
+            "services": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["uuid", "characteristics"],
+                "additionalProperties": false,
+                "properties": {
+                  "uuid": { "$ref": "#/$defs/ble_uuid" },
+                  "primary": { "type": "boolean", "default": true },
+                  "characteristics": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "required": ["uuid", "properties"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "uuid": { "$ref": "#/$defs/ble_uuid" },
+                        "properties": {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 6,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "enum": ["read", "write", "write_without_response", "notify", "indicate", "authenticated_signed_writes"]
+                          }
+                        },
+                        "permissions": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "read_encrypted": { "type": "boolean", "default": false },
+                            "write_encrypted": { "type": "boolean", "default": false },
+                            "require_mitm": { "type": "boolean", "default": false }
+                          }
+                        },
+                        "initial_value_hex": { "$ref": "#/$defs/hex_bytes" },
+                        "max_length": { "type": "integer", "minimum": 1, "maximum": 512, "default": 512 },
+                        "handler": {
+                          "type": "string",
+                          "enum": ["static", "wifi_prov_version", "wifi_prov_control_point", "wifi_prov_data_out", "script_hook", "state_var"],
+                          "default": "static"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "custom_transports": {
+          "type": "object",
+          "maxProperties": 16,
+          "description": "Open extension map keyed by transport_kind string for out-of-tree providers (Section 9.2).",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "maxProperties": 64
+          }
+        }
+      }
+    },
+    "initial_state": {
+      "type": "object",
+      "description": "Initial shared device state visible consistently across all enabled transports.",
+      "additionalProperties": false,
+      "properties": {
+        "variables": {
+          "type": "object",
+          "maxProperties": 256,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "maxLength": 1024 },
+              { "type": "number" },
+              { "type": "boolean" }
+            ]
+          }
+        },
+        "traits": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]{1,64}$"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "boolean" },
+              { "type": "integer" },
+              { "type": "string", "maxLength": 64 }
+            ]
+          }
+        },
+        "stored_objects": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Za-z0-9._/-]{1,128}$" },
+              "content_utf8": { "type": "string", "maxLength": 65536 },
+              "content_base64": { "type": "string", "maxLength": 87384 }
+            }
+          }
+        },
+        "wifi_state": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provisioned": { "type": "boolean", "default": false },
+            "connected": { "type": "boolean", "default": false },
+            "ssid": { "type": "string", "maxLength": 32 },
+            "security": { "type": "string", "enum": ["open", "wpa2_psk", "wpa3_sae", "wpa2_enterprise"] },
+            "rssi_dbm": { "type": "integer", "minimum": -120, "maximum": 0 },
+            "ip_address": { "$ref": "#/$defs/ip_address" },
+            "scan_results": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["ssid", "bssid", "channel", "rssi_dbm", "security"],
+                "additionalProperties": false,
+                "properties": {
+                  "ssid": { "type": "string", "maxLength": 32 },
+                  "bssid": { "type": "string", "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$" },
+                  "channel": { "type": "integer", "minimum": 1, "maximum": 196 },
+                  "rssi_dbm": { "type": "integer", "minimum": -120, "maximum": 0 },
+                  "security": { "type": "string", "enum": ["open", "wpa2_psk", "wpa3_sae", "wpa2_enterprise"] }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "state_machine": {
+      "type": "object",
+      "description": "Declarative finite state machine and command-response rules governing device behaviour.",
+      "additionalProperties": false,
+      "required": ["initial_state", "states"],
+      "properties": {
+        "initial_state": { "$ref": "#/$defs/state_id" },
+        "states": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["id"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/state_id" },
+              "description": { "type": "string", "maxLength": 256 },
+              "on_enter_event": { "type": "string", "maxLength": 256 },
+              "accept_commands": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "transitions": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "required": ["from", "to", "trigger"],
+            "additionalProperties": false,
+            "properties": {
+              "from": { "$ref": "#/$defs/state_id" },
+              "to": { "$ref": "#/$defs/state_id" },
+              "trigger": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "guard_var": { "type": "string", "maxLength": 64 },
+              "guard_equals": { "oneOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }] },
+              "delay_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "default": 0 }
+            }
+          }
+        },
+        "command_rules": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "required": ["rule_id", "match_type", "pattern"],
+            "additionalProperties": false,
+            "properties": {
+              "rule_id": { "$ref": "#/$defs/state_id" },
+              "match_type": {
+                "type": "string",
+                "enum": ["exact", "prefix", "regex", "binary_prefix"]
+              },
+              "pattern": { "type": "string", "minLength": 1, "maxLength": 256 },
+              "read_only": { "type": "boolean", "default": true },
+              "allowed_states": {
+                "type": "array",
+                "maxItems": 16,
+                "items": { "$ref": "#/$defs/state_id" }
+              },
+              "reply_template": { "type": "string", "maxLength": 2048 },
+              "mutations": {
+                "type": "object",
+                "maxProperties": 16,
+                "additionalProperties": {
+                  "oneOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }]
+                }
+              },
+              "next_state": { "$ref": "#/$defs/state_id" },
+              "emit_unsolicited": { "type": "string", "maxLength": 256 },
+              "delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 0 }
+            }
+          }
+        },
+        "unsolicited_events": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["event_id", "trigger", "payload_template"],
+            "additionalProperties": false,
+            "properties": {
+              "event_id": { "$ref": "#/$defs/state_id" },
+              "trigger": { "type": "string", "enum": ["periodic", "on_state_change", "manual"] },
+              "interval_ms": { "type": "integer", "minimum": 10, "maximum": 600000 },
+              "payload_template": { "type": "string", "maxLength": 512 },
+              "transports": {
+                "type": "array",
+                "maxItems": 16,
+                "items": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "script": {
+      "type": "object",
+      "description": "Optional constrained sandboxed script hooks. Filesystem, network, subprocess, environment, and native FFI access are strictly forbidden by schema and runtime.",
+      "additionalProperties": false,
+      "required": ["enabled", "sandbox_policy"],
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "engine": {
+          "type": "string",
+          "enum": ["none", "pl_expr", "lua_sandbox", "quickjs_sandbox"],
+          "default": "none"
+        },
+        "sandbox_policy": {
+          "type": "object",
+          "required": [
+            "allow_filesystem",
+            "allow_network",
+            "allow_subprocess",
+            "allow_env_vars",
+            "allow_native_ffi",
+            "deterministic_clock_only"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "allow_filesystem": { "const": false },
+            "allow_network": { "const": false },
+            "allow_subprocess": { "const": false },
+            "allow_env_vars": { "const": false },
+            "allow_native_ffi": { "const": false },
+            "deterministic_clock_only": { "const": true },
+            "max_steps": { "type": "integer", "minimum": 1, "maximum": 10000000, "default": 100000 },
+            "max_memory_bytes": { "type": "integer", "minimum": 4096, "maximum": 16777216, "default": 1048576 }
+          }
+        },
+        "hooks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "on_init": { "type": "string", "maxLength": 32768 },
+            "on_command": { "type": "string", "maxLength": 32768 },
+            "on_timer": { "type": "string", "maxLength": 32768 },
+            "on_fault": { "type": "string", "maxLength": 32768 },
+            "on_reset": { "type": "string", "maxLength": 32768 }
+          }
+        }
+      }
+    },
+    "timing_model": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clock_mode": {
+          "type": "string",
+          "enum": ["virtual", "real", "accelerated"],
+          "default": "virtual"
+        },
+        "acceleration_factor": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 10000.0,
+          "default": 1.0
+        },
+        "base_command_latency_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60000000,
+          "default": 500
+        },
+        "per_byte_tx_us": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100000,
+          "default": 0
+        },
+        "inter_line_gap_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 0
+        },
+        "jitter_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000,
+          "default": 0
+        },
+        "reboot_duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000,
+          "default": 2000
+        }
+      }
+    },
+    "fault_rules": {
+      "type": "array",
+      "maxItems": 128,
+      "description": "Reproducible scheduled or probabilistic transport-faithful fault rules.",
+      "items": {
+        "type": "object",
+        "required": ["fault_id", "category", "fault_type", "trigger"],
+        "additionalProperties": false,
+        "properties": {
+          "fault_id": { "$ref": "#/$defs/state_id" },
+          "enabled": { "type": "boolean", "default": true },
+          "category": {
+            "type": "string",
+            "enum": [
+              "lifecycle",
+              "transfer",
+              "serial_parallel",
+              "network",
+              "bluetooth_wifi",
+              "system"
+            ]
+          },
+          "fault_type": {
+            "type": "string",
+            "enum": [
+              "absence",
+              "insertion",
+              "removal",
+              "surprise_removal",
+              "reset",
+              "reenum_new_identity",
+              "busy",
+              "permission_denied",
+              "driver_unavailable",
+              "port_held",
+              "post_enum_silence",
+              "partial_read",
+              "partial_write",
+              "timeout",
+              "delayed_completion",
+              "usb_stall",
+              "data_corruption",
+              "malformed_message",
+              "oversized_message",
+              "truncated_reply",
+              "silent_accept",
+              "wrong_line_settings",
+              "cts_deadlock",
+              "framing_error",
+              "parity_error",
+              "overrun_error",
+              "parallel_stuck_busy",
+              "net_loss",
+              "net_duplication",
+              "net_reordering",
+              "net_refused",
+              "net_filtered",
+              "single_conn_busy",
+              "ip_address_change",
+              "bt_pairing_reject",
+              "bt_stale_bond",
+              "signal_variation",
+              "wifi_assoc_fail",
+              "prov_timeout",
+              "resource_exhaustion",
+              "simulator_crash",
+              "service_restart"
+            ]
+          },
+          "target_transports": {
+            "type": "array",
+            "maxItems": 16,
+            "items": { "type": "string", "maxLength": 64 }
+          },
+          "trigger": {
+            "type": "object",
+            "required": ["mode"],
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": ["immediate", "scheduled_ms", "after_n_ops", "probabilistic", "on_command", "manual"]
+              },
+              "at_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 },
+              "after_ops": { "type": "integer", "minimum": 0, "maximum": 10000000 },
+              "probability": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "command_regex": { "type": "string", "maxLength": 256 }
+            }
+          },
+          "duration_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 },
+          "repeat_count": { "type": "integer", "minimum": 0, "maximum": 100000 },
+          "seed_override": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "parameters": {
+            "type": "object",
+            "maxProperties": 32,
+            "additionalProperties": {
+              "oneOf": [
+                { "type": "string", "maxLength": 256 },
+                { "type": "number" },
+                { "type": "boolean" }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "expectations": {
+      "type": "array",
+      "maxItems": 128,
+      "description": "Declarative test expectations linked to normative requirement IDs (REQ-*).",
+      "items": {
+        "type": "object",
+        "required": ["expectation_id", "transport", "steps"],
+        "additionalProperties": false,
+        "properties": {
+          "expectation_id": { "$ref": "#/$defs/state_id" },
+          "description": { "type": "string", "maxLength": 512 },
+          "requirement_ids": {
+            "type": "array",
+            "maxItems": 16,
+            "items": { "type": "string", "pattern": "^REQ-[A-Z]+-[0-9]{3}$" }
+          },
+          "transport": { "type": "string", "maxLength": 64 },
+          "fidelity_min": {
+            "type": "string",
+            "enum": ["V1", "V2", "V3", "V4", "V5"],
+            "default": "V1"
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["action"],
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": ["connect", "send", "receive", "assert_regex", "assert_error", "inject_fault", "wait_ms", "disconnect"]
+                },
+                "payload": { "type": "string", "maxLength": 4096 },
+                "expected_regex": { "type": "string", "maxLength": 256 },
+                "expected_error": { "type": "string", "maxLength": 64 },
+                "fault_id": { "$ref": "#/$defs/state_id" },
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000 }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "safe_short_string": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\x00-\\x1F\\x7F]+$"
+    },
+    "state_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "uint8_id": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 255 },
+        { "type": "string", "pattern": "^0x[0-9A-Fa-f]{2}$" }
+      ]
+    },
+    "uint16_id": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 65535 },
+        { "type": "string", "pattern": "^0x[0-9A-Fa-f]{4}$" }
+      ]
+    },
+    "port_number": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "hex_bytes": {
+      "type": "string",
+      "maxLength": 16384,
+      "pattern": "^([0-9A-Fa-f]{2})*$"
+    },
+    "ble_uuid": {
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{4}|[0-9A-Fa-f]{8}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$"
+    },
+    "ip_address": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9A-Fa-f.:%]+$"
+    }
+  }
+}

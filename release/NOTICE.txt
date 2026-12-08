@@ -1,0 +1,28 @@
+PeripheralLink Suite (v0.1.0) — License & Certification Notice
+==============================================================
+
+1. LICENSE
+   Copyright (c) 2026 Michael Duncan.
+   All four repositories are licensed under the MIT License (SPDX: MIT):
+     - PeripheralLink:                  MIT
+     - PeripheralLink-Contract:         MIT
+     - PeripheralLink-Virtualization:   MIT (all current files; any future out-of-tree
+                                        Linux kernel .ko calling EXPORT_SYMBOL_GPL must
+                                        carry a separate GPL-2.0-only license)
+     - PeripheralLink-Provider-Rfc2217: MIT
+
+2. THIRD-PARTY RUNTIME DEPENDENCIES
+   Zero third-party open-source libraries are vendored or linked into the runtime
+   binaries. All repositories depend strictly on standard C11/C++23 runtimes and
+   standard OS APIs (Win32/Winsock2/WinSpool/SetupAPI/IPHelper/GDI+, dynamic WlanAPI,
+   POSIX libc/pthread/dl).
+
+3. SIGNING, USB TEST IDS & CERTIFICATION DISCLOSURE
+   - No code-signing keys, test certificates, or credentials are bundled.
+   - No WHQL, HLK, EV, USB-IF, Bluetooth SIG, or Wi-Fi Alliance certification is claimed.
+   - Virtual USB examples and test fixtures use pid.codes private test IDs
+     (VID 0x1209, PID 0x0001-0x000F), which are for private testing only, are not
+     unique, and must not be redistributed on physical hardware.
+   - Windows WDF drivers are pre-1.0 source skeletons not yet compiled under WDK;
+     building and loading them requires WDK compilation and test-signing inside an
+     isolated disposable Windows VM.

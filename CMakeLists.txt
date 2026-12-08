@@ -1,0 +1,259 @@
+cmake_minimum_required(VERSION 3.24)
+project(PeripheralLink VERSION 0.1.0 LANGUAGES C CXX)
+
+option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
+option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
+option(PL_BUILD_GUI           "Build PeripheralLink Studio GUI (Windows)" OFF)
+option(PL_BUILD_JAVA          "Build Java 8+ JNI binding" OFF)
+option(PL_BUILD_MCP           "Build MCP virtual-lab server" OFF)
+option(PL_BUILD_FUZZ          "Build Clang libFuzzer targets" OFF)
+option(PL_ENABLE_SERIAL       "Enable serial transport provider" ON)
+option(PL_ENABLE_ETHERNET     "Enable Ethernet/IP transport provider" ON)
+option(PL_ENABLE_USB          "Enable USB transport provider" ON)
+option(PL_ENABLE_PARALLEL     "Enable Parallel IEEE 1284 transport provider" ON)
+option(PL_ENABLE_BLUETOOTH    "Enable Bluetooth Classic/LE transport provider" ON)
+option(PL_ENABLE_WIFI         "Enable Wi-Fi access management provider" ON)
+option(PL_ENABLE_ASAN         "Enable AddressSanitizer" OFF)
+option(PL_ENABLE_UBSAN        "Enable UndefinedBehaviorSanitizer (Clang/GCC)" OFF)
+option(PL_ENABLE_COVERAGE     "Enable LLVM source-based code coverage" OFF)
+option(PL_STATIC_RUNTIME      "Link static C/C++ runtime (/MT on MSVC, -static-libgcc/-static-libstdc++ on GCC)" OFF)
+set(PL_LEGACY_TARGET "OFF" CACHE STRING "Legacy OS compatibility profile: OFF, win7, winvista, winxp, linux-legacy, macos-legacy")
+set_property(CACHE PL_LEGACY_TARGET PROPERTY STRINGS OFF win7 winvista winxp linux-legacy macos-legacy)
+
+if(PL_STATIC_RUNTIME AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Consume canonical PeripheralLink-Contract package by version (zero duplication)
+set(PL_CONTRACT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../PeripheralLink-Contract" CACHE PATH "Path to canonical PeripheralLink-Contract")
+find_package(PeripheralLinkContract 0.1 QUIET CONFIG)
+if(NOT PeripheralLinkContract_FOUND)
+    if(EXISTS "${PL_CONTRACT_DIR}/CMakeLists.txt")
+        set(PL_CONTRACT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${PL_CONTRACT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/contract_pkg")
+    else()
+        message(FATAL_ERROR "PeripheralLink-Contract v0.1 not found via find_package or PL_CONTRACT_DIR=${PL_CONTRACT_DIR}")
+    endif()
+endif()
+
+set(PL_CORE_SOURCES
+    src/core/json.cpp
+    src/core/diagnostics.cpp
+    src/core/capabilities.cpp
+    src/core/registry.cpp
+    src/core/profile.cpp
+    src/core/connection_policy.cpp
+    src/core/session.cpp
+    src/core/recorder.cpp
+    src/core/c_api.cpp
+    src/sim/simulator.cpp
+    src/sim/reference_printer.cpp
+    src/sim/tcp_server.cpp
+    src/protocols/protocols.cpp
+    src/protocols/protocols_tier2.cpp
+    src/protocols/ble_wifi_provisioning.cpp
+    src/testing/conformance_kit.cpp
+    src/testing/scenario_runner.cpp
+)
+
+if(PL_ENABLE_SERIAL)
+    list(APPEND PL_CORE_SOURCES src/providers/serial/serial_provider.cpp)
+endif()
+if(PL_ENABLE_ETHERNET)
+    list(APPEND PL_CORE_SOURCES src/providers/ethernet/ethernet_provider.cpp)
+endif()
+if(PL_ENABLE_USB)
+    list(APPEND PL_CORE_SOURCES src/providers/usb/usb_provider.cpp)
+endif()
+if(PL_ENABLE_PARALLEL)
+    list(APPEND PL_CORE_SOURCES src/providers/parallel/parallel_provider.cpp)
+endif()
+if(PL_ENABLE_BLUETOOTH)
+    list(APPEND PL_CORE_SOURCES src/providers/bluetooth/bluetooth_provider.cpp)
+endif()
+if(PL_ENABLE_WIFI)
+    list(APPEND PL_CORE_SOURCES src/providers/wifi/wifi_provider.cpp)
+endif()
+
+add_library(peripherallink STATIC ${PL_CORE_SOURCES})
+add_library(PeripheralLink::SDK ALIAS peripherallink)
+
+target_include_directories(peripherallink
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(peripherallink PUBLIC PeripheralLink::Contract)
+
+if(WIN32)
+    # Note: wlanapi.dll is loaded dynamically at runtime via LoadLibraryW (legacy compatibility:
+    # runs cleanly on Windows 7/Vista/XP/Server Core without static wlanapi.dll import failures).
+    target_link_libraries(peripherallink PUBLIC ws2_32 winspool setupapi iphlpapi)
+    target_compile_definitions(peripherallink PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(PL_LEGACY_TARGET STREQUAL "win7")
+        target_compile_definitions(peripherallink PUBLIC _WIN32_WINNT=0x0601 WINVER=0x0601 NTDDI_VERSION=0x06010000 PL_LEGACY_WIN7=1)
+    elseif(PL_LEGACY_TARGET STREQUAL "winvista")
+        target_compile_definitions(peripherallink PUBLIC _WIN32_WINNT=0x0600 WINVER=0x0600 NTDDI_VERSION=0x06000000 PL_LEGACY_WINVISTA=1)
+    elseif(PL_LEGACY_TARGET STREQUAL "winxp")
+        target_compile_definitions(peripherallink PUBLIC _WIN32_WINNT=0x0501 WINVER=0x0501 NTDDI_VERSION=0x05010300 PL_LEGACY_WINXP=1)
+    endif()
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(peripherallink PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
+function(pl_apply_flags target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive- /utf-8)
+        if(PL_ENABLE_ASAN)
+            target_compile_options(${target_name} PRIVATE /fsanitize=address)
+        endif()
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND (PL_LEGACY_TARGET STREQUAL "win7" OR PL_LEGACY_TARGET STREQUAL "winvista" OR PL_LEGACY_TARGET STREQUAL "winxp"))
+            target_compile_options(${target_name} PRIVATE /arch:SSE2)
+        endif()
+        get_target_property(_ttype ${target_name} TYPE)
+        if(_ttype STREQUAL "EXECUTABLE")
+            if(PL_LEGACY_TARGET STREQUAL "win7")
+                target_link_options(${target_name} PRIVATE /SUBSYSTEM:CONSOLE,6.01)
+            elseif(PL_LEGACY_TARGET STREQUAL "winvista")
+                target_link_options(${target_name} PRIVATE /SUBSYSTEM:CONSOLE,6.00)
+            elseif(PL_LEGACY_TARGET STREQUAL "winxp")
+                target_link_options(${target_name} PRIVATE /SUBSYSTEM:CONSOLE,5.01)
+            endif()
+        endif()
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+        if(PL_STATIC_RUNTIME AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_link_options(${target_name} PRIVATE -static-libgcc -static-libstdc++)
+        endif()
+        if(PL_ENABLE_ASAN)
+            target_compile_options(${target_name} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=address)
+        endif()
+        if(PL_ENABLE_UBSAN)
+            target_compile_options(${target_name} PRIVATE -fsanitize=undefined -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=undefined)
+        endif()
+        if(PL_ENABLE_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${target_name} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+            target_link_options(${target_name} PRIVATE -fprofile-instr-generate)
+        endif()
+    endif()
+endfunction()
+
+pl_apply_flags(peripherallink)
+
+if(PL_BUILD_CLI)
+    add_executable(pl-cli src/cli/main.cpp)
+    target_link_libraries(pl-cli PRIVATE peripherallink)
+    pl_apply_flags(pl-cli)
+endif()
+
+if(PL_BUILD_MCP)
+    add_executable(pl-mcp-server src/mcp/main.cpp)
+    target_link_libraries(pl-mcp-server PRIVATE peripherallink)
+    pl_apply_flags(pl-mcp-server)
+endif()
+
+if(PL_BUILD_GUI)
+    add_executable(pl-studio src/studio/main.cpp)
+    target_link_libraries(pl-studio PRIVATE peripherallink)
+    if(WIN32)
+        target_link_libraries(pl-studio PRIVATE gdiplus comctl32 user32 gdi32 ole32)
+    endif()
+    pl_apply_flags(pl-studio)
+endif()
+
+if(PL_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_core_serial_tcp tests/test_core_serial_tcp.cpp)
+    target_link_libraries(test_core_serial_tcp PRIVATE peripherallink)
+    target_compile_definitions(test_core_serial_tcp PRIVATE PL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    pl_apply_flags(test_core_serial_tcp)
+    add_test(NAME core_serial_tcp COMMAND test_core_serial_tcp)
+
+    add_executable(test_usb tests/test_usb.cpp)
+    target_link_libraries(test_usb PRIVATE peripherallink)
+    pl_apply_flags(test_usb)
+    add_test(NAME usb_provider COMMAND test_usb)
+
+    add_executable(test_protocols tests/test_protocols.cpp)
+    target_link_libraries(test_protocols PRIVATE peripherallink)
+    pl_apply_flags(test_protocols)
+    add_test(NAME network_protocols COMMAND test_protocols)
+
+    add_executable(test_bluetooth_wifi tests/test_bluetooth_wifi.cpp)
+    target_link_libraries(test_bluetooth_wifi PRIVATE peripherallink)
+    pl_apply_flags(test_bluetooth_wifi)
+    add_test(NAME bluetooth_wifi COMMAND test_bluetooth_wifi)
+
+    add_executable(test_parallel_scenarios tests/test_parallel_scenarios.cpp)
+    target_link_libraries(test_parallel_scenarios PRIVATE peripherallink)
+    pl_apply_flags(test_parallel_scenarios)
+    add_test(NAME parallel_scenarios COMMAND test_parallel_scenarios)
+
+    add_executable(test_tier2_extensions tests/test_tier2_extensions.cpp)
+    target_link_libraries(test_tier2_extensions PRIVATE peripherallink)
+    target_compile_definitions(test_tier2_extensions PRIVATE PL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    pl_apply_flags(test_tier2_extensions)
+    add_test(NAME tier2_extensions COMMAND test_tier2_extensions)
+
+    add_executable(test_soak_stress tests/test_soak_stress.cpp)
+    target_link_libraries(test_soak_stress PRIVATE peripherallink)
+    pl_apply_flags(test_soak_stress)
+    add_test(NAME soak_stress COMMAND test_soak_stress)
+
+    add_executable(pl_benchmark benchmarks/pl_benchmark.cpp)
+    target_link_libraries(pl_benchmark PRIVATE peripherallink)
+    pl_apply_flags(pl_benchmark)
+endif()
+
+if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(WIN32)
+        target_compile_definitions(peripherallink PUBLIC _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+    endif()
+    foreach(fuzz_name fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp)
+        add_executable(${fuzz_name} tests/fuzz_targets/${fuzz_name}.cpp)
+        target_link_libraries(${fuzz_name} PRIVATE peripherallink)
+        target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -Wall -Wextra)
+        target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
+    endforeach()
+endif()
+
+if(PL_BUILD_JAVA)
+    find_package(JNI QUIET)
+    if(JNI_FOUND)
+        add_library(peripherallink_jni SHARED bindings/java/native/pl_jni.c)
+        target_link_libraries(peripherallink_jni PRIVATE peripherallink)
+        target_include_directories(peripherallink_jni PRIVATE ${JNI_INCLUDE_DIRS})
+        if(MSVC)
+            target_compile_options(peripherallink_jni PRIVATE /W4 /utf-8)
+        endif()
+    elseif(DEFINED ENV{JAVA_HOME})
+        add_library(peripherallink_jni SHARED bindings/java/native/pl_jni.c)
+        target_link_libraries(peripherallink_jni PRIVATE peripherallink)
+        target_include_directories(peripherallink_jni PRIVATE "$ENV{JAVA_HOME}/include" "$ENV{JAVA_HOME}/include/win32" "$ENV{JAVA_HOME}/include/linux")
+    endif()
+endif()
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS peripherallink
+    EXPORT PeripheralLinkTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(PL_BUILD_CLI)
+    install(TARGETS pl-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(EXPORT PeripheralLinkTargets
+    FILE PeripheralLinkTargets.cmake
+    NAMESPACE PeripheralLink::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PeripheralLink
+)
