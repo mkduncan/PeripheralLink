@@ -152,10 +152,11 @@ struct NeighborEntry {
 
 struct DiscoveryOptions {
     bool read_neighbor_cache{true};
-    bool opt_in_active_probe{false}; /* MUST be explicitly enabled (Section 7.5 & 14) */
-    std::string subnet_cidr;         /* e.g. "192.0.2.0/24" — active scan strictly confined here */
-    uint32_t max_hosts{32};          /* Hard cap <= 254 */
+    bool opt_in_active_probe{false}; /* MUST be explicitly enabled (bounded to loopback/RFC5737/RFC1918) */
+    std::string subnet_cidr;         /* e.g. "127.0.0.1/32" or "192.0.2.0/24" — active scan strictly confined here */
+    uint32_t max_hosts{32};          /* Hard cap 1..254 */
     uint16_t probe_port{9100};
+    uint32_t probe_timeout_ms{50};   /* Bounded per-batch non-blocking connect timeout (1..2000 ms) */
     std::vector<std::string> mac_prefixes;
 };
 

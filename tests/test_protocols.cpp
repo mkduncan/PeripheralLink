@@ -9,6 +9,7 @@
 #include "pl/providers.hpp"
 #include "pl/registry.hpp"
 #include "pl/scenario_runner.hpp"
+#include "pl/tcp_server.hpp"
 
 namespace {
 
@@ -200,7 +201,7 @@ void test_tier1_network_protocols() {
         CHECK(!pl::proto::snmp_decode(junk).has_value());
     }
 
-    /* 7. Network discovery safety guard (active scan requires explicit CIDR + host cap <= 254) */
+    /* 7. Network discovery safety guard & real bounded opt-in loopback active TCP probe */
     {
         pl::proto::DiscoveryOptions bad_opt;
         bad_opt.opt_in_active_probe = true;
@@ -211,12 +212,54 @@ void test_tier1_network_protocols() {
         bad_opt.max_hosts = 1000; /* Exceeds cap -> rejected */
         CHECK(!pl::proto::discover_network_devices(bad_opt, printer.get()).has_value());
 
+        bad_opt.subnet_cidr = "8.8.8.0/24"; /* Public routable CIDR -> rejected */
+        bad_opt.max_hosts = 4;
+        auto pub_res = pl::proto::discover_network_devices(bad_opt, nullptr);
+        CHECK(!pub_res.has_value() && pub_res.error().code == pl::ErrorCode::Security);
+
+        bad_opt.subnet_cidr = "10.0.0.0/16"; /* Prefix < /24 -> rejected */
+        auto wide_res = pl::proto::discover_network_devices(bad_opt, nullptr);
+        CHECK(!wide_res.has_value() && wide_res.error().code == pl::ErrorCode::Security);
+
         pl::proto::DiscoveryOptions good_opt;
         good_opt.opt_in_active_probe = true;
         good_opt.subnet_cidr = "192.0.2.0/24";
         good_opt.max_hosts = 16;
+        good_opt.probe_timeout_ms = 25;
         auto found = pl::proto::discover_network_devices(good_opt, printer.get());
         CHECK(found.has_value() && found->size() == 1 && (*found)[0].snmp_sys_object_id == "1.3.6.1.4.1.32473.1.1");
+
+        /* Real bounded active TCP probe against a live local ReferenceTcpServer on 127.0.0.1 */
+        pl::ReferenceTcpServer live_srv(printer);
+        auto port_res = live_srv.start(0, "127.0.0.1");
+        CHECK(port_res.has_value() && *port_res != 0);
+        if (port_res.has_value()) {
+            pl::proto::DiscoveryOptions lo_opt;
+            lo_opt.read_neighbor_cache = false;
+            lo_opt.opt_in_active_probe = true;
+            lo_opt.subnet_cidr = "127.0.0.1/32";
+            lo_opt.max_hosts = 1;
+            lo_opt.probe_port = *port_res;
+            lo_opt.probe_timeout_ms = 250;
+            auto lo_found = pl::proto::discover_network_devices(lo_opt, nullptr);
+            CHECK(lo_found.has_value() && lo_found->size() == 1);
+            if (lo_found.has_value() && lo_found->size() == 1) {
+                const auto& d = (*lo_found)[0];
+                CHECK(!d.is_virtual && d.fidelity == pl::FidelityLevel::V2);
+                CHECK(d.topology_key == "tcp-probe:127.0.0.1:" + std::to_string(*port_res));
+                CHECK(!d.bindings.empty() && d.bindings[0].scheme == "tcp");
+                CHECK(d.bindings[0].locator == "127.0.0.1:" + std::to_string(*port_res));
+            }
+
+            /* Verify /29 subnet bounded by max_hosts=2 discovers 127.0.0.1 within bounds */
+            pl::proto::DiscoveryOptions range_opt = lo_opt;
+            range_opt.subnet_cidr = "127.0.0.0/29";
+            range_opt.max_hosts = 2;
+            auto range_found = pl::proto::discover_network_devices(range_opt, nullptr);
+            CHECK(range_found.has_value() && !range_found->empty());
+
+            live_srv.stop();
+        }
     }
 
     /* 8. Custom Framed Binary Protocol Toolkit */

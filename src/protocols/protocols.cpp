@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +19,14 @@
   #include <winsock2.h>
   #include <ws2tcpip.h>
   #include <iphlpapi.h>
+#else
+  #include <arpa/inet.h>
+  #include <cerrno>
+  #include <fcntl.h>
+  #include <netinet/in.h>
+  #include <poll.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
 #endif
 
 namespace pl::proto {
@@ -865,21 +875,266 @@ std::vector<NeighborEntry> read_os_neighbor_cache() {
     return out;
 }
 
+namespace {
+
+bool is_allowed_private_or_test_ipv4(uint32_t ip_h) noexcept {
+    if ((ip_h & 0xFF000000u) == 0x7F000000u) return true; /* 127.0.0.0/8 loopback */
+    if ((ip_h & 0xFFFFFF00u) == 0xC0000200u) return true; /* 192.0.2.0/24 RFC 5737 TEST-NET-1 */
+    if ((ip_h & 0xFFFFFF00u) == 0xC6336400u) return true; /* 198.51.100.0/24 RFC 5737 TEST-NET-2 */
+    if ((ip_h & 0xFFFFFF00u) == 0xCB007100u) return true; /* 203.0.113.0/24 RFC 5737 TEST-NET-3 */
+    if ((ip_h & 0xFF000000u) == 0x0A000000u) return true; /* 10.0.0.0/8 RFC 1918 */
+    if ((ip_h & 0xFFF00000u) == 0xAC100000u) return true; /* 172.16.0.0/12 RFC 1918 */
+    if ((ip_h & 0xFFFF0000u) == 0xC0A80000u) return true; /* 192.168.0.0/16 RFC 1918 */
+    return false;
+}
+
+uint32_t ipv4_net_to_host(uint32_t net_be) noexcept {
+    uint8_t b[4] = {};
+    std::memcpy(b, &net_be, 4);
+    return (static_cast<uint32_t>(b[0]) << 24) |
+           (static_cast<uint32_t>(b[1]) << 16) |
+           (static_cast<uint32_t>(b[2]) << 8)  |
+           static_cast<uint32_t>(b[3]);
+}
+
+uint32_t ipv4_host_to_net(uint32_t ip_h) noexcept {
+    uint8_t b[4] = {
+        static_cast<uint8_t>((ip_h >> 24) & 0xFFu),
+        static_cast<uint8_t>((ip_h >> 16) & 0xFFu),
+        static_cast<uint8_t>((ip_h >> 8)  & 0xFFu),
+        static_cast<uint8_t>(ip_h & 0xFFu)
+    };
+    uint32_t net_be = 0;
+    std::memcpy(&net_be, b, 4);
+    return net_be;
+}
+
+bool parse_bounded_probe_cidr(std::string_view cidr,
+                              uint32_t max_hosts,
+                              std::vector<uint32_t>& out_targets_net,
+                              std::string& out_err) {
+    out_targets_net.clear();
+    auto slash = cidr.find('/');
+    if (slash == std::string_view::npos || cidr.find('/', slash + 1) != std::string_view::npos) {
+        out_err = "Active probe requires explicit caller-named IPv4 CIDR subnet (e.g. 127.0.0.1/32 or 192.0.2.0/24)";
+        return false;
+    }
+    std::string_view ip_part = cidr.substr(0, slash);
+    std::string_view prefix_part = cidr.substr(slash + 1);
+    uint32_t ip_be = 0;
+    if (!win_compat::parse_ipv4(ip_part, &ip_be)) {
+        out_err = "Active probe CIDR contains invalid IPv4 address";
+        return false;
+    }
+    uint32_t prefix = 0;
+    auto [ptr, ec] = std::from_chars(prefix_part.data(), prefix_part.data() + prefix_part.size(), prefix);
+    if (ec != std::errc{} || ptr != prefix_part.data() + prefix_part.size() || prefix < 24u || prefix > 32u) {
+        out_err = "Active probe CIDR prefix must be /24../32 (<= 254 hosts)";
+        return false;
+    }
+    uint32_t ip_h = ipv4_net_to_host(ip_be);
+    uint32_t mask = (prefix == 32u) ? 0xFFFFFFFFu : (~0u << (32u - prefix));
+    uint32_t net_h = ip_h & mask;
+    uint32_t bcast_h = ip_h | ~mask;
+    if (!is_allowed_private_or_test_ipv4(net_h) || !is_allowed_private_or_test_ipv4(bcast_h)) {
+        out_err = "Active probe refuses public routable CIDRs; confined strictly to loopback, RFC 5737, or RFC 1918 subnets";
+        return false;
+    }
+
+    if (prefix == 32u) {
+        out_targets_net.push_back(ipv4_host_to_net(ip_h));
+    } else if (prefix == 31u) {
+        out_targets_net.push_back(ipv4_host_to_net(net_h));
+        if (max_hosts > 1u) out_targets_net.push_back(ipv4_host_to_net(bcast_h));
+    } else {
+        for (uint32_t h = net_h + 1u; h < bcast_h && out_targets_net.size() < max_hosts; ++h) {
+            out_targets_net.push_back(ipv4_host_to_net(h));
+        }
+    }
+    return !out_targets_net.empty();
+}
+
+std::vector<uint32_t> probe_ipv4_tcp_batch(const std::vector<uint32_t>& targets_net,
+                                           uint16_t port,
+                                           uint32_t timeout_ms) {
+    std::vector<uint32_t> reachable;
+    if (targets_net.empty() || port == 0u) return reachable;
+
+#if defined(_WIN32)
+    WSADATA wsa{};
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    if (!wsa_ok) return reachable;
+    struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wsa_guard;
+    using ProbeSock = SOCKET;
+    constexpr ProbeSock kBadSock = INVALID_SOCKET;
+    auto close_probe = [](ProbeSock s) { if (s != INVALID_SOCKET) closesocket(s); };
+#else
+    using ProbeSock = int;
+    constexpr ProbeSock kBadSock = -1;
+    auto close_probe = [](ProbeSock s) { if (s >= 0) ::close(s); };
+#endif
+
+    constexpr size_t kBatchSize = 32u;
+    const uint32_t clamped_ms = std::clamp<uint32_t>(timeout_ms, 1u, 2000u);
+
+    for (size_t offset = 0; offset < targets_net.size(); offset += kBatchSize) {
+        const size_t count = std::min(kBatchSize, targets_net.size() - offset);
+        struct Pending {
+            ProbeSock sock{kBadSock};
+            uint32_t ip_net{0};
+        };
+        std::vector<Pending> pending;
+        pending.reserve(count);
+
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t ip_net = targets_net[offset + i];
+            ProbeSock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == kBadSock) continue;
+#if defined(_WIN32)
+            u_long nb = 1;
+            if (ioctlsocket(s, FIONBIO, &nb) != 0) { close_probe(s); continue; }
+#else
+            int fl = ::fcntl(s, F_GETFL, 0);
+            if (fl < 0 || ::fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) { close_probe(s); continue; }
+#endif
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            std::memcpy(&sa.sin_addr, &ip_net, 4);
+
+            int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+            if (rc == 0) {
+                reachable.push_back(ip_net);
+                close_probe(s);
+                continue;
+            }
+#if defined(_WIN32)
+            int err = WSAGetLastError();
+            bool in_progress = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
+#else
+            int err = errno;
+            bool in_progress = (err == EINPROGRESS || err == EWOULDBLOCK || err == EAGAIN);
+#endif
+            if (in_progress) {
+                pending.push_back({s, ip_net});
+            } else {
+                close_probe(s);
+            }
+        }
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clamped_ms);
+        while (!pending.empty()) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            int wait_ms = static_cast<int>(std::max<int64_t>(1, rem_ms));
+
+#if defined(_WIN32)
+            fd_set wfds{};
+            fd_set efds{};
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            for (const auto& p : pending) {
+                FD_SET(p.sock, &wfds);
+                FD_SET(p.sock, &efds);
+            }
+            struct timeval tv{};
+            tv.tv_sec = wait_ms / 1000;
+            tv.tv_usec = (wait_ms % 1000) * 1000;
+            int pr = ::select(0, nullptr, &wfds, &efds, &tv);
+            if (pr <= 0) break;
+
+            std::vector<Pending> still_pending;
+            still_pending.reserve(pending.size());
+            for (const auto& p : pending) {
+                if (FD_ISSET(p.sock, &wfds) || FD_ISSET(p.sock, &efds)) {
+                    int so_err = 0;
+                    int slen = static_cast<int>(sizeof(so_err));
+                    if (FD_ISSET(p.sock, &wfds) &&
+                        ::getsockopt(p.sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &slen) == 0 &&
+                        so_err == 0) {
+                        reachable.push_back(p.ip_net);
+                    }
+                    close_probe(p.sock);
+                } else {
+                    still_pending.push_back(p);
+                }
+            }
+            pending = std::move(still_pending);
+#else
+            std::vector<struct pollfd> pfds(pending.size());
+            for (size_t i = 0; i < pending.size(); ++i) {
+                pfds[i].fd = pending[i].sock;
+                pfds[i].events = POLLOUT;
+                pfds[i].revents = 0;
+            }
+            int pr = ::poll(pfds.data(), pfds.size(), wait_ms);
+            if (pr <= 0) break;
+
+            std::vector<Pending> still_pending;
+            still_pending.reserve(pending.size());
+            for (size_t i = 0; i < pending.size(); ++i) {
+                if (pfds[i].revents != 0) {
+                    int so_err = 0;
+                    socklen_t slen = sizeof(so_err);
+                    if ((pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 &&
+                        ::getsockopt(pending[i].sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+                        so_err == 0) {
+                        reachable.push_back(pending[i].ip_net);
+                    }
+                    close_probe(pending[i].sock);
+                } else {
+                    still_pending.push_back(pending[i]);
+                }
+            }
+            pending = std::move(still_pending);
+#endif
+        }
+
+        for (const auto& p : pending) {
+            close_probe(p.sock);
+        }
+    }
+    return reachable;
+}
+
+bool matches_mac_prefixes(std::string_view mac, const std::vector<std::string>& prefixes) {
+    if (prefixes.empty()) return true;
+    auto to_upper = [](std::string_view s) {
+        std::string r(s);
+        for (char& c : r) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return r;
+    };
+    std::string umac = to_upper(mac);
+    for (const auto& p : prefixes) {
+        std::string up = to_upper(p);
+        if (!up.empty() && umac.starts_with(up)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 Result<std::vector<DeviceIdentity>> discover_network_devices(const DiscoveryOptions& opts,
                                                              ReferenceLabelPrinter* sim_target) {
-    /* Active probing MUST be explicit, opt-in, host-capped <= 254, subnet-confined */
+    /* Active probing MUST be explicit, opt-in, host-capped 1..254, strictly private/test subnet-confined */
+    std::vector<uint32_t> probe_targets_net;
     if (opts.opt_in_active_probe) {
-        if (opts.subnet_cidr.empty() || opts.subnet_cidr.find('/') == std::string::npos) {
-            return std::unexpected(Error::make(ErrorCode::Security, "Active probe requires explicit caller-named CIDR subnet", "discovery", "scan"));
-        }
         if (opts.max_hosts == 0 || opts.max_hosts > 254) {
             return std::unexpected(Error::make(ErrorCode::Security, "Active probe max_hosts must be 1..254", "discovery", "scan"));
+        }
+        if (opts.probe_port == 0) {
+            return std::unexpected(Error::make(ErrorCode::InvalidArg, "Active probe probe_port must be 1..65535", "discovery", "scan"));
+        }
+        std::string cidr_err;
+        if (!parse_bounded_probe_cidr(opts.subnet_cidr, opts.max_hosts, probe_targets_net, cidr_err)) {
+            return std::unexpected(Error::make(ErrorCode::Security, cidr_err, "discovery", "scan"));
         }
     }
 
     std::vector<DeviceIdentity> results;
     if (sim_target) {
-        /* Identify simulated device via SNMP sysObjectID primary, sysDescr fallback (Section 3.4) */
+        /* Identify simulated device via SNMP sysObjectID primary, sysDescr fallback */
         SnmpMessage q;
         q.pdu_type = SnmpPduType::GetRequest;
         q.varbinds.push_back({"1.3.6.1.2.1.1.2.0", 0x05, ""});
@@ -904,6 +1159,38 @@ Result<std::vector<DeviceIdentity>> discover_network_devices(const DiscoveryOpti
                     results.push_back(std::move(id));
                 }
             }
+        }
+    }
+
+    if (opts.opt_in_active_probe && !probe_targets_net.empty()) {
+        std::unordered_map<std::string, std::string> arp_macs;
+        if (opts.read_neighbor_cache) {
+            for (const auto& entry : read_os_neighbor_cache()) {
+                arp_macs.emplace(entry.ip, entry.mac);
+            }
+        }
+        auto reachable = probe_ipv4_tcp_batch(probe_targets_net, opts.probe_port, opts.probe_timeout_ms);
+        for (uint32_t ip_net : reachable) {
+            std::string ip_str = win_compat::format_ipv4(ip_net);
+            std::string mac;
+            if (auto it = arp_macs.find(ip_str); it != arp_macs.end()) {
+                mac = it->second;
+            }
+            if (!matches_mac_prefixes(mac, opts.mac_prefixes)) {
+                continue;
+            }
+            std::string port_s = std::to_string(opts.probe_port);
+            DeviceIdentity id;
+            id.logical_device_id = "net-tcp-" + ip_str + "-" + port_s;
+            id.topology_key = "tcp-probe:" + ip_str + ":" + port_s;
+            id.transport_kind = "ethernet";
+            id.display_name = "Discovered TCP Endpoint (" + ip_str + ":" + port_s + ")";
+            id.mac_address = mac;
+            id.is_virtual = false;
+            id.fidelity = FidelityLevel::V2;
+            id.bindings.push_back({"tcp", ip_str + ":" + port_s, "active-tcp-probe",
+                                   {"device", "stream"}, FidelityLevel::V2, false, 50});
+            results.push_back(std::move(id));
         }
     }
     return results;
