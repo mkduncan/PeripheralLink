@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class PeripheralLink implements AutoCloseable {
     private long ctxHandle;
@@ -53,6 +54,7 @@ public final class PeripheralLink implements AutoCloseable {
     public static final class DeviceHandle implements AutoCloseable {
         private final PeripheralLink owner;
         private final long ctxHandle;
+        private final ReentrantReadWriteLock ioLock = new ReentrantReadWriteLock();
         private long devHandle;
 
         DeviceHandle(PeripheralLink owner, long ctx, long dev) {
@@ -61,16 +63,21 @@ public final class PeripheralLink implements AutoCloseable {
             this.devHandle = dev;
         }
 
-        private synchronized long requireDev() {
+        private long requireDevLocked() {
             if (devHandle == 0) throw new IllegalStateException("DeviceHandle already closed");
             return devHandle;
         }
 
         public SessionHandle openSession(String profileId) {
-            long d = requireDev();
-            long s = NativeBridge.sessionCreate(ctxHandle, d, profileId);
-            owner.openChildren.incrementAndGet();
-            return new SessionHandle(owner, s);
+            ioLock.readLock().lock();
+            try {
+                long d = requireDevLocked();
+                long s = NativeBridge.sessionCreate(ctxHandle, d, profileId);
+                owner.openChildren.incrementAndGet();
+                return new SessionHandle(owner, s);
+            } finally {
+                ioLock.readLock().unlock();
+            }
         }
 
         public OutputStream getOutputStream(final int timeoutMs) {
@@ -82,10 +89,13 @@ public final class PeripheralLink implements AutoCloseable {
                     int sent = 0;
                     while (sent < len) {
                         int n;
+                        ioLock.readLock().lock();
                         try {
-                            n = NativeBridge.streamWrite(requireDev(), b, off + sent, len - sent, timeoutMs);
+                            n = NativeBridge.streamWrite(requireDevLocked(), b, off + sent, len - sent, timeoutMs);
                         } catch (PeripheralLinkException ex) {
                             throw new IOException(ex.getMessage(), ex);
+                        } finally {
+                            ioLock.readLock().unlock();
                         }
                         if (n <= 0) throw new IOException("Stalled stream write");
                         sent += n;
@@ -105,45 +115,69 @@ public final class PeripheralLink implements AutoCloseable {
                     if (b == null) throw new NullPointerException("buffer is null");
                     if (off < 0 || len < 0 || off + len > b.length) throw new IndexOutOfBoundsException();
                     if (len == 0) return 0;
+                    ioLock.readLock().lock();
                     try {
-                        return NativeBridge.streamRead(requireDev(), b, off, len, timeoutMs);
+                        return NativeBridge.streamRead(requireDevLocked(), b, off, len, timeoutMs);
                     } catch (PeripheralLinkException ex) {
                         throw new IOException(ex.getMessage(), ex);
+                    } finally {
+                        ioLock.readLock().unlock();
                     }
                 }
             };
         }
 
         public String bleProvisionSetConfig(String ssid, String passphrase, int securityType, int timeoutMs) {
-            return NativeBridge.bleProvSetConfig(requireDev(), ssid, passphrase, securityType, timeoutMs);
+            ioLock.readLock().lock();
+            try {
+                return NativeBridge.bleProvSetConfig(requireDevLocked(), ssid, passphrase, securityType, timeoutMs);
+            } finally {
+                ioLock.readLock().unlock();
+            }
         }
 
         @Override
-        public synchronized void close() {
-            if (devHandle != 0) {
-                NativeBridge.deviceClose(devHandle);
-                devHandle = 0;
-                owner.onChildClosed();
+        public void close() {
+            ioLock.writeLock().lock();
+            try {
+                if (devHandle != 0) {
+                    NativeBridge.deviceClose(devHandle);
+                    devHandle = 0;
+                    owner.onChildClosed();
+                }
+            } finally {
+                ioLock.writeLock().unlock();
             }
         }
     }
 
     public static final class SessionHandle implements AutoCloseable {
         private final PeripheralLink owner;
+        private final ReentrantReadWriteLock ioLock = new ReentrantReadWriteLock();
         private long sessHandle;
         SessionHandle(PeripheralLink owner, long s) { this.owner = owner; this.sessHandle = s; }
 
-        public synchronized String sendCommand(String cmd, boolean idempotent, int timeoutMs) {
-            if (sessHandle == 0) throw new IllegalStateException("SessionHandle already closed");
-            return NativeBridge.sessionCommand(sessHandle, cmd, idempotent, timeoutMs);
+        public String sendCommand(String cmd, boolean idempotent, int timeoutMs) {
+            ioLock.readLock().lock();
+            try {
+                if (sessHandle == 0) throw new IllegalStateException("SessionHandle already closed");
+                return NativeBridge.sessionCommand(sessHandle, cmd, idempotent, timeoutMs);
+            } finally {
+                ioLock.readLock().unlock();
+            }
         }
 
         @Override
-        public synchronized void close() {
-            if (sessHandle != 0) {
-                NativeBridge.sessionDestroy(sessHandle);
-                sessHandle = 0;
-                owner.onChildClosed();
+        public void close() {
+            ioLock.writeLock().lock();
+            try {
+                if (sessHandle != 0) {
+                    NativeBridge.sessionDestroy(sessHandle);
+                    sessHandle = 0;
+                    owner.onChildClosed();
+                }
+            } finally {
+                ioLock.writeLock().unlock();
             }
         }
     }

@@ -21,6 +21,9 @@ constexpr size_t kMaxBinaryCommandBytes = 64u * 1024u * 1024u;
 DeviceSession::DeviceSession(IDevice& device, ProfileSessionConfig config, DiagnosticsBus* diag)
     : device_(&device), cfg_(std::move(config)), diag_(diag) {}
 
+DeviceSession::DeviceSession(std::shared_ptr<IDevice> device, ProfileSessionConfig config, DiagnosticsBus* diag)
+    : device_(device.get()), shared_device_(std::move(device)), cfg_(std::move(config)), diag_(diag) {}
+
 VoidResult DeviceSession::validate_interpolated_field(std::string_view field) {
     if (contains_control_chars(field)) {
         return std::unexpected(Error::make(ErrorCode::Security,
@@ -36,6 +39,7 @@ void DeviceSession::set_unsolicited_callback(std::function<void(std::string_view
 
 void DeviceSession::rebind_device(IDevice& new_device) {
     std::lock_guard lk(comm_mu_);
+    shared_device_.reset();
     owned_reconnected_.reset();
     device_ = &new_device;
 }
@@ -461,6 +465,7 @@ Result<BulkDownloadResult> DeviceSession::bulk_download(std::string_view begin_c
             if (reconnected && *reconnected) {
                 res.reconnected_after_reboot = true;
                 res.current_serial = (*reconnected)->identity().serial_number;
+                shared_device_.reset();
                 owned_reconnected_ = std::move(*reconnected);
                 device_ = owned_reconnected_.get();
                 if (diag_ && res.current_serial != res.previous_serial) {

@@ -53,7 +53,7 @@ struct PlContextOpaque {
 
 struct PlDeviceOpaque {
     PlContextOpaque* ctx{nullptr};
-    pl::DevicePtr device;
+    std::shared_ptr<pl::IDevice> device;
 };
 
 struct PlSessionOpaque {
@@ -227,7 +227,7 @@ int32_t pl_connect_uri(pl_context_t ctx, const char* uri, uint32_t deadline_ms, 
     if (!dev) { ctx->set_err(dev.error()); return static_cast<int32_t>(dev.error().code); }
     auto opened = (*dev)->open(pl::Deadline::from_ms(deadline_ms));
     if (!opened) { ctx->set_err(opened.error()); return static_cast<int32_t>(opened.error().code); }
-    *out_dev = new PlDeviceOpaque{ctx, std::move(*dev)};
+    *out_dev = new PlDeviceOpaque{ctx, std::shared_ptr<pl::IDevice>(std::move(*dev))};
     return PL_OK;
     PL_C_CATCH
 }
@@ -258,7 +258,7 @@ int32_t pl_connect_with_policy(pl_context_t ctx, const char* uri, const char* pr
         ctx->set_err(pl::Error::make(pl::ErrorCode::Io, outcome.summary, "policy", "connect"));
         return PL_ERR_IO;
     }
-    *out_dev = new PlDeviceOpaque{ctx, ops.take_device()};
+    *out_dev = new PlDeviceOpaque{ctx, std::shared_ptr<pl::IDevice>(ops.take_device())};
     return PL_OK;
     PL_C_CATCH
 }
@@ -332,7 +332,7 @@ int32_t pl_session_create(pl_context_t ctx, pl_device_t dev, const char* profile
         if (!prof) { ctx->set_err(prof.error()); return static_cast<int32_t>(prof.error().code); }
         scfg = prof->session;
     }
-    *out_session = new PlSessionOpaque{ctx, std::make_unique<pl::DeviceSession>(*dev->device, scfg, &ctx->diag)};
+    *out_session = new PlSessionOpaque{ctx, std::make_unique<pl::DeviceSession>(dev->device, scfg, &ctx->diag)};
     return PL_OK;
     PL_C_CATCH
 }

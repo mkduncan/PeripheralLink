@@ -67,6 +67,7 @@ struct BulkDownloadResult {
 class DeviceSession {
 public:
     DeviceSession(IDevice& device, ProfileSessionConfig config, DiagnosticsBus* diag = nullptr);
+    DeviceSession(std::shared_ptr<IDevice> device, ProfileSessionConfig config, DiagnosticsBus* diag = nullptr);
 
     /* Validate interpolated argument against CR/LF/NUL/control injection (Section 9.5) */
     static VoidResult validate_interpolated_field(std::string_view field);
@@ -119,6 +120,7 @@ private:
     bool acquire_comm_lock(Deadline deadline, std::stop_token stop, std::unique_lock<std::timed_mutex>& out_lk);
 
     IDevice* device_;
+    std::shared_ptr<IDevice> shared_device_;
     DevicePtr owned_reconnected_;
     ProfileSessionConfig cfg_;
     DiagnosticsBus* diag_;

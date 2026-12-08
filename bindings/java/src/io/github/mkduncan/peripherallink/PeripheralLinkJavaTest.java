@@ -63,7 +63,20 @@ public final class PeripheralLinkJavaTest {
                 }
             }
 
-            // 5. Diagnostics ring-buffer polling
+            // 5. Close DeviceHandle BEFORE SessionHandle: must not UAF/crash JVM
+            PeripheralLink.DeviceHandle earlyDev = pl.connect("sim-tcp:192.0.2.10:9100", 1000);
+            PeripheralLink.SessionHandle lateSess = earlyDev.openSession("pl-ref-lp1");
+            earlyDev.close();
+            boolean caughtClosed = false;
+            try {
+                lateSess.sendCommand("@ID?", true, 500);
+            } catch (PeripheralLinkException expected) {
+                caughtClosed = true;
+            }
+            lateSess.close();
+            if (!caughtClosed) throw new AssertionError("Expected PeripheralLinkException after DeviceHandle closed before SessionHandle");
+
+            // 6. Diagnostics ring-buffer polling
             String diag = pl.pollDiagnosticsJson(32);
             if (!diag.startsWith("[")) throw new AssertionError("Invalid diagnostics JSON");
             System.out.println("JAVA_JNI_8PLUS_TEST_PASSED (SDK=" + pl.sdkVersion() + ", ABI=v" + pl.abiVersion() + ")");

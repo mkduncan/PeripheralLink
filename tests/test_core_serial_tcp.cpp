@@ -625,6 +625,38 @@ void test_capability_gating_and_fidelity_defaults() {
     CHECK((*mock_disc)[0].fidelity == pl::FidelityLevel::V0);
 }
 
+void test_c_abi_close_device_before_session_no_uaf() {
+    pl_context_t ctx = nullptr;
+    CHECK(pl_context_create(&ctx) == PL_OK);
+    pl_device_t dev = nullptr;
+    CHECK(pl_connect_uri(ctx, "sim-tcp:192.0.2.10:9100", 1000, &dev) == PL_OK);
+    pl_session_t sess = nullptr;
+    CHECK(pl_session_create(ctx, dev, "pl-ref-lp1", &sess) == PL_OK);
+
+    char reply[256] = {};
+    size_t rlen = sizeof(reply);
+    CHECK(pl_session_command(sess, "@ID?", true, reply, &rlen, 1000) == PL_OK);
+    CHECK(std::string_view(reply).find("PL-REF-LP1") != std::string_view::npos);
+
+    /* Close device handle BEFORE destroying session: session holds shared_ptr ownership so
+     * subsequent calls must fail cleanly with PL_ERR_NOT_OPEN and zero use-after-free. */
+    pl_device_close(dev);
+    dev = nullptr;
+
+    /* Heap churn to expose any dangling pointer under both normal runs and ASan */
+    std::vector<std::vector<uint8_t>> churn;
+    for (int i = 0; i < 64; ++i) churn.emplace_back(256, static_cast<uint8_t>(0xA5));
+
+    rlen = sizeof(reply);
+    int32_t rc = pl_session_command(sess, "@ID?", true, reply, &rlen, 500);
+    CHECK(rc == PL_ERR_NOT_OPEN);
+    int32_t lrc = pl_session_check_liveness(sess, 500);
+    CHECK(lrc == PL_ERR_NOT_OPEN);
+
+    pl_session_destroy(sess);
+    pl_context_destroy(ctx);
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +670,7 @@ int main() {
     test_audit_hardening_regressions();
     test_silent_peer_liveness_and_first_byte_timeout();
     test_capability_gating_and_fidelity_defaults();
+    test_c_abi_close_device_before_session_no_uaf();
 
     if (g_fail > 0) {
         std::cerr << "Core serial/TCP test suite FAILED with " << g_fail << " error(s).\n";
