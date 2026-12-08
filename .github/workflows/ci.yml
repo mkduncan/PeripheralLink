@@ -1,10 +1,15 @@
 name: PeripheralLink CI (Modern & Legacy Matrix)
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'ci/**' ]
   pull_request:
     branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -13,6 +18,7 @@ jobs:
   hygiene:
     name: Hygiene & Allowlist Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +29,7 @@ jobs:
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +79,7 @@ jobs:
   linux-modern-and-legacy:
     name: Linux ${{ matrix.label }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -107,16 +115,17 @@ jobs:
   macos-modern-and-legacy:
     name: macOS ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: Modern Apple Silicon (arm64, 13.0+)
-            runner: macos-14
+            runner: macos-15
             arch: arm64
             target: "13.0"
           - label: Legacy Intel (x86_64, 10.15+)
-            runner: macos-13
+            runner: macos-15-intel
             arch: x86_64
             target: "10.15"
     steps:
