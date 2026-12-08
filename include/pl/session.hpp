@@ -31,12 +31,19 @@ namespace pl {
  *  - Non-idempotent resend prohibition
  */
 
+enum class ReplyTermination : uint8_t {
+    IdleGap,
+    HardCap,
+    NoReply
+};
+
 struct CommandResult {
     std::string reply;
     std::vector<std::string> unsolicited_captured;
     bool hit_hard_cap{false};
     bool echo_stripped{false};
     uint32_t elapsed_ms{0};
+    ReplyTermination termination{ReplyTermination::IdleGap};
 };
 
 struct BulkDownloadOptions {

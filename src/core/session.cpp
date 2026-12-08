@@ -150,10 +150,15 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
     uint32_t cap_ms = std::min(cfg_.reply_hard_cap_ms, std::max<uint32_t>(1u, deadline.remaining_ms()));
     auto hard_end = start + std::chrono::milliseconds(cap_ms);
     uint32_t idle_gap = cfg_.idle_gap_ms == 0 ? 50u : cfg_.idle_gap_ms;
+    uint32_t first_byte_ms = cfg_.first_byte_timeout_ms > 0
+                           ? std::min(cfg_.first_byte_timeout_ms, cap_ms)
+                           : std::min(cap_ms, std::max<uint32_t>(idle_gap * 4u, 200u));
+    auto first_byte_end = start + std::chrono::milliseconds(first_byte_ms);
 
     std::string raw;
     bool got_any = false;
     bool hit_cap = false;
+    bool no_reply = false;
     std::array<std::byte, 4096> buf{};
 
     while (true) {
@@ -163,12 +168,31 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         auto now = std::chrono::steady_clock::now();
         if (now >= hard_end) {
             hit_cap = true;
+            if (!got_any) no_reply = true;
+            break;
+        }
+        if (!got_any && now >= first_byte_end) {
+            no_reply = true;
             break;
         }
         auto rem_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(hard_end - now).count());
-        if (rem_ms == 0) { hit_cap = true; break; }
+        if (rem_ms == 0) {
+            hit_cap = true;
+            if (!got_any) no_reply = true;
+            break;
+        }
 
-        uint32_t slice_ms = got_any ? std::min(idle_gap, rem_ms) : std::min(rem_ms, std::max(idle_gap, 100u));
+        uint32_t slice_ms = idle_gap;
+        if (got_any) {
+            slice_ms = std::min(idle_gap, rem_ms);
+        } else {
+            auto rem_fb = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(first_byte_end - now).count());
+            if (rem_fb == 0) {
+                no_reply = true;
+                break;
+            }
+            slice_ms = std::min(rem_fb, std::max(idle_gap, 50u));
+        }
         auto r = stream->read(buf, Deadline::from_ms(slice_ms), stop);
         if (r && *r > 0) {
             got_any = true;
@@ -185,6 +209,10 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
                     /* Idle gap reached: reply complete! */
                     break;
                 }
+                if (std::chrono::steady_clock::now() >= first_byte_end) {
+                    no_reply = true;
+                    break;
+                }
                 continue;
             }
             if (r.error().code == ErrorCode::Cancelled) {
@@ -195,11 +223,18 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         } else {
             /* 0 bytes read */
             if (got_any) break;
+            if (std::chrono::steady_clock::now() >= first_byte_end) {
+                no_reply = true;
+                break;
+            }
         }
     }
 
     CommandResult res;
     res.hit_hard_cap = hit_cap;
+    res.termination = !got_any ? ReplyTermination::NoReply
+                    : (hit_cap ? ReplyTermination::HardCap : ReplyTermination::IdleGap);
+    (void)no_reply;
     res.elapsed_ms = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     res.reply = normalize_and_filter_lines(raw, sent_cmd, res.echo_stripped, res.unsolicited_captured, true);
@@ -442,7 +477,15 @@ Result<BulkDownloadResult> DeviceSession::bulk_download(std::string_view begin_c
 
 Result<CommandResult> DeviceSession::check_liveness(Deadline deadline, std::stop_token stop) {
     std::string cmd = cfg_.liveness_command.empty() ? "@STAT?" : cfg_.liveness_command;
-    return send_command(cmd, true, deadline, stop);
+    auto r = send_command(cmd, true, deadline, stop);
+    if (!r) return r;
+    if (r->termination == ReplyTermination::NoReply || r->reply.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::Timeout,
+            "Liveness probe received no reply from device",
+            "session", "check_liveness"));
+    }
+    return r;
 }
 
 Result<std::vector<std::string>> DeviceSession::poll_monitor(uint32_t wait_ms, std::stop_token stop) {

@@ -496,6 +496,53 @@ void test_audit_hardening_regressions() {
     }
 }
 
+void test_silent_peer_liveness_and_first_byte_timeout() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(4242);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_serial_provider_descriptor(hub)).has_value());
+
+    /* Silent peer: send_command must terminate early with ReplyTermination::NoReply (not stall to hard cap),
+     * and check_liveness MUST fail with ErrorCode::Timeout rather than reporting healthy. */
+    auto dev = reg.create_from_uri("sim-serial:send-only@9600,8N1,none");
+    CHECK(dev.has_value() && (*dev)->open(pl::Deadline::from_ms(500)).has_value());
+
+    pl::ProfileSessionConfig cfg{};
+    cfg.line_ending = pl::LineEnding::CRLF;
+    cfg.idle_gap_ms = 20;
+    cfg.reply_hard_cap_ms = 1500;
+    cfg.first_byte_timeout_ms = 80;
+    pl::DeviceSession silent_sess(**dev, cfg, &diag);
+
+    auto cmd_res = silent_sess.send_command("@ID?", true, pl::Deadline::from_ms(1500));
+    CHECK(cmd_res.has_value());
+    CHECK(cmd_res->termination == pl::ReplyTermination::NoReply);
+    CHECK(cmd_res->reply.empty());
+    CHECK(cmd_res->elapsed_ms < 600);
+
+    auto live_res = silent_sess.check_liveness(pl::Deadline::from_ms(1500));
+    CHECK(!live_res.has_value() && live_res.error().code == pl::ErrorCode::Timeout);
+
+    /* Responsive peer: check_liveness passes with ReplyTermination::IdleGap */
+    auto live_dev = reg.create_from_uri("sim-serial:ref-lp1@115200,8N1,none");
+    CHECK(live_dev.has_value() && (*live_dev)->open(pl::Deadline::from_ms(500)).has_value());
+    pl::DeviceSession live_sess(**live_dev, cfg, &diag);
+    auto ok_live = live_sess.check_liveness(pl::Deadline::from_ms(1000));
+    CHECK(ok_live.has_value() && ok_live->termination == pl::ReplyTermination::IdleGap && !ok_live->reply.empty());
+
+    /* C ABI pl_session_check_liveness also rejects silent peer with PL_ERR_TIMEOUT */
+    pl_context_t ctx = nullptr;
+    CHECK(pl_context_create(&ctx) == PL_OK);
+    pl_device_t cdev = nullptr;
+    CHECK(pl_connect_uri(ctx, "sim-serial:send-only@9600,8N1,none", 500, &cdev) == PL_OK);
+    pl_session_t csess = nullptr;
+    CHECK(pl_session_create(ctx, cdev, "pl-ref-lp1", &csess) == PL_OK);
+    CHECK(pl_session_check_liveness(csess, 1000) == PL_ERR_TIMEOUT);
+    pl_session_destroy(csess);
+    pl_device_close(cdev);
+    pl_context_destroy(ctx);
+}
+
 } // namespace
 
 int main() {
@@ -507,6 +554,7 @@ int main() {
     test_recorder_pcapng_btsnoop_and_redaction();
     test_conformance_kit_and_c_abi();
     test_audit_hardening_regressions();
+    test_silent_peer_liveness_and_first_byte_timeout();
 
     if (g_fail > 0) {
         std::cerr << "Core serial/TCP test suite FAILED with " << g_fail << " error(s).\n";
