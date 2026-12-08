@@ -13,20 +13,32 @@ OUT="/tmp/pl_linux_full"
 rm -rf "$OUT"
 mkdir -p "$OUT/obj"
 
-echo "=== [1/4] Compile PeripheralLink-Contract (freestanding C11) ==="
+echo "=== [1/4] Compile & Test PeripheralLink-Contract (freestanding C11) ==="
 gcc -std=c11 -ffreestanding -O2 -Wall -Wextra -Wpedantic -Werror -Wconversion \
     -I"$WS/PeripheralLink-Contract/include" \
     -c "$WS/PeripheralLink-Contract/src/pl_contract_wire.c" -o "$OUT/obj/pl_contract_wire.o"
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+    -I"$WS/PeripheralLink-Contract/include" -I"$WS/PeripheralLink-Contract/vectors" \
+    "$WS/PeripheralLink-Contract/tests/test_contract.c" "$OUT/obj/pl_contract_wire.o" \
+    -o "$OUT/test_contract"
+"$OUT/test_contract"
 
-echo "=== [2/4] Compile PeripheralLink-Provider-Rfc2217 (.so via dlopen ABI v1) ==="
+echo "=== [2/4] Compile & Test PeripheralLink-Provider-Rfc2217 (.so + POSIX SIGPIPE/RFC2217 suite) ==="
 g++ -std=c++23 -O2 -fPIC -shared -Wall -Wextra -Wpedantic \
     -I"$WS/PeripheralLink/include" \
     "$WS/PeripheralLink-Provider-Rfc2217/src/rfc2217_provider.cpp" \
     -o "$OUT/libpl_provider_rfc2217.so" -lpthread
 mkdir -p "$WS/PeripheralLink-Provider-Rfc2217/build/linux-gcc"
 cp "$OUT/libpl_provider_rfc2217.so" "$WS/PeripheralLink-Provider-Rfc2217/build/linux-gcc/libpl_provider_rfc2217.so"
+g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+    -I"$WS/PeripheralLink/include" \
+    "$WS/PeripheralLink-Provider-Rfc2217/src/rfc2217_provider.cpp" \
+    "$WS/PeripheralLink-Provider-Rfc2217/tests/test_rfc2217_provider.cpp" \
+    -lpthread -o "$OUT/test_rfc2217_provider"
+"$OUT/test_rfc2217_provider"
 
 echo "=== [3/4] Compile & Test PeripheralLink SDK (all 6 built-in providers + 7 test suites + CLI) ==="
+PL_DEFS="-DPL_ENABLE_SERIAL=1 -DPL_ENABLE_ETHERNET=1 -DPL_ENABLE_USB=1 -DPL_ENABLE_PARALLEL=1 -DPL_ENABLE_BLUETOOTH=1 -DPL_ENABLE_WIFI=1"
 SDK_SRCS="
 src/core/json.cpp
 src/core/diagnostics.cpp
@@ -56,7 +68,7 @@ src/providers/wifi/wifi_provider.cpp
 OBJS="$OUT/obj/pl_contract_wire.o"
 for s in $SDK_SRCS; do
     base="$(echo "$s" | tr '/.' '__')"
-    g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+    g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
         -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
         -c "$WS/PeripheralLink/$s" -o "$OUT/obj/$base.o"
     OBJS="$OBJS $OUT/obj/$base.o"
@@ -64,7 +76,7 @@ done
 ar rcs "$OUT/libperipherallink.a" $OBJS
 
 for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_parallel_scenarios test_tier2_extensions test_soak_stress; do
-    g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+    g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
         -DPL_SOURCE_DIR="\"$WS/PeripheralLink\"" \
         -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
         "$WS/PeripheralLink/tests/$t.cpp" "$OUT/libperipherallink.a" \
@@ -73,7 +85,7 @@ for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_p
     "$OUT/$t"
 done
 
-g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
+g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
     -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
     "$WS/PeripheralLink/src/cli/main.cpp" "$OUT/libperipherallink.a" \
     -lpthread -ldl -o "$OUT/pl-cli"
