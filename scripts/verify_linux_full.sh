@@ -32,10 +32,9 @@ mkdir -p "$WS/PeripheralLink-Provider-Rfc2217/build/linux-gcc"
 cp "$OUT/libpl_provider_rfc2217.so" "$WS/PeripheralLink-Provider-Rfc2217/build/linux-gcc/libpl_provider_rfc2217.so"
 g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic \
     -I"$WS/PeripheralLink/include" \
-    "$WS/PeripheralLink-Provider-Rfc2217/src/rfc2217_provider.cpp" \
     "$WS/PeripheralLink-Provider-Rfc2217/tests/test_rfc2217_provider.cpp" \
-    -lpthread -o "$OUT/test_rfc2217_provider"
-"$OUT/test_rfc2217_provider"
+    -lpthread -ldl -o "$OUT/test_rfc2217_provider"
+"$OUT/test_rfc2217_provider" "$OUT/libpl_provider_rfc2217.so"
 
 echo "=== [3/4] Compile & Test PeripheralLink SDK (all 6 built-in providers + 7 test suites + CLI) ==="
 PL_DEFS="-DPL_ENABLE_SERIAL=1 -DPL_ENABLE_ETHERNET=1 -DPL_ENABLE_USB=1 -DPL_ENABLE_PARALLEL=1 -DPL_ENABLE_BLUETOOTH=1 -DPL_ENABLE_WIFI=1"
