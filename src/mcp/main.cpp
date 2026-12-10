@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
             res["protocolVersion"] = "2025-03-26";
             pl::JsonValue sinfo = pl::JsonValue::object();
             sinfo["name"] = "peripherallink-mcp";
-            sinfo["version"] = "0.1.1";
+            sinfo["version"] = "0.1.2";
             res["serverInfo"] = std::move(sinfo);
             pl::JsonValue caps = pl::JsonValue::object();
             caps["tools"] = pl::JsonValue::object();

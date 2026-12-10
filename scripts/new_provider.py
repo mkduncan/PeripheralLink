@@ -9,7 +9,7 @@ import os
 import sys
 
 CMAKE_TMPL = """cmake_minimum_required(VERSION 3.24)
-project(PeripheralLinkProvider_{NAME_CAP} VERSION 0.1.1 LANGUAGES CXX)
+project(PeripheralLinkProvider_{NAME_CAP} VERSION 0.1.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(PL_SDK_INCLUDE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/../PeripheralLink/include" CACHE PATH "PeripheralLink public include dir")
 add_library(pl_provider_{NAME} SHARED src/{NAME}_provider.cpp)
@@ -51,7 +51,7 @@ extern "C" PL_PLUGIN_EXPORT int32_t pl_provider_v1_init(const PlHostApiV1*, PlPr
     out->provider_id = "io.github.mkduncan.peripherallink.ext.{NAME}";
     out->transport_kind = "{NAME}";
     out->display_name = "{NAME_CAP} Custom Transport Provider";
-    out->version = "0.1.1";
+    out->version = "0.1.2";
     out->uri_schemes = kSchemes;
     out->capabilities = kCaps;
     out->config_schema_json = kSchema;

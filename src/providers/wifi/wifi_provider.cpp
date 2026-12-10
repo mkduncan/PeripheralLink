@@ -303,7 +303,7 @@ PlProviderDescriptorV1 make_wifi_provider_descriptor(std::shared_ptr<SimulationH
     d.provider_id = "io.github.mkduncan.peripherallink.wifi";
     d.transport_kind = "wifi";
     d.display_name = "Wi-Fi Access Management (Native Read-Only / Virtual Radio)";
-    d.version = "0.1.1";
+    d.version = "0.1.2";
     d.uri_schemes = kWifiSchemes;
     d.capabilities = kWifiCaps;
     d.config_schema_json = kWifiConfigSchema;

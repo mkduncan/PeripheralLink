@@ -689,7 +689,7 @@ PlProviderDescriptorV1 make_ethernet_provider_descriptor(std::shared_ptr<Simulat
     d.provider_id = "io.github.mkduncan.peripherallink.ethernet";
     d.transport_kind = "ethernet";
     d.display_name = "Ethernet & IP (TCP/UDP IPv4+IPv6, Sim)";
-    d.version = "0.1.1";
+    d.version = "0.1.2";
     d.uri_schemes = kEthSchemes;
     d.capabilities = kEthCaps;
     d.config_schema_json = kEthernetConfigSchema;

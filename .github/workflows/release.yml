@@ -172,7 +172,8 @@ jobs:
           test -x "$STAGE/bin/pl-cli"
           test -f "$STAGE/include/pl/c_api.h"
           test -f "$STAGE/include/pl/extension_abi.h"
-          test -f "$STAGE/include/pl_contract/pl_contract.h"
+          test -f "$STAGE/include/pl_contract/pl_contract_wire.h"
+          test -f "$STAGE/include/pl_contract/pl_contract_defs.h"
 
           mkdir -p out meta
           python3 - <<'PY'
@@ -221,7 +222,7 @@ jobs:
 
           if (-not (Test-Path "$stage/bin/pl-cli.exe")) { throw "Missing pl-cli.exe in staged install" }
           if (-not (Test-Path "$stage/include/pl/c_api.h")) { throw "Missing public SDK header pl/c_api.h" }
-          if (-not (Test-Path "$stage/include/pl_contract/pl_contract.h")) { throw "Missing public contract header" }
+          if (-not (Test-Path "$stage/include/pl_contract/pl_contract_wire.h")) { throw "Missing public contract header" }
 
           New-Item -ItemType Directory -Force -Path out, meta | Out-Null
           $depOut = dumpbin /DEPENDENTS "$stage/bin/pl-cli.exe" | Out-String
