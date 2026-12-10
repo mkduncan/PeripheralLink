@@ -7,7 +7,7 @@ flowchart TB
     subgraph Apps["Consumers & Tools"]
         CLI["pl-cli"]
         Studio["PeripheralLink Studio (Win32/GDI+)"]
-        JNI["Java 8+ JNI Binding"]
+        JNI["Java 8 Bytecode JNI Binding"]
         MCP["MCP Virtual-Lab Server"]
         Runner["Multi-Interface Scenario Runner"]
         ExtApp["Third-Party / Independent OS Apps"]
@@ -26,7 +26,7 @@ flowchart TB
         OOT["Out-of-Tree Provider Plugin: rfc2217 (.dll/.so)"]
     end
 
-    Contract["PeripheralLink-Contract (Freestanding C11 v0.1.0, PLK1 wire major 1)"]
+    Contract["PeripheralLink-Contract (Freestanding C11 v0.1.1, PLK1 wire major 1)"]
 
     subgraph ProjectB["PeripheralLink-Virtualization (Project B)"]
         WinDrv["Windows: UMDF2 Serial | KMDF UdeCx USB | VHF HID | NetAdapterCx NIC"]
@@ -61,7 +61,7 @@ No transport is forced into a single byte-stream abstraction. Every open handle 
 | `"raw_frame"` | `IRawFrame` | Raw Ethernet / VLAN (extended) | `send_frame()`, `recv_frame()`, `mtu()`, `vlan_tag()` |
 | `"management"` | `IManagement` | Adapters, Wi-Fi scan/assoc, BT pairing, port ownership, Project B virtual lifecycle | `list_adapters()`, `port_owner()`, `pair()`, `remove_bond()`, `wifi_scan()`, `virtual_create()`, `virtual_remove()` |
 
-Explicit adapters (Planned — Not Yet Implemented in `v0.1.0`):
+Explicit adapters (Planned — Not Yet Implemented in `v0.1.1`):
 - `GattByteStreamAdapter` (*planned*): explicitly layers a byte stream over TX/RX GATT characteristics (never hides `IGattAttribute`).
 - `HttpMessageStreamAdapter` (*planned*): explicitly tunnels line/command payloads over HTTP CGI/form templates defined by a device profile.
 
@@ -78,8 +78,8 @@ IP addresses, MAC addresses, COM port names, and USB bus addresses are explicitl
 
 ## 4. Port Ownership & Recovery Separation (Section 9.7)
 
-- **Read-only diagnosis (`diagnose_port_owner` — partially implemented / OS lookups planned):** Reports structured error context (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`). Automated Restart Manager / Print Spooler queue ownership lookup on Windows and `/proc/*/fd` owner scanning on Linux are **planned / not yet implemented in `v0.1.0`**.
-- **Forcible recovery (`ForceRecoveryPolicy` — Planned, Not Yet Implemented in `v0.1.0`):** Planned separate opt-in privileged module, disabled by default, refusing execution unless explicitly authorized by operator flag + target VM/lab guard, recording every action to the audit log, and restoring pre-state on completion. No forcible recovery module exists in `v0.1.0`.
+- **Read-only diagnosis (`diagnose_port_owner` — partially implemented / OS lookups planned):** Reports structured error context (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`). Automated Restart Manager / Print Spooler queue ownership lookup on Windows and `/proc/*/fd` owner scanning on Linux are **planned / not yet implemented in `v0.1.1`**.
+- **Forcible recovery (`ForceRecoveryPolicy` — Planned, Not Yet Implemented in `v0.1.1`):** Planned separate opt-in privileged module, disabled by default, refusing execution unless explicitly authorized by operator flag + target VM/lab guard, recording every action to the audit log, and restoring pre-state on completion. No forcible recovery module exists in `v0.1.1`.
 
 ## 5. Structured Diagnostics Bus (Section 9.8)
 

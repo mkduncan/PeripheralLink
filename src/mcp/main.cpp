@@ -88,7 +88,7 @@ pl::JsonValue make_tools_list() {
 
     add_tool("pl_list_providers", "List all registered PeripheralLink transport providers and schemas",
              *pl::parse_json(R"({"type":"object","properties":{}})"));
-    add_tool("pl_discover_devices", "Discover virtual and physical devices (read-only)",
+    add_tool("pl_discover_devices", "Discover virtual and physical devices (read-only; active network probing is intentionally CLI-only)",
              *pl::parse_json(R"({"type":"object","properties":{}})"));
     add_tool("pl_send_command", "Send a PLDL command to a virtual device (physical writes require explicit operator approval)",
              *pl::parse_json(R"({"type":"object","required":["uri","command"],"properties":{"uri":{"type":"string","minLength":1},"command":{"type":"string","minLength":1,"maxLength":512},"idempotent":{"type":"boolean"}}})"));
@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
             res["protocolVersion"] = "2025-03-26";
             pl::JsonValue sinfo = pl::JsonValue::object();
             sinfo["name"] = "peripherallink-mcp";
-            sinfo["version"] = "0.1.0";
+            sinfo["version"] = "0.1.1";
             res["serverInfo"] = std::move(sinfo);
             pl::JsonValue caps = pl::JsonValue::object();
             caps["tools"] = pl::JsonValue::object();

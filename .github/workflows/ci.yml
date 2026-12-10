@@ -1,4 +1,4 @@
-name: PeripheralLink CI (Modern & Legacy Matrix)
+name: PeripheralLink CI (Modern & Legacy Matrix, Studio Capture, Fuzz, Coverage)
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ permissions:
 jobs:
   hygiene:
     name: Hygiene & Allowlist Scan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +28,7 @@ jobs:
 
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -39,21 +39,25 @@ jobs:
             preset: release
             check_win7_subsystem: false
             run_java_jni: true
+            run_studio_capture: true
           - label: Modern x86 (MSVC 32-bit)
             arch: x86
             preset: release
             check_win7_subsystem: false
             run_java_jni: false
-          - label: Legacy Windows 7 SP1 x64 (/MT, Subsystem 6.01)
+            run_studio_capture: false
+          - label: Targeted for Win7 x64 (/MT, PE 6.01; Never Run on Win7)
             arch: x64
             preset: win7-x64-legacy
             check_win7_subsystem: true
             run_java_jni: false
-          - label: Legacy Windows 7 SP1 x86 (/MT, SSE2, Subsystem 6.01)
+            run_studio_capture: false
+          - label: Targeted for Win7 x86 (/MT, SSE2, PE 6.01; Never Run on Win7)
             arch: x86
             preset: win7-x86-legacy
             check_win7_subsystem: true
             run_java_jni: false
+            run_studio_capture: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,7 +89,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
-      - name: Run CTest (8/8 incl. Draft 2020-12 Schema Gate)
+      - name: Run CTest (9/9 incl. Draft 2020-12 Schema & CLI Active Probe)
         shell: pwsh
         working-directory: PeripheralLink
         run: |
@@ -100,7 +104,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
-      - name: Verify Java 8+ Bytecode & Runtime JNI (x64)
+      - name: Verify Java 8 Bytecode (--release 8) & Runtime JNI (OpenJDK 17 x64)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
         working-directory: PeripheralLink
@@ -111,7 +115,38 @@ jobs:
           javac --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
           $jniDll = (Resolve-Path "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll").Path
           java -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll"
-      - name: Verify PE Subsystem 6.01 (Windows 7 Legacy Target)
+      - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
+        if: ${{ matrix.run_studio_capture == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $capDir = "build/studio-captures"
+          if (Test-Path $capDir) { Remove-Item -Recurse -Force $capDir }
+          & "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-studio.exe" --capture-screenshots $capDir
+          if ($LASTEXITCODE -ne 0) { throw "pl-studio.exe --capture-screenshots failed with exit $LASTEXITCODE" }
+          foreach ($f in @(
+            "studio-01-device-explorer.png",
+            "studio-02-schema-config.png",
+            "studio-03-traffic-console-lab.png",
+            "studio-04-verification-dashboard.png"
+          )) {
+            $p = Join-Path $capDir $f
+            if (-not (Test-Path $p)) { throw "Missing captured screenshot: $p" }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $p).Path)
+            if ($bytes.Length -lt 10000) { throw "Screenshot too small ($($bytes.Length) bytes): $p" }
+            $sig = ($bytes[0..7] | ForEach-Object { $_.ToString('X2') }) -join ''
+            if ($sig -ne '89504E470D0A1A0A') { throw "Invalid PNG signature ($sig): $p" }
+            Write-Host "Verified Studio screenshot $f ($($bytes.Length) bytes)"
+          }
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.run_studio_capture == true }}
+        with:
+          name: studio-screenshots-windows-2025
+          path: PeripheralLink/build/studio-captures/*.png
+          retention-days: 14
+      - name: Verify PE Subsystem 6.01 (Windows 7 Target Build)
         if: ${{ matrix.check_win7_subsystem == true }}
         shell: pwsh
         working-directory: PeripheralLink
@@ -128,6 +163,8 @@ jobs:
     name: Linux ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     strategy:
       fail-fast: false
       matrix:
@@ -138,11 +175,11 @@ jobs:
           - label: Legacy x86_64 (Static libgcc/libstdc++)
             preset: linux-x64-legacy
             run_fuzz: false
-          - label: Clang ASan + UBSan
+          - label: Clang ASan + Fatal UBSan
             preset: clang-san
             extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
             run_fuzz: false
-          - label: Clang libFuzzer Smoke (3 targets)
+          - label: Clang libFuzzer (3x60s, ASan + Fatal UBSan)
             preset: clang-fuzz
             extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
             run_fuzz: true
@@ -167,13 +204,65 @@ jobs:
         run: |
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
-      - name: Run Bounded libFuzzer Smoke Campaigns (ASan + UBSan)
+      - name: Run 60s/Target libFuzzer Campaigns (ASan + Fatal UBSan)
         if: ${{ matrix.run_fuzz == true }}
         working-directory: PeripheralLink
         run: |
-          ./build/${{ matrix.preset }}/fuzz_json_profile -runs=20000 -max_total_time=15
-          ./build/${{ matrix.preset }}/fuzz_snmp_ber -runs=20000 -max_total_time=15
-          ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -runs=20000 -max_total_time=15
+          ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
+          ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
+          ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -max_total_time=60 -print_final_stats=1
+
+  linux-clang-coverage:
+    name: Linux Clang llvm-cov Coverage Report (Report-Only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja, Clang 19, LLVM 19 & python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
+      - name: Configure, Build & Exercise Coverage Preset
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset coverage -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DPL_BUILD_MCP=ON
+          cmake --build build/coverage --parallel 4
+          export LLVM_PROFILE_FILE="$PWD/build/coverage/prof-%p-%m.profraw"
+          ctest --test-dir build/coverage --output-on-failure
+          python3 scripts/test_tcp_oracle.py build/coverage/pl-cli
+          python3 scripts/test_mcp_server.py build/coverage/pl-mcp-server
+          llvm-profdata-19 merge -sparse build/coverage/prof-*.profraw -o build/coverage/default.profdata
+          BINS=(
+            build/coverage/test_core_serial_tcp
+            -object=build/coverage/test_usb
+            -object=build/coverage/test_protocols
+            -object=build/coverage/test_bluetooth_wifi
+            -object=build/coverage/test_parallel_scenarios
+            -object=build/coverage/test_tier2_extensions
+            -object=build/coverage/test_soak_stress
+            -object=build/coverage/pl-cli
+            -object=build/coverage/pl-mcp-server
+          )
+          llvm-cov-19 report "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' | tee build/coverage/coverage-report.txt
+          llvm-cov-19 export "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' --summary-only > build/coverage/coverage-summary.json
+          {
+            echo "## PeripheralLink SDK Clang 19 llvm-cov Summary (Report-Only)"
+            echo '```'
+            tail -n 30 build/coverage/coverage-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-llvm-cov-report
+          path: |
+            PeripheralLink/build/coverage/coverage-report.txt
+            PeripheralLink/build/coverage/coverage-summary.json
+          retention-days: 14
 
   macos-modern-and-legacy:
     name: macOS ${{ matrix.label }}
