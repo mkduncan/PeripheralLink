@@ -2,6 +2,18 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [0.1.1] - 2026-12-10
+
+Pre-1.0 hardening, CLI-only bounded active probe, CI Studio capture, Linux `llvm-cov` reporting, fatal UBSan, sustained fuzzing, and automated workflow-built binary releases.
+
+### Changed
+- Bumped project, C ABI (`pl_sdk_version()`), CLI, MCP server, Studio GUI, and built-in provider version metadata to `0.1.1`.
+- Enabled fatal UndefinedBehaviorSanitizer (`-fno-sanitize-recover=all` and `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) across CMake sanitizer/fuzz targets and CI.
+- Exposed bounded IPv4 active TCP probing strictly in `pl-cli` (`pl-cli discover --probe <cidr> [--probe-port <p>] [--probe-max-hosts <n>] [--probe-timeout <ms>]`) with new CTest `cli_active_probe` (`9/9` total CTest suites); kept active probing absent from `pl-mcp-server` (guarded in `scripts/test_mcp_server.py`).
+- Updated `pl-studio` screenshot capture (`save_window_png`) to use a 32-bit `CreateDIBSection` and added automated `windows-2025` CI screenshot execution + 14-day artifact upload.
+- Added report-only `linux-clang-coverage` (`llvm-cov-19`) CI job, extended push fuzzing to 60 seconds per target across all 3 libFuzzer targets, and added weekly 3x10m `.github/workflows/fuzz.yml`.
+- Committed `siblings.lock` pinning all three sibling repositories to their `v0.1.1` releases, replaced stale `0.1.0` snapshots with build-derived CycloneDX 1.5 SBOM generation (`scripts/generate_release_sbom.py`), and updated `.github/workflows/release.yml` to build and publish `windows-x64`, `linux-x64`, and `macos-arm64` archives (`pl-cli`, SDK & Contract libs, public headers, profiles/schemas), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.
+
 ## [0.1.0] - 2026-12-07
 
 Initial pre-1.0 engineering preview (MIT License, copyright Michael Duncan).

@@ -53,7 +53,10 @@ JSON_VID_RE = re.compile(r'"(?:usb_)?vid"\s*:\s*(\d+)\b', re.IGNORECASE)
 MAC_ADDR_RE = re.compile(
     r"(?<![0-9A-Fa-f:])([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})(?![0-9A-Fa-f:])"
 )
-NOREPLY_EMAIL_RE = re.compile(r"^(?:\d+\+)?[A-Za-z0-9._-]+@users\.noreply\.github\.com$", re.IGNORECASE)
+NOREPLY_EMAIL_RE = re.compile(
+    r"^(?:(?:\d+\+)?[A-Za-z0-9._-]+@users\.noreply\.github\.com|noreply@github\.com)$",
+    re.IGNORECASE,
+)
 
 SKIP_DIRS = {".git", "build", "out", "__pycache__", "node_modules"}
 

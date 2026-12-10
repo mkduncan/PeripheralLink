@@ -350,7 +350,7 @@ PlProviderDescriptorV1 make_parallel_provider_descriptor(std::shared_ptr<Simulat
     d.provider_id = "io.github.mkduncan.peripherallink.parallel";
     d.transport_kind = "parallel";
     d.display_name = "Parallel (IEEE 1284 Forward Sink / ppdev / QEMU Parport)";
-    d.version = "0.1.0";
+    d.version = "0.1.1";
     d.uri_schemes = kParSchemes;
     d.capabilities = kParCaps;
     d.config_schema_json = kParallelConfigSchema;

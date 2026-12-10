@@ -791,7 +791,7 @@ PlProviderDescriptorV1 make_serial_provider_descriptor(std::shared_ptr<Simulatio
     d.provider_id = "io.github.mkduncan.peripherallink.serial";
     d.transport_kind = "serial";
     d.display_name = "Serial (RS-232/422/485, Virtual COM, PTY, Sim)";
-    d.version = "0.1.0";
+    d.version = "0.1.1";
     d.uri_schemes = kSerialSchemes;
     d.capabilities = kSerialCaps;
     d.config_schema_json = kSerialConfigSchema;

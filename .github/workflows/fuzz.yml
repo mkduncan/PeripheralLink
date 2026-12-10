@@ -1,0 +1,53 @@
+name: PeripheralLink Weekly Fuzz (3x10m Fatal ASan + UBSan)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  weekly-fuzz-sdk:
+    name: Weekly libFuzzer (3x10m, Fatal ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14
+      - name: Configure & Build Fuzz Targets
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset clang-fuzz -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
+          cmake --build build/clang-fuzz --target fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp --parallel 4
+      - name: Run 10-Minute Fuzz Campaigns (Each of 3 Targets)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          mkdir -p fuzz-artifacts
+          for t in fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp; do
+            echo "=== Running 600s fuzz campaign: $t ==="
+            ./build/clang-fuzz/$t -artifact_prefix=fuzz-artifacts/${t}- -max_total_time=600 -print_final_stats=1
+          done
+      - name: Upload Crash Artifacts on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-fuzz-crashes
+          path: PeripheralLink/fuzz-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

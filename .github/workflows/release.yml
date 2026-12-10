@@ -1,4 +1,4 @@
-name: PeripheralLink Release Packaging (SBOMs & Checksums)
+name: PeripheralLink Release Packaging (Binaries, SBOM, Checksums, Attestations)
 
 on:
   workflow_dispatch:
@@ -8,79 +8,307 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
+  cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  attestations: write
 
 jobs:
-  package-artifacts:
-    name: Build Unsigned Release Artifacts & CycloneDX SBOMs
-    runs-on: windows-latest
-    timeout-minutes: 30
+  resolve-and-gate:
+    name: Resolve Pinned Siblings, Hygiene & Exact-Commit CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      contract_tag: ${{ steps.lock.outputs.contract_tag }}
+      contract_sha: ${{ steps.lock.outputs.contract_sha }}
+      virt_tag: ${{ steps.lock.outputs.virt_tag }}
+      virt_sha: ${{ steps.lock.outputs.virt_sha }}
+      rfc_tag: ${{ steps.lock.outputs.rfc_tag }}
+      rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
+      ci_url: ${{ steps.gate.outputs.ci_url }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink
           fetch-depth: 0
+      - name: Read siblings.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          ct = sibs["mkduncan/PeripheralLink-Contract"]
+          vt = sibs["mkduncan/PeripheralLink-Virtualization"]
+          rf = sibs["mkduncan/PeripheralLink-Provider-Rfc2217"]
+          print(f"contract_tag={ct['tag']}")
+          print(f"contract_sha={ct['sha']}")
+          print(f"virt_tag={vt['tag']}")
+          print(f"virt_sha={vt['sha']}")
+          print(f"rfc_tag={rf['tag']}")
+          print(f"rfc_sha={rf['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
           fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          ref: ${{ steps.lock.outputs.virt_sha }}
           path: PeripheralLink-Virtualization
           fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ steps.lock.outputs.rfc_sha }}
           path: PeripheralLink-Provider-Rfc2217
           fetch-depth: 0
-      - name: Full-History Hygiene Gate
-        shell: pwsh
+      - name: Verify Exact Pinned SHAs & 4-Repo Hygiene
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python PeripheralLink/scripts/hygiene_scan.py --allowed-vid 1209 PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
+          set -euo pipefail
+          test "$(git -C PeripheralLink-Contract rev-parse HEAD)" = "${{ steps.lock.outputs.contract_sha }}"
+          test "$(git -C PeripheralLink-Virtualization rev-parse HEAD)" = "${{ steps.lock.outputs.virt_sha }}"
+          test "$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)" = "${{ steps.lock.outputs.rfc_sha }}"
+          python3 PeripheralLink/scripts/hygiene_scan.py --allowed-vid 1209 \
+            PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
+      - name: Verify Exact-Commit Green CI Gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CI_URL=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url --jq '[.[] | select(.conclusion=="success")][0].url // empty')
+          if [ -z "$CI_URL" ]; then
+            echo "::error::Release gate blocked: no green ci.yml run found for commit ${{ github.sha }}"
+            exit 1
+          fi
+          echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
+          echo "Verified green CI run: ${CI_URL}"
+
+  build-package:
+    name: Build & Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    needs: resolve-and-gate
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.resolve-and-gate.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract Checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C PeripheralLink-Contract rev-parse HEAD)" = "${{ needs.resolve-and-gate.outputs.contract_sha }}"
+      - name: Install Ninja & jsonschema (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3-jsonschema
+      - name: Install Ninja & jsonschema (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
       - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
         with:
           arch: x64
-      - name: Install Python jsonschema for Draft 2020-12 Gate
+      - name: Install jsonschema (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --quiet jsonschema
-      - name: Build & Verify Modern x64 + Win7 Legacy x64 + Contract + RFC2217
+      - name: Build, Test, Install & Archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/stage"
+          PYBIN="python3"
+          if [ -x /tmp/pl-venv/bin/python ]; then PYBIN="/tmp/pl-venv/bin/python"; fi
+
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract --parallel 4
+          ctest --test-dir build-contract --output-on-failure
+          cmake --install build-contract --prefix "$STAGE"
+
+          cmake -S PeripheralLink -B build-sdk -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STAGE" \
+            -DPython3_EXECUTABLE="$PYBIN" \
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk --parallel 4
+          ctest --test-dir build-sdk --output-on-failure
+          "$PYBIN" PeripheralLink/scripts/test_tcp_oracle.py build-sdk/pl-cli
+          cmake --install build-sdk --prefix "$STAGE"
+
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+
+          test -x "$STAGE/bin/pl-cli"
+          test -f "$STAGE/include/pl/c_api.h"
+          test -f "$STAGE/include/pl/extension_abi.h"
+          test -f "$STAGE/include/pl_contract/pl_contract.h"
+
+          mkdir -p out meta
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          plat = os.environ["PLAT"]
+          cli = "stage/bin/pl-cli"
+          if sys.platform.startswith("linux"):
+              out = subprocess.check_output(["ldd", cli], text=True)
+              deps = sorted({line.strip().split(" => ")[0] for line in out.splitlines() if " => " in line or ".so" in line})
+              tool = "ldd"
+          else:
+              out = subprocess.check_output(["otool", "-L", cli], text=True)
+              deps = sorted({line.strip().split(" (")[0] for line in out.splitlines()[1:] if line.strip()})
+              tool = "otool -L"
+          with open(f"meta/deps-{plat}.json", "w", encoding="utf-8") as f:
+              json.dump({"platform": plat, "tool": tool, "dependencies": deps}, f, indent=2)
+          PY
+          tar -czf "out/peripherallink-${TAG}-${PLAT}.tar.gz" -C "$STAGE" .
+      - name: Build, Test, Install & Archive (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S PeripheralLink-Contract -B PeripheralLink-Contract/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build PeripheralLink-Contract/build/msvc-x64 --parallel 4
-          ctest --test-dir PeripheralLink-Contract/build/msvc-x64 --output-on-failure
+          $stage = Join-Path $PWD "stage"
 
-          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build PeripheralLink-Provider-Rfc2217/build/msvc-x64 --parallel 4
-          ctest --test-dir PeripheralLink-Provider-Rfc2217/build/msvc-x64 --output-on-failure
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract --parallel 4
+          ctest --test-dir build-contract --output-on-failure
+          cmake --install build-contract --prefix "$stage"
 
-          cmake --preset release -S PeripheralLink -B PeripheralLink/build/msvc-x64
-          cmake --build PeripheralLink/build/msvc-x64 --parallel 4
-          ctest --test-dir PeripheralLink/build/msvc-x64 --output-on-failure
+          cmake -S PeripheralLink -B build-sdk -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$stage" `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk --parallel 4
+          ctest --test-dir build-sdk --output-on-failure
+          python PeripheralLink/scripts/test_tcp_oracle.py build-sdk/pl-cli.exe
+          cmake --install build-sdk --prefix "$stage"
 
-          cmake --preset win7-x64-legacy -S PeripheralLink -B PeripheralLink/build/win7-x64-legacy
-          cmake --build PeripheralLink/build/win7-x64-legacy --parallel 4
-          ctest --test-dir PeripheralLink/build/win7-x64-legacy --output-on-failure
-      - name: Generate CycloneDX 1.5 SBOMs, SHA256SUMS.txt & NOTICE.txt
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python PeripheralLink/scripts/generate_release_sbom.py --workspace . --out-dir release-bundle
+          Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
+          Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
+
+          if (-not (Test-Path "$stage/bin/pl-cli.exe")) { throw "Missing pl-cli.exe in staged install" }
+          if (-not (Test-Path "$stage/include/pl/c_api.h")) { throw "Missing public SDK header pl/c_api.h" }
+          if (-not (Test-Path "$stage/include/pl_contract/pl_contract.h")) { throw "Missing public contract header" }
+
+          New-Item -ItemType Directory -Force -Path out, meta | Out-Null
+          $depOut = dumpbin /DEPENDENTS "$stage/bin/pl-cli.exe" | Out-String
+          $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
+          @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
+          Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$($env:TAG)-$($env:PLAT).zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: peripherallink-release-sboms-and-checksums
-          path: release-bundle/
+          name: sdk-pkg-${{ matrix.platform }}
+          path: |
+            out/
+            meta/
           retention-days: 14
+
+  publish-release:
+    name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
+    runs-on: ubuntu-24.04
+    needs: [resolve-and-gate, build-package]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-pkg-*
+          path: staged-dl
+          merge-multiple: true
+      - name: Generate Build-Derived SBOM, NOTICE.txt & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist meta
+          find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
+          python3 scripts/generate_release_sbom.py \
+            --repo-root . \
+            --dist-dir dist \
+            --deps-dir meta \
+            --tag "${{ github.ref_name }}" \
+            --commit "${{ github.sha }}" \
+            --ci-run-url "${{ needs.resolve-and-gate.outputs.ci_url }}"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release-bundle
+          path: dist/
+          retention-days: 14
+      - name: Publish GitHub Pre-Release (on Version Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_URL: ${{ needs.resolve-and-gate.outputs.ci_url }}
+          CT_TAG: ${{ needs.resolve-and-gate.outputs.contract_tag }}
+          CT_SHA: ${{ needs.resolve-and-gate.outputs.contract_sha }}
+          VT_TAG: ${{ needs.resolve-and-gate.outputs.virt_tag }}
+          VT_SHA: ${{ needs.resolve-and-gate.outputs.virt_sha }}
+          RF_TAG: ${{ needs.resolve-and-gate.outputs.rfc_tag }}
+          RF_SHA: ${{ needs.resolve-and-gate.outputs.rfc_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          tag = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          ci_url = os.environ["CI_URL"]
+          notes = (
+              f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
+              "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, public C/C++ headers, and device profiles/schemas.\n\n"
+              "### Verified Release Gate & Sibling Pins\n"
+              f"- **CI Run (exact commit `{sha}`):** {ci_url}\n"
+              "- **Pinned Sibling Repositories (`siblings.lock`):**\n"
+              f"  - `mkduncan/PeripheralLink-Contract`: `{os.environ['CT_TAG']}` (`{os.environ['CT_SHA']}`)\n"
+              f"  - `mkduncan/PeripheralLink-Virtualization`: `{os.environ['VT_TAG']}` (`{os.environ['VT_SHA']}`)\n"
+              f"  - `mkduncan/PeripheralLink-Provider-Rfc2217`: `{os.environ['RF_TAG']}` (`{os.environ['RF_SHA']}`)\n"
+              "- **Included Binaries & Packages:** `windows-x64`, `linux-x64`, and `macos-arm64` archives containing `pl-cli`, static SDK & Contract libraries, CMake packages, public headers (`include/pl/*`, `include/pl_contract/*`), profiles, and schemas.\n"
+              "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json` from `siblings.lock`, archive hashes, and `dumpbin`/`ldd`/`otool` dependency capture), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
+              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode and is verified at runtime on OpenJDK 17 (CI) & OpenJDK 21 (local) x64 only. Native I/O exists only for Serial and TCP/UDP; USB, Parallel, Bluetooth, and Wi-Fi run simulated V1 (Windows `wlanapi` lists adapters only).\n"
+              "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
+          )
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            -R "${{ github.repository }}" \
+            --prerelease \
+            --verify-tag \
+            --title "PeripheralLink ${GITHUB_REF_NAME} (Pre-1.0 Preview)" \
+            --notes-file /tmp/release-notes.md

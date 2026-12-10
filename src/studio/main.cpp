@@ -190,7 +190,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
     g.DrawLine(&div_pen, 0, 56, W, 56);
 
     draw_text(g, "PeripheralLink Studio", 22, 14, 20, Color(255, 236, 242, 250), true);
-    draw_text(g, "v0.1.0  |  Vendor-Neutral Connectivity & Hardware-Free Verification Lab", 232, 20, 13, Color(255, 138, 158, 184));
+    draw_text(g, "v0.1.1  |  Vendor-Neutral Connectivity & Hardware-Free Verification Lab", 232, 20, 13, Color(255, 138, 158, 184));
 
     /* Fidelity & status pill (Windows host fidelity V1/V2) */
     fill_rounded_card(g, static_cast<float>(W - 250), 14, 228, 28, Color(255, 21, 56, 42), Color(255, 48, 180, 120));
@@ -395,7 +395,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
     SolidBrush foot_bg(Color(255, 22, 29, 41));
     g.FillRectangle(&foot_bg, 0, H - 26, W, 26);
     std::string host_arch = (sizeof(void*) == 8) ? "Windows x64" : "Windows x86";
-    draw_text(g, "Contract: PLK1 v0.1.0  |  Extension ABI: v1  |  Host: " + host_arch + "  |  Read-only startup snapshot viewer (click tabs 1-4)",
+    draw_text(g, "Contract: PLK1 v0.1.1  |  Extension ABI: v1  |  Host: " + host_arch + "  |  Read-only startup snapshot viewer (click tabs 1-4)",
               16, static_cast<float>(H - 20), 11, Color(255, 136, 154, 178));
 }
 
@@ -423,23 +423,39 @@ bool save_window_png(HWND hwnd, const std::wstring& path) {
 
     HDC hdc = GetDC(hwnd);
     HDC memdc = CreateCompatibleDC(hdc);
-    HBITMAP hbm = CreateCompatibleBitmap(hdc, w, h);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(memdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memdc || !hbm) {
+        if (hbm) DeleteObject(hbm);
+        if (memdc) DeleteDC(memdc);
+        if (hdc) ReleaseDC(hwnd, hdc);
+        return false;
+    }
     HGDIOBJ old = SelectObject(memdc, hbm);
 
-    /* Render via authentic WM_PRINTCLIENT from the live running window */
+    /* Render via authentic WM_PRINTCLIENT into a 32bpp DIB so headless CI runners capture full RGB */
     SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memdc), PRF_CLIENT | PRF_CHILDREN);
 
     CLSID png_clsid{};
     bool ok = false;
     if (get_png_encoder_clsid(&png_clsid) >= 0) {
         Bitmap bmp(hbm, nullptr);
-        ok = (bmp.Save(path.c_str(), &png_clsid, nullptr) == Ok);
+        if (bmp.GetLastStatus() == Ok) {
+            ok = (bmp.Save(path.c_str(), &png_clsid, nullptr) == Ok);
+        }
     }
 
     SelectObject(memdc, old);
     DeleteObject(hbm);
     DeleteDC(memdc);
-    ReleaseDC(hwnd, hdc);
+    if (hdc) ReleaseDC(hwnd, hdc);
     return ok;
 }
 
@@ -513,7 +529,7 @@ int main(int argc, char** argv) {
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PeripheralLink Studio v0.1.0",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PeripheralLink Studio v0.1.1",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 740,
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {

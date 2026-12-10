@@ -69,7 +69,16 @@ def main():
 
     # 1. initialize (notification emitted zero reply so lines[1] is id=2!)
     assert lines[0]["result"]["serverInfo"]["name"] == "peripherallink-mcp"
-    assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) >= 5
+    tools = lines[1]["result"]["tools"]
+    assert lines[1]["id"] == 2 and len(tools) >= 5
+    # Active probing MUST remain CLI-only (agents must not scan networks via MCP)
+    for t in tools:
+        tname = t["name"].lower()
+        assert "probe" not in tname and "scan" not in tname, f"Unexpected scan/probe MCP tool: {t['name']}"
+        props = t.get("inputSchema", {}).get("properties", {})
+        assert "probe" not in props and "cidr" not in props and "subnet_cidr" not in props, (
+            f"Unexpected probe property in MCP tool {t['name']}: {props}"
+        )
     # 3. virtual send succeeds with untrusted-data wrapper
     r3 = json.loads(lines[2]["result"]["content"][0]["text"])
     assert not lines[2]["result"]["isError"]

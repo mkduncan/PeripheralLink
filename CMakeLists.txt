@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.1.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.1.1 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -148,8 +148,8 @@ function(pl_apply_flags target_name)
             target_link_options(${target_name} PRIVATE -fsanitize=address)
         endif()
         if(PL_ENABLE_UBSAN)
-            target_compile_options(${target_name} PRIVATE -fsanitize=undefined -fno-omit-frame-pointer)
-            target_link_options(${target_name} PRIVATE -fsanitize=undefined)
+            target_compile_options(${target_name} PRIVATE -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
         endif()
         if(PL_ENABLE_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             target_compile_options(${target_name} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
@@ -231,6 +231,11 @@ if(PL_BUILD_TESTS)
         add_test(NAME schema_validation
                  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate_schemas.py"
                          --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(PL_BUILD_CLI)
+            add_test(NAME cli_active_probe
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_probe.py"
+                             "$<TARGET_FILE:pl-cli>")
+        endif()
     endif()
 endif()
 
@@ -242,8 +247,8 @@ if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(fuzz_name fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp)
         add_executable(${fuzz_name} tests/fuzz_targets/${fuzz_name}.cpp)
         target_link_libraries(${fuzz_name} PRIVATE peripherallink)
-        target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -Wall -Wextra)
-        target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
+        target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra)
+        target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
     endforeach()
 endif()
 

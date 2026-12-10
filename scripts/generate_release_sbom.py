@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-PeripheralLink Release Packaging & CycloneDX 1.5 SBOM Generator.
+PeripheralLink Build-Derived Release Packaging, CycloneDX 1.5 SBOM & SHA256SUMS Generator.
 
-Generates:
-  - CycloneDX 1.5 JSON SBOMs for PeripheralLink, PeripheralLink-Contract,
-    PeripheralLink-Virtualization, and PeripheralLink-Provider-Rfc2217
-  - SHA256SUMS.txt covering generated SBOM manifests (and optionally local build
-    artifacts when --include-local-binaries is explicitly passed)
-  - NOTICE.txt documenting MIT licensing and signing/certification disclosures
+Reads:
+  - siblings.lock (exact sibling repo/tag/SHA pins)
+  - built release archives in --dist-dir (actual sizes + SHA-256 digests)
+  - captured per-platform dynamic library dependency files (`deps-*.json` from
+    dumpbin /DEPENDENTS, ldd, and otool -L) in --deps-dir
 
-Safety guarantees:
-  - Contains ZERO signing keys, certificates, or credentials.
-  - Makes ZERO claims of WHQL, EV, or third-party certification.
-  - Excludes unpublished local build/ binary hashes by default.
+Generates in --dist-dir:
+  - sbom-peripherallink.cdx.json (CycloneDX 1.5 JSON)
+  - NOTICE.txt
+  - SHA256SUMS.txt
 """
 import argparse
 import datetime
@@ -21,8 +20,6 @@ import json
 import os
 import sys
 import uuid
-
-RELEASE_VERSION = "0.1.0"
 
 
 def sha256_file(path: str) -> str:
@@ -33,143 +30,103 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def make_cdx_sbom(name: str, version: str, spdx_license: str, description: str,
-                  components: list, artifacts: list) -> dict:
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate build-derived CycloneDX 1.5 SBOM, NOTICE.txt, and SHA256SUMS.txt")
+    parser.add_argument("--repo-root", required=True)
+    parser.add_argument("--dist-dir", required=True)
+    parser.add_argument("--deps-dir", required=True)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--ci-run-url", default="")
+    args = parser.parse_args()
+
+    root = os.path.abspath(args.repo_root)
+    dist = os.path.abspath(args.dist_dir)
+    deps_dir = os.path.abspath(args.deps_dir)
+    ver = args.tag.lstrip("v")
+
+    with open(os.path.join(root, "siblings.lock"), "r", encoding="utf-8") as f:
+        siblings = json.load(f).get("siblings", [])
+
+    archives = sorted(
+        f for f in os.listdir(dist)
+        if os.path.isfile(os.path.join(dist, f)) and (f.endswith(".zip") or f.endswith(".tar.gz"))
+    )
+    if not archives:
+        print("ERROR: no release archives found in dist dir", file=sys.stderr)
+        return 1
+
+    components = []
+    for name in archives:
+        p = os.path.join(dist, name)
+        components.append({
+            "type": "file",
+            "name": name,
+            "version": ver,
+            "hashes": [{"alg": "SHA-256", "content": sha256_file(p)}],
+            "properties": [
+                {"name": "peripherallink:artifact_bytes", "value": str(os.path.getsize(p))}
+            ],
+        })
+
+    for s in siblings:
+        components.append({
+            "type": "library",
+            "name": s["repo"],
+            "version": s.get("tag", "").lstrip("v"),
+            "properties": [{"name": "peripherallink:pinned_sha", "value": s.get("sha", "")}],
+        })
+
+    if os.path.isdir(deps_dir):
+        for fname in sorted(os.listdir(deps_dir)):
+            if fname.startswith("deps-") and fname.endswith(".json"):
+                with open(os.path.join(deps_dir, fname), "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                plat = d.get("platform", fname)
+                for dep in d.get("dependencies", []):
+                    components.append({
+                        "type": "operating-system",
+                        "name": dep,
+                        "properties": [
+                            {"name": "peripherallink:platform", "value": plat},
+                            {"name": "peripherallink:discovery_tool", "value": d.get("tool", "")},
+                        ],
+                    })
+
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sbom = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
-        "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_DNS, f'{name}-{version}')}",
+        "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_DNS, f'PeripheralLink-{ver}-{args.commit}')}",
         "version": 1,
         "metadata": {
             "timestamp": ts,
-            "tools": [{"vendor": "PeripheralLink", "name": "generate_release_sbom.py", "version": RELEASE_VERSION}],
+            "tools": [{"vendor": "PeripheralLink", "name": "scripts/generate_release_sbom.py", "version": ver}],
             "component": {
-                "type": "library" if "Contract" in name or "Provider" in name else "application",
-                "name": name,
-                "version": version,
-                "description": description,
-                "licenses": [{"license": {"id": spdx_license}}],
+                "type": "application",
+                "name": "PeripheralLink",
+                "version": ver,
+                "description": "Vendor-neutral hardware connectivity SDK, deterministic simulator, CLI (`pl-cli`), and public headers.",
+                "licenses": [{"license": {"id": "MIT"}}],
                 "properties": [
-                    {"name": "peripherallink:license_status", "value": "MIT"},
-                    {"name": "peripherallink:signing_status", "value": "UNSIGNED_SOURCE_RELEASE"}
-                ]
-            }
+                    {"name": "peripherallink:commit", "value": args.commit},
+                    {"name": "peripherallink:ci_run_url", "value": args.ci_run_url},
+                    {"name": "peripherallink:signing_status", "value": "UNSIGNED_PRE_RELEASE_WITH_SLSA_ATTESTATION"},
+                ],
+            },
         },
         "components": components,
     }
-    if artifacts:
-        hashes = [
-            {"alg": "SHA-256", "content": sha256_file(a)} for a in artifacts[:1] if os.path.isfile(a)
-        ]
-        if hashes:
-            sbom["metadata"]["component"]["hashes"] = hashes
-    return sbom
 
+    sbom_path = os.path.join(dist, "sbom-peripherallink.cdx.json")
+    with open(sbom_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(sbom, f, indent=2)
+        f.write("\n")
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate CycloneDX SBOMs, SHA256SUMS, and NOTICE.txt")
-    parser.add_argument("--workspace", required=True, help="Root workspace directory containing all 4 repos")
-    parser.add_argument("--out-dir", required=True, help="Output directory for release manifests")
-    parser.add_argument("--version", default=RELEASE_VERSION, help=f"Release version (default: {RELEASE_VERSION})")
-    parser.add_argument(
-        "--include-local-binaries",
-        action="store_true",
-        help="Also hash local build/ binaries (omit for source-only repository commits)"
-    )
-    args = parser.parse_args()
-
-    ws = os.path.abspath(args.workspace)
-    out = os.path.abspath(args.out_dir)
-    ver = args.version
-    os.makedirs(out, exist_ok=True)
-
-    pl_dir = os.path.join(ws, "PeripheralLink")
-    ct_dir = os.path.join(ws, "PeripheralLink-Contract")
-    vt_dir = os.path.join(ws, "PeripheralLink-Virtualization")
-    rf_dir = os.path.join(ws, "PeripheralLink-Provider-Rfc2217")
-
-    sboms = [
-        (
-            "sbom-contract.cdx.json",
-            make_cdx_sbom(
-                "PeripheralLink-Contract", ver, "MIT",
-                "Freestanding C11 binary wire contract (PLK1) shared across user-mode SDK and virtual device driver cores (zero third-party runtime dependencies).",
-                [],
-                [os.path.join(ct_dir, "build", "msvc-x64", "peripherallink_contract.lib")] if args.include_local_binaries else []
-            )
-        ),
-        (
-            "sbom-peripherallink.cdx.json",
-            make_cdx_sbom(
-                "PeripheralLink", ver, "MIT",
-                "Vendor-neutral hardware connectivity SDK, deterministic simulator, CLI, Studio viewer, Java 8+ JNI binding, and MCP virtual-lab server (pre-1.0).",
-                [
-                    {"type": "library", "name": "PeripheralLink-Contract", "version": ver,
-                     "licenses": [{"license": {"id": "MIT"}}]},
-                    {"type": "operating-system", "name": "Windows System Libraries (Win32, Winsock2, WinSpool, SetupAPI, IPHelper, GDI+; dynamic WlanAPI & CancelIoEx)", "version": "6.01-10.0"},
-                    {"type": "operating-system", "name": "POSIX / Linux C Library (libc, libpthread, libdl)", "version": "glibc/musl"},
-                ],
-                [os.path.join(pl_dir, "build", "msvc-x64", "pl-cli.exe")] if args.include_local_binaries else []
-            )
-        ),
-        (
-            "sbom-virtualization.cdx.json",
-            make_cdx_sbom(
-                "PeripheralLink-Virtualization", ver, "MIT",
-                "Virtual peripheral driver cores and INF manifests (Windows WDF drivers not yet WDK-buildable), Linux PTY/netns/USB/BT/Wi-Fi orchestrators, lab VM provisioning kit, and QEMU QMP orchestrator (pre-1.0).",
-                [
-                    {"type": "library", "name": "PeripheralLink-Contract", "version": ver,
-                     "licenses": [{"license": {"id": "MIT"}}]},
-                ],
-                [os.path.join(vt_dir, "build", "msvc-x64", "pl_virt_cores.lib")] if args.include_local_binaries else []
-            )
-        ),
-        (
-            "sbom-provider-rfc2217.cdx.json",
-            make_cdx_sbom(
-                "PeripheralLink-Provider-Rfc2217", ver, "MIT",
-                "Out-of-tree RFC 2217 remote serial transport provider built solely against PeripheralLink Extension ABI v1 (pre-1.0).",
-                [
-                    {"type": "library", "name": "PeripheralLink Extension ABI Header (pl/extension_abi.h)", "version": ver,
-                     "licenses": [{"license": {"id": "MIT"}}]},
-                ],
-                [os.path.join(rf_dir, "build", "msvc-x64", "pl_provider_rfc2217.dll")] if args.include_local_binaries else []
-            )
-        ),
-    ]
-
-    checksum_targets = []
-    for fname, data in sboms:
-        p = os.path.join(out, fname)
-        with open(p, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
-        checksum_targets.append((fname, p))
-
-    if args.include_local_binaries:
-        binary_candidates = [
-            ("PeripheralLink/build/msvc-x64/pl-cli.exe", os.path.join(pl_dir, "build", "msvc-x64", "pl-cli.exe")),
-            ("PeripheralLink/build/msvc-x64/pl-studio.exe", os.path.join(pl_dir, "build", "msvc-x64", "pl-studio.exe")),
-            ("PeripheralLink/build/msvc-x64/pl-mcp-server.exe", os.path.join(pl_dir, "build", "msvc-x64", "pl-mcp-server.exe")),
-            ("PeripheralLink/build/msvc-x64/peripherallink_jni.dll", os.path.join(pl_dir, "build", "msvc-x64", "peripherallink_jni.dll")),
-            ("PeripheralLink/build/msvc-x86/peripherallink_jni.dll", os.path.join(pl_dir, "build", "msvc-x86", "peripherallink_jni.dll")),
-            ("PeripheralLink/build/win7-x64-legacy/pl-cli.exe", os.path.join(pl_dir, "build", "win7-x64-legacy", "pl-cli.exe")),
-            ("PeripheralLink/build/win7-x64-legacy/peripherallink_jni.dll", os.path.join(pl_dir, "build", "win7-x64-legacy", "peripherallink_jni.dll")),
-            ("PeripheralLink/build/win7-x86-legacy/pl-cli.exe", os.path.join(pl_dir, "build", "win7-x86-legacy", "pl-cli.exe")),
-            ("PeripheralLink/build/win7-x86-legacy/peripherallink_jni.dll", os.path.join(pl_dir, "build", "win7-x86-legacy", "peripherallink_jni.dll")),
-            ("PeripheralLink-Contract/build/msvc-x64/peripherallink_contract.lib", os.path.join(ct_dir, "build", "msvc-x64", "peripherallink_contract.lib")),
-            ("PeripheralLink-Provider-Rfc2217/build/msvc-x64/pl_provider_rfc2217.dll", os.path.join(rf_dir, "build", "msvc-x64", "pl_provider_rfc2217.dll")),
-            ("PeripheralLink-Provider-Rfc2217/build/msvc-x86/pl_provider_rfc2217.dll", os.path.join(rf_dir, "build", "msvc-x86", "pl_provider_rfc2217.dll")),
-        ]
-        for label, path in binary_candidates:
-            if os.path.isfile(path):
-                checksum_targets.append((label, path))
-
-    notice_path = os.path.join(out, "NOTICE.txt")
+    notice_path = os.path.join(dist, "NOTICE.txt")
     with open(notice_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(
-            f"PeripheralLink Suite (v{ver}) — License & Certification Notice\n"
+            f"PeripheralLink Suite ({args.tag}) — License & Certification Notice\n"
             "==============================================================\n\n"
             "1. LICENSE\n"
             "   Copyright (c) 2026 Michael Duncan.\n"
@@ -181,28 +138,25 @@ def main() -> int:
             "                                        carry a separate GPL-2.0-only license)\n"
             "     - PeripheralLink-Provider-Rfc2217: MIT\n\n"
             "2. THIRD-PARTY RUNTIME DEPENDENCIES\n"
-            "   Zero third-party open-source libraries are vendored or linked into the runtime\n"
-            "   binaries. All repositories depend strictly on standard C11/C++23 runtimes and\n"
-            "   standard OS APIs (Win32/Winsock2/WinSpool/SetupAPI/IPHelper/GDI+, dynamic WlanAPI,\n"
-            "   POSIX libc/pthread/dl).\n\n"
+            "   Zero third-party libraries are vendored or linked into the SDK binaries.\n"
+            "   Captured per-platform OS dynamic dependencies (dumpbin /DEPENDENTS, ldd, otool -L)\n"
+            "   and exact sibling pins (siblings.lock) are recorded in sbom-peripherallink.cdx.json.\n\n"
             "3. SIGNING, USB TEST IDS & CERTIFICATION DISCLOSURE\n"
-            "   - No code-signing keys, test certificates, or credentials are bundled.\n"
-            "   - No WHQL, HLK, EV, USB-IF, Bluetooth SIG, or Wi-Fi Alliance certification is claimed.\n"
-            "   - Virtual USB examples and test fixtures use pid.codes private test IDs\n"
-            "     (VID 0x1209, PID 0x0001-0x000F), which are for private testing only, are not\n"
-            "     unique, and must not be redistributed on physical hardware.\n"
-            "   - Windows WDF drivers are pre-1.0 source skeletons not yet compiled under WDK;\n"
-            "     building and loading them requires WDK compilation and test-signing inside an\n"
-            "     isolated disposable Windows VM.\n"
+            "   - No code-signing keys, test certificates, or EV/WHQL signing are bundled.\n"
+            "   - Virtual USB examples use pid.codes private test IDs (VID 0x1209, PID 0x0001-0x000F),\n"
+            "     which are for private testing only and must not be redistributed on physical hardware.\n"
+            "   - PeripheralLink-Virtualization Windows WDF sources compile with /W4 /WX and link\n"
+            "     unsigned via NuGet WDK 10.0.28000.3231 in CI (pl_vhid.sys, pl_vnet.sys,\n"
+            "     pl_vusb.sys, pl_vserial.dll), and have never been signed or loaded in a VM.\n"
         )
-    checksum_targets.append(("NOTICE.txt", notice_path))
 
-    sums_path = os.path.join(out, "SHA256SUMS.txt")
+    sums_path = os.path.join(dist, "SHA256SUMS.txt")
+    all_files = sorted(f for f in os.listdir(dist) if f != "SHA256SUMS.txt" and os.path.isfile(os.path.join(dist, f)))
     with open(sums_path, "w", encoding="utf-8", newline="\n") as f:
-        for label, path in checksum_targets:
-            f.write(f"{sha256_file(path)}  {label}\n")
+        for fname in all_files:
+            f.write(f"{sha256_file(os.path.join(dist, fname))}  {fname}\n")
 
-    print(f"RELEASE_PACKAGING_OK: wrote {len(sboms)} CycloneDX SBOMs, SHA256SUMS.txt ({len(checksum_targets)} entries), NOTICE.txt to {out}")
+    print(f"SDK_RELEASE_PACKAGING_OK: {len(all_files)} assets hashed in {sums_path}")
     return 0
 
 

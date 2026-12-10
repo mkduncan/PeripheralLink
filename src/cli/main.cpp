@@ -16,6 +16,7 @@
 #include "pl/diagnostics.hpp"
 #include "pl/json.hpp"
 #include "pl/profile.hpp"
+#include "pl/protocols.hpp"
 #include "pl/providers.hpp"
 #include "pl/recorder.hpp"
 #include "pl/reference_printer.hpp"
@@ -43,19 +44,62 @@ struct CliOptions {
     std::string profile_file;
     std::string plugin_path;
     uint32_t timeout_ms{2000};
+    bool has_probe{false};
+    std::string probe_cidr;
+    uint16_t probe_port{9100};
+    uint32_t probe_max_hosts{32};
+    uint32_t probe_timeout_ms{50};
+    bool parse_error{false};
+    std::string parse_error_msg;
     std::vector<std::string> positional;
 };
+
+static bool parse_u32_strict(const char* s, uint32_t& out) {
+    if (!s || !*s) return false;
+    char* endp = nullptr;
+    unsigned long long val = std::strtoull(s, &endp, 10);
+    if (!endp || *endp != '\0' || val > 0xFFFFFFFFull) return false;
+    out = static_cast<uint32_t>(val);
+    return true;
+}
 
 CliOptions parse_args(int argc, char** argv) {
     CliOptions opt;
     for (int i = 1; i < argc; ++i) {
         std::string_view a(argv[i]);
         if (a == "--json") { opt.json_output = true; }
-        else if (a == "--profile" && i + 1 < argc) { opt.profile_id = argv[++i]; }
-        else if (a == "--profile-file" && i + 1 < argc) { opt.profile_file = argv[++i]; }
-        else if (a == "--plugin" && i + 1 < argc) { opt.plugin_path = argv[++i]; }
-        else if (a == "--timeout" && i + 1 < argc) { opt.timeout_ms = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)); }
-        else { opt.positional.emplace_back(a); }
+        else if (a == "--profile") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --profile"; break; }
+            opt.profile_id = argv[++i];
+        } else if (a == "--profile-file") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --profile-file"; break; }
+            opt.profile_file = argv[++i];
+        } else if (a == "--plugin") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --plugin"; break; }
+            opt.plugin_path = argv[++i];
+        } else if (a == "--timeout") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.timeout_ms)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --timeout"; break;
+            }
+        } else if (a == "--probe") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing CIDR argument for --probe"; break; }
+            opt.has_probe = true;
+            opt.probe_cidr = argv[++i];
+        } else if (a == "--probe-port") {
+            uint32_t p = 0;
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], p) || p == 0 || p > 65535u) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --probe-port (expected 1..65535)"; break;
+            }
+            opt.probe_port = static_cast<uint16_t>(p);
+        } else if (a == "--probe-max-hosts") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.probe_max_hosts)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --probe-max-hosts"; break;
+            }
+        } else if (a == "--probe-timeout") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.probe_timeout_ms)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --probe-timeout"; break;
+            }
+        } else { opt.positional.emplace_back(a); }
     }
     return opt;
 }
@@ -69,11 +113,12 @@ void print_result(const pl::JsonValue& j, bool json_mode, std::string_view human
 }
 
 void print_usage() {
-    std::cout << "PeripheralLink CLI v0.1.0\n"
+    std::cout << "PeripheralLink CLI v0.1.1\n"
               << "Usage: pl-cli [--json] [--profile <id>] [--profile-file <path>] [--plugin <lib>] [--timeout <ms>] <command> [args...]\n\n"
               << "Commands:\n"
               << "  list                         List registered transport providers & schemas\n"
-              << "  discover                     Discover physical & virtual devices (deduplicated)\n"
+              << "  discover [--probe <cidr>]    Discover physical & virtual devices (optional bounded active TCP probe: loopback/RFC5737/RFC1918, /24../32, <=254 hosts)\n"
+              << "    [--probe-port <p>] [--probe-max-hosts <n>] [--probe-timeout <ms>]\n"
               << "  inspect <uri|provider_kind>  Inspect provider schema or device descriptor\n"
               << "  connect <uri>                Connect to target URI and report capabilities\n"
               << "  send <uri> <command>         Send a PLDL/line command and print reply\n"
@@ -96,6 +141,13 @@ void print_usage() {
 
 int main(int argc, char** argv) {
     CliOptions opt = parse_args(argc, argv);
+    if (opt.parse_error) {
+        pl::JsonValue err = pl::JsonValue::object();
+        err["ok"] = false;
+        err["error"] = opt.parse_error_msg;
+        print_result(err, opt.json_output, "ERROR: " + opt.parse_error_msg);
+        return 2;
+    }
     if (opt.positional.empty() || opt.positional[0] == "--help" || opt.positional[0] == "-h" || opt.positional[0] == "help") {
         print_usage();
         return 0;
@@ -182,6 +234,31 @@ int main(int argc, char** argv) {
             arr.push_back(d.to_json());
             human << (d.is_virtual ? "[VIRTUAL] " : "[PHYSICAL] ") << d.display_name
                   << " kind=" << d.transport_kind << " topo=" << d.topology_key << "\n";
+        }
+        if (opt.has_probe) {
+            pl::proto::DiscoveryOptions dopts;
+            dopts.read_neighbor_cache = true;
+            dopts.opt_in_active_probe = true;
+            dopts.subnet_cidr = opt.probe_cidr;
+            dopts.max_hosts = opt.probe_max_hosts;
+            dopts.probe_port = opt.probe_port;
+            dopts.probe_timeout_ms = opt.probe_timeout_ms;
+            auto probed = pl::proto::discover_network_devices(dopts, nullptr);
+            if (!probed) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["error"] = probed.error().message;
+                print_result(err, opt.json_output, "ERROR: " + probed.error().message);
+                return 2;
+            }
+            for (const auto& d : *probed) {
+                arr.push_back(d.to_json());
+                human << "[PROBED] " << d.display_name
+                      << " kind=" << d.transport_kind << " topo=" << d.topology_key << "\n";
+            }
+            out["active_probe_cidr"] = opt.probe_cidr;
+            out["active_probe_port"] = static_cast<int64_t>(opt.probe_port);
+            out["probed_count"] = static_cast<int64_t>(probed->size());
         }
         out["devices"] = std::move(arr);
         print_result(out, opt.json_output, human.str());
@@ -434,7 +511,7 @@ int main(int argc, char** argv) {
         out["ok"] = false;
         out["status"] = "not_implemented";
         out["command"] = cmd;
-        out["error"] = "Subcommand '" + cmd + "' is not yet implemented in pl-cli v0.1.0";
+        out["error"] = "Subcommand '" + cmd + "' is not yet implemented in pl-cli v0.1.1";
         print_result(out, opt.json_output, "Not implemented: pl-cli " + cmd);
         return 3;
     }

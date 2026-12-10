@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "siblings": [
+    {
+      "repo": "mkduncan/PeripheralLink-Contract",
+      "tag": "v0.1.1",
+      "sha": "8bb74238532795fb55e602a442074c77f0585664"
+    },
+    {
+      "repo": "mkduncan/PeripheralLink-Virtualization",
+      "tag": "v0.1.1",
+      "sha": "185626a48ff24308802b4cdfbe953aeff80f5c43"
+    },
+    {
+      "repo": "mkduncan/PeripheralLink-Provider-Rfc2217",
+      "tag": "v0.1.1",
+      "sha": "c1b81ff4e38fc02f0eee0ec948b4a47fbe8775c5"
+    }
+  ]
+}

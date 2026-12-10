@@ -141,7 +141,7 @@ private:
 extern "C" {
 
 uint32_t pl_abi_version(void) { return PL_C_ABI_VERSION; }
-const char* pl_sdk_version(void) { return "0.1.0"; }
+const char* pl_sdk_version(void) { return "0.1.1"; }
 const char* pl_status_name(int32_t status) {
     return pl::error_code_name(static_cast<pl::ErrorCode>(status)).data();
 }

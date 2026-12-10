@@ -1,4 +1,4 @@
-PeripheralLink Suite (v0.1.0) — License & Certification Notice
+PeripheralLink Suite (v0.1.1) — License & Certification Notice
 ==============================================================
 
 1. LICENSE
@@ -13,9 +13,9 @@ PeripheralLink Suite (v0.1.0) — License & Certification Notice
 
 2. THIRD-PARTY RUNTIME DEPENDENCIES
    Zero third-party open-source libraries are vendored or linked into the runtime
-   binaries. All repositories depend strictly on standard C11/C++23 runtimes and
-   standard OS APIs (Win32/Winsock2/WinSpool/SetupAPI/IPHelper/GDI+, dynamic WlanAPI,
-   POSIX libc/pthread/dl).
+   binaries. Release SBOMs (CycloneDX 1.5) are generated dynamically during the
+   release workflow from siblings.lock, archive SHA-256 digests, and captured OS
+   dynamic library dependencies (dumpbin /DEPENDENTS, ldd, otool -L).
 
 3. SIGNING, USB TEST IDS & CERTIFICATION DISCLOSURE
    - No code-signing keys, test certificates, or credentials are bundled.
@@ -23,6 +23,7 @@ PeripheralLink Suite (v0.1.0) — License & Certification Notice
    - Virtual USB examples and test fixtures use pid.codes private test IDs
      (VID 0x1209, PID 0x0001-0x000F), which are for private testing only, are not
      unique, and must not be redistributed on physical hardware.
-   - Windows WDF drivers are pre-1.0 source skeletons not yet compiled under WDK;
-     building and loading them requires WDK compilation and test-signing inside an
-     isolated disposable Windows VM.
+   - Windows WDF driver sources in PeripheralLink-Virtualization compile cleanly with
+     /W4 /WX and link via NuGet WDK 10.0.28000.3231 into unsigned binaries in CI
+     (pl_vhid.sys, pl_vnet.sys, pl_vusb.sys, pl_vserial.dll), and have never been
+     signed or loaded inside a VM.
