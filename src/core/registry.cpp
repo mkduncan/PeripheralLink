@@ -714,7 +714,7 @@ VoidResult ProviderRegistry::register_provider_internal(const PlProviderDescript
     entry->info.provider_id = desc.provider_id;
     entry->info.transport_kind = desc.transport_kind;
     entry->info.display_name = desc.display_name ? desc.display_name : desc.transport_kind;
-    entry->info.version = desc.version ? desc.version : "0.1.1";
+    entry->info.version = desc.version ? desc.version : "0.1.2";
     entry->info.config_schema = std::move(schema);
     entry->info.supported_fidelity_mask = desc.supported_fidelity_mask;
     entry->info.dynamic_plugin = dynamic_plugin;

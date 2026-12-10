@@ -190,7 +190,7 @@ void render_studio(Graphics& g, int W, int H, const StudioState& st) {
     g.DrawLine(&div_pen, 0, 56, W, 56);
 
     draw_text(g, "PeripheralLink Studio", 22, 14, 20, Color(255, 236, 242, 250), true);
-    draw_text(g, "v0.1.1  |  Vendor-Neutral Connectivity & Hardware-Free Verification Lab", 232, 20, 13, Color(255, 138, 158, 184));
+    draw_text(g, "v0.1.2  |  Vendor-Neutral Connectivity & Hardware-Free Verification Lab", 232, 20, 13, Color(255, 138, 158, 184));
 
     /* Fidelity & status pill (Windows host fidelity V1/V2) */
     fill_rounded_card(g, static_cast<float>(W - 250), 14, 228, 28, Color(255, 21, 56, 42), Color(255, 48, 180, 120));
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PeripheralLink Studio v0.1.1",
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PeripheralLink Studio v0.1.2",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 740,
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {

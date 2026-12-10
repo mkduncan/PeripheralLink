@@ -61,7 +61,7 @@ No transport is forced into a single byte-stream abstraction. Every open handle 
 | `"raw_frame"` | `IRawFrame` | Raw Ethernet / VLAN (extended) | `send_frame()`, `recv_frame()`, `mtu()`, `vlan_tag()` |
 | `"management"` | `IManagement` | Adapters, Wi-Fi scan/assoc, BT pairing, port ownership, Project B virtual lifecycle | `list_adapters()`, `port_owner()`, `pair()`, `remove_bond()`, `wifi_scan()`, `virtual_create()`, `virtual_remove()` |
 
-Explicit adapters (Planned — Not Yet Implemented in `v0.1.1`):
+Explicit adapters (Planned — Not Yet Implemented in `v0.1.2`):
 - `GattByteStreamAdapter` (*planned*): explicitly layers a byte stream over TX/RX GATT characteristics (never hides `IGattAttribute`).
 - `HttpMessageStreamAdapter` (*planned*): explicitly tunnels line/command payloads over HTTP CGI/form templates defined by a device profile.
 
@@ -78,8 +78,8 @@ IP addresses, MAC addresses, COM port names, and USB bus addresses are explicitl
 
 ## 4. Port Ownership & Recovery Separation (Section 9.7)
 
-- **Read-only diagnosis (`diagnose_port_owner` — partially implemented / OS lookups planned):** Reports structured error context (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`). Automated Restart Manager / Print Spooler queue ownership lookup on Windows and `/proc/*/fd` owner scanning on Linux are **planned / not yet implemented in `v0.1.1`**.
-- **Forcible recovery (`ForceRecoveryPolicy` — Planned, Not Yet Implemented in `v0.1.1`):** Planned separate opt-in privileged module, disabled by default, refusing execution unless explicitly authorized by operator flag + target VM/lab guard, recording every action to the audit log, and restoring pre-state on completion. No forcible recovery module exists in `v0.1.1`.
+- **Read-only diagnosis (`diagnose_port_owner` — partially implemented / OS lookups planned):** Reports structured error context (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` / `EBUSY`). Automated Restart Manager / Print Spooler queue ownership lookup on Windows and `/proc/*/fd` owner scanning on Linux are **planned / not yet implemented in `v0.1.2`**.
+- **Forcible recovery (`ForceRecoveryPolicy` — Planned, Not Yet Implemented in `v0.1.2`):** Planned separate opt-in privileged module, disabled by default, refusing execution unless explicitly authorized by operator flag + target VM/lab guard, recording every action to the audit log, and restoring pre-state on completion. No forcible recovery module exists in `v0.1.2`.
 
 ## 5. Structured Diagnostics Bus (Section 9.8)
 

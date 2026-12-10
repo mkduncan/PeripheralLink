@@ -1,7 +1,7 @@
 # Build System, Compiler Matrix, CI Gates & Release Specification
 
 **Document ID:** `PL-SPEC-BUILD-001`  
-**Version:** `0.1.1`  
+**Version:** `0.1.2`  
 **Status:** Normative (aligned to pre-1.0 CI & release workflows)  
 **Traces To:** `REQ-VIRT-001`, `REQ-SEC-001`, `REQ-TOOL-004`
 
@@ -12,7 +12,7 @@
 Four repositories consume one canonical freestanding contract and Extension ABI without duplication (`REQ-VIRT-001`):
 
 1. **`PeripheralLink-Contract`** (`v0.1.1`, CMake package `PeripheralLinkContract`): freestanding C11 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only), zero dependencies.
-2. **`PeripheralLink`** (`v0.1.1`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI, Studio GUI, Java 8 bytecode JNI binding, optional MCP server. Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds — never copied).
+2. **`PeripheralLink`** (`v0.1.2`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI, Studio GUI, Java 8 bytecode JNI binding, optional MCP server. Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds — never copied).
 3. **`PeripheralLink-Virtualization`** (`v0.1.1`, Project B): Windows drivers (WDK `/W4 /WX` compile & unsigned link in CI, never loaded), Linux adapters (`PTY`/`veth`/`netem`), QEMU QMP orchestration. Consumes the same `PeripheralLinkContract` package.
 4. **`PeripheralLink-Provider-Rfc2217`** (`v0.1.1`, Out-of-Tree Extension Proof): Compiles exclusively against public header `pl/extension_abi.h` (ABI v1).
 

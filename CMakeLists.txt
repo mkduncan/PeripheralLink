@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.1.1 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.1.2 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -31,10 +31,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Consume canonical PeripheralLink-Contract package by version (zero duplication)
 set(PL_CONTRACT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../PeripheralLink-Contract" CACHE PATH "Path to canonical PeripheralLink-Contract")
 find_package(PeripheralLinkContract 0.1 QUIET CONFIG)
-if(NOT PeripheralLinkContract_FOUND)
+if(PeripheralLinkContract_FOUND AND TARGET PeripheralLink::peripherallink_contract)
+    set(PL_CONTRACT_TARGET PeripheralLink::peripherallink_contract)
+else()
     if(EXISTS "${PL_CONTRACT_DIR}/CMakeLists.txt")
         set(PL_CONTRACT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         add_subdirectory("${PL_CONTRACT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/contract_pkg")
+        set(PL_CONTRACT_TARGET PeripheralLink::Contract)
     else()
         message(FATAL_ERROR "PeripheralLink-Contract v0.1 not found via find_package or PL_CONTRACT_DIR=${PL_CONTRACT_DIR}")
     endif()
@@ -96,7 +99,7 @@ target_include_directories(peripherallink
         $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(peripherallink PUBLIC PeripheralLink::Contract)
+target_link_libraries(peripherallink PUBLIC ${PL_CONTRACT_TARGET})
 
 if(WIN32)
     # Note: wlanapi.dll is loaded dynamically at runtime via LoadLibraryW (legacy compatibility:

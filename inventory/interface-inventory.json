@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.1.1",
+  "release": "0.1.2",
   "generated_at": "2026-12-07T07:02:47Z",
   "status_vocabulary": {
     "canonical": [
@@ -13,7 +13,7 @@
     "architectural_non_target_marker": "not_applicable",
     "policy": "Every evaluated target uses strictly five canonical statuses (verified, implemented but unverified, experimental, blocked, deferred). Fidelity levels outside a backend-specific item's architectural scope (for example, V4 USB controller emulation on V3-only VHF or PTY) are marked 'not_applicable'."
   },
-  "stage_note": "Pre-1.0 (v0.1.1) interface inventory. Every evaluated cell uses canonical statuses (verified, implemented but unverified, experimental, blocked, deferred) plus 'not_applicable' for architecturally out-of-scope fidelity cells.",
+  "stage_note": "Pre-1.0 (v0.1.2) interface inventory. Every evaluated cell uses canonical statuses (verified, implemented but unverified, experimental, blocked, deferred) plus 'not_applicable' for architecturally out-of-scope fidelity cells.",
   "entries": [
     {
       "id": "serial-rs232",

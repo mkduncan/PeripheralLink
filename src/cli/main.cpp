@@ -113,7 +113,7 @@ void print_result(const pl::JsonValue& j, bool json_mode, std::string_view human
 }
 
 void print_usage() {
-    std::cout << "PeripheralLink CLI v0.1.1\n"
+    std::cout << "PeripheralLink CLI v0.1.2\n"
               << "Usage: pl-cli [--json] [--profile <id>] [--profile-file <path>] [--plugin <lib>] [--timeout <ms>] <command> [args...]\n\n"
               << "Commands:\n"
               << "  list                         List registered transport providers & schemas\n"
@@ -511,7 +511,7 @@ int main(int argc, char** argv) {
         out["ok"] = false;
         out["status"] = "not_implemented";
         out["command"] = cmd;
-        out["error"] = "Subcommand '" + cmd + "' is not yet implemented in pl-cli v0.1.1";
+        out["error"] = "Subcommand '" + cmd + "' is not yet implemented in pl-cli v0.1.2";
         print_result(out, opt.json_output, "Not implemented: pl-cli " + cmd);
         return 3;
     }

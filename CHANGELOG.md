@@ -2,6 +2,14 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [0.1.2] - 2026-12-10
+
+Patch release fixing installed-package consumption of `PeripheralLink-Contract` so `.github/workflows/release.yml` packages cleanly on `windows-x64`, `linux-x64`, and `macos-arm64`.
+
+### Fixed
+- Resolved installed CMake target `PeripheralLink::peripherallink_contract` exported by `find_package(PeripheralLinkContract 0.1 CONFIG)` alongside the in-tree fallback alias `PeripheralLink::Contract` in `CMakeLists.txt` (`release.yml` on tag `v0.1.1`, run `48502078497`, failed prior to this fix because installed `Contract` omits the in-tree alias; `v0.1.1` remains an immutable historical tag with no GitHub Release).
+- Bumped SDK, CLI, MCP server, Studio GUI, built-in provider, template, and metadata version strings to `0.1.2` while keeping `siblings.lock` pinned to the released `v0.1.1` sibling tags.
+
 ## [0.1.1] - 2026-12-10
 
 Pre-1.0 hardening, CLI-only bounded active probe, CI Studio capture, Linux `llvm-cov` reporting, fatal UBSan, sustained fuzzing, and automated workflow-built binary releases.
