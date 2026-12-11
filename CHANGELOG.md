@@ -2,6 +2,11 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Aligned `README.md`, `docs/VERIFICATION.md`, `verification/internal-review.md`, `verification/traceability-matrix.md`, `inventory/interface-inventory.{csv,json}`, `release/NOTICE.txt`, `scripts/generate_release_sbom.py`, and architecture/case-study docs with the merged `PeripheralLink-Virtualization` Linux KVM guest rig (`48764095068`) and Windows packaging/analysis/UMDF startup rig (`48764095785`, NuGet WDK `10.0.26100.6584`, `KMDF 1.33`, `UMDF 2.33`).
+
 ## [0.1.2] - 2026-12-10
 
 Patch release fixing installed-package consumption of `PeripheralLink-Contract` so `.github/workflows/release.yml` packages cleanly on `windows-x64`, `linux-x64`, and `macos-arm64`.

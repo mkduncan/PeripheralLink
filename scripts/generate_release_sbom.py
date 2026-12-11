@@ -145,9 +145,10 @@ def main() -> int:
             "   - No code-signing keys, test certificates, or EV/WHQL signing are bundled.\n"
             "   - Virtual USB examples use pid.codes private test IDs (VID 0x1209, PID 0x0001-0x000F),\n"
             "     which are for private testing only and must not be redistributed on physical hardware.\n"
-            "   - PeripheralLink-Virtualization Windows WDF sources compile with /W4 /WX and link\n"
-            "     unsigned via NuGet WDK 10.0.28000.3231 in CI (pl_vhid.sys, pl_vnet.sys,\n"
-            "     pl_vusb.sys, pl_vserial.dll), and have never been signed or loaded in a VM.\n"
+            "   - PeripheralLink-Virtualization Windows WDF projects build via MSBuild (/W4 /WX)\n"
+            "     against NuGet WDK 10.0.26100.6584 (KMDF 1.33, UMDF 2.33) with InfVerif /v /u,\n"
+            "     Inf2Cat, /analyze (0 warnings), and CodeQL (0 findings); release archives\n"
+            "     contain unsigned binaries only.\n"
         )
 
     sums_path = os.path.join(dist, "SHA256SUMS.txt")
