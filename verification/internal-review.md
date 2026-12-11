@@ -1,7 +1,7 @@
 # Internal Automated Code & Security Review Summary
 
-**Date:** 2026-12-07  
-**Scope:** Pre-1.0 (`v0.1.0`) internal static and dynamic engineering review across all four PeripheralLink repositories (`PeripheralLink`, `PeripheralLink-Contract`, `PeripheralLink-Provider-Rfc2217`, and `PeripheralLink-Virtualization`).  
+**Date:** 2026-12-11  
+**Scope:** Pre-1.0 (`v0.1.2`) internal static and dynamic engineering review across all four PeripheralLink repositories (`PeripheralLink`, `PeripheralLink-Contract`, `PeripheralLink-Provider-Rfc2217`, and `PeripheralLink-Virtualization`).  
 **Authorship & Review Note:** This is an **internal engineering review** conducted during pre-release hardening (not an independent third-party external security audit). Live test executions on clean committed trees are tracked separately in each repository's `docs/VERIFICATION.md`.
 
 ---
@@ -28,7 +28,7 @@
 
 This review explicitly does **not** claim production readiness. Major open areas documented in each repository's `README.md` and `docs/VERIFICATION.md` include:
 
-- **Windows WDF drivers (`PeripheralLink-Virtualization`):** Source cores and INF manifests have **not** been compiled with the Windows Driver Kit (WDK), validated with `InfVerif`, or loaded under Driver Verifier; WDK build integration and full UMDF/KMDF/NetAdapterCx/UdeCx kernel bring-up remain open/blocked pending a WDK VM.
-- **Native OS transports (`PeripheralLink`):** Native Windows/Linux hardware paths (WinUSB/USBPRINT discovery, native Bluetooth, physical parallel port I/O, full lifecycle/reconnection state machine) are incomplete or unverified on physical hardware; automated tests currently exercise simulated (`V1`) and loopback/PTY (`V2`/`V3`) paths.
+- **Windows WDF drivers (`PeripheralLink-Virtualization`):** All 5 WDK C sources compile with `/W4 /WX` (0 errors) and link cleanly into unsigned binaries (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys`, `pl_vserial.dll`) against NuGet WDK `10.0.28000.3231` in CI (**never loaded**). `InfVerif`, test-signing, Driver Verifier, `pl_vnet` host packet datapath, and VM execution remain open pending a disposable Windows VM.
+- **Native OS transports (`PeripheralLink`):** Native Windows/Linux hardware paths (WinUSB/USBPRINT discovery, native Bluetooth, physical parallel port I/O, full lifecycle/reconnection state machine) are incomplete or unverified on physical hardware; CI currently verifies simulated (`V1`), loopback TCP (`V2`), and Linux PTY/two-namespace `veth` (`V3`, run `48729583755`) paths.
 - **Linux V4 kernel modules & live QEMU guests:** `dummy_hcd`, `hci_vhci`, `mac80211_hwsim`, and live QEMU guest execution require a dedicated Linux/QEMU VM and remain `blocked`.
-- **RFC 2217 interoperability:** `PeripheralLink-Provider-Rfc2217` has been tested only against its own loopback/simulated RFC 2217 server, not yet against third-party RFC 2217 servers.
+- **RFC 2217 interoperability:** `PeripheralLink-Provider-Rfc2217` is verified in CI against upstream third-party `ser2net 4.6.0` over a Linux kernel PTY (`V3`), in addition to its loopback/simulated RFC 2217 server; physical RFC 2217 hardware servers (`V5`) remain untested.

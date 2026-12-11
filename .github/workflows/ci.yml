@@ -298,3 +298,173 @@ jobs:
           cmake --build build/${{ matrix.preset }} --parallel 4
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
+
+  linux-installed-contract:
+    name: Linux Installed Contract Package Consumer Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja & python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3-jsonschema
+      - name: Install Contract Package & Build SDK Against Exported Target
+        run: |
+          set -euo pipefail
+          STAGE_CONTRACT="$PWD/stage-contract"
+          STAGE_SDK="$PWD/stage-sdk"
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract --parallel 4
+          ctest --test-dir build-contract --output-on-failure
+          cmake --install build-contract --prefix "$STAGE_CONTRACT"
+
+          # Remove source checkout so in-tree add_subdirectory fallback cannot mask find_package()
+          rm -rf PeripheralLink-Contract
+
+          cmake -S PeripheralLink -B PeripheralLink/build/installed-contract -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STAGE_CONTRACT" \
+            -DPL_CONTRACT_DIR=/nonexistent \
+            -DPL_BUILD_GUI=OFF \
+            -DPL_BUILD_MCP=ON \
+            -DPL_BUILD_JAVA=OFF
+          grep -q "PeripheralLinkContract_DIR:PATH=.*stage-contract" PeripheralLink/build/installed-contract/CMakeCache.txt
+          cmake --build PeripheralLink/build/installed-contract --parallel 4
+          ctest --test-dir PeripheralLink/build/installed-contract --output-on-failure
+          cmake --install PeripheralLink/build/installed-contract --prefix "$STAGE_SDK"
+
+  linux-v3-pty-netns:
+    name: Linux V3 SDK (pl-cli Over PTY & Two-Namespace veth)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          path: PeripheralLink-Virtualization
+      - name: Install Ninja, iproute2 & python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2 python3-jsonschema
+      - name: Build SDK & Linux PTY Bridge
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink -B PeripheralLink/build/linux-x64-modern -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF
+          cmake --build PeripheralLink/build/linux-x64-modern --parallel 4
+          g++ -std=c++23 -O2 -Wall -Wextra \
+            PeripheralLink-Virtualization/linux/serial/pl_pty_bridge.cpp -o /tmp/pl_pty_bridge
+      - name: Exercise pl-cli Against Linux PTY Bridge (V3 Serial)
+        run: |
+          set -euo pipefail
+          rm -f /tmp/pl_pty.out
+          /tmp/pl_pty_bridge 15000 > /tmp/pl_pty.out &
+          BRIDGE_PID=$!
+          trap 'kill "$BRIDGE_PID" 2>/dev/null || true; wait "$BRIDGE_PID" 2>/dev/null || true' EXIT
+          SLAVE=""
+          for _ in $(seq 1 50); do
+            SLAVE=$(grep '^PTY_SLAVE=' /tmp/pl_pty.out 2>/dev/null | head -n1 | cut -d= -f2 || true)
+            if [ -n "$SLAVE" ] && [ -c "$SLAVE" ]; then break; fi
+            sleep 0.1
+          done
+          test -n "$SLAVE"
+          test -c "$SLAVE"
+          stty -F "$SLAVE" -a | head -n 2
+          python3 - "$SLAVE" <<'PY'
+          import os, sys, termios, select
+          dev = sys.argv[1]
+          fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+          try:
+              attrs = termios.tcgetattr(fd)
+              attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+              termios.tcsetattr(fd, termios.TCSANOW, attrs)
+              os.write(fd, b"@SET media.darkness=29\r\n")
+              r, _, _ = select.select([fd], [], [], 1.5)
+              assert r, "Timeout reading from PTY"
+              reply = os.read(fd, 256).decode("utf-8", errors="replace")
+              assert "OK media.darkness=29" in reply, f"Bad PTY reply: {reply!r}"
+              print("PTY_PYTHON_ORACLE_OK:", reply.strip())
+          finally:
+              os.close(fd)
+          PY
+          SDK_OUT=$(./PeripheralLink/build/linux-x64-modern/pl-cli --json send "serial:${SLAVE}@115200,8N1,none" "@GET media.darkness")
+          echo "PL_CLI_PTY_OUT: $SDK_OUT"
+          echo "$SDK_OUT" | grep -q "media.darkness=29"
+      - name: Exercise pl-cli Across Two Isolated Network Namespaces (V3 veth)
+        run: |
+          set -euo pipefail
+          PL_CLI="$PWD/PeripheralLink/build/linux-x64-modern/pl-cli"
+          sudo unshare -n sh -c '
+            set -eu
+            PL_CLI="$1"
+            ip link set lo up
+            ip link add pl-veth0 type veth peer name pl-veth1
+            ip addr add 198.51.100.1/24 dev pl-veth0
+            ip link set pl-veth0 up
+
+            unshare -n sh -c '\''
+              set -eu
+              PL_CLI="$1"
+              ip link set lo up
+              i=0
+              while ! ip link show pl-veth1 >/dev/null 2>&1; do
+                i=$((i + 1))
+                [ "$i" -lt 100 ] || { echo "Timed out waiting for pl-veth1" >&2; exit 1; }
+                sleep 0.05
+              done
+              ip addr add 198.51.100.2/24 dev pl-veth1
+              ip link set pl-veth1 up
+              python3 - <<'\''PY'\''
+          import socket, time
+          deadline = time.monotonic() + 3.0
+          while True:
+              try:
+                  s = socket.create_connection(("198.51.100.1", 19100), 1.0)
+                  break
+              except OSError:
+                  if time.monotonic() > deadline:
+                      raise
+                  time.sleep(0.05)
+          s.sendall(b"@ID?\r\n")
+          r = s.recv(256).decode("utf-8", errors="replace")
+          assert "PL-REF-LP1" in r, f"Unexpected veth oracle reply: {r!r}"
+          print("VETH_PYTHON_ORACLE_OK:", r.strip())
+          s.close()
+          PY
+              CLI_RES=$("$PL_CLI" --json send tcp:198.51.100.1:19100 "@STAT?")
+              echo "VETH_PL_CLI_OUT: $CLI_RES"
+              echo "$CLI_RES" | grep -q "STATE=READY"
+              VETH_STATS=$(ip -s -o link show dev pl-veth1)
+              echo "VETH_STATS: $VETH_STATS"
+              python3 - "$VETH_STATS" <<'\''PY2'\''
+          import re, sys
+          s = sys.argv[1]
+          nums = re.findall(r"(?:RX|TX):[^0-9]+(\d+)\s+(\d+)", s)
+          assert len(nums) >= 2, f"Could not parse RX/TX counters from: {s!r}"
+          rx_pkts, tx_pkts = int(nums[0][1]), int(nums[1][1])
+          assert rx_pkts > 0 and tx_pkts > 0, f"Expected non-zero veth counters: {nums}"
+          print(f"VETH_COUNTERS_OK rx_pkts={rx_pkts} tx_pkts={tx_pkts}")
+          PY2
+            '\'' _ "$PL_CLI" &
+            CLIENT_PID=$!
+
+            sleep 0.15
+            ip link set pl-veth1 netns "$CLIENT_PID"
+
+            "$PL_CLI" simulate 19100 15000 198.51.100.1 >/dev/null &
+            SPID=$!
+
+            wait "$CLIENT_PID"
+            kill "$SPID" 2>/dev/null || true
+            wait "$SPID" 2>/dev/null || true
+          ' _ "$PL_CLI"

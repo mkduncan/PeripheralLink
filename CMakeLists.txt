@@ -102,8 +102,8 @@ target_include_directories(peripherallink
 target_link_libraries(peripherallink PUBLIC ${PL_CONTRACT_TARGET})
 
 if(WIN32)
-    # Note: wlanapi.dll is loaded dynamically at runtime via LoadLibraryW (legacy compatibility:
-    # runs cleanly on Windows 7/Vista/XP/Server Core without static wlanapi.dll import failures).
+    # Note: wlanapi.dll is loaded dynamically at runtime via LoadLibraryW (avoids static wlanapi.dll
+    # imports on systems without WLAN; built for Windows 7 PE 6.01; never run on Windows 7, Vista, or XP).
     target_link_libraries(peripherallink PUBLIC ws2_32 winspool setupapi iphlpapi)
     target_compile_definitions(peripherallink PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     if(PL_LEGACY_TARGET STREQUAL "win7")
