@@ -21,11 +21,11 @@ PeripheralLink is engineered for **dual-track compatibility**: full modern build
 
 ## 2. Dynamic Runtime Fallbacks Implemented for Legacy Windows
 
-To avoid static imports of newer Win32 APIs when targeting Windows 7 SP1, Windows Server Core (no WLAN feature), Windows Vista, and Windows XP SP3 (when compiled with a legacy CRT such as `v141_xp` or MinGW-w64):
+To avoid static imports of newer Win32 APIs when targeting Windows 7 SP1 or Windows Server Core (no WLAN feature), PeripheralLink builds for Windows 7 PE `6.01` with dynamic fallback loading and includes source-level fallback paths for older Win32 APIs (built for Windows 7/Vista/XP target profiles; never run on Windows 7, Vista, or XP):
 
 1. **`wlanapi.dll` (Wi-Fi Enumeration):** Removed from static link libraries; loaded dynamically via `LoadLibraryW(L"wlanapi.dll")` + `GetProcAddress` in `src/providers/wifi/wifi_provider.cpp`. Missing `wlanapi.dll` gracefully falls back to virtual Wi-Fi providers without crashing startup.
-2. **`CancelIoEx` (`kernel32.dll`):** Resolved dynamically in `include/pl/win_compat.hpp`; uses `CancelIoEx(handle, &ov)` on Vista/7/8/10/11 and falls back cleanly to `CancelIo(handle)` on Windows XP / Server 2003.
-3. **`GetIpNetTable2` / `FreeMibTable` (`iphlpapi.dll`):** Resolved dynamically in `src/protocols/protocols.cpp`; falls back cleanly to Windows 2000/XP `GetIpNetTable` when unavailable.
+2. **`CancelIoEx` (`kernel32.dll`):** Resolved dynamically in `include/pl/win_compat.hpp`; uses `CancelIoEx(handle, &ov)` on Vista/7/8/10/11 and falls back in source to `CancelIo(handle)` for older Win32 target profiles (never run on Windows XP / Server 2003).
+3. **`GetIpNetTable2` / `FreeMibTable` (`iphlpapi.dll`):** Resolved dynamically in `src/protocols/protocols.cpp`; falls back in source to `GetIpNetTable` when `GetIpNetTable2` is unavailable (built for Windows 7 PE `6.01`; never run on Windows 2000, XP, or 7).
 4. **Winsock `select()` & Portable IPv4 Codec:** Replaced all Vista-only `WSAPoll`, `inet_pton`, and `inet_ntop` calls across `PeripheralLink` and `PeripheralLink-Provider-Rfc2217` with Winsock2 `select()` (supported since Windows 98 / NT 4.0) and pure byte-level IPv4 helpers.
 
 ---
