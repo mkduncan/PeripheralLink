@@ -23,7 +23,7 @@ PeripheralLink Suite (v0.1.2) — License & Certification Notice
    - Virtual USB examples and test fixtures use pid.codes private test IDs
      (VID 0x1209, PID 0x0001-0x000F), which are for private testing only, are not
      unique, and must not be redistributed on physical hardware.
-   - Windows WDF driver sources in PeripheralLink-Virtualization compile cleanly with
-     /W4 /WX and link via NuGet WDK 10.0.28000.3231 into unsigned binaries in CI
-     (pl_vhid.sys, pl_vnet.sys, pl_vusb.sys, pl_vserial.dll), and have never been
-     signed or loaded inside a VM.
+   - Windows WDF driver projects in PeripheralLink-Virtualization build via MSBuild
+     (/W4 /WX) against NuGet WDK 10.0.26100.6584 (KMDF 1.33, UMDF 2.33, UdeCx 1.1,
+     NetAdapterCx 2.5) with InfVerif /v /u, Inf2Cat, /analyze (0 warnings), and
+     CodeQL (0 findings); release archives contain unsigned binaries only.

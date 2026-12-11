@@ -81,14 +81,14 @@ Aligned with the recorded host and GitHub Actions toolchain matrix (`docs/VERIFI
 Kernel build systems are intentionally decoupled from the user-mode CMake graph so user-mode builds succeed cleanly without kernel toolchains installed:
 
 ### 4.1 Windows Drivers (`PeripheralLink-Virtualization/windows/`)
-- **CI Toolchain:** Microsoft NuGet WDK `10.0.28000.3231` (`cl /W4 /WX` + `link.exe`, unsigned).
+- **CI Toolchain:** Microsoft NuGet WDK `10.0.26100.6584` (`KMDF 1.33`, `UMDF 2.33`, `UdeCx 1.1`, `NetAdapterCx 2.5`), MSBuild `.vcxproj` `/W4 /WX`, MSVC `/analyze`, `InfVerif /v /u`, `Inf2Cat`, CodeQL (`mustfix.qls`, `recommended.qls`), unsigned release binaries.
 - **Drivers:**
-  - `pl_vserial_umdf` — UMDF 2.35 virtual paired COM driver (`pl_vserial.dll` compiled `/W4 /WX` & linked unsigned in CI).
-  - `pl_vusb_udecx` — KMDF + UdeCx 1.1 virtual USB host controller (`pl_vusb.sys` compiled `/W4 /WX` & linked unsigned in CI).
-  - `pl_vhid_vhf` — KMDF + VHF virtual HID fixture (`pl_vhid.sys` compiled `/W4 /WX` & linked unsigned in CI).
-  - `pl_vnet_netadaptercx` — KMDF + NetAdapterCx 2.6 virtual network adapter (`pl_vnet.sys` compiled `/W4 /WX` & linked unsigned in CI; packet path drains/drops queued frames without a host datapath).
+  - `pl_vserial_umdf` — UMDF `2.33` virtual paired COM driver (`pl_vserial.dll` built `/W4 /WX`, `InfVerif /v /u`, `Inf2Cat`, `0` `/analyze`/CodeQL findings; started on hosted `windows-2025` with `TESTSIGNING` on, `HELLO` failed `hello_err=13`).
+  - `pl_vusb_udecx` — KMDF `1.33` + UdeCx `1.1` virtual USB host controller (`pl_vusb.sys`, built/analyzed/packaged; never loaded).
+  - `pl_vhid_vhf` — KMDF `1.33` + VHF virtual HID fixture (`pl_vhid.sys`, built/analyzed/packaged; never loaded).
+  - `pl_vnet_netadaptercx` — KMDF `1.33` + NetAdapterCx `2.5` virtual network adapter (`pl_vnet.sys`, built/analyzed/packaged; never loaded; packet path drains/drops queued frames without a host datapath).
 - **Contract Inclusion:** Consumes `PeripheralLink-Contract/include/` headers strictly in freestanding C11 mode (`/TC`) — zero C++ runtime, zero hosted headers.
-- **VM Status:** `.sys`/`.dll` binaries are **unsigned and never loaded**; `.vcxproj` projects, `InfVerif`, test-signing, WPP/ETW instrumentation, and Driver Verifier execution remain blocked pending a disposable Windows WDK VM.
+- **Runtime Status:** `pl_vhid.sys`, `pl_vnet.sys`, and `pl_vusb.sys` remain **never loaded**; release archives ship **unsigned** binaries only; WPP/ETW tracing and Driver Verifier execution remain open.
 
 ### 4.2 Linux Virtualization & Kernel Modules (`PeripheralLink-Virtualization/linux/`)
 - **User-Mode Orchestration (MIT License):** CMake C++23/C11 adapters driving built-in kernel subsystems first (`PTY`, `netns`/`veth`/`TUN`/`tc netem`, `dummy_hcd` + Gadget ConfigFS + FunctionFS + USB/IP, `hci_vhci`, `mac80211_hwsim` + `hostapd`/`wpa_supplicant`, `parport`/`ppdev`).

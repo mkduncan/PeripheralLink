@@ -278,7 +278,7 @@
       "privileges": "admin_vm_test_signing",
       "dependencies": [
         "Windows Driver Kit (WDK)",
-        "UMDF 2.x",
+        "UMDF 2.33",
         "PeripheralLink-Contract v0.1.1"
       ],
       "fidelity_targets": {
@@ -291,7 +291,7 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; Windows WDF drivers compile cleanly (/W4 /WX) and link unsigned binaries under NuGet WDK 10.0.28000.3231 in CI (never loaded; InfVerif and Driver Verifier blocked).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, CodeQL (0), and hosted windows-2025 startup (TESTSIGNING on) pass; Contract HELLO failed (hello_err=13).",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
         "see docs/VERIFICATION.md)"
@@ -966,7 +966,7 @@
         "V4": "blocked",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; Windows WDF drivers compile cleanly (/W4 /WX) and link unsigned binaries under NuGet WDK 10.0.28000.3231 in CI (never loaded; InfVerif and Driver Verifier blocked).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + UdeCx 1.1), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; Driver Verifier and broker URB queue open).",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
         "see docs/VERIFICATION.md)"
@@ -1014,7 +1014,7 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; Windows WDF drivers compile cleanly (/W4 /WX) and link unsigned binaries under NuGet WDK 10.0.28000.3231 in CI (never loaded; InfVerif and Driver Verifier blocked).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; Driver Verifier open).",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
         "see docs/VERIFICATION.md)"
@@ -2107,7 +2107,7 @@
       "dependencies": [
         "Windows Driver Kit (WDK)",
         "KMDF",
-        "NetAdapterCx 2.x",
+        "NetAdapterCx 2.5",
         "PeripheralLink-Contract v0.1.1"
       ],
       "fidelity_targets": {
@@ -2120,7 +2120,7 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; Windows WDF drivers compile cleanly (/W4 /WX) and link unsigned binaries under NuGet WDK 10.0.28000.3231 in CI (never loaded; InfVerif and Driver Verifier blocked).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, NetAdapterCx 2.5), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; packet path drains/drops queued frames without a host datapath).",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
         "see docs/VERIFICATION.md)"
