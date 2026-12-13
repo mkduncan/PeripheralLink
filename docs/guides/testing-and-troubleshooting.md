@@ -8,8 +8,8 @@ PeripheralLink labels every verification result with an explicit fidelity level 
 |---|---|---|
 | **V1** | In-process deterministic discrete-event simulation (`SimulationEngine`, `ReferenceLabelPrinter`) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
 | **V2** | Out-of-process OS transport loopbacks (real Winsock2/POSIX TCP sockets, Mock QMP TCP server, independent Python socket oracle) | **Yes** — Windows x64 & Linux x86_64 (WSL2) |
-| **V3** | OS-visible virtual devices via real OS kernel subsystems (Linux `/dev/pts/*` PTY, Linux `netns`/`veth` isolated virtual NICs; Windows UMDF2/NetAdapterCx drivers) | **Linux: Yes (WSL2 & CI live verified)**; **Windows drivers: WDK `/W4 /WX` compiled + unsigned `.sys`/`.dll` linked in CI (never loaded); VM runtime blocked** |
-| **V4** | Hardware-controller / kernel-stack emulation (Linux `dummy_hcd`/ConfigFS, `hci_vhci`, `mac80211_hwsim`, Windows UdeCx/VHF, QEMU full-system VM) | **Blocked on current host** (no WDK, no QEMU, WSL2 kernel lacks `dummy_hcd`/`hci_vhci`/`mac80211_hwsim`) |
+| **V3** | OS-visible virtual devices via real OS kernel subsystems (Linux `/dev/pts/*` PTY, Linux `netns`/`veth` isolated virtual NICs; Windows UMDF2/NetAdapterCx/VHF drivers) | **Linux: Yes (WSL2 & CI live verified)**; **Windows drivers: MSBuild/CodeQL/packaging pass in CI; `pl_vserial` started (`HELLO` failed) and `pl_vhid` loaded on hosted `windows-2025` and in a Server 2025 Eval KVM guest under Driver Verifier (HID client round-trip open); `pl_vnet`/`pl_vusb` never loaded** |
+| **V4** | Hardware-controller / kernel-stack emulation (Linux `dummy_hcd`/ConfigFS, `hci_vhci`, `mac80211_hwsim`, Windows UdeCx, QEMU full-system VM) | **Blocked on local host** (no WDK/QEMU locally; WSL2 lacks `dummy_hcd`/`hci_vhci`/`mac80211_hwsim`); **KVM Linux & Windows guest rigs run in CI** |
 | **V5** | Physical hardware devices | **Not tested** (no physical hardware connected; Section 2.4 strictly forbids touching host peripherals) |
 
 ## 2. Running the Hardware-Free Verification Lab
