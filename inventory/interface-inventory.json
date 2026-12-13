@@ -291,7 +291,7 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, CodeQL (0), and hosted windows-2025 startup (TESTSIGNING on) pass; Contract HELLO failed (hello_err=13).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, CodeQL (0), and hosted windows-2025 startup (TESTSIGNING on, 48899355819) pass; Contract HELLO failed (hello_err=4294967291).",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
         "see docs/VERIFICATION.md)"
@@ -1014,15 +1014,14 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; Driver Verifier open).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (48899355819: HELLO + SUBMIT_INPUT; Driver Verifier attached post-load, zero counters), and Server 2025 Eval KVM guest load under Persistent Driver Verifier (49046030416: 0x001209bb, 7/7/7 Special Pool, 0 bugchecks) pass; HID client report round-trip open (V3 not yet achieved).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
+        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test + hosted/KVM driver loads",
         "see docs/VERIFICATION.md)"
       ],
       "limitations": "Bypasses USB host controller stack (usbhub3.sys/hidusb.sys); does not test USB descriptors, URBs, or USB stalls.",
       "blockers": [
-        "Windows Driver Kit (WDK) absent on host",
-        "No disposable test-signing Windows VM provisioned"
+        "HID client report round-trip and remaining IOCTLs open before claiming V3"
       ],
       "status": {
         "V1": "not_applicable",

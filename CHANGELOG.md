@@ -5,6 +5,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Updated SDK documentation and interface inventory (`README.md`, `docs/VERIFICATION.md`, `verification/internal-review.md`, `verification/traceability-matrix.md`, `docs/guides/testing-and-troubleshooting.md`, `docs/portfolio/case-study.md`, `docs/specs/transport-semantics.md`, `inventory/interface-inventory.{csv,json}`) to reflect `PeripheralLink-Virtualization` hosted `pl_vhid` load (`48899355819`: handshake + 1 input report, Driver Verifier post-load zero counters), Server 2025 Eval KVM guest `pl_vhid` load under Persistent Driver Verifier (`49046030416`: `0x001209bb`, `7/7/7` Special Pool, 0 bugchecks; HID client round-trip open), `pl_vserial` `hello_err=4294967291`, and `linux-guest-rig.yml` (`48899355759`), while `pl_vnet.sys` and `pl_vusb.sys` remain never loaded.
 - Aligned `README.md`, `docs/VERIFICATION.md`, `verification/internal-review.md`, `verification/traceability-matrix.md`, `inventory/interface-inventory.{csv,json}`, `release/NOTICE.txt`, `scripts/generate_release_sbom.py`, and architecture/case-study docs with the merged `PeripheralLink-Virtualization` Linux KVM guest rig (`48764095068`) and Windows packaging/analysis/UMDF startup rig (`48764095785`, NuGet WDK `10.0.26100.6584`, `KMDF 1.33`, `UMDF 2.33`).
 
 ## [0.1.2] - 2026-12-10
