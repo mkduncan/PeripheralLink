@@ -291,15 +291,14 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, CodeQL (0), and hosted windows-2025 startup (TESTSIGNING on, 48899355819) pass; Contract HELLO failed (hello_err=4294967291).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), and hosted windows-2025 load with framework verifier enabled (49080355806: VerifierOn=1, HELLO + PING) pass; no COM port or serial data yet.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
+        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test + hosted driver load",
         "see docs/VERIFICATION.md)"
       ],
       "limitations": "Requires test-signing inside a disposable Windows VM (never on developer host) or WHQL/EV signing for production.",
       "blockers": [
-        "Windows Driver Kit (WDK) absent on host",
-        "No disposable test-signing Windows VM provisioned (non-admin host)"
+        "COM port naming and ~30 serial IOCTLs open"
       ],
       "status": {
         "V1": "not_applicable",
@@ -966,15 +965,14 @@
         "V4": "blocked",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + UdeCx 1.1), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; Driver Verifier and broker URB queue open).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + UdeCx 1.1), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + PING), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; presents a controller with no child device yet.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test only",
+        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test + hosted/KVM driver loads",
         "see docs/VERIFICATION.md)"
       ],
       "limitations": "Requires WDK + disposable test-signing Windows VM for kernel binary build, install, and usbprint.sys binding verification.",
       "blockers": [
-        "Windows Driver Kit (WDK) absent on host",
-        "No disposable test-signing Windows VM provisioned"
+        "Manual broker URB queue, MS OS 2.0 descriptors, and child device data open"
       ],
       "status": {
         "V1": "not_applicable",
@@ -1014,7 +1012,7 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (48899355819: HELLO + SUBMIT_INPUT; Driver Verifier attached post-load, zero counters), and Server 2025 Eval KVM guest load under Persistent Driver Verifier (49046030416: 0x001209bb, 7/7/7 Special Pool, 0 bugchecks) pass; HID client report round-trip open (V3 not yet achieved).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + SUBMIT_INPUT), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; accepts one input report with nothing read back yet.",
       "evidence": [
         "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test + hosted/KVM driver loads",
         "see docs/VERIFICATION.md)"
@@ -2119,15 +2117,14 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, NetAdapterCx 2.5), /analyze (0), InfVerif /v /u, Inf2Cat, and CodeQL (0) pass in CI (never loaded; packet path drains/drops queued frames without a host datapath).",
+      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, NetAdapterCx 2.5), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + SET_LINK_STATE), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; completes TX packets without forwarding yet.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test only",
+        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test + hosted/KVM driver loads",
         "see docs/VERIFICATION.md)"
       ],
       "limitations": "Strictly isolated virtual adapter; never bridges to physical NIC or modifies default gateway.",
       "blockers": [
-        "Windows Driver Kit (WDK) absent on host",
-        "No disposable test-signing Windows VM provisioned"
+        "Broker TX/RX packet datapath open"
       ],
       "status": {
         "V1": "not_applicable",

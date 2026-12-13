@@ -1,4 +1,4 @@
-name: PeripheralLink Weekly Fuzz (3x10m Fatal ASan + UBSan)
+name: PeripheralLink Scheduled Fuzz (3x10m Fatal ASan + UBSan)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   weekly-fuzz-sdk:
-    name: Weekly libFuzzer (3x10m, Fatal ASan + UBSan)
+    name: Scheduled libFuzzer (3x10m, Fatal ASan + UBSan)
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
