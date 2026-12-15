@@ -364,7 +364,7 @@ public:
         return {};
     }
 
-    Result<size_t> control_transfer(const UsbControlSetup& setup, std::span<std::byte> data, Deadline deadline, std::stop_token) override {
+    Result<size_t> control_transfer(const UsbControlSetup& setup, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
         if (!desc_.usb_vtable || !desc_.usb_vtable->control_transfer) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.control_transfer", desc_.provider_id, "control_transfer"));
         }
@@ -378,13 +378,14 @@ public:
         int32_t rc = desc_.usb_vtable->control_transfer(handle_, setup.bm_request_type, setup.b_request,
                                                         setup.w_value, setup.w_index,
                                                         reinterpret_cast<uint8_t*>(data.data()), setup.w_length,
-                                                        &actual, clamp_deadline_ms(deadline), &os_err);
+                                                        &actual, clamp_deadline_ms(deadline),
+                                                        &stop_token_check, &stop, &os_err);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB control transfer failed", desc_.provider_id, "control_transfer", os_err));
         if (actual > setup.w_length) return std::unexpected(Error::make(ErrorCode::Protocol, "USB control actual > w_length", desc_.provider_id, "control_transfer"));
         return actual;
     }
 
-    Result<size_t> bulk_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token) override {
+    Result<size_t> bulk_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
         if (!desc_.usb_vtable || !desc_.usb_vtable->bulk_transfer) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.bulk_transfer", desc_.provider_id, "bulk_transfer"));
         }
@@ -392,13 +393,14 @@ public:
         size_t actual = 0;
         int64_t os_err = 0;
         int32_t rc = desc_.usb_vtable->bulk_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
-                                                     data.size(), &actual, clamp_deadline_ms(deadline), &os_err);
+                                                     data.size(), &actual, clamp_deadline_ms(deadline),
+                                                     &stop_token_check, &stop, &os_err);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB bulk transfer failed", desc_.provider_id, "bulk_transfer", os_err));
         if (actual > data.size()) return std::unexpected(Error::make(ErrorCode::Protocol, "USB bulk actual > data.size()", desc_.provider_id, "bulk_transfer"));
         return actual;
     }
 
-    Result<size_t> interrupt_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token) override {
+    Result<size_t> interrupt_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
         if (!desc_.usb_vtable || !desc_.usb_vtable->interrupt_transfer) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.interrupt_transfer", desc_.provider_id, "interrupt_transfer"));
         }
@@ -406,7 +408,8 @@ public:
         size_t actual = 0;
         int64_t os_err = 0;
         int32_t rc = desc_.usb_vtable->interrupt_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
-                                                          data.size(), &actual, clamp_deadline_ms(deadline), &os_err);
+                                                          data.size(), &actual, clamp_deadline_ms(deadline),
+                                                          &stop_token_check, &stop, &os_err);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB interrupt transfer failed", desc_.provider_id, "interrupt_transfer", os_err));
         if (actual > data.size()) return std::unexpected(Error::make(ErrorCode::Protocol, "USB interrupt actual > data.size()", desc_.provider_id, "interrupt_transfer"));
         return actual;
@@ -572,10 +575,22 @@ private:
             }) == PL_OK) {
             if (auto j = parse_json(buf); j && j->is_object()) {
                 if (auto* v = j->find("display_name"); v && v->is_string()) identity_.display_name = v->as_string();
+                if (auto* v = j->find("manufacturer"); v && v->is_string()) identity_.manufacturer = v->as_string();
+                if (auto* v = j->find("model"); v && v->is_string()) identity_.model = v->as_string();
                 if (auto* v = j->find("serial_number"); v && v->is_string()) identity_.serial_number = v->as_string();
+                if (auto* v = j->find("usb_vid"); v && v->is_int()) identity_.usb_vid = static_cast<uint16_t>(v->as_int());
+                if (auto* v = j->find("usb_pid"); v && v->is_int()) identity_.usb_pid = static_cast<uint16_t>(v->as_int());
                 if (auto* v = j->find("topology_key"); v && v->is_string()) identity_.topology_key = v->as_string();
                 if (auto* v = j->find("ieee1284_id"); v && v->is_string()) identity_.ieee1284_id = v->as_string();
                 if (auto* v = j->find("is_virtual"); v && v->is_bool()) identity_.is_virtual = v->as_bool();
+                if (auto* v = j->find("fidelity"); v && v->is_string()) {
+                    std::string_view fs = v->as_string();
+                    if (fs == "V1") identity_.fidelity = FidelityLevel::V1;
+                    else if (fs == "V2") identity_.fidelity = FidelityLevel::V2;
+                    else if (fs == "V3") identity_.fidelity = FidelityLevel::V3;
+                    else if (fs == "V4") identity_.fidelity = FidelityLevel::V4;
+                    else if (fs == "V5") identity_.fidelity = FidelityLevel::V5;
+                }
                 if (auto* cs = j->find("capabilities"); cs && cs->is_array() && !cs->as_array().empty()) {
                     instance_caps_.clear();
                     for (const auto& c : cs->as_array()) {
@@ -986,6 +1001,8 @@ Result<std::vector<DeviceIdentity>> ProviderRegistry::discover_kind(std::string_
                 if (auto* v = b.find("locator"); v && v->is_string()) db.locator = v->as_string();
                 if (auto* v = b.find("driver_binding"); v && v->is_string()) db.driver_binding = v->as_string();
                 if (auto* v = b.find("is_virtual"); v && v->is_bool()) db.is_virtual = v->as_bool();
+                if (auto* v = b.find("fidelity"); v && v->is_string()) db.fidelity = parse_fidelity_str(v->as_string());
+                else db.fidelity = id.fidelity;
                 if (auto* v = b.find("priority"); v && v->is_int()) db.priority = static_cast<int>(v->as_int());
                 if (auto* cs = b.find("capabilities"); cs && cs->is_array()) {
                     for (const auto& c : cs->as_array()) if (c.is_string()) db.capabilities.push_back(c.as_string());

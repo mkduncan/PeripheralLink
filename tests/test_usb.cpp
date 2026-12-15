@@ -1,7 +1,16 @@
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <stop_token>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+  #include <filesystem>
+  #include <fstream>
+  #include <unistd.h>
+#endif
 
 #include "pl/capabilities.hpp"
 #include "pl/conformance_kit.hpp"
@@ -160,11 +169,218 @@ void test_usb_classes_and_conformance() {
     CHECK(rep.all_passed());
 }
 
+void test_usb_uri_and_cancellation() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(406);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_usb_provider_descriptor(hub)).has_value());
+
+    /* Native usbfs / VID:PID URIs must remain non-virtual (including test VID 0x1209) */
+    {
+        auto p1 = reg.parse_uri("usb:/dev/bus/usb/001/002");
+        CHECK(p1.has_value());
+        CHECK((*p1).second["virtual"].as_bool() == false);
+        CHECK((*p1).second["access_path"].as_string() == "usbfs");
+        CHECK((*p1).second["selector"].as_string() == "/dev/bus/usb/001/002");
+
+        auto p2 = reg.parse_uri("usb:usbfs:/dev/bus/usb/001/002");
+        CHECK(p2.has_value());
+        CHECK((*p2).second["virtual"].as_bool() == false);
+        CHECK((*p2).second["access_path"].as_string() == "usbfs");
+        CHECK((*p2).second["selector"].as_string() == "/dev/bus/usb/001/002");
+
+        auto p3 = reg.parse_uri("usb:1209:0006?config=1");
+        CHECK(p3.has_value());
+        CHECK((*p3).second["virtual"].as_bool() == false);
+        CHECK((*p3).second["vid"].as_int() == 0x1209);
+        CHECK((*p3).second["pid"].as_int() == 0x0006);
+        CHECK((*p3).second["configuration"].as_int() == 1);
+
+        auto p4 = reg.parse_uri("usb:vid=1209,pid=0001,sn=PL-VUSB-0001?backend=usbfs&iface=1&alt=0&config=1&detach=1");
+        CHECK(p4.has_value());
+        CHECK((*p4).second["virtual"].as_bool() == false);
+        CHECK((*p4).second["access_path"].as_string() == "usbfs");
+        CHECK((*p4).second["vid"].as_int() == 0x1209);
+        CHECK((*p4).second["pid"].as_int() == 0x0001);
+        CHECK((*p4).second["serial_number"].as_string() == "PL-VUSB-0001");
+        CHECK((*p4).second["interface"].as_int() == 1);
+        CHECK((*p4).second["alt_setting"].as_int() == 0);
+        CHECK((*p4).second["configuration"].as_int() == 1);
+        CHECK((*p4).second["detach_kernel_driver"].as_bool() == true);
+
+        auto d_nat = reg.create_from_uri("usb:1209:0006");
+        CHECK(d_nat.has_value() && (*d_nat)->identity().is_virtual == false);
+
+        auto d_sim = reg.create_from_uri("usb:sim:ref-lp1");
+        CHECK(d_sim.has_value() && (*d_sim)->identity().is_virtual == true);
+    }
+
+    /* Path traversal and invalid backend must be rejected */
+    CHECK(!reg.parse_uri("usb:/dev/bus/usb/../001/002").has_value());
+    CHECK(!reg.parse_uri("usb:1209:0001?backend=bogus").has_value());
+
+    /* Pre-cancelled stop_token must abort control, bulk, and interrupt transfers with Cancelled */
+    {
+        auto d = reg.create_from_uri("sim-usb:vendor:cancel");
+        CHECK(d.has_value() && (*d)->open(pl::Deadline::from_ms(500)).has_value());
+        auto* ep = (*d)->as_usb();
+        CHECK(ep != nullptr);
+
+        std::stop_source ss;
+        ss.request_stop();
+        std::vector<std::byte> buf(16, std::byte{0});
+
+        auto c_res = ep->control_transfer({0x80, 0x06, 0x0100, 0, 16}, buf, pl::Deadline::from_ms(500), ss.get_token());
+        CHECK(!c_res.has_value() && c_res.error().code == pl::ErrorCode::Cancelled);
+
+        auto b_res = ep->bulk_transfer(0x81, buf, pl::Deadline::from_ms(500), ss.get_token());
+        CHECK(!b_res.has_value() && b_res.error().code == pl::ErrorCode::Cancelled);
+
+        auto i_res = ep->interrupt_transfer(0x81, buf, pl::Deadline::from_ms(500), ss.get_token());
+        CHECK(!i_res.has_value() && i_res.error().code == pl::ErrorCode::Cancelled);
+
+        (void)(*d)->close();
+    }
+}
+
+#if defined(__linux__)
+void test_linux_usbfs_synthetic_sysfs_discovery() {
+    namespace fs = std::filesystem;
+    std::string tmpl = "/tmp/pl-usbfs-unit-XXXXXX";
+    std::vector<char> mutable_tmpl(tmpl.begin(), tmpl.end());
+    mutable_tmpl.push_back('\0');
+    char* tmp_dir = ::mkdtemp(mutable_tmpl.data());
+    CHECK(tmp_dir != nullptr);
+    if (!tmp_dir) return;
+
+    fs::path root(tmp_dir);
+    auto write_txt = [](const fs::path& p, const std::string& s) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+
+    /* Root hub usb1 (must be filtered out) */
+    fs::create_directories(root / "usb1");
+    write_txt(root / "usb1/busnum", "1\n");
+    write_txt(root / "usb1/devnum", "1\n");
+    write_txt(root / "usb1/idVendor", "1d6b\n");
+    write_txt(root / "usb1/idProduct", "0002\n");
+    write_txt(root / "usb1/bDeviceClass", "09\n");
+
+    /* 1-1: sslb-like 0x1209:0x0006 with bulk endpoints across 2 interfaces */
+    fs::create_directories(root / "1-1");
+    write_txt(root / "1-1/busnum", "1\n");
+    write_txt(root / "1-1/devnum", "2\n");
+    write_txt(root / "1-1/idVendor", "1209\n");
+    write_txt(root / "1-1/idProduct", "0006\n");
+    write_txt(root / "1-1/bDeviceClass", "ff\n");
+    write_txt(root / "1-1/bConfigurationValue", "1\n");
+    write_txt(root / "1-1/manufacturer", "PeripheralLink Lab\n");
+    write_txt(root / "1-1/product", "PL-VSSLB-01\n");
+    write_txt(root / "1-1/serial", "PL-VUSB-0001\n");
+    write_txt(root / "1-1/speed", "480\n");
+    std::vector<uint8_t> sslb_desc = {
+        /* Device (18) */
+        18, 1, 0x00, 0x02, 0xFF, 0x00, 0x00, 64, 0x09, 0x12, 0x06, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+        /* Config (9, total 55) */
+        9, 2, 55, 0, 2, 1, 4, 0x80, 50,
+        /* Iface 0: SourceSink (bulk OUT 0x01, bulk IN 0x81) */
+        9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 0,
+        7, 5, 0x01, 0x02, 0x00, 0x02, 0,
+        7, 5, 0x81, 0x02, 0x00, 0x02, 0,
+        /* Iface 1: Loopback (bulk OUT 0x02, bulk IN 0x82) */
+        9, 4, 1, 0, 2, 0xFF, 0x00, 0x00, 0,
+        7, 5, 0x02, 0x02, 0x00, 0x02, 0,
+        7, 5, 0x82, 0x02, 0x00, 0x02, 0
+    };
+    write_bin(root / "1-1/descriptors", sslb_desc);
+
+    /* 1-2: interrupt-only HID 0x1209:0x0003 (must NOT advertise stream capability) */
+    fs::create_directories(root / "1-2");
+    write_txt(root / "1-2/busnum", "1\n");
+    write_txt(root / "1-2/devnum", "3\n");
+    write_txt(root / "1-2/idVendor", "1209\n");
+    write_txt(root / "1-2/idProduct", "0003\n");
+    write_txt(root / "1-2/bDeviceClass", "00\n");
+    write_txt(root / "1-2/bConfigurationValue", "1\n");
+    write_txt(root / "1-2/product", "PL-VHID-01\n");
+    std::vector<uint8_t> hid_desc = {
+        18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 0x09, 0x12, 0x03, 0x00, 0x00, 0x01, 1, 2, 3, 1,
+        9, 2, 41, 0, 1, 1, 4, 0x80, 50,
+        9, 4, 0, 0, 2, 0x03, 0x00, 0x00, 0,
+        9, 0x21, 0x11, 0x01, 0, 1, 0x22, 31, 0,
+        7, 5, 0x81, 0x03, 16, 0, 1,
+        7, 5, 0x01, 0x03, 16, 0, 1
+    };
+    write_bin(root / "1-2/descriptors", hid_desc);
+
+    /* 1-3: truncated descriptor should not crash or report false stream capability */
+    fs::create_directories(root / "1-3");
+    write_txt(root / "1-3/busnum", "1\n");
+    write_txt(root / "1-3/devnum", "4\n");
+    write_txt(root / "1-3/idVendor", "1209\n");
+    write_txt(root / "1-3/idProduct", "0009\n");
+    write_txt(root / "1-3/bDeviceClass", "ff\n");
+    write_bin(root / "1-3/descriptors", {18, 1, 0x00, 0x02, 0xFF});
+
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(407);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_usb_provider_descriptor(hub)).has_value());
+
+    pl::JsonValue filter = pl::JsonValue::object();
+    filter["include_virtual"] = false;
+    filter["sysfs_root"] = root.string();
+    filter["usbfs_root"] = "/dev/bus/usb";
+
+    auto devs = reg.discover_kind("usb", filter);
+    CHECK(devs.has_value());
+    CHECK(devs->size() == 3);
+
+    bool found_sslb = false;
+    bool found_hid = false;
+    for (const auto& d : *devs) {
+        CHECK(!d.is_virtual);
+        CHECK(d.fidelity == pl::FidelityLevel::V4);
+        CHECK(d.usb_vid != 0x1d6bu);
+        CHECK(!d.bindings.empty());
+        CHECK(d.bindings[0].driver_binding == "usbfs");
+        CHECK(d.bindings[0].fidelity == pl::FidelityLevel::V4);
+        if (d.usb_pid == 0x0006u) {
+            found_sslb = true;
+            const auto& caps = d.bindings[0].capabilities;
+            bool has_stream = std::find(caps.begin(), caps.end(), "stream") != caps.end();
+            bool has_ep = std::find(caps.begin(), caps.end(), "usb_endpoint") != caps.end();
+            CHECK(has_stream && has_ep);
+            CHECK(d.bindings[0].locator == "usbfs:/dev/bus/usb/001/002");
+        } else if (d.usb_pid == 0x0003u) {
+            found_hid = true;
+            const auto& caps = d.bindings[0].capabilities;
+            bool has_stream = std::find(caps.begin(), caps.end(), "stream") != caps.end();
+            bool has_ep = std::find(caps.begin(), caps.end(), "usb_endpoint") != caps.end();
+            CHECK(!has_stream && has_ep);
+        }
+    }
+    CHECK(found_sslb && found_hid);
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+#endif
+
 } // namespace
 
 int main() {
     test_usb_printer_class_and_three_access_paths();
     test_usb_classes_and_conformance();
+    test_usb_uri_and_cancellation();
+#if defined(__linux__)
+    test_linux_usbfs_synthetic_sysfs_discovery();
+#endif
     if (g_fail > 0) {
         std::cerr << "USB provider tests FAILED (" << g_fail << ")\n";
         return 1;

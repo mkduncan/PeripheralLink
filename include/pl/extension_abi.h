@@ -141,11 +141,14 @@ typedef struct PlUsbEndpointVTableV1 {
     int32_t (*control_transfer)(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req,
                                 uint16_t w_value, uint16_t w_index,
                                 uint8_t* data, uint16_t w_length, size_t* out_actual,
-                                uint32_t deadline_ms, int64_t* out_os_err);
+                                uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
+                                int64_t* out_os_err);
     int32_t (*bulk_transfer)(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
-                             size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err);
+                             size_t* out_actual, uint32_t deadline_ms,
+                             PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err);
     int32_t (*interrupt_transfer)(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
-                                  size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err);
+                                  size_t* out_actual, uint32_t deadline_ms,
+                                  PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err);
     int32_t (*clear_halt)(PlTransportHandle h, uint8_t endpoint, int64_t* out_os_err);
 } PlUsbEndpointVTableV1;
 
