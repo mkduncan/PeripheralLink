@@ -5,12 +5,15 @@
     "discover_ok": true,
     "rfcomm_ok": true,
     "rfcomm_timeout_cancel_ok": true,
-    "l2cap_ok": true
+    "l2cap_ok": true,
+    "hci0_set_public_addr_status": 12,
+    "hci1_set_public_addr_status": 12
   },
   "wifi": {
     "discover_ok": true,
     "status_ok": true,
     "scan_ok": true,
-    "assoc_denied_ok": true
+    "assoc_denied_ok": true,
+    "ap_bssid": "00:00:5E:00:53:30"
   }
 }
