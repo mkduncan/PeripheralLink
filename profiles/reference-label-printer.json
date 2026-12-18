@@ -18,7 +18,7 @@
     },
     "mac_prefixes": ["00:00:5E:00:53", "02:50:4C"],
     "ble": {
-      "service_uuids": ["14387800-130c-49e7-b877-2881c89cb258"],
+      "service_uuids": ["7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3"],
       "name_patterns": ["^PL-REF-LP1"]
     }
   },

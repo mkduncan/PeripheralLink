@@ -89,9 +89,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          CI_URL=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request" and .conclusion=="success")][0].url // empty')
-          if [ -z "$CI_URL" ]; then
-            echo "::error::Release gate blocked: no green ci.yml run found for commit ${{ github.sha }}"
+          RES=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request")][0] | "\(.conclusion // "")|\(.url // "")"')
+          CONC="${RES%%|*}"
+          CI_URL="${RES#*|}"
+          if [ "$CONC" != "success" ] || [ -z "$CI_URL" ]; then
+            echo "::error::Release gate blocked: latest non-PR ci.yml run for commit ${{ github.sha }} is '${CONC:-missing}' (expected 'success')"
             exit 1
           fi
           echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
@@ -190,7 +192,7 @@ jobs:
           cli = "stage/bin/pl-cli"
           if sys.platform.startswith("linux"):
               out = subprocess.check_output(["ldd", cli], text=True)
-              deps = sorted({line.strip().split(" => ")[0] for line in out.splitlines() if " => " in line or ".so" in line})
+              deps = sorted({line.strip().split(" => ")[0].split(" (")[0].strip() for line in out.splitlines() if " => " in line or ".so" in line})
               tool = "ldd"
           else:
               out = subprocess.check_output(["otool", "-L", cli], text=True)
@@ -270,6 +272,13 @@ jobs:
             --tag "${{ github.ref_name }}" \
             --commit "${{ github.sha }}" \
             --ci-run-url "${{ needs.resolve-and-gate.outputs.ci_url }}"
+          python3 - <<'PY'
+          import json
+          sbom = json.load(open("dist/sbom-peripherallink.cdx.json", encoding="utf-8"))
+          bad = [c["name"] for c in sbom.get("components", []) if "(0x" in c.get("name", "")]
+          assert not bad, f"SBOM component names contain load address: {bad}"
+          print("SBOM_NAMES_CLEAN_OK")
+          PY
           (cd dist && sha256sum -c SHA256SUMS.txt)
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
@@ -280,8 +289,7 @@ jobs:
           name: sdk-release-bundle
           path: dist/
           retention-days: 14
-      - name: Publish GitHub Pre-Release (on Version Tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Generate & Validate Release Notes (Dry-Run + Tag)
         env:
           GH_TOKEN: ${{ github.token }}
           CI_URL: ${{ needs.resolve-and-gate.outputs.ci_url }}
@@ -291,6 +299,7 @@ jobs:
           VT_SHA: ${{ needs.resolve-and-gate.outputs.virt_sha }}
           RF_TAG: ${{ needs.resolve-and-gate.outputs.rfc_tag }}
           RF_SHA: ${{ needs.resolve-and-gate.outputs.rfc_sha }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -299,9 +308,11 @@ jobs:
           ver = tag.lstrip("v")
           sha = os.environ["GITHUB_SHA"]
           ci_url = os.environ["CI_URL"]
+          is_tag = os.environ["IS_TAG"] == "true"
           assert ci_url and ci_url.strip(), "Release gate failed: missing ci_url"
-          changelog = open("CHANGELOG.md", encoding="utf-8").read()
-          assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
+          if is_tag:
+              changelog = open("CHANGELOG.md", encoding="utf-8").read()
+              assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
           notes = (
               f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
               "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, public C/C++ headers, and device profiles/schemas.\n\n"
@@ -336,10 +347,22 @@ jobs:
               "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode and is verified at runtime on OpenJDK 17 (CI) & OpenJDK 21 (local) x64 only. `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
           )
-          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+          with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
           PY
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
+            --repo mkduncan/PeripheralLink \
+            --repo mkduncan/PeripheralLink-Virtualization \
+            --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
+            --repo mkduncan/PeripheralLink-Contract
+          cp /tmp/release-notes.md dist/release-notes-preview.md
+      - name: Publish GitHub Pre-Release (on Version Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
             -R "${{ github.repository }}" \
             --prerelease \
             --verify-tag \

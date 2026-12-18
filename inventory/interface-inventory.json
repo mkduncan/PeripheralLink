@@ -335,23 +335,25 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       },
-      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "stage_note": "Mock QMP V2 unit tests pass; live KVM guest hot-plug ran in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87) using virtio-serial-port, but guest-side byte echo and removal-event checks are pending in pl_qemu_cli (KVM only; WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp",
+        "linux-guest-rig.yml 50311844882 (control plane only)"
       ],
       "limitations": "Timing across QEMU VM boundary is non-deterministic; captured rather than asserted deterministic.",
       "blockers": [
-        "QEMU binaries and guest images absent on Windows host and WSL2"
+        "Guest-side serial byte echo in pl_qemu_cli",
+        "WHPX/TCG untested",
+        "QEMU absent on local host"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       }
     },
@@ -483,11 +485,11 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Verified at V1 (simulated), V4 on Linux via direct-ioctl usbfs (50276575626, dummy_hcd sslb/printer/acm), and V4 on Windows via dynamic winusb.dll strictly against pl_vusb (PeripheralLink-Virtualization v0.2.0 0389b87, hosted 50311844823 and KVM 50311844841, 1..4096 B + ZLP, EP0, timeout, WinUsb_AbortPipe cancel); physical devices report unverified; macOS IOKit unimplemented.",
+      "stage_note": "Verified at V1 (simulated), V4 on Linux via direct-ioctl usbfs (50328192311, 4646cd1, dummy_hcd sslb/printer/acm), and V4 on Windows via dynamic winusb.dll against pl_vusb at SDK commit 3485783 (PeripheralLink-Virtualization v0.2.0 0389b87, hosted 50311844823 and KVM 50311844841, 1..4096 B + ZLP, EP0, timeout, cancel; SDK v0.2.0 4646cd1 pending lab pin update); other devices report unverified; macOS IOKit unimplemented.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (50276575626)",
-        "test_windows_winusb_v4 (Virt 50311844823, 50311844841, docs/evidence/winusb-v4-hosted.json, docs/evidence/winusb-v4-guest.json)"
+        "test_linux_usbfs_gadget_v4 (50328192311)",
+        "test_windows_winusb_v4 (SDK 3485783 in Virt 50311844823/50311844841)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
@@ -1099,22 +1101,23 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "verified",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       },
-      "stage_note": "pl_qemu_cli verified at V4 against live QEMU 8.2.2 in PeripheralLink-Virtualization linux-guest-rig.yml (50311844882, v0.2.0 0389b87): KVM/WHPX/TCG selection, QGA, serial/USB/NIC hot-plug/unplug, snapshot, reset, quit.",
+      "stage_note": "Mock QMP V2 unit tests pass; pl_qemu_cli ran live QEMU 8.2.2 under KVM only in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87), but hot-plug results were hard-coded true without guest-side USB descriptor reads or DEVICE_DELETED waits (WHPX/TCG untested; usb-redir untested).",
       "evidence": [
-        "PeripheralLink-Virtualization linux-guest-rig.yml (50311844882)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50311844882 (KVM control plane only)"
       ],
       "limitations": "WSL2 compiles CONFIG_USBIP_VHCI_HCD=m but lacks usbip userspace utilities and kernel headers; QEMU absent on host.",
       "blockers": [
-        "QEMU not installed on local host (runs in CI KVM)"
+        "Guest-side USB descriptor check and event checks in pl_qemu_cli",
+        "WHPX/TCG untested"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "verified",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       }
     },
@@ -1427,23 +1430,23 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       },
-      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "stage_note": "Mock QMP V2 unit tests pass; live QEMU parallel-port attach/data has not yet been exercised in linux-guest-rig.yml (which currently runs serial, USB, and NIC only).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP)",
+        "live QEMU CI runs serial/USB/NIC only"
       ],
       "limitations": "Guest OS scheduling jitter affects strobe timing across VM boundary.",
       "blockers": [
-        "QEMU binaries and guest images absent on host"
+        "Live QEMU parallel-port guest check not yet added to linux-guest-rig.yml"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       }
     },
@@ -1649,7 +1652,7 @@
     {
       "id": "bt-ble-wifi-prov",
       "family": "bluetooth",
-      "subtype": "BLE Wi-Fi Provisioning Service (public Protobuf-over-GATT UUID 14387800-130c-49e7-b877-2881c89cb258)",
+      "subtype": "BLE Wi-Fi Provisioning Service (project-defined synthetic Protobuf-over-GATT UUID 7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3)",
       "semantics": [
         "device",
         "gatt_attribute",
@@ -1679,15 +1682,15 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "stage_note": "Simulated V1 behavior and bounded Protobuf codec verified (random RFC 4122 v4 UUIDs; not a vendor UUID). Classic BT RFCOMM/L2CAP is verified V4 on Linux hci_vhci (50328192311); native BLE GATT remains unimplemented.",
       "evidence": [
         "test_bluetooth_wifi (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "50328192311)"
       ],
       "limitations": "Unauthenticated Just-Works pairing exposes Wi-Fi credentials to active MITM attackers; SDK surfaces SMP security level and warns explicitly.",
       "blockers": [
-        "No physical BLE provisioning device (V5)",
-        "/dev/vhci absent in default WSL2 kernel (Linux V4)"
+        "Native BLE GATT client/server not yet implemented",
+        "no physical BLE device (V5)"
       ],
       "status": {
         "V1": "verified",
@@ -1766,23 +1769,24 @@
       "status_by_fidelity": {
         "V1": "not_applicable",
         "V2": "not_applicable",
-        "V3": "not_applicable",
-        "V4": "blocked",
+        "V3": "verified",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "POSIX orchestrator (linux/bluetooth/pl_bt_virt.sh) verified with sh -n and WSL2 preflight (exit 3); /dev/vhci and btvirt absent in default WSL2 kernel.",
+      "stage_note": "Verified in CI KVM guests: PeripheralLink-Virtualization linux-guest-rig.yml (50311844882) creates hci0/hci1 via hci_vhci + btvirt + btsnoop (V3); SDK ci.yml linux-v4-usbfs-kvm (50328192311, 4646cd1, Linux 6.12.122 KASAN+UBSAN+lockdep) passes 3 RFCOMM/L2CAP cycles + timeout/cancel across 2 hci_vhci controllers (V4).",
       "evidence": [
-        "PeripheralLink-Virtualization/linux/bluetooth/pl_bt_virt.sh (WSL2 sh -n + preflight PASS)"
+        "PeripheralLink ci.yml 50328192311 (docs/evidence/bt-wifi-v4-kvm-summary.json)",
+        "Virt 50311844882"
       ],
       "limitations": "Requires /dev/vhci kernel module and BlueZ daemon inside a full Linux VM/host.",
       "blockers": [
-        "/dev/vhci absent in default WSL2 kernel and bluetoothctl/BlueZ not installed"
+        "None in CI KVM (/dev/vhci absent in default WSL2 kernel)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "not_applicable",
-        "V3": "not_applicable",
-        "V4": "blocked",
+        "V3": "verified",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -2199,23 +2203,24 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       },
-      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "stage_note": "Mock QMP V2 unit tests pass; live KVM guest virtio-net-pci hot-plug ran in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87), but guest-side ping across the NIC is pending in pl_qemu_cli (KVM only; WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp",
+        "linux-guest-rig.yml 50311844882 (control plane only)"
       ],
       "limitations": "Isolated QEMU socket/user networking only; never bridged to physical host interfaces.",
       "blockers": [
-        "QEMU binaries and guest images absent on host"
+        "Guest-side ping check across attached NIC in pl_qemu_cli",
+        "WHPX/TCG untested"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "implemented but unverified",
         "V5": "not_applicable"
       }
     },
@@ -2294,24 +2299,25 @@
         "V1": "verified",
         "V2": "verified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 AP entry tested; live Linux hostapd/hwsim V4 script preflighted (exit 3) and blocked on Linux VM.",
+      "stage_note": "Simulated V1 AP entry tested; live Linux hostapd + mac80211_hwsim AP runs in CI KVM guests: PeripheralLink-Virtualization 50311844882 (WPA2 + UDP round-trip, mismatched-PSK rejection) and SDK ci.yml 50328192311 (PL-Hwsim-TestNet scanned via nl80211).",
       "evidence": [
         "test_bluetooth_wifi",
-        "PeripheralLink-Virtualization/linux/wifi/pl_wifi_virt.sh"
+        "Virt 50311844882 (pl_wifi_virt.sh)",
+        "SDK 50328192311 (bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Modern Windows versions removed legacy Hosted Network AP on many adapters; AP virtualization is primarily targeted on Linux mac80211_hwsim.",
       "blockers": [
-        "hostapd and privileged mac80211_hwsim absent in WSL2 (Linux V4)",
-        "No physical AP test target (V5)"
+        "No physical AP hardware (V5)",
+        "absent in default WSL2 kernel"
       ],
       "status": {
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -3515,17 +3521,18 @@
       "deferred": 9
     },
     "V3": {
-      "verified": 22,
+      "verified": 23,
       "blocked": 31,
-      "not_applicable": 7,
+      "not_applicable": 6,
       "implemented but unverified": 3,
       "deferred": 9,
       "experimental": 2
     },
     "V4": {
-      "blocked": 51,
+      "blocked": 46,
       "not_applicable": 5,
-      "verified": 8,
+      "implemented but unverified": 4,
+      "verified": 9,
       "deferred": 8,
       "experimental": 2
     },

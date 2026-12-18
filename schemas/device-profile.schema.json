@@ -210,7 +210,7 @@
             "service_uuids": {
               "type": "array",
               "maxItems": 32,
-              "description": "BLE GATT service UUIDs (16-bit, 32-bit, or 128-bit lowercase/uppercase hyphenated). Includes the public Protobuf-over-GATT BLE Wi-Fi Provisioning Service '14387800-130c-49e7-b877-2881c89cb258' where applicable.",
+              "description": "BLE GATT service UUIDs (16-bit, 32-bit, or 128-bit lowercase/uppercase hyphenated). Includes the project-defined synthetic Protobuf-over-GATT BLE Wi-Fi Provisioning Service '7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3' (random RFC 4122 v4 UUID) where applicable.",
               "items": {
                 "$ref": "#/$defs/ble_uuid"
               }

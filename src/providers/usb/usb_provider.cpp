@@ -381,6 +381,7 @@ struct UsbInstance {
     WinUsbApi winusb{};
     PVOID winusb_iface{nullptr};
     bool is_winusb{false};
+    bool is_pl_vusb{false};
     std::string resolved_dev_path;
 #elif defined(__linux__)
     int usbfs_fd{-1};
@@ -1402,6 +1403,7 @@ int32_t usb_close(PlTransportHandle h) {
     }
     inst->winusb.unload();
     inst->is_winusb = false;
+    inst->is_pl_vusb = false;
     inst->resolved_dev_path.clear();
     inst->parsed_desc = ParsedUsbDescriptors{};
     if (inst->win_dev != INVALID_HANDLE_VALUE) { CloseHandle(inst->win_dev); inst->win_dev = INVALID_HANDLE_VALUE; }
@@ -1479,15 +1481,25 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         return PL_OK;
     }
     std::string target_path;
+    bool matched_pl_vusb = false;
     bool want_winusb = (inst->access_path == "winusb" || !inst->requested_guid.empty());
     bool is_dev_path = inst->selector.starts_with("\\\\?\\") || inst->selector.starts_with("\\\\.\\");
     if (is_dev_path) {
         target_path = inst->selector;
+        auto devs = discover_winusb_devices(inst->requested_guid);
+        std::string target_lc = to_lower_ascii(target_path);
+        for (const auto& d : devs) {
+            if (to_lower_ascii(d.device_path) == target_lc) {
+                matched_pl_vusb = d.is_pl_vusb;
+                break;
+            }
+        }
     } else if (inst->access_path == "winusb" || inst->access_path == "auto") {
         auto devs = discover_winusb_devices(inst->requested_guid);
         for (const auto& d : devs) {
             if (d.vid == inst->vid && d.pid == inst->pid) {
                 target_path = d.device_path;
+                matched_pl_vusb = d.is_pl_vusb;
                 want_winusb = true;
                 break;
             }
@@ -1513,6 +1525,7 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
                 inst->winusb = api;
                 inst->winusb_iface = wh;
                 inst->is_winusb = true;
+                inst->is_pl_vusb = matched_pl_vusb;
                 inst->resolved_dev_path = target_path;
                 inst->win_dev = fh;
                 if (api.get_desc) {
@@ -1764,7 +1777,11 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["display_name"] = "USB[" + inst->usb_class + ":" + inst->access_path + "] " + inst->selector;
     j["topology_key"] = inst->is_virtual ? "virtual:ref-lp1" : ("native:usb:" + inst->selector);
     if (!inst->is_virtual) {
+#if defined(_WIN32)
+        j["fidelity"] = (inst->is_winusb && inst->is_pl_vusb) ? "V4" : "unverified";
+#else
         j["fidelity"] = "unverified";
+#endif
     }
 #endif
 

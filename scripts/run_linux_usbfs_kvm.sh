@@ -1,11 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+PINNED_KERNEL_VERSION="6.12.122"
+PINNED_KERNEL_SHA256="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+
+CHECK_PIN_ONLY=0
+if [ "${1:-}" = "--check-pin" ]; then
+    CHECK_PIN_ONLY=1
+fi
+
+KVER="${KERNEL_VERSION:-$PINNED_KERNEL_VERSION}"
+KSHA="${KERNEL_SHA256:-$PINNED_KERNEL_SHA256}"
+if [ "$KVER" != "$PINNED_KERNEL_VERSION" ]; then
+    echo "ERROR: Debug kernel version mismatch: got '$KVER', pinned '$PINNED_KERNEL_VERSION'" >&2
+    exit 1
+fi
+if [ "$KSHA" != "$PINNED_KERNEL_SHA256" ]; then
+    echo "ERROR: Debug kernel SHA-256 pin mismatch: got '$KSHA', pinned '$PINNED_KERNEL_SHA256'" >&2
+    exit 1
+fi
+echo "Pinned debug kernel verified: version=$KVER sha256=$KSHA"
+if [ "$CHECK_PIN_ONLY" -eq 1 ]; then
+    exit 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SDK_ROOT="${SDK_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 VIRT_ROOT="${VIRT_ROOT:-$(cd "$SDK_ROOT/../PeripheralLink-Virtualization" && pwd)}"
 BUILD_DIR="${BUILD_DIR:-$SDK_ROOT/build/linux-x64-modern}"
-KERNEL_SERIES="${KERNEL_SERIES:-6.12}"
 CACHE_DIR="${CACHE_DIR:-/tmp/pl-debug-kernel-cache}"
 OUT_DIR="${OUT_DIR:-/tmp/pl-usbfs-kvm-out}"
 WORK_DIR="${WORK_DIR:-/tmp/pl-debug-kernel-work}"
@@ -29,32 +51,8 @@ if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-if [ -n "${KERNEL_VERSION:-}" ]; then
-    KVER="$KERNEL_VERSION"
-else
-    KVER="$(python3 - "$KERNEL_SERIES" <<'PY'
-import json, sys, urllib.request
-series = sys.argv[1] + "."
-with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=20) as resp:
-    data = json.load(resp)
-for rel in data.get("releases", []):
-    ver = rel.get("version", "")
-    if ver.startswith(series):
-        print(ver)
-        sys.exit(0)
-sys.exit(1)
-PY
-)"
-fi
-
-if [ -z "$KVER" ]; then
-    echo "ERROR: Could not resolve kernel version for series $KERNEL_SERIES" >&2
-    exit 1
-fi
-echo "Resolved debug kernel version: $KVER"
-
 FRAG_SHA="$(sha256sum "$FRAG_PATH" | awk '{print $1}')"
-STAMP="${KVER}:${FRAG_SHA}"
+STAMP="${KVER}:${PINNED_KERNEL_SHA256}:${FRAG_SHA}"
 
 if [ -f "$CACHE_DIR/bzImage" ] && [ -f "$CACHE_DIR/STAMP" ] && [ -f "$CACHE_DIR/PGP_VERIFIED" ] && [ -d "$CACHE_DIR/mods/lib/modules" ] && [ "$(cat "$CACHE_DIR/STAMP")" = "$STAMP" ] && [ "$(cat "$CACHE_DIR/PGP_VERIFIED")" = "true" ]; then
     echo "=== Debug kernel cache HIT ($STAMP, PGP verified) ==="
@@ -69,12 +67,16 @@ else
 
     EXPECTED_SHA="$(awk -v tb="$TARBALL" '$2 == tb { print $1; exit }' "$WORK_DIR/sha256sums.asc")"
     test -n "$EXPECTED_SHA" || { echo "ERROR: Missing SHA-256 for $TARBALL in sha256sums.asc" >&2; exit 1; }
-    ACTUAL_SHA="$(sha256sum "$WORK_DIR/$TARBALL" | awk '{print $1}')"
-    if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-        echo "ERROR: SHA-256 mismatch for $TARBALL: expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+    if [ "$EXPECTED_SHA" != "$PINNED_KERNEL_SHA256" ]; then
+        echo "ERROR: Upstream sha256sums.asc disagrees with pinned SHA-256 for $TARBALL: got $EXPECTED_SHA pinned $PINNED_KERNEL_SHA256" >&2
         exit 1
     fi
-    echo "Verified $TARBALL SHA-256: $ACTUAL_SHA"
+    ACTUAL_SHA="$(sha256sum "$WORK_DIR/$TARBALL" | awk '{print $1}')"
+    if [ "$PINNED_KERNEL_SHA256" != "$ACTUAL_SHA" ]; then
+        echo "ERROR: SHA-256 mismatch for $TARBALL: expected $PINNED_KERNEL_SHA256 got $ACTUAL_SHA" >&2
+        exit 1
+    fi
+    echo "Verified $TARBALL pinned SHA-256: $ACTUAL_SHA"
 
     export GNUPGHOME="$WORK_DIR/gnupg"
     rm -rf "$GNUPGHOME"
@@ -190,9 +192,12 @@ chmod +x "$IO_DIR/guest_usbfs_v4_test.sh"
 timeout 300s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_usbfs_v4_test.sh" "$IO_DIR/out"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
-test -f "$OUT_DIR/usbfs-v4-kvm-summary.json"
-grep -q '"status": "pass"' "$OUT_DIR/usbfs-v4-kvm-summary.json"
-cat "$OUT_DIR/usbfs-v4-kvm-summary.json"
-test -f "$OUT_DIR/bt-wifi-v4-kvm-summary.json"
-grep -q '"status": "pass"' "$OUT_DIR/bt-wifi-v4-kvm-summary.json"
-cat "$OUT_DIR/bt-wifi-v4-kvm-summary.json"
+python3 - "$OUT_DIR/usbfs-v4-kvm-summary.json" "$OUT_DIR/bt-wifi-v4-kvm-summary.json" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    d = json.load(open(p, encoding="utf-8"))
+    print(f"=== {p} ===")
+    print(json.dumps(d, indent=2))
+    assert d.get("status") == "pass", f"{p}: status != pass ({d})"
+    assert int(d.get("failures", 1)) == 0, f"{p}: failures != 0 ({d})"
+PY

@@ -36,13 +36,46 @@ int g_failures = 0;
 } while (0)
 
 constexpr const char* kPlVUsbWinUsbGuid = "{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24}";
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20u) out += "?";
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool has_winusb_binding(const pl::DeviceIdentity& d) {
+    for (const auto& b : d.bindings) {
+        if (b.driver_binding == "winusb") return true;
+    }
+    return false;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     std::string json_out;
+    std::string run_id = "unset";
+    std::string lab_commit = "unset";
+    std::string sdk_commit = "unset";
+    std::string rig_name = "unset";
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--json-out") == 0) {
             json_out = argv[++i];
+        } else if (std::strcmp(argv[i], "--run-id") == 0) {
+            run_id = argv[++i];
+        } else if (std::strcmp(argv[i], "--lab-commit") == 0) {
+            lab_commit = argv[++i];
+        } else if (std::strcmp(argv[i], "--sdk-commit") == 0) {
+            sdk_commit = argv[++i];
+        } else if (std::strcmp(argv[i], "--rig") == 0) {
+            rig_name = argv[++i];
         }
     }
 
@@ -53,12 +86,59 @@ int main(int argc, char** argv) {
 
     bool discover_guid_ok = false;
     bool discover_auto_ok = false;
+    bool label_assert_ok = true;
+    std::string pl_vusb_fidelity = "missing";
+    int pl_vusb_seen = 0;
+    int other_native_checked = 0;
     bool ctrl_ok = false;
     bool bulk_sizes_ok = true;
     bool zlp_ok = false;
     bool timeout_ok = false;
     bool cancel_ok = false;
     bool post_cancel_ok = false;
+
+    auto verify_discovered_labels = [&](const char* phase, const std::vector<pl::DeviceIdentity>& devs, bool& found_pl_vusb) {
+        for (const auto& d : devs) {
+            if (d.is_virtual) continue;
+            const std::string_view dfid = pl::fidelity_name(d.fidelity);
+            const bool is_target = (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u && has_winusb_binding(d));
+            if (is_target) {
+                found_pl_vusb = true;
+                pl_vusb_fidelity = std::string(dfid);
+                ++pl_vusb_seen;
+                if (dfid != "V4") {
+                    std::cerr << "FAIL [" << phase << "]: pl_vusb device fidelity=" << dfid
+                              << " expected=V4 key=" << d.topology_key << "\n";
+                    label_assert_ok = false;
+                    ++g_failures;
+                }
+                for (const auto& b : d.bindings) {
+                    if (b.driver_binding == "winusb" && pl::fidelity_name(b.fidelity) != "V4") {
+                        std::cerr << "FAIL [" << phase << "]: pl_vusb winusb binding fidelity="
+                                  << pl::fidelity_name(b.fidelity) << " expected=V4\n";
+                        label_assert_ok = false;
+                        ++g_failures;
+                    }
+                }
+            } else {
+                ++other_native_checked;
+                if (dfid != "unverified") {
+                    std::cerr << "FAIL [" << phase << "]: non-pl_vusb device fidelity=" << dfid
+                              << " expected=unverified key=" << d.topology_key << "\n";
+                    label_assert_ok = false;
+                    ++g_failures;
+                }
+                for (const auto& b : d.bindings) {
+                    if (!b.is_virtual && pl::fidelity_name(b.fidelity) != "unverified") {
+                        std::cerr << "FAIL [" << phase << "]: non-pl_vusb binding fidelity="
+                                  << pl::fidelity_name(b.fidelity) << " expected=unverified\n";
+                        label_assert_ok = false;
+                        ++g_failures;
+                    }
+                }
+            }
+        }
+    };
 
     /* 1. SetupAPI discovery by explicit interface GUID */
     {
@@ -67,14 +147,7 @@ int main(int argc, char** argv) {
         f["interface_guid"] = kPlVUsbWinUsbGuid;
         auto devs = reg.discover_kind("usb", f);
         CHECK(devs.has_value());
-        if (devs) {
-            for (const auto& d : *devs) {
-                if (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u &&
-                    !d.bindings.empty() && d.bindings[0].driver_binding == "winusb") {
-                    discover_guid_ok = true;
-                }
-            }
-        }
+        if (devs) verify_discovered_labels("discover_guid", *devs, discover_guid_ok);
         CHECK(discover_guid_ok);
     }
 
@@ -84,15 +157,17 @@ int main(int argc, char** argv) {
         f["include_virtual"] = false;
         auto devs = reg.discover_kind("usb", f);
         CHECK(devs.has_value());
-        if (devs) {
-            for (const auto& d : *devs) {
-                if (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u &&
-                    !d.bindings.empty() && d.bindings[0].driver_binding == "winusb") {
-                    discover_auto_ok = true;
-                }
-            }
-        }
+        if (devs) verify_discovered_labels("discover_auto", *devs, discover_auto_ok);
         CHECK(discover_auto_ok);
+    }
+    if (!discover_guid_ok || !discover_auto_ok || pl_vusb_seen < 2) {
+        label_assert_ok = false;
+    }
+    CHECK(label_assert_ok);
+    if (label_assert_ok) {
+        std::cout << "WINUSB_LABEL_ASSERT_OK pl_vusb_fidelity=" << pl_vusb_fidelity
+                  << " pl_vusb_seen=" << pl_vusb_seen
+                  << " other_native_checked=" << other_native_checked << "\n" << std::flush;
     }
 
     /* 3. Open WinUSB device via SDK URI */
@@ -240,8 +315,16 @@ int main(int argc, char** argv) {
         jf << "{\n"
            << "  \"status\": \"" << (g_failures == 0 ? "pass" : "fail") << "\",\n"
            << "  \"failures\": " << g_failures << ",\n"
+           << "  \"rig\": \"" << json_escape(rig_name) << "\",\n"
+           << "  \"run_id\": \"" << json_escape(run_id) << "\",\n"
+           << "  \"lab_commit\": \"" << json_escape(lab_commit) << "\",\n"
+           << "  \"sdk_commit\": \"" << json_escape(sdk_commit) << "\",\n"
            << "  \"discover_guid_ok\": " << (discover_guid_ok ? "true" : "false") << ",\n"
            << "  \"discover_auto_ok\": " << (discover_auto_ok ? "true" : "false") << ",\n"
+           << "  \"label_assert_ok\": " << (label_assert_ok ? "true" : "false") << ",\n"
+           << "  \"pl_vusb_fidelity\": \"" << json_escape(pl_vusb_fidelity) << "\",\n"
+           << "  \"pl_vusb_seen\": " << pl_vusb_seen << ",\n"
+           << "  \"other_native_checked\": " << other_native_checked << ",\n"
            << "  \"control_ok\": " << (ctrl_ok ? "true" : "false") << ",\n"
            << "  \"bulk_sizes_ok\": " << (bulk_sizes_ok ? "true" : "false") << ",\n"
            << "  \"sizes\": [1, 63, 64, 256, 512, 513, 4096],\n"

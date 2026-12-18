@@ -406,7 +406,7 @@ void ProfileStore::register_builtin_profiles() {
     ref.identification.snmp_enterprise_arcs.push_back("1.3.6.1.4.1.32473.1");
     ref.identification.mac_prefixes.push_back("00:00:5E:00:53");
     ref.identification.mac_prefixes.push_back("02:50:4C");
-    ref.identification.ble_service_uuids.push_back("14387800-130c-49e7-b877-2881c89cb258");
+    ref.identification.ble_service_uuids.push_back("7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3");
     ref.identification.ble_name_patterns.push_back("^PL-REF-LP1");
     ref.default_serial = SerialSettings{115200, 8, 1, 'N', "none", false, false};
     ref.serial_sweep_candidates = {

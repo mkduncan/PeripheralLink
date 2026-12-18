@@ -14,12 +14,13 @@
 namespace pl::proto {
 
 /*
- * Publicly Documented Protobuf-over-GATT BLE Wi-Fi Provisioning Service.
+ * Project-Defined Synthetic Protobuf-over-GATT BLE Wi-Fi Provisioning Service
+ * (random RFC 4122 v4 UUIDs; not a vendor-assigned UUID).
  *
- * Service UUID:       14387800-130c-49e7-b877-2881c89cb258
- * Version Char:       14387801-130c-49e7-b877-2881c89cb258
- * Control Point Char: 14387802-130c-49e7-b877-2881c89cb258 (Write + Indicate/Notify)
- * Data Out Char:      14387803-130c-49e7-b877-2881c89cb258 (Notify)
+ * Service UUID:       7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3
+ * Version Char:       d2ce8f44-c902-4f87-8d04-31c289a9cf6b
+ * Control Point Char: 09a348f6-87fa-4e76-b07c-9a7b7e1efac5 (Write + Indicate/Notify)
+ * Data Out Char:      edc81285-7667-4463-9dd9-331712d7c381 (Notify)
  *
  * Security Warning:
  * Pairing without authentication (JustWorks, Security Level 2) encrypts over-the-air
@@ -28,10 +29,10 @@ namespace pl::proto {
  * and unauthenticated_warning to the caller!
  */
 
-inline constexpr std::string_view kWifiProvServiceUuid = "14387800-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kWifiProvVersionUuid = "14387801-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kWifiProvCtrlPtUuid  = "14387802-130c-49e7-b877-2881c89cb258";
-inline constexpr std::string_view kWifiProvDataOutUuid = "14387803-130c-49e7-b877-2881c89cb258";
+inline constexpr std::string_view kWifiProvServiceUuid = "7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3";
+inline constexpr std::string_view kWifiProvVersionUuid = "d2ce8f44-c902-4f87-8d04-31c289a9cf6b";
+inline constexpr std::string_view kWifiProvCtrlPtUuid  = "09a348f6-87fa-4e76-b07c-9a7b7e1efac5";
+inline constexpr std::string_view kWifiProvDataOutUuid = "edc81285-7667-4463-9dd9-331712d7c381";
 
 enum class WifiProvOpCode : uint32_t {
     GetStatus    = 0,

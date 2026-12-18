@@ -395,6 +395,28 @@ void test_winusb_uri_parsing() {
     }
     CHECK(!reg.parse_uri("usb:winusb:1209:0004?guid=not-a-guid").has_value());
     CHECK(!reg.parse_uri("usb:winusb:1209:0004?guid={ZZZZZZZZ-0000-0000-0000-000000000000}").has_value());
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V0) == "unverified");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V4) == "V4");
+#if defined(_WIN32)
+    {
+        pl::JsonValue f = pl::JsonValue::object();
+        f["include_virtual"] = false;
+        auto devs = reg.discover_kind("usb", f);
+        CHECK(devs.has_value());
+        if (devs) {
+            for (const auto& d : *devs) {
+                if (d.is_virtual) continue;
+                bool is_pl_vusb_cand = (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u);
+                if (!is_pl_vusb_cand) {
+                    CHECK(pl::fidelity_name(d.fidelity) == "unverified");
+                    for (const auto& b : d.bindings) {
+                        if (!b.is_virtual) CHECK(pl::fidelity_name(b.fidelity) == "unverified");
+                    }
+                }
+            }
+        }
+    }
+#endif
 }
 
 } // namespace

@@ -38,7 +38,7 @@ void test_ble_wifi_provisioning_end_to_end() {
     auto mgmt_blocked = (*ble_dev)->as_management()->query("ble_prov_get_status", pl::JsonValue::object(), pl::Deadline::from_ms(500));
     CHECK(!mgmt_blocked.has_value() && mgmt_blocked.error().code == pl::ErrorCode::Security);
 
-    /* Discover BLE Wi-Fi Provisioning Service UUID 14387800-130c-49e7-b877-2881c89cb258 */
+    /* Discover BLE Wi-Fi Provisioning Service UUID 7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3 */
     auto svcs = gatt->discover_services(pl::Deadline::from_ms(500));
     CHECK(svcs.has_value() && svcs->as_array()[0].find("uuid")->as_string() == pl::proto::kWifiProvServiceUuid);
 

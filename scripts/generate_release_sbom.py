@@ -84,9 +84,10 @@ def main() -> int:
                     d = json.load(f)
                 plat = d.get("platform", fname)
                 for dep in d.get("dependencies", []):
+                    clean_dep = dep.split(" (")[0].strip()
                     components.append({
                         "type": "operating-system",
-                        "name": dep,
+                        "name": clean_dep,
                         "properties": [
                             {"name": "peripherallink:platform", "value": plat},
                             {"name": "peripherallink:discovery_tool", "value": d.get("tool", "")},

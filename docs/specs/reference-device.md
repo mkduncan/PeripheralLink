@@ -18,7 +18,7 @@ This specification defines an **invented, vendor-neutral generic label-printer m
 | SNMP `sysDescr` | `PeripheralLink Reference Label Printer PL-REF-LP1 FW 1.0.0` | RFC 1213 MIB-II |
 | Test IPv4 / IPv6 | `192.0.2.10` / `2001:db8::10` (or `127.0.0.1` loopback for host V2 runs) | RFC 5737 / RFC 3849 |
 | Test MAC Address | `00:00:5E:00:53:01` (docs) / `02:50:4C:00:00:01` (virtual NIC LAA) | RFC 9542 / IEEE 802 LAA |
-| BLE Provisioning Service | `14387800-130c-49e7-b877-2881c89cb258` (Chars `7801` Version, `7802` Control Point, `7803` Data Out) | Public Protobuf-over-GATT BLE Wi-Fi Provisioning Service |
+| BLE Provisioning Service | `7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3` (Chars `d2ce8f44-c902-4f87-8d04-31c289a9cf6b` Version, `09a348f6-87fa-4e76-b07c-9a7b7e1efac5` Control Point, `edc81285-7667-4463-9dd9-331712d7c381` Data Out) | Project-defined synthetic Protobuf-over-GATT BLE Wi-Fi Provisioning Service (random RFC 4122 v4 UUIDs) |
 | BLE Device Name | `PL-REF-LP1-PROV` | Synthetic |
 | FTP Test Credentials | Configurable per-instance test token (no hardcoded real vendor default credentials; test fixtures pass explicit runtime token e.g. `testuser`/`testpass-ephemeral`) | Section 2.2 |
 

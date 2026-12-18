@@ -95,7 +95,7 @@
       "enabled": true,
       "require_encryption": true,
       "advertising": {
-        "service_uuids": ["14387800-130c-49e7-b877-2881c89cb258"]
+        "service_uuids": ["7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3"]
       }
     }
   },

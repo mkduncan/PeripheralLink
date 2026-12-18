@@ -140,7 +140,7 @@ printqueue-body  = 1*( unreserved / pct-encoded )           ; 1..256 decoded byt
 ; Examples:
 ;   bt:02:50:4C:00:00:01
 ;   bt:02:50:4C:00:00:01/1?mode=rfcomm
-;   ble:02:50:4C:00:00:01?service=14387800-130c-49e7-b877-2881c89cb258
+;   ble:02:50:4C:00:00:01?service=7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3
 bt-body          = bd-addr [ "/" rfcomm-channel ]
 ble-body         = bd-addr
 bd-addr          = 2HEXDIG 5( ":" 2HEXDIG )                 ; 48-bit Bluetooth address

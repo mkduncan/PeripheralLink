@@ -22,7 +22,6 @@ jobs:
     outputs:
       contract_sha: ${{ steps.lock.outputs.contract_sha }}
       virt_sha: ${{ steps.lock.outputs.virt_sha }}
-      rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,10 +36,21 @@ jobs:
               sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
           print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
           print(f"virt_sha={sibs['mkduncan/PeripheralLink-Virtualization']['sha']}")
-          print(f"rfc_sha={sibs['mkduncan/PeripheralLink-Provider-Rfc2217']['sha']}")
           PY
       - name: Run Hygiene Scanner (Working Tree + Full Git History)
         run: python3 scripts/hygiene_scan.py --allowed-vid 1209 .
+      - name: Self-Test Release Notes & Kernel Pin Gates
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_notes.py --self-test
+          KERNEL_VERSION=6.12.122 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash scripts/run_linux_usbfs_kvm.sh --check-pin
+          if KERNEL_VERSION=6.12.121 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel version to fail"; exit 1
+          fi
+          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
+          fi
+          echo "KERNEL_PIN_SELF_TEST_OK"
 
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
@@ -144,13 +154,15 @@ jobs:
           cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_v2.c "/Fe:$abiDir/stub_v2.dll" "/Fo:$abiDir/stub_v2.obj"
           cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_badver.c "/Fe:$abiDir/stub_badver.dll" "/Fo:$abiDir/stub_badver.obj"
           & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_plugin_abi_compat.exe" "$abiDir/stub_v012.dll" "$abiDir/stub_v2.dll" "$abiDir/stub_badver.dll"
-      - name: Verify Java 8 Bytecode (--release 8) & Runtime JNI (OpenJDK 17 x64)
+      - name: Verify Java 8 Bytecode (--release 8) & Runtime JNI (x64)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
         working-directory: PeripheralLink
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          javac -version
+          java -version
           New-Item -ItemType Directory -Force -Path build/java-classes | Out-Null
           javac --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
           $jniDll = (Resolve-Path "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll").Path
@@ -637,33 +649,26 @@ jobs:
           cmake -S . -B build/linux-x64-modern -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
           cmake --build build/linux-x64-modern --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4
-      - name: Resolve Latest Linux 6.12 LTS Version
+      - name: Verify Pinned Linux 6.12.122 LTS Version & SHA-256
         id: kver
         run: |
-          KVER=$(python3 - <<'PY'
-          import json, sys, urllib.request
-          with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=20) as resp:
-              data = json.load(resp)
-          for rel in data.get("releases", []):
-              v = rel.get("version", "")
-              if v.startswith("6.12."):
-                  print(v)
-                  sys.exit(0)
-          sys.exit(1)
-          PY
-          )
+          set -euo pipefail
+          KVER="6.12.122"
+          KSHA="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+          KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh --check-pin
           echo "version=$KVER" >> "$GITHUB_OUTPUT"
-          echo "Resolved 6.12 LTS version: $KVER"
+          echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: /tmp/pl-debug-kernel-cache
-          key: linux-debug-kernel-6.12-pgp-v2-${{ steps.kver.outputs.version }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
-      - name: Boot Linux 6.12 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
+          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
+      - name: Boot Linux 6.12.122 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
         run: |
           SDK_ROOT="$PWD/PeripheralLink" \
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
           BUILD_DIR="$PWD/PeripheralLink/build/linux-x64-modern" \
           KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}" \
           bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh
       - uses: actions/upload-artifact@v4
         if: always()
