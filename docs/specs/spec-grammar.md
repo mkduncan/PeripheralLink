@@ -93,6 +93,8 @@ port             = 1*5DIGIT                                 ; numeric 1..65535 (
 ; Examples:
 ;   usb:vid=1209,pid=0001
 ;   usb:vid=1209,pid=0001,sn=PLREF-000001?backend=auto&iface=0
+;   usb:1209:0001?config=1&detach=1
+;   usb:usbfs:/dev/bus/usb/001/002
 ;   usb:topology=usb-bus:1:port:2.1
 ;   usb:class=printer?backend=usbprint
 ;   usb:path=%5C%5C.%5Cusbprint0

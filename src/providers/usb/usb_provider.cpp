@@ -2,11 +2,15 @@
 #include "pl/win_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -29,6 +33,16 @@
     #define IOCTL_USBPRINT_GET_1284_ID    CTL_CODE(FILE_DEVICE_UNKNOWN, 13, METHOD_BUFFERED, FILE_ANY_ACCESS)
     #define IOCTL_USBPRINT_SOFT_RESET     CTL_CODE(FILE_DEVICE_UNKNOWN, 16, METHOD_BUFFERED, FILE_ANY_ACCESS)
   #endif
+#elif defined(__linux__)
+  #include <dirent.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <poll.h>
+  #include <sys/ioctl.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+  #include <linux/usbdevice_fs.h>
+  #include <linux/usb/ch9.h>
 #endif
 
 namespace pl {
@@ -44,12 +58,193 @@ constexpr const char* kUsbConfigSchema = R"json({
     "usb_class": { "type": "string", "enum": ["printer", "cdc_acm", "hid", "vendor_bulk", "composite", "usbtmc", "msc_fixture"] },
     "vid": { "type": "integer", "minimum": 0, "maximum": 65535 },
     "pid": { "type": "integer", "minimum": 0, "maximum": 65535 },
+    "configuration": { "type": "integer", "minimum": 0, "maximum": 255 },
     "interface": { "type": "integer", "minimum": 0, "maximum": 15 },
     "alt_setting": { "type": "integer", "minimum": 0, "maximum": 15 },
+    "detach_kernel_driver": { "type": "boolean" },
+    "serial_number": { "type": "string", "maxLength": 128 },
     "virtual": { "type": "boolean" }
   },
   "additionalProperties": true
 })json";
+
+struct ParsedUsbEndpoint {
+    uint8_t addr{0};
+    uint8_t attributes{0};
+    uint16_t max_packet_size{0};
+    uint8_t interval{0};
+};
+
+struct ParsedUsbInterfaceAlt {
+    uint8_t config_value{1};
+    uint8_t iface_num{0};
+    uint8_t alt_setting{0};
+    uint8_t iface_class{0};
+    uint8_t iface_subclass{0};
+    uint8_t iface_protocol{0};
+    std::vector<ParsedUsbEndpoint> endpoints;
+};
+
+struct ParsedUsbDescriptors {
+    bool valid{false};
+    uint16_t bcd_usb{0};
+    uint8_t dev_class{0};
+    uint8_t dev_subclass{0};
+    uint8_t dev_protocol{0};
+    uint8_t max_packet_size0{0};
+    uint16_t vid{0};
+    uint16_t pid{0};
+    uint16_t bcd_device{0};
+    uint8_t num_configs{0};
+    uint8_t active_config_value{1};
+    std::vector<ParsedUsbInterfaceAlt> interfaces;
+};
+
+uint16_t read_le16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+bool parse_usb_binary_descriptors(const uint8_t* data, size_t len, ParsedUsbDescriptors& out) {
+    out = ParsedUsbDescriptors{};
+    if (!data || len < 18u || data[0] < 18u || data[1] != 0x01u || data[0] > len) {
+        return false;
+    }
+
+    out.valid = true;
+    out.bcd_usb = read_le16(data + 2);
+    out.dev_class = data[4];
+    out.dev_subclass = data[5];
+    out.dev_protocol = data[6];
+    out.max_packet_size0 = data[7];
+    out.vid = read_le16(data + 8);
+    out.pid = read_le16(data + 10);
+    out.bcd_device = read_le16(data + 12);
+    out.num_configs = data[17];
+
+    size_t offset = data[0];
+    uint8_t current_cfg = 1;
+    bool have_cfg = false;
+    int current_iface_idx = -1;
+
+    while (offset + 2u <= len) {
+        uint8_t dlen = data[offset];
+        uint8_t dtype = data[offset + 1u];
+        if (dlen < 2u || offset + dlen > len) {
+            out.valid = false;
+            return false;
+        }
+        if (dtype == 0x02u && dlen >= 9u) {
+            current_cfg = data[offset + 5u];
+            if (!have_cfg) {
+                out.active_config_value = current_cfg;
+                have_cfg = true;
+            }
+            current_iface_idx = -1;
+        } else if (dtype == 0x04u && dlen >= 9u) {
+            ParsedUsbInterfaceAlt inf;
+            inf.config_value = current_cfg;
+            inf.iface_num = data[offset + 2u];
+            inf.alt_setting = data[offset + 3u];
+            inf.iface_class = data[offset + 5u];
+            inf.iface_subclass = data[offset + 6u];
+            inf.iface_protocol = data[offset + 7u];
+            out.interfaces.push_back(std::move(inf));
+            current_iface_idx = static_cast<int>(out.interfaces.size() - 1u);
+        } else if (dtype == 0x05u && dlen >= 7u && current_iface_idx >= 0) {
+            ParsedUsbEndpoint ep;
+            ep.addr = data[offset + 2u];
+            ep.attributes = data[offset + 3u];
+            ep.max_packet_size = static_cast<uint16_t>(read_le16(data + offset + 4u) & 0x07FFu);
+            ep.interval = data[offset + 6u];
+            out.interfaces[static_cast<size_t>(current_iface_idx)].endpoints.push_back(ep);
+        }
+        offset += dlen;
+    }
+    return true;
+}
+
+std::string classify_parsed_usb_class(const ParsedUsbDescriptors& d) {
+    bool has_printer = false;
+    bool has_cdc = false;
+    bool has_hid = false;
+    bool has_msc = false;
+    bool has_tmc = false;
+    for (const auto& inf : d.interfaces) {
+        if (inf.iface_class == 0x07u) has_printer = true;
+        else if (inf.iface_class == 0x02u || inf.iface_class == 0x0Au) has_cdc = true;
+        else if (inf.iface_class == 0x03u) has_hid = true;
+        else if (inf.iface_class == 0x08u) has_msc = true;
+        else if (inf.iface_class == 0xFEu && inf.iface_subclass == 0x03u) has_tmc = true;
+    }
+    if (has_printer && has_cdc) return "composite";
+    if (has_printer) return "printer";
+    if (has_cdc) return "cdc_acm";
+    if (has_hid) return "hid";
+    if (has_msc) return "msc_fixture";
+    if (has_tmc) return "usbtmc";
+    if (d.dev_class == 0x02u) return "cdc_acm";
+    return "vendor_bulk";
+}
+
+bool descriptors_have_bulk_endpoints(const ParsedUsbDescriptors& d) noexcept {
+    for (const auto& inf : d.interfaces) {
+        for (const auto& ep : inf.endpoints) {
+            if ((ep.attributes & 0x03u) == 2u) return true;
+        }
+    }
+    return false;
+}
+
+std::string endpoint_type_name(uint8_t attributes) {
+    switch (attributes & 0x03u) {
+        case 0: return "control";
+        case 1: return "isochronous";
+        case 2: return "bulk";
+        case 3: return "interrupt";
+    }
+    return "unknown";
+}
+
+std::string format_bcd_hex4(uint16_t bcd) {
+    char buf[8] = {};
+    std::snprintf(buf, sizeof(buf), "%04x", static_cast<unsigned>(bcd));
+    return std::string(buf);
+}
+
+bool parse_hex_u16(std::string_view sv, uint16_t& out) noexcept {
+    if (sv.empty()) return false;
+    if (sv.starts_with("0x") || sv.starts_with("0X")) sv.remove_prefix(2);
+    if (sv.empty() || sv.size() > 4u) return false;
+    uint32_t val = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 16);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || val > 0xFFFFu) return false;
+    out = static_cast<uint16_t>(val);
+    return true;
+}
+
+bool parse_dec_u8(std::string_view sv, uint8_t max_val, uint8_t& out) noexcept {
+    if (sv.empty()) return false;
+    uint32_t val = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || val > max_val) return false;
+    out = static_cast<uint8_t>(val);
+    return true;
+}
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out(sv);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
+bool has_dotdot_segment(std::string_view sv) noexcept {
+    return sv.find("/../") != std::string_view::npos ||
+           sv.ends_with("/..") ||
+           sv.starts_with("../") ||
+           sv == "..";
+}
 
 struct UsbProviderCtx {
     std::shared_ptr<SimulationHub> hub;
@@ -58,16 +253,23 @@ struct UsbProviderCtx {
 struct UsbInstance {
     UsbProviderCtx* pctx{nullptr};
     std::string selector;
-    std::string access_path{"auto"}; /* auto, usbprint, winusb, printqueue, sim */
+    std::string access_path{"auto"}; /* auto, usbprint, winusb, printqueue, usbfs, sim */
     std::string usb_class{"printer"};
+    std::string requested_serial;
     uint16_t vid{0x1209u}; /* pid.codes private test VID (0x1209:0x0001..0x000F): for private testing only, not unique, never for physical hardware redistribution */
     uint16_t pid{0x0001u};
+    uint8_t requested_config{1};
+    bool has_explicit_config{false};
     uint8_t claimed_iface{0};
     uint8_t alt_setting{0};
+    bool has_explicit_iface{false};
+    bool detach_kernel_driver{false};
     bool is_virtual{true};
     bool is_write_only_queue{false};
 
     std::mutex mu;
+    std::mutex xfer_mu;
+    std::atomic<bool> closing{false};
     bool opened{false};
     std::chrono::steady_clock::time_point enum_time;
     std::deque<uint8_t> bulk_in_buf;
@@ -80,8 +282,430 @@ struct UsbInstance {
 #if defined(_WIN32)
     HANDLE win_dev{INVALID_HANDLE_VALUE};
     HANDLE spool_printer{nullptr};
+#elif defined(__linux__)
+    int usbfs_fd{-1};
+    uint32_t usbfs_caps{0};
+    std::string resolved_dev_path;
+    std::string sysfs_dev_dir;
+    std::string mfg_str;
+    std::string prod_str;
+    std::string serial_str;
+    std::string speed_str;
+    ParsedUsbDescriptors parsed_desc;
+    std::set<uint8_t> claimed_ifaces;
+    std::set<uint8_t> detached_ifaces;
+    uint8_t bulk_iface{0};
+    uint8_t default_bulk_out{0};
+    uint8_t default_bulk_in{0};
+    uint8_t default_intr_out{0};
+    uint8_t default_intr_in{0};
 #endif
 };
+
+#if defined(__linux__)
+std::string read_sysfs_line(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    char buf[512] = {};
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1u, f);
+    std::fclose(f);
+    while (n > 0 && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ' || buf[n - 1u] == '\t')) {
+        --n;
+    }
+    return std::string(buf, n);
+}
+
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, size_t max_bytes = 65536u) {
+    out.clear();
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t buf[4096];
+    while (out.size() < max_bytes) {
+        size_t chunk = std::min(sizeof(buf), max_bytes - out.size());
+        ssize_t n = ::read(fd, buf, chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        out.insert(out.end(), buf, buf + n);
+    }
+    ::close(fd);
+    return !out.empty();
+}
+
+bool read_fd_descriptors(int fd, std::vector<uint8_t>& out, size_t max_bytes = 65536u) {
+    out.clear();
+    uint8_t buf[4096];
+    off_t off = 0;
+    while (out.size() < max_bytes) {
+        size_t chunk = std::min(sizeof(buf), max_bytes - out.size());
+        ssize_t n = ::pread(fd, buf, chunk, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        out.insert(out.end(), buf, buf + n);
+        off += n;
+    }
+    return !out.empty();
+}
+
+int32_t map_linux_errno(int err, bool disconnected_on_noent = false) noexcept {
+    switch (err) {
+        case 0: return PL_OK;
+        case EACCES:
+        case EPERM: return PL_ERR_PERMISSION_DENIED;
+        case EBUSY: return PL_ERR_BUSY;
+        case ENODEV:
+        case ESHUTDOWN: return PL_ERR_DEVICE_REMOVED;
+        case ENOENT: return disconnected_on_noent ? PL_ERR_CANCELLED : PL_ERR_NOT_FOUND;
+        case EPIPE: return PL_ERR_STALLED;
+        case ETIMEDOUT:
+        case ETIME: return PL_ERR_TIMEOUT;
+        case ECONNRESET:
+        case ECANCELED: return PL_ERR_CANCELLED;
+        case EINVAL: return PL_ERR_INVALID_ARG;
+        default: return PL_ERR_IO;
+    }
+}
+
+struct SysfsUsbEntry {
+    std::string dir_name;
+    std::string sysfs_path;
+    std::string dev_node;
+    uint16_t vid{0};
+    uint16_t pid{0};
+    uint8_t dev_class{0};
+    uint8_t active_config{0};
+    std::string manufacturer;
+    std::string product;
+    std::string serial;
+    std::string speed;
+    ParsedUsbDescriptors descriptors;
+};
+
+std::vector<SysfsUsbEntry> scan_sysfs_usb_devices(const std::string& sysfs_root, const std::string& usbfs_root) {
+    std::vector<SysfsUsbEntry> out;
+    DIR* dir = ::opendir(sysfs_root.c_str());
+    if (!dir) return out;
+
+    std::vector<std::string> names;
+    while (struct dirent* ent = ::readdir(dir)) {
+        std::string_view name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        if (name.find(':') != std::string_view::npos) continue;
+        if (name.starts_with("usb")) continue;
+        names.emplace_back(name);
+    }
+    ::closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const auto& name : names) {
+        std::string dpath = sysfs_root + "/" + name;
+        std::string bus_s = read_sysfs_line(dpath + "/busnum");
+        std::string dev_s = read_sysfs_line(dpath + "/devnum");
+        std::string vid_s = read_sysfs_line(dpath + "/idVendor");
+        std::string pid_s = read_sysfs_line(dpath + "/idProduct");
+        if (bus_s.empty() || dev_s.empty() || vid_s.empty() || pid_s.empty()) continue;
+
+        uint32_t bus_num = 0, dev_num = 0;
+        auto [bp, bec] = std::from_chars(bus_s.data(), bus_s.data() + bus_s.size(), bus_num, 10);
+        auto [dp, dec] = std::from_chars(dev_s.data(), dev_s.data() + dev_s.size(), dev_num, 10);
+        if (bec != std::errc{} || dec != std::errc{} || bus_num == 0 || bus_num > 999u || dev_num == 0 || dev_num > 999u) continue;
+
+        uint16_t vid = 0, pid = 0;
+        if (!parse_hex_u16(vid_s, vid) || !parse_hex_u16(pid_s, pid)) continue;
+
+        uint16_t dev_cls = 0;
+        std::string cls_s = read_sysfs_line(dpath + "/bDeviceClass");
+        (void)parse_hex_u16(cls_s, dev_cls);
+        if (dev_cls == 0x09u || vid == 0x1d6bu) continue;
+
+        SysfsUsbEntry e;
+        e.dir_name = name;
+        e.sysfs_path = dpath;
+        char node_buf[64] = {};
+        std::snprintf(node_buf, sizeof(node_buf), "%03u/%03u", static_cast<unsigned>(bus_num), static_cast<unsigned>(dev_num));
+        e.dev_node = usbfs_root + "/" + node_buf;
+        e.vid = vid;
+        e.pid = pid;
+        e.dev_class = static_cast<uint8_t>(dev_cls & 0xFFu);
+        std::string cfg_s = read_sysfs_line(dpath + "/bConfigurationValue");
+        if (!cfg_s.empty()) {
+            uint8_t cv = 0;
+            if (parse_dec_u8(cfg_s, 255u, cv)) e.active_config = cv;
+        }
+        e.manufacturer = read_sysfs_line(dpath + "/manufacturer");
+        e.product = read_sysfs_line(dpath + "/product");
+        e.serial = read_sysfs_line(dpath + "/serial");
+        e.speed = read_sysfs_line(dpath + "/speed");
+
+        std::vector<uint8_t> raw;
+        if (read_file_bytes(dpath + "/descriptors", raw)) {
+            (void)parse_usb_binary_descriptors(raw.data(), raw.size(), e.descriptors);
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+void update_default_endpoints_locked(UsbInstance* inst, uint8_t preferred_iface, uint8_t preferred_alt) {
+    if (!inst->parsed_desc.valid) return;
+
+    auto scan_iface = [&](const ParsedUsbInterfaceAlt& inf, bool only_if_missing) {
+        for (const auto& ep : inf.endpoints) {
+            uint8_t xtype = ep.attributes & 0x03u;
+            bool is_in = (ep.addr & 0x80u) != 0u;
+            if (xtype == 2u) {
+                if (is_in && (!only_if_missing || inst->default_bulk_in == 0u)) {
+                    inst->default_bulk_in = ep.addr;
+                    inst->bulk_iface = inf.iface_num;
+                } else if (!is_in && (!only_if_missing || inst->default_bulk_out == 0u)) {
+                    inst->default_bulk_out = ep.addr;
+                    inst->bulk_iface = inf.iface_num;
+                }
+            } else if (xtype == 3u) {
+                if (is_in && (!only_if_missing || inst->default_intr_in == 0u)) inst->default_intr_in = ep.addr;
+                else if (!is_in && (!only_if_missing || inst->default_intr_out == 0u)) inst->default_intr_out = ep.addr;
+            }
+        }
+    };
+
+    uint8_t cfg = inst->has_explicit_config ? inst->requested_config : inst->parsed_desc.active_config_value;
+    inst->default_bulk_out = 0;
+    inst->default_bulk_in = 0;
+    inst->default_intr_out = 0;
+    inst->default_intr_in = 0;
+
+    for (const auto& inf : inst->parsed_desc.interfaces) {
+        if (inf.config_value == cfg && inf.iface_num == preferred_iface && inf.alt_setting == preferred_alt) {
+            scan_iface(inf, false);
+        }
+    }
+    if (inst->default_bulk_out == 0u || inst->default_bulk_in == 0u) {
+        for (const auto& inf : inst->parsed_desc.interfaces) {
+            if (inf.config_value == cfg && inf.alt_setting == 0u) {
+                scan_iface(inf, true);
+            }
+        }
+    }
+}
+
+int usbfs_ioctl_retry(int fd, unsigned long req, void* arg) {
+    int rc = 0;
+    do {
+        rc = ::ioctl(fd, req, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+int32_t usbfs_claim_locked(UsbInstance* inst, uint8_t iface_num, uint8_t alt_setting, int64_t* out_os_err) {
+    if (inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+    unsigned int ifn = iface_num;
+
+    if (!inst->detach_kernel_driver) {
+        /* REQ-USB-007: never detach an attached kernel driver unless explicitly requested */
+        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
+            int err = errno;
+            if (out_os_err) *out_os_err = err;
+            return map_linux_errno(err);
+        }
+    } else {
+        struct usbdevfs_getdriver gd{};
+        gd.interface = ifn;
+        bool had_drv = (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_GETDRIVER, &gd) == 0);
+
+        struct usbdevfs_disconnect_claim dc{};
+        dc.interface = ifn;
+        dc.flags = 0;
+        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_DISCONNECT_CLAIM, &dc) < 0) {
+            int dc_err = errno;
+            if (dc_err == ENOTTY || dc_err == EINVAL) {
+                if (had_drv) {
+                    struct usbdevfs_ioctl cmd{};
+                    cmd.ifno = static_cast<int>(ifn);
+                    cmd.ioctl_code = USBDEVFS_DISCONNECT;
+                    cmd.data = nullptr;
+                    (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_IOCTL, &cmd);
+                }
+                if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
+                    int err = errno;
+                    if (out_os_err) *out_os_err = err;
+                    return map_linux_errno(err);
+                }
+            } else {
+                if (out_os_err) *out_os_err = dc_err;
+                return map_linux_errno(dc_err);
+            }
+        }
+        if (had_drv) inst->detached_ifaces.insert(iface_num);
+    }
+
+    inst->claimed_ifaces.insert(iface_num);
+
+    struct usbdevfs_setinterface si{};
+    si.interface = iface_num;
+    si.altsetting = alt_setting;
+    if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_SETINTERFACE, &si) < 0) {
+        int err = errno;
+        if (!(alt_setting == 0 && (err == EINVAL || err == EPIPE))) {
+            if (out_os_err) *out_os_err = err;
+            return map_linux_errno(err);
+        }
+    }
+
+    inst->claimed_iface = iface_num;
+    inst->alt_setting = alt_setting;
+    update_default_endpoints_locked(inst, iface_num, alt_setting);
+    return PL_OK;
+}
+
+int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpoint,
+                              uint8_t* buffer, size_t buffer_len, size_t* out_actual,
+                              uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
+                              int64_t* out_os_err) {
+    if (out_actual) *out_actual = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+    if (inst->closing.load(std::memory_order_acquire)) return PL_ERR_DISCONNECTED;
+
+    std::lock_guard xlk(inst->xfer_mu);
+    int fd = -1;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened || inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+        fd = inst->usbfs_fd;
+    }
+
+    struct usbdevfs_urb urb{};
+    urb.type = urb_type;
+    urb.endpoint = endpoint;
+    urb.buffer = buffer;
+    urb.buffer_length = static_cast<int>(buffer_len);
+
+    if (usbfs_ioctl_retry(fd, USBDEVFS_SUBMITURB, &urb) < 0) {
+        int err = errno;
+        if (out_os_err) *out_os_err = err;
+        return map_linux_errno(err);
+    }
+
+    auto effective_ms = deadline_ms == 0u ? 1000u : deadline_ms;
+    auto deadline_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ms);
+
+    bool completed = false;
+    int32_t abort_rc = PL_OK;
+    while (!completed) {
+        void* reaped = nullptr;
+        if (usbfs_ioctl_retry(fd, USBDEVFS_REAPURBNDELAY, &reaped) == 0) {
+            if (reaped == &urb) {
+                completed = true;
+                break;
+            }
+        } else {
+            int rerr = errno;
+            if (rerr == ENODEV) {
+                if (out_os_err) *out_os_err = ENODEV;
+                return PL_ERR_DEVICE_REMOVED;
+            }
+        }
+
+        if (cancel_fn && cancel_fn(cancel_ctx)) {
+            abort_rc = PL_ERR_CANCELLED;
+        } else if (inst->closing.load(std::memory_order_acquire)) {
+            abort_rc = PL_ERR_DISCONNECTED;
+        } else if (std::chrono::steady_clock::now() >= deadline_tp) {
+            abort_rc = PL_ERR_TIMEOUT;
+        }
+
+        if (abort_rc != PL_OK) {
+            (void)usbfs_ioctl_retry(fd, USBDEVFS_DISCARDURB, &urb);
+            while (true) {
+                void* drain_ptr = nullptr;
+                int rc = usbfs_ioctl_retry(fd, USBDEVFS_REAPURB, &drain_ptr);
+                if (rc == 0) {
+                    if (drain_ptr == &urb) break;
+                    continue;
+                }
+                if (errno == ENODEV || errno == EBADF || errno == EINVAL) break;
+            }
+            return abort_rc;
+        }
+
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_tp - std::chrono::steady_clock::now()).count();
+        int slice_ms = static_cast<int>(std::clamp<long long>(rem, 1, 10));
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT | POLLERR | POLLHUP;
+        int prc = ::poll(&pfd, 1, slice_ms);
+        if (prc < 0 && errno != EINTR) {
+            int perr = errno;
+            if (out_os_err) *out_os_err = perr;
+            (void)usbfs_ioctl_retry(fd, USBDEVFS_DISCARDURB, &urb);
+            void* drain_ptr = nullptr;
+            while (usbfs_ioctl_retry(fd, USBDEVFS_REAPURB, &drain_ptr) == 0 && drain_ptr != &urb) {}
+            return map_linux_errno(perr);
+        }
+    }
+
+    if (urb.status != 0) {
+        int err = (urb.status < 0) ? -urb.status : urb.status;
+        if (out_os_err) *out_os_err = err;
+        return map_linux_errno(err, true);
+    }
+    if (out_actual && urb.actual_length > 0) {
+        *out_actual = static_cast<size_t>(urb.actual_length);
+    }
+    return PL_OK;
+}
+
+int32_t usbfs_bulk_transfer_impl(UsbInstance* inst, uint8_t endpoint, uint8_t* data, size_t len,
+                                 size_t* out_actual, uint32_t deadline_ms,
+                                 PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    if (out_actual) *out_actual = 0;
+    if (len > 0 && !data) return PL_ERR_INVALID_ARG;
+
+    uint32_t caps = 0;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened || inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+        caps = inst->usbfs_caps;
+    }
+
+    const size_t max_urb = (caps & USBDEVFS_CAP_NO_PACKET_SIZE_LIM) ? 65536u : 16384u;
+    if ((endpoint & 0x80u) != 0u) {
+        size_t req_len = std::min(len, max_urb);
+        return usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_BULK, endpoint, data, req_len,
+                                     out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+
+    if (len == 0) {
+        return usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_BULK, endpoint, data, 0,
+                                     out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+
+    auto effective_ms = deadline_ms == 0u ? 1000u : deadline_ms;
+    auto end_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ms);
+    size_t sent = 0;
+    while (sent < len) {
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_tp - std::chrono::steady_clock::now()).count();
+        if (rem_ms <= 0) return PL_ERR_TIMEOUT;
+        size_t chunk = std::min(len - sent, max_urb);
+        size_t actual = 0;
+        int32_t rc = usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_BULK, endpoint, data + sent, chunk,
+                                           &actual, static_cast<uint32_t>(rem_ms), cancel_fn, cancel_ctx, out_os_err);
+        if (rc != PL_OK) {
+            if (out_actual) *out_actual = sent;
+            return rc;
+        }
+        sent += actual;
+        if (actual == 0) break;
+    }
+    if (out_actual) *out_actual = sent;
+    return PL_OK;
+}
+#endif
 
 int32_t usb_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len) {
     if (!uri_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
@@ -90,8 +714,7 @@ int32_t usb_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
 
     auto colon = uri.find(':');
     if (colon == std::string_view::npos) return PL_ERR_INVALID_ARG;
-    std::string scheme(uri.substr(0, colon));
-    std::transform(scheme.begin(), scheme.end(), scheme.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string scheme = to_lower_ascii(uri.substr(0, colon));
     std::string_view rest = uri.substr(colon + 1);
     while (rest.starts_with("//")) rest.remove_prefix(2);
     if (rest.empty()) return PL_ERR_INVALID_ARG;
@@ -116,16 +739,102 @@ int32_t usb_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
         else if (rest.find("usbprint") != std::string_view::npos) { cfg["access_path"] = "usbprint"; cfg["usb_class"] = "printer"; cfg["pid"] = 1; }
         else { cfg["usb_class"] = "printer"; cfg["pid"] = 1; }
         cfg["vid"] = 0x1209;
+    } else if (rest.starts_with("sim:")) {
+        cfg["virtual"] = true;
+        cfg["access_path"] = "sim";
+        cfg["vid"] = 0x1209;
+        cfg["pid"] = 1;
     } else {
-        /* usb:<vid>:<pid> or usb:sim:... (0x1209:0x0001..0x000F are pid.codes private test IDs only) */
-        if (rest.starts_with("sim:") || rest.starts_with("1209:") || rest.starts_with("vid=1209")) {
-            cfg["virtual"] = true;
-            cfg["access_path"] = "sim";
-            cfg["vid"] = 0x1209;
-            cfg["pid"] = 1;
-        } else {
-            cfg["virtual"] = false;
-            cfg["access_path"] = "auto";
+        cfg["virtual"] = false;
+        cfg["access_path"] = "auto";
+
+        auto qpos = rest.find('?');
+        std::string_view sel_part = (qpos == std::string_view::npos) ? rest : rest.substr(0, qpos);
+        std::string_view query_part = (qpos == std::string_view::npos) ? std::string_view{} : rest.substr(qpos + 1);
+        if (sel_part.empty() || has_dotdot_segment(sel_part)) return PL_ERR_INVALID_ARG;
+
+        if (!query_part.empty()) {
+            size_t pos = 0;
+            while (pos < query_part.size()) {
+                auto amp = query_part.find('&', pos);
+                std::string_view kv = (amp == std::string_view::npos) ? query_part.substr(pos) : query_part.substr(pos, amp - pos);
+                pos = (amp == std::string_view::npos) ? query_part.size() : amp + 1;
+                if (kv.empty()) continue;
+                auto eq = kv.find('=');
+                if (eq == std::string_view::npos) return PL_ERR_INVALID_ARG;
+                std::string k = to_lower_ascii(kv.substr(0, eq));
+                std::string_view v = kv.substr(eq + 1);
+                if (k == "backend") {
+                    std::string vl = to_lower_ascii(v);
+                    if (vl != "auto" && vl != "usbprint" && vl != "winusb" && vl != "printqueue" && vl != "usbfs") {
+                        return PL_ERR_INVALID_ARG;
+                    }
+                    cfg["access_path"] = vl;
+                } else if (k == "iface") {
+                    uint8_t n = 0;
+                    if (!parse_dec_u8(v, 15u, n)) return PL_ERR_INVALID_ARG;
+                    cfg["interface"] = static_cast<int64_t>(n);
+                } else if (k == "alt") {
+                    uint8_t n = 0;
+                    if (!parse_dec_u8(v, 15u, n)) return PL_ERR_INVALID_ARG;
+                    cfg["alt_setting"] = static_cast<int64_t>(n);
+                } else if (k == "config") {
+                    uint8_t n = 0;
+                    if (!parse_dec_u8(v, 255u, n)) return PL_ERR_INVALID_ARG;
+                    cfg["configuration"] = static_cast<int64_t>(n);
+                } else if (k == "detach") {
+                    std::string vl = to_lower_ascii(v);
+                    if (vl == "1" || vl == "true") cfg["detach_kernel_driver"] = true;
+                    else if (vl == "0" || vl == "false") cfg["detach_kernel_driver"] = false;
+                    else return PL_ERR_INVALID_ARG;
+                }
+            }
+        }
+
+        if (sel_part.starts_with("usbfs:")) {
+            if (!cfg.find("access_path") || cfg["access_path"].as_string() == "auto") {
+                cfg["access_path"] = "usbfs";
+            }
+            sel_part.remove_prefix(6);
+        }
+        if (sel_part.starts_with("path=")) {
+            sel_part.remove_prefix(5);
+        }
+        if (sel_part.empty() || has_dotdot_segment(sel_part)) return PL_ERR_INVALID_ARG;
+        cfg["selector"] = std::string(sel_part);
+
+        if (sel_part.starts_with("/dev/bus/usb/")) {
+            if (!cfg.find("access_path") || cfg["access_path"].as_string() == "auto") {
+                cfg["access_path"] = "usbfs";
+            }
+        } else if (sel_part.find(',') != std::string_view::npos || sel_part.find('=') != std::string_view::npos) {
+            size_t pos = 0;
+            while (pos < sel_part.size()) {
+                auto comma = sel_part.find(',', pos);
+                std::string_view tok = (comma == std::string_view::npos) ? sel_part.substr(pos) : sel_part.substr(pos, comma - pos);
+                pos = (comma == std::string_view::npos) ? sel_part.size() : comma + 1;
+                auto eq = tok.find('=');
+                if (eq == std::string_view::npos) continue;
+                std::string k = to_lower_ascii(tok.substr(0, eq));
+                std::string_view v = tok.substr(eq + 1);
+                if (k == "vid") {
+                    uint16_t vid = 0;
+                    if (!parse_hex_u16(v, vid)) return PL_ERR_INVALID_ARG;
+                    cfg["vid"] = static_cast<int64_t>(vid);
+                } else if (k == "pid") {
+                    uint16_t pid = 0;
+                    if (!parse_hex_u16(v, pid)) return PL_ERR_INVALID_ARG;
+                    cfg["pid"] = static_cast<int64_t>(pid);
+                } else if (k == "sn" || k == "serial") {
+                    cfg["serial_number"] = std::string(v);
+                }
+            }
+        } else if (auto c2 = sel_part.find(':'); c2 != std::string_view::npos) {
+            uint16_t vid = 0, pid = 0;
+            if (parse_hex_u16(sel_part.substr(0, c2), vid) && parse_hex_u16(sel_part.substr(c2 + 1), pid)) {
+                cfg["vid"] = static_cast<int64_t>(vid);
+                cfg["pid"] = static_cast<int64_t>(pid);
+            }
         }
     }
 
@@ -143,7 +852,8 @@ int32_t usb_validate_config(void*, const char* json_cfg, char* err_buf, size_t e
         return PL_ERR_SCHEMA_INVALID;
     }
     auto* sel = j->find("selector");
-    if (!sel || !sel->is_string() || sel->as_string().empty() || contains_control_chars(sel->as_string())) {
+    if (!sel || !sel->is_string() || sel->as_string().empty() ||
+        contains_control_chars(sel->as_string()) || has_dotdot_segment(sel->as_string())) {
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing or invalid USB selector");
         return PL_ERR_INVALID_ARG;
     }
@@ -162,6 +872,17 @@ int32_t usb_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     if (auto* v = j->find("usb_class"); v && v->is_string()) inst->usb_class = v->as_string();
     if (auto* v = j->find("vid"); v && v->is_int()) inst->vid = static_cast<uint16_t>(v->as_int());
     if (auto* v = j->find("pid"); v && v->is_int()) inst->pid = static_cast<uint16_t>(v->as_int());
+    if (auto* v = j->find("configuration"); v && v->is_int()) {
+        inst->requested_config = static_cast<uint8_t>(v->as_int());
+        inst->has_explicit_config = true;
+    }
+    if (auto* v = j->find("interface"); v && v->is_int()) {
+        inst->claimed_iface = static_cast<uint8_t>(v->as_int());
+        inst->has_explicit_iface = true;
+    }
+    if (auto* v = j->find("alt_setting"); v && v->is_int()) inst->alt_setting = static_cast<uint8_t>(v->as_int());
+    if (auto* v = j->find("detach_kernel_driver"); v && v->is_bool()) inst->detach_kernel_driver = v->as_bool();
+    if (auto* v = j->find("serial_number"); v && v->is_string()) inst->requested_serial = v->as_string();
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     inst->is_write_only_queue = (inst->access_path == "printqueue");
     inst->enum_time = std::chrono::steady_clock::now();
@@ -169,16 +890,55 @@ int32_t usb_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     return PL_OK;
 }
 
+int32_t usb_close(PlTransportHandle h) {
+    auto* inst = static_cast<UsbInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+    inst->closing.store(true, std::memory_order_release);
+    std::lock_guard xlk(inst->xfer_mu);
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_OK;
+#if defined(_WIN32)
+    if (inst->win_dev != INVALID_HANDLE_VALUE) { CloseHandle(inst->win_dev); inst->win_dev = INVALID_HANDLE_VALUE; }
+    if (inst->spool_printer) { ClosePrinter(inst->spool_printer); inst->spool_printer = nullptr; }
+#elif defined(__linux__)
+    if (inst->usbfs_fd >= 0) {
+        for (uint8_t ifn : inst->claimed_ifaces) {
+            unsigned int arg = ifn;
+            (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_RELEASEINTERFACE, &arg);
+        }
+        for (uint8_t ifn : inst->detached_ifaces) {
+            struct usbdevfs_ioctl cmd{};
+            cmd.ifno = static_cast<int>(ifn);
+            cmd.ioctl_code = USBDEVFS_CONNECT;
+            cmd.data = nullptr;
+            (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_IOCTL, &cmd);
+        }
+        ::close(inst->usbfs_fd);
+        inst->usbfs_fd = -1;
+    }
+    inst->claimed_ifaces.clear();
+    inst->detached_ifaces.clear();
+    inst->resolved_dev_path.clear();
+#endif
+    inst->opened = false;
+    return PL_OK;
+}
+
 void usb_destroy(void*, PlTransportHandle h) {
-    delete static_cast<UsbInstance*>(h);
+    auto* inst = static_cast<UsbInstance*>(h);
+    if (inst) {
+        (void)usb_close(inst);
+        delete inst;
+    }
 }
 
 int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
     std::lock_guard lk(inst->mu);
     if (inst->opened) return PL_ERR_ALREADY_OPEN;
-    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
         /* Section 3.1 trait: post-enumeration silence — bounded wait-and-retry, never uninstall/fail prematurely */
@@ -192,11 +952,13 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         inst->bulk_in_buf.clear();
         inst->ep_out_stalled = false;
         inst->ep_in_stalled = false;
+        inst->closing.store(false, std::memory_order_release);
         inst->opened = true;
         return PL_OK;
     }
 
 #if defined(_WIN32)
+    if (inst->access_path == "usbfs") return PL_ERR_UNSUPPORTED;
     if (inst->access_path == "printqueue") {
         std::string qname = inst->selector;
         HANDLE hp = nullptr;
@@ -205,6 +967,7 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
             return PL_ERR_NOT_FOUND;
         }
         inst->spool_printer = hp;
+        inst->closing.store(false, std::memory_order_release);
         inst->opened = true;
         return PL_OK;
     }
@@ -218,6 +981,116 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         return PL_ERR_NOT_FOUND;
     }
     inst->win_dev = fh;
+    inst->closing.store(false, std::memory_order_release);
+    inst->opened = true;
+    return PL_OK;
+#elif defined(__linux__)
+    (void)deadline_ms;
+    if (inst->access_path == "printqueue" || inst->access_path == "usbprint" || inst->access_path == "winusb") {
+        return PL_ERR_UNSUPPORTED;
+    }
+
+    auto entries = scan_sysfs_usb_devices("/sys/bus/usb/devices", "/dev/bus/usb");
+    std::string dev_path;
+    const SysfsUsbEntry* matched = nullptr;
+    if (inst->selector.starts_with("/dev/bus/usb/")) {
+        if (has_dotdot_segment(inst->selector)) return PL_ERR_INVALID_ARG;
+        struct stat st{};
+        if (::stat(inst->selector.c_str(), &st) < 0 || !S_ISCHR(st.st_mode)) {
+            if (out_os_err) *out_os_err = errno;
+            return PL_ERR_NOT_FOUND;
+        }
+        dev_path = inst->selector;
+        for (const auto& e : entries) {
+            if (e.dev_node == dev_path) { matched = &e; break; }
+        }
+    } else {
+        for (const auto& e : entries) {
+            if (e.vid != inst->vid || e.pid != inst->pid) continue;
+            if (!inst->requested_serial.empty() && e.serial != inst->requested_serial) continue;
+            matched = &e;
+            dev_path = e.dev_node;
+            break;
+        }
+        if (dev_path.empty()) return PL_ERR_NOT_FOUND;
+    }
+
+    int fd = ::open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        if (out_os_err) *out_os_err = err;
+        return map_linux_errno(err);
+    }
+
+    inst->usbfs_fd = fd;
+    inst->resolved_dev_path = dev_path;
+    inst->claimed_ifaces.clear();
+    inst->detached_ifaces.clear();
+
+    if (matched) {
+        inst->sysfs_dev_dir = matched->sysfs_path;
+        inst->mfg_str = matched->manufacturer;
+        inst->prod_str = matched->product;
+        inst->serial_str = matched->serial;
+        inst->speed_str = matched->speed;
+        inst->parsed_desc = matched->descriptors;
+    }
+
+    std::vector<uint8_t> raw_desc;
+    if (read_fd_descriptors(fd, raw_desc)) {
+        ParsedUsbDescriptors fd_parsed;
+        if (parse_usb_binary_descriptors(raw_desc.data(), raw_desc.size(), fd_parsed)) {
+            inst->parsed_desc = std::move(fd_parsed);
+        }
+    }
+    if (inst->parsed_desc.valid) {
+        inst->vid = inst->parsed_desc.vid;
+        inst->pid = inst->parsed_desc.pid;
+        inst->usb_class = classify_parsed_usb_class(inst->parsed_desc);
+    } else if (matched) {
+        inst->vid = matched->vid;
+        inst->pid = matched->pid;
+    }
+
+    uint32_t caps = 0;
+    if (usbfs_ioctl_retry(fd, USBDEVFS_GET_CAPABILITIES, &caps) == 0) {
+        inst->usbfs_caps = caps;
+    } else {
+        inst->usbfs_caps = 0;
+    }
+
+    uint8_t current_cfg = matched ? matched->active_config : 0u;
+    uint8_t target_cfg = inst->has_explicit_config
+        ? inst->requested_config
+        : (inst->parsed_desc.valid ? inst->parsed_desc.active_config_value : 1u);
+    if (current_cfg == 0u || (inst->has_explicit_config && current_cfg != target_cfg)) {
+        int cfg = static_cast<int>(target_cfg);
+        if (usbfs_ioctl_retry(fd, USBDEVFS_SETCONFIGURATION, &cfg) < 0) {
+            int err = errno;
+            if (out_os_err) *out_os_err = err;
+            ::close(fd);
+            inst->usbfs_fd = -1;
+            return map_linux_errno(err);
+        }
+        inst->parsed_desc.active_config_value = target_cfg;
+    } else {
+        inst->parsed_desc.active_config_value = current_cfg;
+    }
+
+    update_default_endpoints_locked(inst, inst->claimed_iface, inst->alt_setting);
+
+    if (inst->has_explicit_iface) {
+        int32_t crc = usbfs_claim_locked(inst, inst->claimed_iface, inst->alt_setting, out_os_err);
+        if (crc != PL_OK) {
+            ::close(fd);
+            inst->usbfs_fd = -1;
+            inst->claimed_ifaces.clear();
+            inst->detached_ifaces.clear();
+            return crc;
+        }
+    }
+
+    inst->closing.store(false, std::memory_order_release);
     inst->opened = true;
     return PL_OK;
 #else
@@ -226,22 +1099,56 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
 #endif
 }
 
-int32_t usb_close(PlTransportHandle h) {
+int32_t usb_reset(PlTransportHandle h, uint32_t deadline_ms, int64_t* out_os_err) {
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
-    if (!inst->opened) return PL_OK;
-#if defined(_WIN32)
-    if (inst->win_dev != INVALID_HANDLE_VALUE) { CloseHandle(inst->win_dev); inst->win_dev = INVALID_HANDLE_VALUE; }
-    if (inst->spool_printer) { ClosePrinter(inst->spool_printer); inst->spool_printer = nullptr; }
-#endif
-    inst->opened = false;
-    return PL_OK;
-}
 
-int32_t usb_reset(PlTransportHandle h, uint32_t, int64_t*) {
-    auto* inst = static_cast<UsbInstance*>(h);
-    if (!inst) return PL_ERR_INVALID_ARG;
+#if defined(__linux__)
+    bool do_printer_soft_reset = false;
+    uint16_t target_iface = 0;
+    int fd = -1;
+    {
+        std::lock_guard lk(inst->mu);
+        if (inst->is_virtual) {
+            inst->bulk_in_buf.clear();
+            inst->ep_out_stalled = false;
+            inst->ep_in_stalled = false;
+            if (inst->usb_class == "printer" && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
+                auto sr = inst->pctx->hub->reference_printer->usb_soft_reset();
+                if (!sr && sr.error().code == ErrorCode::Stalled) return PL_OK;
+            }
+            return PL_OK;
+        }
+        if (!inst->opened || inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+        fd = inst->usbfs_fd;
+        if (inst->usb_class == "printer" && !inst->claimed_ifaces.empty()) {
+            do_printer_soft_reset = true;
+            target_iface = inst->claimed_iface;
+        }
+    }
+
+    if (do_printer_soft_reset) {
+        uint8_t ctrl_buf[8] = {
+            0x21u, 0x02u, 0x00u, 0x00u,
+            static_cast<uint8_t>(target_iface & 0xFFu),
+            static_cast<uint8_t>((target_iface >> 8) & 0xFFu),
+            0x00u, 0x00u
+        };
+        size_t actual = 0;
+        int32_t rc = usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_CONTROL, 0u, ctrl_buf, sizeof(ctrl_buf),
+                                           &actual, deadline_ms, nullptr, nullptr, out_os_err);
+        if (rc == PL_ERR_STALLED) return PL_OK; /* REQ-USB-002 */
+        return rc;
+    }
+
+    if (usbfs_ioctl_retry(fd, USBDEVFS_RESET, nullptr) < 0) {
+        int err = errno;
+        if (out_os_err) *out_os_err = err;
+        return map_linux_errno(err);
+    }
+    return PL_OK;
+#else
+    (void)deadline_ms; (void)out_os_err;
     std::lock_guard lk(inst->mu);
     inst->bulk_in_buf.clear();
     inst->ep_out_stalled = false;
@@ -254,6 +1161,7 @@ int32_t usb_reset(PlTransportHandle h, uint32_t, int64_t*) {
         }
     }
     return PL_OK;
+#endif
 }
 
 int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
@@ -261,20 +1169,49 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
     JsonValue j = JsonValue::object();
+
+#if defined(__linux__)
+    std::string disp = inst->is_virtual
+        ? ("USB[" + inst->usb_class + ":" + inst->access_path + "] " + inst->selector)
+        : (inst->prod_str.empty() ? ("USB[" + inst->usb_class + ":usbfs] " + (inst->resolved_dev_path.empty() ? inst->selector : inst->resolved_dev_path))
+                                  : (inst->prod_str + " (" + (inst->resolved_dev_path.empty() ? inst->selector : inst->resolved_dev_path) + ")"));
+    j["display_name"] = disp;
+    j["topology_key"] = inst->is_virtual ? "virtual:ref-lp1"
+                                         : ("native:usb:" + (inst->resolved_dev_path.empty() ? inst->selector : inst->resolved_dev_path));
+    if (!inst->is_virtual) {
+        j["fidelity"] = "V4";
+        if (!inst->mfg_str.empty()) j["manufacturer"] = inst->mfg_str;
+        if (!inst->prod_str.empty()) j["model"] = inst->prod_str;
+        if (!inst->serial_str.empty()) j["serial_number"] = inst->serial_str;
+    }
+#else
     j["display_name"] = "USB[" + inst->usb_class + ":" + inst->access_path + "] " + inst->selector;
     j["topology_key"] = inst->is_virtual ? "virtual:ref-lp1" : ("native:usb:" + inst->selector);
+#endif
+
     j["usb_vid"] = static_cast<int64_t>(inst->vid);
     j["usb_pid"] = static_cast<int64_t>(inst->pid);
+#if defined(__linux__)
+    j["access_path"] = (!inst->is_virtual && inst->access_path == "auto") ? "usbfs" : inst->access_path;
+#else
     j["access_path"] = inst->access_path;
+#endif
     j["usb_class"] = inst->usb_class;
     j["is_virtual"] = inst->is_virtual;
-    /* Instance-level capability separation (printqueue is strictly write_only_sink, NEVER stream) */
+
+    /* Instance-level capability separation (printqueue is strictly write_only_sink, interrupt-only omits stream) */
     JsonValue caps = JsonValue::array();
     caps.push_back("device");
     if (inst->is_write_only_queue) {
         caps.push_back("write_only_sink");
     } else {
-        caps.push_back("stream");
+        bool allow_stream = true;
+#if defined(__linux__)
+        if (!inst->is_virtual && inst->parsed_desc.valid) {
+            allow_stream = descriptors_have_bulk_endpoints(inst->parsed_desc);
+        }
+#endif
+        if (allow_stream) caps.push_back("stream");
         caps.push_back("usb_endpoint");
     }
     j["capabilities"] = std::move(caps);
@@ -329,10 +1266,34 @@ int32_t usb_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, s
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst || !out_written || (len > 0 && !data)) return PL_ERR_INVALID_ARG;
     *out_written = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+#if defined(__linux__)
+    uint8_t ep_out = 0;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED;
+        if (inst->is_virtual) {
+            int32_t rc = usb_feed_out_locked(inst, data, len);
+            if (rc != PL_OK) return rc;
+            *out_written = len;
+            return PL_OK;
+        }
+        update_default_endpoints_locked(inst, inst->claimed_iface, inst->alt_setting);
+        ep_out = inst->default_bulk_out;
+        if (ep_out == 0u) return PL_ERR_UNSUPPORTED;
+        if (!inst->claimed_ifaces.contains(inst->bulk_iface)) {
+            int32_t crc = usbfs_claim_locked(inst, inst->bulk_iface, 0u, out_os_err);
+            if (crc != PL_OK) return crc;
+        }
+    }
+    return usbfs_bulk_transfer_impl(inst, ep_out, const_cast<uint8_t*>(data), len, out_written,
+                                    deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+#else
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED; /* Use IWriteOnlySink for printqueue! */
-    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
         int32_t rc = usb_feed_out_locked(inst, data, len);
@@ -375,6 +1336,7 @@ int32_t usb_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, s
     (void)deadline_ms; (void)out_os_err;
     return PL_ERR_UNSUPPORTED;
 #endif
+#endif
 }
 
 int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read,
@@ -382,10 +1344,38 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst || !out_read || (cap > 0 && !buf)) return PL_ERR_INVALID_ARG;
     *out_read = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+#if defined(__linux__)
+    uint8_t ep_in = 0;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED;
+        if (inst->ep_in_stalled) return PL_ERR_STALLED;
+        if (inst->is_virtual) {
+            if (inst->bulk_in_buf.empty()) {
+                if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
+                return PL_ERR_TIMEOUT;
+            }
+            size_t n = std::min(cap, inst->bulk_in_buf.size());
+            for (size_t i = 0; i < n; ++i) { buf[i] = inst->bulk_in_buf.front(); inst->bulk_in_buf.pop_front(); }
+            *out_read = n;
+            return PL_OK;
+        }
+        update_default_endpoints_locked(inst, inst->claimed_iface, inst->alt_setting);
+        ep_in = inst->default_bulk_in;
+        if (ep_in == 0u) return PL_ERR_UNSUPPORTED;
+        if (!inst->claimed_ifaces.contains(inst->bulk_iface)) {
+            int32_t crc = usbfs_claim_locked(inst, inst->bulk_iface, 0u, out_os_err);
+            if (crc != PL_OK) return crc;
+        }
+    }
+    return usbfs_bulk_transfer_impl(inst, ep_in, buf, cap, out_read, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+#else
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED;
-    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
     if (inst->ep_in_stalled) return PL_ERR_STALLED;
 
     if (inst->is_virtual) {
@@ -433,6 +1423,7 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
 #else
     (void)out_os_err;
     return PL_ERR_TIMEOUT;
+#endif
 #endif
 }
 
@@ -496,13 +1487,59 @@ int32_t usb_sink_write(PlTransportHandle h, const uint8_t* data, size_t len, siz
 
 int32_t usb_sink_drain(PlTransportHandle, uint32_t, PlCancelCheckFn, void*, int64_t*) { return PL_OK; }
 
-/* USB Endpoint vtable: descriptors, class requests (GET_DEVICE_ID, GET_PORT_STATUS, SOFT_RESET), bulk, interrupt, clear_halt */
+/* USB Endpoint vtable: descriptors, class requests, bulk, interrupt, clear_halt */
 int32_t usb_get_descriptors(PlTransportHandle h, char* out_json, size_t* inout_len) {
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
 
     JsonValue j = JsonValue::object();
+
+#if defined(__linux__)
+    if (!inst->is_virtual && inst->parsed_desc.valid) {
+        const auto& pd = inst->parsed_desc;
+        j["bcdUSB"] = format_bcd_hex4(pd.bcd_usb);
+        j["bMaxPacketSize0"] = static_cast<int64_t>(pd.max_packet_size0);
+        j["bDeviceClass"] = static_cast<int64_t>(pd.dev_class);
+        j["bDeviceSubClass"] = static_cast<int64_t>(pd.dev_subclass);
+        j["bDeviceProtocol"] = static_cast<int64_t>(pd.dev_protocol);
+        j["idVendor"] = static_cast<int64_t>(pd.vid);
+        j["idProduct"] = static_cast<int64_t>(pd.pid);
+        j["bConfigurationValue"] = static_cast<int64_t>(pd.active_config_value);
+        j["speed"] = inst->speed_str.empty() ? "unknown" : inst->speed_str;
+        j["usb_class"] = inst->usb_class;
+
+        JsonValue ifaces = JsonValue::array();
+        for (const auto& src : pd.interfaces) {
+            if (src.config_value != pd.active_config_value) continue;
+            JsonValue inf = JsonValue::object();
+            inf["bInterfaceNumber"] = static_cast<int64_t>(src.iface_num);
+            inf["bAlternateSetting"] = static_cast<int64_t>(src.alt_setting);
+            inf["bInterfaceClass"] = static_cast<int64_t>(src.iface_class);
+            inf["bInterfaceSubClass"] = static_cast<int64_t>(src.iface_subclass);
+            inf["bInterfaceProtocol"] = static_cast<int64_t>(src.iface_protocol);
+            JsonValue eps = JsonValue::array();
+            for (const auto& se : src.endpoints) {
+                JsonValue e = JsonValue::object();
+                e["addr"] = static_cast<int64_t>(se.addr);
+                e["type"] = endpoint_type_name(se.attributes);
+                e["maxPacketSize"] = static_cast<int64_t>(se.max_packet_size);
+                e["interval"] = static_cast<int64_t>(se.interval);
+                eps.push_back(std::move(e));
+            }
+            inf["endpoints"] = std::move(eps);
+            ifaces.push_back(std::move(inf));
+        }
+        j["interfaces"] = std::move(ifaces);
+
+        std::string s = j.dump();
+        if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+        std::memcpy(out_json, s.data(), s.size() + 1);
+        *inout_len = s.size();
+        return PL_OK;
+    }
+#endif
+
     j["bcdUSB"] = "0200";
     j["bMaxPacketSize0"] = 8; /* Section 3.1: 8-byte EP0 full-speed control endpoint */
     j["idVendor"] = static_cast<int64_t>(inst->vid);
@@ -548,22 +1585,90 @@ int32_t usb_claim_iface(PlTransportHandle h, uint8_t iface_num, uint8_t alt_sett
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    if (!inst->is_virtual) {
+        if (!inst->opened || inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+        int64_t os_err = 0;
+        return usbfs_claim_locked(inst, iface_num, alt_setting, &os_err);
+    }
+#endif
     inst->claimed_iface = iface_num;
     inst->alt_setting = alt_setting;
     return PL_OK;
 }
 
-int32_t usb_release_iface(PlTransportHandle, uint8_t) { return PL_OK; }
+int32_t usb_release_iface(PlTransportHandle h, uint8_t iface_num) {
+    auto* inst = static_cast<UsbInstance*>(h);
+    if (!inst) return PL_ERR_INVALID_ARG;
+#if defined(__linux__)
+    std::lock_guard lk(inst->mu);
+    if (!inst->is_virtual && inst->opened && inst->usbfs_fd >= 0) {
+        unsigned int ifn = iface_num;
+        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_RELEASEINTERFACE, &ifn) < 0) {
+            return map_linux_errno(errno);
+        }
+        inst->claimed_ifaces.erase(iface_num);
+        if (inst->detached_ifaces.erase(iface_num) > 0) {
+            struct usbdevfs_ioctl cmd{};
+            cmd.ifno = static_cast<int>(ifn);
+            cmd.ioctl_code = USBDEVFS_CONNECT;
+            cmd.data = nullptr;
+            (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_IOCTL, &cmd);
+        }
+    }
+#else
+    (void)iface_num;
+#endif
+    return PL_OK;
+}
 
 int32_t usb_control_xfer(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req,
-                         uint16_t /*w_value*/, uint16_t /*w_index*/,
+                         uint16_t w_value, uint16_t w_index,
                          uint8_t* data, uint16_t w_length, size_t* out_actual,
-                         uint32_t, int64_t*) {
+                         uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
+                         int64_t* out_os_err) {
     auto* inst = static_cast<UsbInstance*>(h);
-    if (!inst || !out_actual) return PL_ERR_INVALID_ARG;
+    if (!inst || !out_actual || (w_length > 0 && !data)) return PL_ERR_INVALID_ARG;
     *out_actual = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+#if defined(__linux__)
+    bool is_virt = false;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        is_virt = inst->is_virtual;
+    }
+    if (!is_virt) {
+        std::vector<uint8_t> ctrl_buf(8u + static_cast<size_t>(w_length), 0u);
+        ctrl_buf[0] = bm_req_type;
+        ctrl_buf[1] = b_req;
+        ctrl_buf[2] = static_cast<uint8_t>(w_value & 0xFFu);
+        ctrl_buf[3] = static_cast<uint8_t>((w_value >> 8) & 0xFFu);
+        ctrl_buf[4] = static_cast<uint8_t>(w_index & 0xFFu);
+        ctrl_buf[5] = static_cast<uint8_t>((w_index >> 8) & 0xFFu);
+        ctrl_buf[6] = static_cast<uint8_t>(w_length & 0xFFu);
+        ctrl_buf[7] = static_cast<uint8_t>((w_length >> 8) & 0xFFu);
+        if ((bm_req_type & 0x80u) == 0u && w_length > 0 && data) {
+            std::memcpy(ctrl_buf.data() + 8u, data, w_length);
+        }
+        size_t actual = 0;
+        int32_t rc = usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_CONTROL, 0u,
+                                           ctrl_buf.data(), ctrl_buf.size(), &actual,
+                                           deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        if (rc != PL_OK) return rc;
+        size_t clamped = std::min<size_t>(actual, w_length);
+        if ((bm_req_type & 0x80u) != 0u && clamped > 0 && data) {
+            std::memcpy(data, ctrl_buf.data() + 8u, clamped);
+        }
+        *out_actual = clamped;
+        return PL_OK;
+    }
+#else
+    (void)w_value; (void)w_index; (void)deadline_ms; (void)out_os_err;
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
+#endif
 
     if (inst->is_virtual && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         auto& printer = *inst->pctx->hub->reference_printer;
@@ -607,18 +1712,55 @@ int32_t usb_control_xfer(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req
 }
 
 int32_t usb_bulk_xfer(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
-                      size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err) {
-    if ((endpoint & 0x80u) != 0u) {
-        return usb_stream_read(h, data, len, out_actual, deadline_ms, nullptr, nullptr, out_os_err);
+                      size_t* out_actual, uint32_t deadline_ms,
+                      PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    auto* inst = static_cast<UsbInstance*>(h);
+    if (!inst || !out_actual || (len > 0 && !data)) return PL_ERR_INVALID_ARG;
+    *out_actual = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+#if defined(__linux__)
+    bool is_virt = false;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        is_virt = inst->is_virtual;
     }
-    return usb_stream_write(h, data, len, out_actual, deadline_ms, nullptr, nullptr, out_os_err);
+    if (!is_virt) {
+        return usbfs_bulk_transfer_impl(inst, endpoint, data, len, out_actual,
+                                        deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+#endif
+
+    if ((endpoint & 0x80u) != 0u) {
+        return usb_stream_read(h, data, len, out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+    return usb_stream_write(h, data, len, out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 }
 
 int32_t usb_intr_xfer(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
-                      size_t* out_actual, uint32_t, int64_t*) {
+                      size_t* out_actual, uint32_t deadline_ms,
+                      PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<UsbInstance*>(h);
-    if (!inst || !out_actual) return PL_ERR_INVALID_ARG;
+    if (!inst || !out_actual || (len > 0 && !data)) return PL_ERR_INVALID_ARG;
     *out_actual = 0;
+    if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+#if defined(__linux__)
+    bool is_virt = false;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        is_virt = inst->is_virtual;
+    }
+    if (!is_virt) {
+        return usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_INTERRUPT, endpoint, data, len,
+                                     out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+#else
+    (void)deadline_ms; (void)out_os_err;
+#endif
+
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if ((endpoint & 0x80u) != 0u) {
@@ -633,55 +1775,164 @@ int32_t usb_intr_xfer(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size
     return PL_OK;
 }
 
-int32_t usb_clear_halt(PlTransportHandle h, uint8_t endpoint, int64_t*) {
+int32_t usb_clear_halt(PlTransportHandle h, uint8_t endpoint, int64_t* out_os_err) {
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    if (!inst->is_virtual) {
+        if (!inst->opened || inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
+        unsigned int ep = endpoint;
+        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLEAR_HALT, &ep) < 0) {
+            int err = errno;
+            if (out_os_err) *out_os_err = err;
+            return map_linux_errno(err);
+        }
+        return PL_OK;
+    }
+#else
+    (void)out_os_err;
+#endif
     if ((endpoint & 0x80u) != 0u) inst->ep_in_stalled = false;
     else inst->ep_out_stalled = false;
     return PL_OK;
 }
 
-int32_t usb_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
+int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t* inout_len) {
     if (!out_json || !inout_len) return PL_ERR_INVALID_ARG;
     auto* pctx = static_cast<UsbProviderCtx*>(ctx);
+
+    bool include_virtual = true;
+    bool include_native = true;
+    bool has_vid_filter = false;
+    bool has_pid_filter = false;
+    uint16_t filter_vid = 0;
+    uint16_t filter_pid = 0;
+    std::string sysfs_root = "/sys/bus/usb/devices";
+    std::string usbfs_root = "/dev/bus/usb";
+
+    if (filter_json && filter_json[0] != '\0') {
+        if (auto fj = parse_json(filter_json); fj && fj->is_object()) {
+            if (auto* v = fj->find("include_virtual"); v && v->is_bool()) include_virtual = v->as_bool();
+            if (auto* v = fj->find("include_native"); v && v->is_bool()) include_native = v->as_bool();
+            if (auto* v = fj->find("vid"); v && v->is_int()) {
+                has_vid_filter = true;
+                filter_vid = static_cast<uint16_t>(v->as_int());
+            }
+            if (auto* v = fj->find("pid"); v && v->is_int()) {
+                has_pid_filter = true;
+                filter_pid = static_cast<uint16_t>(v->as_int());
+            }
+            if (auto* v = fj->find("sysfs_root"); v && v->is_string() && !v->as_string().empty()) {
+                sysfs_root = v->as_string();
+            }
+            if (auto* v = fj->find("usbfs_root"); v && v->is_string() && !v->as_string().empty()) {
+                usbfs_root = v->as_string();
+            }
+        }
+    }
+
     JsonValue arr = JsonValue::array();
 
-    if (pctx && pctx->hub && pctx->hub->reference_printer) {
+    if (include_virtual && pctx && pctx->hub && pctx->hub->reference_printer) {
         auto& pr = *pctx->hub->reference_printer;
-        /* Section 3.1: simulate one logical unit exposed under USBPRINT, WinUSB, and PrintQueue simultaneously -> deduplicated to ONE! */
-        auto make_binding_entry = [&](std::string id, std::string scheme, std::string loc, std::string drv, int prio, bool write_only) {
+        bool match_vid = !has_vid_filter || filter_vid == 0x1209u;
+        bool match_pid = !has_pid_filter || filter_pid == 0x0001u;
+        if (match_vid && match_pid) {
+            /* Section 3.1: simulate one logical unit exposed under USBPRINT, WinUSB, and PrintQueue simultaneously -> deduplicated to ONE! */
+            auto make_binding_entry = [&](std::string id, std::string scheme, std::string loc, std::string drv, int prio, bool write_only) {
+                JsonValue d = JsonValue::object();
+                d["logical_device_id"] = id;
+                d["topology_key"] = "virtual:ref-lp1";
+                d["transport_kind"] = "usb";
+                d["display_name"] = "PL-REF-LP1 (USB Printer Class 0x07/0x01/0x02)";
+                d["manufacturer"] = "PeripheralLink Reference Lab";
+                d["model"] = "PL-REF-LP1";
+                d["serial_number"] = pr.serial_number();
+                d["usb_vid"] = 0x1209;
+                d["usb_pid"] = 0x0001;
+                d["ieee1284_id"] = pr.ieee1284_device_id();
+                d["is_virtual"] = true;
+                d["fidelity"] = "V1";
+                JsonValue bs = JsonValue::array();
+                JsonValue b = JsonValue::object();
+                b["scheme"] = scheme; b["locator"] = loc; b["driver_binding"] = drv;
+                b["is_virtual"] = true; b["fidelity"] = "V1"; b["priority"] = prio;
+                JsonValue caps = JsonValue::array();
+                caps.push_back("device");
+                if (write_only) { caps.push_back("write_only_sink"); }
+                else { caps.push_back("stream"); caps.push_back("usb_endpoint"); }
+                b["capabilities"] = std::move(caps);
+                bs.push_back(std::move(b));
+                d["bindings"] = std::move(bs);
+                arr.push_back(std::move(d));
+            };
+            make_binding_entry("sim-usb-usbprint", "sim-usb", "usbprint:ref-lp1", "usbprint", 10, false);
+            if (pr.traits().usb_multi_binding_sim) {
+                make_binding_entry("sim-usb-winusb", "sim-usb", "winusb:ref-lp1", "winusb", 20, false);
+                make_binding_entry("sim-usb-spool", "printqueue", "sim:PL-REF-LP1", "spooler-raw", 50, true);
+            }
+        }
+    }
+
+#if defined(__linux__)
+    if (include_native) {
+        auto native_devs = scan_sysfs_usb_devices(sysfs_root, usbfs_root);
+        for (const auto& e : native_devs) {
+            if (has_vid_filter && e.vid != filter_vid) continue;
+            if (has_pid_filter && e.pid != filter_pid) continue;
+
+            std::string bbb_ddd = e.dir_name;
+            auto slash = e.dev_node.find_last_of('/');
+            if (slash != std::string::npos && slash >= 3u) {
+                auto prev_slash = e.dev_node.find_last_of('/', slash - 1u);
+                if (prev_slash != std::string::npos) {
+                    bbb_ddd = e.dev_node.substr(prev_slash + 1u);
+                }
+            }
+
+            std::string cls_name = e.descriptors.valid ? classify_parsed_usb_class(e.descriptors) : "vendor_bulk";
+            bool has_bulk = e.descriptors.valid && descriptors_have_bulk_endpoints(e.descriptors);
+
+            char vp[16] = {};
+            std::snprintf(vp, sizeof(vp), "%04x:%04x", static_cast<unsigned>(e.vid), static_cast<unsigned>(e.pid));
+            std::string disp = e.product.empty()
+                ? ("USB " + std::string(vp) + " (" + e.dev_node + ")")
+                : (e.product + " (" + std::string(vp) + ", " + e.dev_node + ")");
+
             JsonValue d = JsonValue::object();
-            d["logical_device_id"] = id;
-            d["topology_key"] = "virtual:ref-lp1";
+            d["logical_device_id"] = "usbfs:" + bbb_ddd;
+            d["topology_key"] = "native:usb:" + e.dir_name;
             d["transport_kind"] = "usb";
-            d["display_name"] = "PL-REF-LP1 (USB Printer Class 0x07/0x01/0x02)";
-            d["manufacturer"] = "PeripheralLink Reference Lab";
-            d["model"] = "PL-REF-LP1";
-            d["serial_number"] = pr.serial_number();
-            d["usb_vid"] = 0x1209;
-            d["usb_pid"] = 0x0001;
-            d["ieee1284_id"] = pr.ieee1284_device_id();
-            d["is_virtual"] = true;
+            d["display_name"] = disp;
+            if (!e.manufacturer.empty()) d["manufacturer"] = e.manufacturer;
+            if (!e.product.empty()) d["model"] = e.product;
+            if (!e.serial.empty()) d["serial_number"] = e.serial;
+            d["usb_vid"] = static_cast<int64_t>(e.vid);
+            d["usb_pid"] = static_cast<int64_t>(e.pid);
+            d["usb_class"] = cls_name;
+            d["is_virtual"] = false;
+            d["fidelity"] = "V4";
+
             JsonValue bs = JsonValue::array();
             JsonValue b = JsonValue::object();
-            b["scheme"] = scheme; b["locator"] = loc; b["driver_binding"] = drv;
-            b["is_virtual"] = true; b["priority"] = prio;
+            b["scheme"] = "usb";
+            b["locator"] = "usbfs:" + e.dev_node;
+            b["driver_binding"] = "usbfs";
+            b["is_virtual"] = false;
+            b["fidelity"] = "V4";
+            b["priority"] = 10;
             JsonValue caps = JsonValue::array();
             caps.push_back("device");
-            if (write_only) { caps.push_back("write_only_sink"); }
-            else { caps.push_back("stream"); caps.push_back("usb_endpoint"); }
+            if (has_bulk) caps.push_back("stream");
+            caps.push_back("usb_endpoint");
             b["capabilities"] = std::move(caps);
             bs.push_back(std::move(b));
             d["bindings"] = std::move(bs);
             arr.push_back(std::move(d));
-        };
-        make_binding_entry("sim-usb-usbprint", "sim-usb", "usbprint:ref-lp1", "usbprint", 10, false);
-        if (pr.traits().usb_multi_binding_sim) {
-            make_binding_entry("sim-usb-winusb", "sim-usb", "winusb:ref-lp1", "winusb", 20, false);
-            make_binding_entry("sim-usb-spool", "printqueue", "sim:PL-REF-LP1", "spooler-raw", 50, true);
         }
     }
+#endif
 
     std::string s = arr.dump();
     if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
@@ -712,7 +1963,7 @@ PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHu
     d.abi_version = PL_EXTENSION_ABI_VERSION;
     d.provider_id = "io.github.mkduncan.peripherallink.usb";
     d.transport_kind = "usb";
-    d.display_name = "USB (Printer Class, WinUSB, USBPRINT, PrintQueue, CDC, HID, Vendor, Composite)";
+    d.display_name = "USB (Printer Class, WinUSB, USBPRINT, PrintQueue, Linux usbfs, CDC, HID, Vendor, Composite)";
     d.version = "0.1.2";
     d.uri_schemes = kUsbSchemes;
     d.capabilities = kUsbCaps;

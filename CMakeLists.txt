@@ -197,6 +197,12 @@ if(PL_BUILD_TESTS)
     pl_apply_flags(test_usb)
     add_test(NAME usb_provider COMMAND test_usb)
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_linux_usbfs_gadget_v4 tests/test_linux_usbfs_gadget_v4.cpp)
+        target_link_libraries(test_linux_usbfs_gadget_v4 PRIVATE peripherallink)
+        pl_apply_flags(test_linux_usbfs_gadget_v4)
+    endif()
+
     add_executable(test_protocols tests/test_protocols.cpp)
     target_link_libraries(test_protocols PRIVATE peripherallink)
     pl_apply_flags(test_protocols)

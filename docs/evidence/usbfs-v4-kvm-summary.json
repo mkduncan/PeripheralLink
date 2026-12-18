@@ -1,0 +1,22 @@
+{
+  "failures": 0,
+  "gadgets": {
+    "acm_0x1209_0x0002": {
+      "control_and_bulk_ok": true
+    },
+    "printer_0x1209_0x0001": {
+      "control_and_bulk_ok": true,
+      "pl_cli_send_ok": true,
+      "req_usb_007_no_detach_busy_ok": true
+    },
+    "sslb_0x1209_0x0006": {
+      "cancel_ok": true,
+      "loopback_ok": true,
+      "pattern0_ok": true,
+      "pattern1_ok": true,
+      "timeout_ok": true
+    }
+  },
+  "kernel": "6.12.122",
+  "status": "pass"
+}

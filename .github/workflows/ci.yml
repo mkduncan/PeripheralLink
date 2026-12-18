@@ -468,3 +468,75 @@ jobs:
             kill "$SPID" 2>/dev/null || true
             wait "$SPID" 2>/dev/null || true
           ' _ "$PL_CLI"
+
+  linux-v4-usbfs-kvm:
+    name: "Linux V4 SDK usbfs over KVM 6.12 Guest (ConfigFS sslb, printer, acm + KASAN/UBSAN/lockdep)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          path: PeripheralLink-Virtualization
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Build, Kernel, QEMU, virtme-ng & jsonschema Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
+            qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema
+          if ! sudo apt-get install -y virtme-ng; then
+            sudo pip3 install --break-system-packages virtme-ng
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Build PeripheralLink SDK, CLI & usbfs V4 Guest Test
+        working-directory: PeripheralLink
+        run: |
+          cmake -S . -B build/linux-x64-modern -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
+          cmake --build build/linux-x64-modern --target pl-cli test_usb test_linux_usbfs_gadget_v4 --parallel 4
+      - name: Resolve Latest Linux 6.12 LTS Version
+        id: kver
+        run: |
+          KVER=$(python3 - <<'PY'
+          import json, sys, urllib.request
+          with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=20) as resp:
+              data = json.load(resp)
+          for rel in data.get("releases", []):
+              v = rel.get("version", "")
+              if v.startswith("6.12."):
+                  print(v)
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+          )
+          echo "version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "Resolved 6.12 LTS version: $KVER"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/pl-debug-kernel-cache
+          key: linux-debug-kernel-6.12-pgp-v2-${{ steps.kver.outputs.version }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
+      - name: Boot Linux 6.12 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK usbfs V4 Suite
+        run: |
+          SDK_ROOT="$PWD/PeripheralLink" \
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink/build/linux-x64-modern" \
+          KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-linux-v4-usbfs-kvm
+          path: /tmp/pl-usbfs-kvm-out
+          retention-days: 14
