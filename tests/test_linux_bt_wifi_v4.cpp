@@ -215,10 +215,16 @@ int mgmt_cmd(int fd, uint16_t opcode, uint16_t index,
     write_le16(&req[2], index);
     write_le16(&req[4], param_len);
     if (param_len > 0 && params) std::memcpy(&req[6], params, param_len);
-    if (::write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
+    /* Note: Linux net/bluetooth/hci_sock.c hci_mgmt_cmd() returns 0 (not req.size())
+     * after queuing MGMT_EV_CMD_STATUS on early rejections such as INVALID_INDEX
+     * during HCI_SETUP; only negative returns indicate a socket write error. */
+    errno = 0;
+    ssize_t w = ::write(fd, req.data(), req.size());
+    if (w < 0) {
+        int we = errno;
         std::cerr << "mgmt write opcode=0x" << std::hex << opcode << std::dec
-                  << " idx=" << index << " errno=" << errno << "\n";
-        return -1;
+                  << " idx=" << index << " w=" << w << " errno=" << we << "\n";
+        return (we == EAGAIN || we == EINTR) ? 0x0a : -1;
     }
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     uint8_t buf[1024];
