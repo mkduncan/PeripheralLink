@@ -470,7 +470,7 @@ jobs:
           ' _ "$PL_CLI"
 
   linux-v4-usbfs-kvm:
-    name: "Linux V4 SDK usbfs over KVM 6.12 Guest (ConfigFS sslb, printer, acm + KASAN/UBSAN/lockdep)"
+    name: "Linux V4 SDK usbfs, BT (RFCOMM/L2CAP) & Wi-Fi (nl80211) over KVM 6.12 Guest (KASAN/UBSAN/lockdep)"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -495,17 +495,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
-            qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema
+            qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema \
+            bluez bluez-test-tools hostapd iw iproute2
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
           sudo chmod 666 /dev/kvm
-      - name: Build PeripheralLink SDK, CLI & usbfs V4 Guest Test
+      - name: Build PeripheralLink SDK, CLI & Linux V4 Guest Tests
         working-directory: PeripheralLink
         run: |
           cmake -S . -B build/linux-x64-modern -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
-          cmake --build build/linux-x64-modern --target pl-cli test_usb test_linux_usbfs_gadget_v4 --parallel 4
+          cmake --build build/linux-x64-modern --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4
       - name: Resolve Latest Linux 6.12 LTS Version
         id: kver
         run: |
@@ -527,7 +528,7 @@ jobs:
         with:
           path: /tmp/pl-debug-kernel-cache
           key: linux-debug-kernel-6.12-pgp-v2-${{ steps.kver.outputs.version }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
-      - name: Boot Linux 6.12 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK usbfs V4 Suite
+      - name: Boot Linux 6.12 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
         run: |
           SDK_ROOT="$PWD/PeripheralLink" \
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \

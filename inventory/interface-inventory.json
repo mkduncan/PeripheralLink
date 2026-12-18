@@ -391,7 +391,8 @@
       },
       "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS printer 0x1209:0x0001: REQ-USB-007 busy without ?detach=1, GET_DEVICE_ID, GET_PORT_STATUS, bulk OUT/IN vs /dev/g_printer0, pl-cli --json send); Windows WinUSB/USBPRINT and macOS IOKit remain simulated/unverified.",
       "evidence": [
-        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_usb (V1)",
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Physical USB electrical signaling, VBUS droop, and real silicon USB PHY timing cannot be verified without hardware.",
       "blockers": [
@@ -402,7 +403,7 @@
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -485,7 +486,8 @@
       },
       "stage_note": "Generic bulk/control/interrupt USB path verified at V1 (simulated) and V4 on Linux via direct-ioctl usbfs (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 pattern=0/pattern=1/loopback/timeout/cancel, zero new dependencies); Windows WinUSB and macOS IOKit remain unverified.",
       "evidence": [
-        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_usb (V1)",
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
@@ -496,7 +498,7 @@
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -577,7 +579,8 @@
       },
       "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS acm 0x1209:0x0002: CDC SET/GET_LINE_CODING, SET_CONTROL_LINE_STATE, bulk OUT/IN vs /dev/ttyGS0); Windows usbser and macOS IOKit remain unverified.",
       "evidence": [
-        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_usb (V1)",
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "OS class driver exposes CDC-ACM as a COM/ttyACM port; virtual attach requires UdeCx or dummy_hcd.",
       "blockers": [
@@ -588,7 +591,7 @@
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -678,7 +681,8 @@
       },
       "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 SourceSink pattern=0/pattern=1 4096 B IN/OUT and Loopback 1..4096 B + ZLP); Windows WinUSB remains unverified.",
       "evidence": [
-        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_usb (V1)",
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Requires WinUSB or usbfs binding on real OS; no product-specific bulk endpoints hardcoded.",
       "blockers": [
@@ -689,7 +693,7 @@
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -1480,22 +1484,21 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "stage_note": "Simulated V1 verified and native Linux AF_BLUETOOTH BTPROTO_RFCOMM verified at V4 in CI (50218134168, kernel 6.12.122 KVM hci_vhci + btvirt: discover, byte-for-byte ping/pong, timeout, std::stop_token cancel, zero external dependencies); Windows/macOS native BT remain unimplemented.",
       "evidence": [
-        "test_bluetooth_wifi (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "test_bluetooth_wifi (V1)",
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
-      "limitations": "Software simulation cannot model 2.4 GHz RF interference, baseband hopping, or antenna path loss.",
+      "limitations": "Software simulation and virtual HCI cannot model 2.4 GHz RF interference, baseband hopping, or antenna path loss.",
       "blockers": [
         "No physical Bluetooth peripheral approved for tests (V5)",
-        "/dev/vhci absent in default WSL2 kernel (Linux V4)",
-        "Windows native BT virtualization experimental/blocked"
+        "Windows/macOS native BT unimplemented"
       ],
       "status": {
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -1531,20 +1534,20 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "L2CAP option declared; no automated L2CAP test and native BT open returns NOT_FOUND.",
+      "stage_note": "Native Linux AF_BLUETOOTH BTPROTO_L2CAP verified at V4 in CI (50218134168, kernel 6.12.122 KVM hci_vhci + btvirt: byte-for-byte ping/pong, zero external dependencies); Windows/macOS native L2CAP remain unimplemented.",
       "evidence": [
-        "None (untested)"
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Windows user-mode Winsock does not provide direct raw L2CAP sockets without kernel profile driver (BRB); clearly reported on Windows.",
       "blockers": [
         "No physical Bluetooth L2CAP device (V5)",
-        "/dev/vhci absent in default WSL2 kernel (Linux V4)"
+        "Windows/macOS native L2CAP unimplemented"
       ],
       "status": {
         "V1": "implemented but unverified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -2252,22 +2255,21 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 read-only adapter/scan/association verified; native Windows wlanapi enumerates adapters only (native scan/associate unimplemented); Linux hwsim V4 blocked.",
+      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), and explicit-association denial verified at V4 in CI (50218134168, kernel 6.12.122 KVM, zero external dependencies); native Wi-Fi association remains refused/unimplemented; Windows wlanapi lists adapters only (V0).",
       "evidence": [
-        "test_bluetooth_wifi (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "test_bluetooth_wifi (V1)",
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
-      "limitations": "Software simulation cannot verify RF multipath, channel noise floor, or regulatory domain hardware enforcement.",
+      "limitations": "Software simulation and mac80211_hwsim cannot verify RF multipath, channel noise floor, or regulatory domain hardware enforcement.",
       "blockers": [
         "No approved physical Wi-Fi association test target (V5)",
-        "mac80211_hwsim userspace tools absent in WSL2 (Linux V4)",
-        "Windows native Wi-Fi virtualization experimental/blocked"
+        "Native Wi-Fi association and Windows/macOS scan unimplemented"
       ],
       "status": {
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       }
     },
@@ -3507,28 +3509,29 @@
   ],
   "summary_counts_by_fidelity": {
     "V1": {
-      "verified": 49,
+      "verified": 40,
       "not_applicable": 16,
+      "implemented but unverified": 9,
       "deferred": 9
     },
     "V2": {
-      "verified": 45,
+      "implemented but unverified": 51,
       "not_applicable": 7,
-      "implemented but unverified": 13,
+      "verified": 7,
       "deferred": 9
     },
     "V3": {
-      "verified": 18,
-      "blocked": 35,
+      "verified": 6,
+      "implemented but unverified": 14,
+      "blocked": 36,
       "not_applicable": 7,
-      "implemented but unverified": 3,
       "deferred": 9,
       "experimental": 2
     },
     "V4": {
-      "blocked": 55,
+      "blocked": 52,
       "not_applicable": 5,
-      "verified": 4,
+      "verified": 7,
       "deferred": 8,
       "experimental": 2
     },

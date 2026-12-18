@@ -201,6 +201,10 @@ if(PL_BUILD_TESTS)
         add_executable(test_linux_usbfs_gadget_v4 tests/test_linux_usbfs_gadget_v4.cpp)
         target_link_libraries(test_linux_usbfs_gadget_v4 PRIVATE peripherallink)
         pl_apply_flags(test_linux_usbfs_gadget_v4)
+
+        add_executable(test_linux_bt_wifi_v4 tests/test_linux_bt_wifi_v4.cpp)
+        target_link_libraries(test_linux_bt_wifi_v4 PRIVATE peripherallink)
+        pl_apply_flags(test_linux_bt_wifi_v4)
     endif()
 
     add_executable(test_protocols tests/test_protocols.cpp)

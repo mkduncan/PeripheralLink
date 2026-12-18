@@ -90,6 +90,20 @@ void test_ble_wifi_provisioning_end_to_end() {
 
     auto rep = pl::run_provider_conformance(reg, "bluetooth", "bt:02:50:4C:00:00:01", "bt:");
     CHECK(rep.all_passed());
+
+    /* Query-parameter URI parsing for RFCOMM/L2CAP native backend */
+    auto parsed = reg.parse_uri("bt:00:00:5E:00:53:20?mode=classic_l2cap&psm=0x1005&channel=3&local=00:00:5E:00:53:21&backend=native");
+    CHECK(parsed.has_value());
+    if (parsed) {
+        CHECK(parsed->second.find("mode")->as_string() == "classic_l2cap");
+        CHECK(parsed->second.find("psm")->as_int() == 0x1005);
+        CHECK(parsed->second.find("channel")->as_int() == 3);
+        CHECK(parsed->second.find("local_address")->as_string() == "00:00:5E:00:53:21");
+        CHECK(parsed->second.find("backend")->as_string() == "native");
+        CHECK(!parsed->second.find("virtual")->as_bool());
+    }
+    CHECK(!reg.parse_uri("bt:00:00:5E:00:53:20?channel=99").has_value());
+    CHECK(!reg.parse_uri("bt:00:00:5E:00:53:20?psm=0").has_value());
 }
 
 void test_wifi_provider_and_safety_guard() {
@@ -119,9 +133,18 @@ void test_wifi_provider_and_safety_guard() {
     auto denied = (*hwifi)->as_management()->query("associate", assoc_args, pl::Deadline::from_ms(500));
     CHECK(!denied.has_value() && denied.error().code == pl::ErrorCode::PermissionDenied);
     auto native_scan = (*hwifi)->as_management()->query("scan", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+#if defined(__linux__)
+    /* On Linux native nl80211 is implemented; an absent adapter must return NotFound (or Unsupported if cfg80211 absent). */
+    CHECK(!native_scan.has_value() &&
+          (native_scan.error().code == pl::ErrorCode::NotFound || native_scan.error().code == pl::ErrorCode::Unsupported));
+    auto native_status = (*hwifi)->as_management()->query("status", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+    CHECK(!native_status.has_value() &&
+          (native_status.error().code == pl::ErrorCode::NotFound || native_status.error().code == pl::ErrorCode::Unsupported));
+#else
     CHECK(!native_scan.has_value() && native_scan.error().code == pl::ErrorCode::Unsupported);
     auto native_status = (*hwifi)->as_management()->query("status", pl::JsonValue::object(), pl::Deadline::from_ms(500));
     CHECK(!native_status.has_value() && native_status.error().code == pl::ErrorCode::Unsupported);
+#endif
     (void)(*hwifi)->close();
 
     /* Even with allow_explicit_associate=true, native Wi-Fi associate returns Unsupported instead of faking success */
@@ -150,11 +173,35 @@ void test_wifi_provider_and_safety_guard() {
     CHECK(rep.all_passed());
 }
 
+void test_serial_modem_line_management_sim() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(608);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_serial_provider_descriptor(hub)).has_value());
+    auto sdev = reg.create_from_uri("sim-serial:echo");
+    CHECK(sdev && (*sdev)->open(pl::Deadline::from_ms(500)).has_value());
+    auto* mgmt = (*sdev)->as_management();
+    CHECK(mgmt != nullptr);
+    if (mgmt) {
+        auto g0 = mgmt->query("get_modem_lines", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+        CHECK(g0.has_value() && g0->find("dtr")->as_bool() && g0->find("rts")->as_bool());
+        pl::JsonValue set_a = pl::JsonValue::object();
+        set_a["dtr"] = false;
+        set_a["rts"] = true;
+        auto g1 = mgmt->query("set_modem_lines", set_a, pl::Deadline::from_ms(500));
+        CHECK(g1.has_value() && !g1->find("dtr")->as_bool() && g1->find("rts")->as_bool());
+        auto brk = mgmt->query("send_break", pl::JsonValue::object(), pl::Deadline::from_ms(500));
+        CHECK(brk.has_value() && brk->find("break_sent")->as_bool());
+    }
+    (void)(*sdev)->close();
+}
+
 } // namespace
 
 int main() {
     test_ble_wifi_provisioning_end_to_end();
     test_wifi_provider_and_safety_guard();
+    test_serial_modem_line_management_sim();
     if (g_fail > 0) {
         std::cerr << "Bluetooth & Wi-Fi tests FAILED (" << g_fail << ")\n";
         return 1;
