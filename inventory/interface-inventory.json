@@ -386,19 +386,17 @@
         "V1": "verified",
         "V2": "verified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS printer 0x1209:0x0001: REQ-USB-007 busy without ?detach=1, GET_DEVICE_ID, GET_PORT_STATUS, bulk OUT/IN vs /dev/g_printer0, pl-cli --json send); Windows WinUSB/USBPRINT and macOS IOKit remain simulated/unverified.",
       "evidence": [
-        "test_usb (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Physical USB electrical signaling, VBUS droop, and real silicon USB PHY timing cannot be verified without hardware.",
       "blockers": [
         "No physical USB printer hardware (V5)",
-        "WDK absent on host (Windows UdeCx V4)",
-        "dummy_hcd / ConfigFS gadget unavailable in default WSL2 (Linux V4)"
+        "Windows UdeCx child printer data path open (Windows V4)"
       ],
       "status": {
         "V1": "verified",
@@ -482,18 +480,17 @@
         "V1": "verified",
         "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Generic bulk/control/interrupt USB path verified at V1; OS WinUSB/usbfs binding blocked on WDK UdeCx / Linux dummy_hcd.",
+      "stage_note": "Generic bulk/control/interrupt USB path verified at V1 (simulated) and V4 on Linux via direct-ioctl usbfs (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 pattern=0/pattern=1/loopback/timeout/cancel, zero new dependencies); Windows WinUSB and macOS IOKit remain unverified.",
       "evidence": [
-        "test_usb"
+        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
         "No physical USB hardware (V5)",
-        "WDK absent (Windows V4)",
-        "Linux dummy_hcd/usbip unavailable in default WSL2 (Linux V4)"
+        "Windows WinUSB live binding open (Windows V4)"
       ],
       "status": {
         "V1": "verified",
@@ -575,19 +572,17 @@
         "V1": "verified",
         "V2": "verified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS acm 0x1209:0x0002: CDC SET/GET_LINE_CODING, SET_CONTROL_LINE_STATE, bulk OUT/IN vs /dev/ttyGS0); Windows usbser and macOS IOKit remain unverified.",
       "evidence": [
-        "test_usb (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "OS class driver exposes CDC-ACM as a COM/ttyACM port; virtual attach requires UdeCx or dummy_hcd.",
       "blockers": [
         "No physical USB CDC-ACM hardware (V5)",
-        "WDK absent (Windows V4)",
-        "dummy_hcd unavailable in default WSL2 (Linux V4)"
+        "Windows UdeCx CDC-ACM open (Windows V4)"
       ],
       "status": {
         "V1": "verified",
@@ -678,19 +673,17 @@
         "V1": "verified",
         "V2": "verified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior verified (see docs/VERIFICATION.md); native OS USB discovery/control incomplete; V4 UdeCx/dummy_hcd blocked.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 SourceSink pattern=0/pattern=1 4096 B IN/OUT and Loopback 1..4096 B + ZLP); Windows WinUSB remains unverified.",
       "evidence": [
-        "test_usb (V1 simulated",
-        "see docs/VERIFICATION.md)"
+        "test_usb (V1); test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Requires WinUSB or usbfs binding on real OS; no product-specific bulk endpoints hardcoded.",
       "blockers": [
         "No physical vendor-bulk hardware (V5)",
-        "WDK absent (Windows UdeCx V4)",
-        "FunctionFS / Raw Gadget unavailable in default WSL2 (Linux V4)"
+        "Windows WinUSB open (Windows V4)"
       ],
       "status": {
         "V1": "verified",
@@ -3533,8 +3526,9 @@
       "experimental": 2
     },
     "V4": {
-      "blocked": 59,
+      "blocked": 55,
       "not_applicable": 5,
+      "verified": 4,
       "deferred": 8,
       "experimental": 2
     },
