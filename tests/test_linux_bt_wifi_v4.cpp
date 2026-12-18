@@ -378,6 +378,7 @@ int main(int argc, char** argv) {
                                 } else {
                                     std::cerr << "cycle " << cycle << " RFCOMM open failed: " << op.error().message
                                               << " os=" << op.error().os_error << "\n";
+                                    (void)run_cmd("echo '  [diag] btvirt alive?' $(kill -0 $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null && echo YES || echo NO); ls -1 /sys/class/bluetooth 2>&1; btmgmt info 2>&1 || true");
                                 }
                             }
                             srv.join();
@@ -434,6 +435,7 @@ int main(int argc, char** argv) {
                                 } else {
                                     std::cerr << "cycle " << cycle << " L2CAP open failed: " << op.error().message
                                               << " os=" << op.error().os_error << "\n";
+                                    (void)run_cmd("echo '  [diag] btvirt alive?' $(kill -0 $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null && echo YES || echo NO); ls -1 /sys/class/bluetooth 2>&1; btmgmt info 2>&1 || true");
                                 }
                             }
                             srv.join();
@@ -452,6 +454,9 @@ int main(int argc, char** argv) {
                               << ": rfcomm=" << cyc_rfcomm
                               << " timeout_cancel=" << cyc_cancel
                               << " l2cap=" << cyc_l2cap << std::endl;
+                    if (!cyc_rfcomm || !cyc_l2cap) {
+                        break;
+                    }
                     if (cycle < kBtCycles) {
                         (void)wait_hci_acl_idle(10000);
                     }

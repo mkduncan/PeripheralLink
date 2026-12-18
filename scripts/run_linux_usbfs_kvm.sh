@@ -159,17 +159,30 @@ done
         --out-json "$GUEST_OUT/usbfs-v4-kvm-summary.json"
 } | tee "$GUEST_OUT/usbfs-v4-test.log"
 
+echo 1 > /proc/sys/kernel/print-fatal-signals 2>/dev/null || true
+BTMON_PID=""
+if command -v btmon >/dev/null 2>&1; then
+    btmon -t -w /tmp/pl_btmon_v4.btsnoop >/dev/null 2>&1 &
+    BTMON_PID=$!
+fi
 {
     echo "=== Running SDK V4 native Bluetooth (RFCOMM/L2CAP) & Wi-Fi (nl80211) verification ==="
     "$IO_ROOT/stage/bin/test_linux_bt_wifi_v4" \
         --out-json "$GUEST_OUT/bt-wifi-v4-kvm-summary.json"
 } | tee "$GUEST_OUT/bt-wifi-v4-test.log" || {
+    if [ -n "$BTMON_PID" ]; then kill "$BTMON_PID" 2>/dev/null || true; wait "$BTMON_PID" 2>/dev/null || true; fi
+    if command -v btmon >/dev/null 2>&1 && [ -f /tmp/pl_btmon_v4.btsnoop ]; then
+        btmon -r /tmp/pl_btmon_v4.btsnoop 2>&1 | tail -n 200 > "$GUEST_OUT/btmon-failure.txt" || true
+        echo "=== btmon tail (last 80 lines) ==="
+        tail -n 80 "$GUEST_OUT/btmon-failure.txt" || true
+    fi
     dmesg > "$GUEST_OUT/guest-dmesg.txt" 2>/dev/null || true
     cp -f /tmp/pl_btvirt_v4.log /tmp/pl_hostapd_v4.log "$GUEST_OUT/" 2>/dev/null || true
     cat /tmp/pl_btvirt_v4.log 2>/dev/null || true
     cat /tmp/pl_hostapd_v4.log 2>/dev/null || true
     exit 1
 }
+if [ -n "$BTMON_PID" ]; then kill "$BTMON_PID" 2>/dev/null || true; wait "$BTMON_PID" 2>/dev/null || true; fi
 
 dmesg > "$GUEST_OUT/guest-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/guest-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
