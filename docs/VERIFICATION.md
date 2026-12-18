@@ -48,6 +48,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #14 CI (`ci.yml`, `5307611`, `v0.2.0` prep)** | `work/sdk-release-0.2.0` (`5307611` / PR #14 head) | 15 jobs: pinned `Virt v0.2.0` (`0389b87`), Windows WinUSB `V4` strictly for `pl_vusb` devnode (`cfgmgr32`), `CancelIoEx` after `WinUsb_AbortPipe`, `0.1.2` -> `0.2.0` bump, updated `release.yml`, archived `winusb-v4-{hosted,guest}.json` | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-18 | **15 / 0 / 0 jobs** | **V4 (Linux + WinUSB on `pl_vusb`)** / **V3** / **V1 / V2** | https://github.com/mkduncan/PeripheralLink/actions/runs/50319015919 |
 | **`main` CI (`ci.yml`, `5307611`, PR #14 FF Merge)** | `main` (`5307611`) | 15 jobs: exact-commit `main` run after fast-forward merging PR #14 | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-18 | **15 / 0 / 0 jobs** | **V4 (Linux + WinUSB on `pl_vusb`)** / **V3** / **V1 / V2** | https://github.com/mkduncan/PeripheralLink/actions/runs/50322419057 |
 | **Dry-Run Release (`release.yml`, `5307611`) — FAILED** | `main` (`5307611`, `workflow_dispatch`) | `resolve-and-gate` failed in 4-repo `hygiene_scan.py` on 2 occurrences of `VID_0000` in already-published `PeripheralLink-Virtualization` PR #19 commit `57cfe65` (`USB\VID_0000&PID_0006` and `USB\VID_0000` fallback-node log message; `0x0000` is the USB-IF reserved/null VID, not a real vendor ID, and `JSON_VID_RE` already exempted `val == 0`). Published history is never rewritten; fixed in `scripts/hygiene_scan.py` (exempt `0000` and switch `.git` check to `os.path.exists` so worktrees also scan full history). | `ubuntu-24.04` | 2026-12-18 | **0 / 1 / 0 jobs** (`build-package`/`publish-release` skipped) | **Failed dry-run** (false-positive null VID `0x0000`) | https://github.com/mkduncan/PeripheralLink/actions/runs/50325159045 |
+| **PR #15 CI (`ci.yml`, `4646cd1`, hygiene null VID)** | `work/fix-hygiene-null-vid` (`4646cd1` / PR #15 head) | 15 jobs: `scripts/hygiene_scan.py` `0x0000` exemption + `os.path.exists('.git')` worktree history scan | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-18 | **15 / 0 / 0 jobs** | **V4 (Linux + WinUSB on `pl_vusb`)** / **V3** / **V1 / V2** | https://github.com/mkduncan/PeripheralLink/actions/runs/50326577477 |
+| **`v0.2.0` Release-Gate `main` CI (`ci.yml`, `4646cd1`)** | `main` (`v0.2.0`, `4646cd1`) | 15 jobs: exact-commit `main` run after fast-forward merging PR #15 | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-18 | **15 / 0 / 0 jobs** | **V4 (Linux + WinUSB on `pl_vusb`)** / **V3** / **V1 / V2** | https://github.com/mkduncan/PeripheralLink/actions/runs/50328192311 |
+| **Dry-Run Release (`release.yml`, `4646cd1`)** | `main` (`4646cd1`, `workflow_dispatch`) | 5 jobs: `resolve-and-gate` (4-repo full-history hygiene + non-PR CI gate `50328192311`), `windows-x64`, `linux-x64`, `macos-arm64`, `publish-release` (SBOM + `SHA256SUMS.txt` + SLSA attestation + artifact; no GitHub Release created) | `ubuntu-24.04`, `windows-2025`, `macos-15` | 2026-12-18 | **5 / 0 / 0 jobs** | **Release workflow dry-run PASS** | https://github.com/mkduncan/PeripheralLink/actions/runs/50329829276 |
+| **`v0.2.0` Release Packaging (`release.yml`)** | `tag v0.2.0` (`4646cd1`) | 5 jobs: Resolve Pinned Siblings (`Contract` `v0.1.1` `8bb7423`, `Virtualization` `v0.2.0` `0389b87`, `Rfc2217` `v0.1.1` `c1b81ff`) & CI Gate, `windows-x64`, `linux-x64`, `macos-arm64`, build-derived CycloneDX SBOM, `SHA256SUMS.txt` + SLSA attestation, publish pre-release | `ubuntu-24.04`, `windows-2025`, `macos-15` | 2026-12-18 | **5 / 0 / 0 jobs** (`prerelease=True`, 6 assets verified vs `SHA256SUMS.txt` & GitHub digests, SLSA attested) | **Release (`v0.2.0`)** | https://github.com/mkduncan/PeripheralLink/actions/runs/50330864402 |
 
 ### Branch Disposition
 
@@ -59,6 +63,18 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-abi-pins-labels-fixes` | `a90703b` | PR #12 (merged into `main` at `bb37eb8`) | Merged (`--merge --delete-branch`); PR head `50264935479` passed `15/15`; `main` `50268725399` passed `15/15` |
 | `work/sdk-windows-winusb` | `3485783` | PR #13 (FF-merged into `main` at `3485783`) | Fast-forward merged (`git push origin <sha>:refs/heads/main`) & remote branch deleted; PR head `50268794885` passed `15/15` (1 macOS arm64 infra rerun); `main` `50276575626` passed `15/15` (1 macOS arm64 infra rerun) |
 | `work/sdk-release-0.2.0` | `5307611` | PR #14 (FF-merged into `main` at `5307611`) | Fast-forward merged & remote branch deleted; PR head `50319015919` passed `15/15`; `main` `50322419057` passed `15/15` |
+| `work/fix-hygiene-null-vid` | `4646cd1` | PR #15 (FF-merged into `main` at `4646cd1`) | Fast-forward merged & remote branch deleted; PR head `50326577477` passed `15/15`; `main` `50328192311` passed `15/15`; tagged `v0.2.0` |
+
+### Verified Release Asset Digests (`v0.2.0`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` | `18da636b62b4d356aa669699986da53af0d5234d4baceed76f3e12f6d078839b` |
+| `peripherallink-v0.2.0-linux-x64.tar.gz` | `4577291edbe1955f7f955c020e38bd18fe2d22fc82a07d139ddc66ffc4fb6d01` |
+| `peripherallink-v0.2.0-macos-arm64.tar.gz` | `560b0fe7c737c62ca8c3cb0e4923adb9f22e197dd0559df8c0f2141564551d2d` |
+| `peripherallink-v0.2.0-windows-x64.zip` | `36103b0cbe9971caa44de55f196d4796bffd063cbee53d10c5fef52cd6d0fe3f` |
+| `sbom-peripherallink.cdx.json` | `cd5f132c504f18553fc333b54519910dd765f2be425686cc481332d3b6e3e94d` |
+| `SHA256SUMS.txt` *(GitHub asset digest)* | `8d4a8240bb77b83016e7142200e2469a3e59188aa9a00651842e7007b200fdab` |
 
 ### Verified Release Asset Digests (`v0.1.2`)
 
