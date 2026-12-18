@@ -7,6 +7,7 @@
  *   - mac80211_hwsim + hostapd (2 radios, synthetic SSID PL-Hwsim-TestNet)
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -92,7 +93,7 @@ std::string from_bytes(const std::byte* p, size_t n) {
     return std::string(reinterpret_cast<const char*>(p), n);
 }
 
-bool read_exact_or_line(pl::IStreamTransport* st, size_t want, uint32_t timeout_ms, std::string& out) {
+bool read_exact_or_line(pl::IStream* st, size_t want, uint32_t timeout_ms, std::string& out) {
     out.clear();
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::byte buf[256];
@@ -110,7 +111,7 @@ bool read_exact_or_line(pl::IStreamTransport* st, size_t want, uint32_t timeout_
     return out.size() == want;
 }
 
-bool write_all(pl::IStreamTransport* st, std::string_view data, uint32_t timeout_ms) {
+bool write_all(pl::IStream* st, std::string_view data, uint32_t timeout_ms) {
     auto bytes = to_bytes(data);
     size_t sent = 0;
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
