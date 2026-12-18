@@ -1,0 +1,16 @@
+{
+  "status": "pass",
+  "failures": 0,
+  "bluetooth": {
+    "discover_ok": true,
+    "rfcomm_ok": true,
+    "rfcomm_timeout_cancel_ok": true,
+    "l2cap_ok": true
+  },
+  "wifi": {
+    "discover_ok": true,
+    "status_ok": true,
+    "scan_ok": true,
+    "assoc_denied_ok": true
+  }
+}
