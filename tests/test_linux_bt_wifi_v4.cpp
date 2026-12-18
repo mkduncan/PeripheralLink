@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include <dirent.h>
 #include <errno.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -47,6 +48,12 @@
 #ifndef BTPROTO_RFCOMM
 #define BTPROTO_RFCOMM 3
 #endif
+#ifndef HCI_DEV_NONE
+#define HCI_DEV_NONE 0xffff
+#endif
+#ifndef HCI_CHANNEL_CONTROL
+#define HCI_CHANNEL_CONTROL 3
+#endif
 #ifndef HCIGETDEVINFO
 #define HCIGETDEVINFO _IOR('H', 211, int)
 #endif
@@ -63,6 +70,7 @@ struct BdAddr { uint8_t b[6]; };
 struct SockAddrRc { sa_family_t rc_family; BdAddr rc_bdaddr; uint8_t rc_channel; };
 struct SockAddrL2 { sa_family_t l2_family; uint16_t l2_psm; BdAddr l2_bdaddr; uint16_t l2_cid; uint8_t l2_bdaddr_type; };
 struct BtSecurity { uint8_t level; uint8_t key_size; };
+struct SockAddrHci { sa_family_t hci_family; unsigned short hci_dev; unsigned short hci_channel; };
 struct HciDevInfo {
     uint16_t dev_id;
     char name[8];
@@ -171,6 +179,168 @@ int run_cmd(const std::string& cmd) {
     return rc;
 }
 
+uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+void write_le16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+int open_mgmt_socket() {
+    int fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+    if (fd < 0) return -1;
+    SockAddrHci sa{};
+    sa.hci_family = AF_BLUETOOTH;
+    sa.hci_dev = HCI_DEV_NONE;
+    sa.hci_channel = HCI_CHANNEL_CONTROL;
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Synchronous Linux Bluetooth MGMT (HCI_CHANNEL_CONTROL) transaction.
+ * Returns kernel MGMT status byte (0 = success), or -1 on transport/timeout error. */
+int mgmt_cmd(int fd, uint16_t opcode, uint16_t index,
+             const uint8_t* params, uint16_t param_len,
+             std::vector<uint8_t>& out_data, int timeout_ms = 5000) {
+    std::vector<uint8_t> req(6 + param_len);
+    write_le16(&req[0], opcode);
+    write_le16(&req[2], index);
+    write_le16(&req[4], param_len);
+    if (param_len > 0 && params) std::memcpy(&req[6], params, param_len);
+    /* Note: Linux net/bluetooth/hci_sock.c hci_mgmt_cmd() returns 0 (not req.size())
+     * after queuing MGMT_EV_CMD_STATUS on early rejections such as INVALID_INDEX
+     * during HCI_SETUP; only negative returns indicate a socket write error. */
+    errno = 0;
+    ssize_t w = ::write(fd, req.data(), req.size());
+    if (w < 0) {
+        int we = errno;
+        std::cerr << "mgmt write opcode=0x" << std::hex << opcode << std::dec
+                  << " idx=" << index << " w=" << w << " errno=" << we << "\n";
+        return (we == EAGAIN || we == EINTR) ? 0x0a : -1;
+    }
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    uint8_t buf[1024];
+    while (std::chrono::steady_clock::now() < end) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end - std::chrono::steady_clock::now()).count();
+        struct pollfd pfd{fd, POLLIN, 0};
+        int prc = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem)));
+        if (prc <= 0) {
+            if (prc < 0 && errno == EINTR) continue;
+            break;
+        }
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 6) continue;
+        uint16_t ev = read_le16(&buf[0]);
+        uint16_t ev_idx = read_le16(&buf[2]);
+        uint16_t ev_len = read_le16(&buf[4]);
+        if (n < static_cast<ssize_t>(6 + ev_len)) continue;
+        if ((ev == 0x0001u || ev == 0x0002u) && ev_idx == index && ev_len >= 3) {
+            uint16_t resp_op = read_le16(&buf[6]);
+            if (resp_op == opcode) {
+                uint8_t status = buf[8];
+                out_data.assign(buf + 9, buf + 6 + ev_len);
+                return static_cast<int>(status);
+            }
+        }
+    }
+    std::cerr << "mgmt timeout opcode=0x" << std::hex << opcode << std::dec
+              << " idx=" << index << "\n";
+    return -1;
+}
+
+int mgmt_cmd_retry(int fd, uint16_t opcode, uint16_t index,
+                   const uint8_t* params, uint16_t param_len,
+                   std::vector<uint8_t>& out_data) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        int st = mgmt_cmd(fd, opcode, index, params, param_len, out_data);
+        if (st == 0) return 0;
+        /* Retry BUSY (0x0A), IN_PROGRESS (0x0E), INVALID_INDEX (0x11) during HCI_SETUP */
+        if (st != 0x0a && st != 0x0e && st != 0x11) return st;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    return 0x0a;
+}
+
+/* Configure an HCI controller directly via kernel MGMT socket (bypassing btmgmt CLI
+ * index-selection/output-ordering quirks) so HCI_AUTO_OFF is cleared cleanly and
+ * both hci0 and hci1 remain powered & connectable across all test cycles. */
+bool configure_hci_mgmt(int mgmt_fd, uint16_t idx, bool discov) {
+    constexpr uint16_t kOpReadInfo = 0x0004;
+    constexpr uint16_t kOpSetPowered = 0x0005;
+    constexpr uint16_t kOpSetDiscoverable = 0x0006;
+    constexpr uint16_t kOpSetConnectable = 0x0007;
+    constexpr uint16_t kOpSetSsp = 0x000B;
+    constexpr uint16_t kOpSetBredr = 0x002A;
+    constexpr uint32_t kPowered = 1u << 0;
+    constexpr uint32_t kConnectable = 1u << 1;
+    constexpr uint32_t kDiscoverable = 1u << 3;
+    constexpr uint32_t kBredr = 1u << 7;
+
+    std::vector<uint8_t> data;
+    int st = mgmt_cmd_retry(mgmt_fd, kOpReadInfo, idx, nullptr, 0, data);
+    if (st != 0 || data.size() < 17) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") READ_INFO failed st=0x"
+                  << std::hex << st << std::dec << " len=" << data.size() << "\n";
+        return false;
+    }
+    uint32_t cur = read_le32(&data[13]);
+
+    uint8_t zero = 0, one = 1;
+    if (cur & kPowered) {
+        st = mgmt_cmd_retry(mgmt_fd, kOpSetPowered, idx, &zero, 1, data);
+        if (st != 0) {
+            std::cerr << "configure_hci_mgmt(" << idx << ") SET_POWERED(0) st=0x"
+                      << std::hex << st << std::dec << "\n";
+            return false;
+        }
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetBredr, idx, &one, 1, data);
+    if (st != 0 && st != 0x0d /* rejected if already fixed */) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_BREDR(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetSsp, idx, &zero, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_SSP(0) st=0x"
+                  << std::hex << st << std::dec << "\n";
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetConnectable, idx, &one, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_CONNECTABLE(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+        return false;
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetPowered, idx, &one, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_POWERED(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+        return false;
+    }
+    if (discov) {
+        uint8_t dp[3] = {1u, 0u, 0u}; /* discoverable=1 (general), timeout=0 (indefinite) */
+        st = mgmt_cmd_retry(mgmt_fd, kOpSetDiscoverable, idx, dp, 3, data);
+        if (st != 0) {
+            std::cerr << "configure_hci_mgmt(" << idx << ") SET_DISCOVERABLE(1) st=0x"
+                      << std::hex << st << std::dec << "\n";
+            return false;
+        }
+    }
+    uint32_t final_settings = (data.size() >= 4) ? read_le32(&data[0]) : 0u;
+    uint32_t want = kPowered | kConnectable | kBredr | (discov ? kDiscoverable : 0u);
+    std::cout << "hci" << idx << " MGMT configured: settings=0x" << std::hex << final_settings
+              << " want_mask=0x" << want << std::dec << std::endl;
+    return (final_settings & want) == want;
+}
+
 std::string read_file_trim(const std::string& p) {
     std::ifstream f(p);
     std::string s;
@@ -185,6 +355,40 @@ bool wait_for_file(const std::string& p, int timeout_ms) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     return false;
+}
+
+bool wait_hci_acl_idle(int timeout_ms) {
+    auto start = std::chrono::steady_clock::now();
+    bool saw_conn = false;
+    while (true) {
+        bool any = false;
+        if (DIR* d = ::opendir("/sys/class/bluetooth")) {
+            while (struct dirent* e = ::readdir(d)) {
+                if (std::strncmp(e->d_name, "hci0:", 5) == 0 ||
+                    std::strncmp(e->d_name, "hci1:", 5) == 0) {
+                    any = true;
+                    break;
+                }
+            }
+            ::closedir(d);
+        }
+        if (any) saw_conn = true;
+        if (!any) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::cout << "  wait_hci_acl_idle: idle after " << elapsed
+                      << " ms (saw_conn=" << saw_conn << ")" << std::endl;
+            return true;
+        }
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (elapsed >= timeout_ms) {
+            std::cerr << "  wait_hci_acl_idle: TIMEOUT after " << elapsed << " ms\n";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 }
 
 } // namespace
@@ -236,22 +440,19 @@ int main(int argc, char** argv) {
                      wait_for_file("/sys/class/bluetooth/hci1", 5000);
         const std::string srv_addr = "00:00:5E:00:53:20";
         const std::string cli_addr = "00:00:5E:00:53:21";
+        (void)srv_addr;
+        (void)cli_addr;
+        int mgmt_fd = -1;
         if (ready) {
-            (void)run_cmd("btmgmt --index 0 power off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 public-addr " + srv_addr + " >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 bredr on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 connectable on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 discov on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 ssp off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 power on >/dev/null 2>&1 || true");
-
-            (void)run_cmd("btmgmt --index 1 power off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 public-addr " + cli_addr + " >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 bredr on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 connectable on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 ssp off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 power on >/dev/null 2>&1 || true");
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            mgmt_fd = open_mgmt_socket();
+            bool cfg0 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 0, true);
+            bool cfg1 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 1, false);
+            if (!cfg0 || !cfg1) {
+                std::cerr << "ERROR: configure_hci_mgmt failed mgmt_fd=" << mgmt_fd
+                          << " cfg0=" << cfg0 << " cfg1=" << cfg1 << "\n";
+                (void)run_cmd("btmgmt info 2>&1 || true");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
             std::string actual0 = to_upper(query_hci_addr(0));
             std::string actual1 = to_upper(query_hci_addr(1));
@@ -270,135 +471,173 @@ int main(int argc, char** argv) {
             bt_discover_ok = found0 && found1;
             std::cout << "bt_discover_ok=" << bt_discover_ok << "\n";
 
-            /* 1a. RFCOMM server + SDK client round-trip */
+            /* 1a/1b. Run 3 back-to-back RFCOMM -> L2CAP cycles, waiting for kernel
+             * HCI_DISCONN_TIMEOUT ACL teardown between sockets so L2CAP connect()
+             * does not race an in-flight HCI disconnect (EHOSTUNREACH). */
             BdAddr bd0{};
+            const int kBtCycles = 3;
+            int rfcomm_passes = 0;
+            int l2cap_passes = 0;
+            int cancel_passes = 0;
             if (parse_bd(actual0, bd0)) {
-                int lfd = ::socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
-                if (lfd >= 0) {
-                    BtSecurity sec{BT_SECURITY_LOW, 0};
-                    (void)::setsockopt(lfd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-                    SockAddrRc sa{};
-                    sa.rc_family = AF_BLUETOOTH;
-                    sa.rc_bdaddr = bd0;
-                    sa.rc_channel = 1;
-                    if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0 &&
-                        ::listen(lfd, 1) == 0) {
-                        std::thread srv([&]() {
-                            struct pollfd pfd{lfd, POLLIN, 0};
-                            if (::poll(&pfd, 1, 8000) > 0) {
-                                int cfd = ::accept(lfd, nullptr, nullptr);
-                                if (cfd >= 0) {
-                                    char buf[64]{};
-                                    size_t got = 0;
-                                    while (got < 19) {
-                                        ssize_t n = ::recv(cfd, buf + got, 19 - got, 0);
-                                        if (n <= 0) break;
-                                        got += static_cast<size_t>(n);
-                                    }
-                                    if (got == 19 && std::memcmp(buf, "PL-RFCOMM-PING-2026", 19) == 0) {
-                                        (void)::send(cfd, "PL-RFCOMM-PONG-2026", 19, MSG_NOSIGNAL);
-                                    }
-                                    /* Stay open briefly so client tests timeout + cancel */
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-                                    ::close(cfd);
-                                }
-                            }
-                        });
-                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                        std::string uri = "bt:" + actual0 + "?mode=classic_spp&channel=1&local=" + actual1 + "&backend=native";
-                        auto cdev = reg.create_from_uri(uri);
-                        if (cdev) {
-                            auto op = (*cdev)->open(pl::Deadline::from_ms(8000));
-                            if (op) {
-                                auto* st = (*cdev)->as_stream();
-                                std::string reply;
-                                if (st && write_all(st, "PL-RFCOMM-PING-2026", 5000) &&
-                                    read_exact_or_line(st, 19, 5000, reply) &&
-                                    reply == "PL-RFCOMM-PONG-2026") {
-                                    bt_rfcomm_ok = true;
-                                }
-                                if (st && bt_rfcomm_ok) {
-                                    std::byte tmp[16]{};
-                                    auto tr = st->read(tmp, pl::Deadline::from_ms(120));
-                                    std::stop_source ss;
-                                    ss.request_stop();
-                                    auto cr = st->read(tmp, pl::Deadline::from_ms(2000), ss.get_token());
-                                    bt_rfcomm_timeout_cancel_ok =
-                                        (!tr && tr.error().code == pl::ErrorCode::Timeout) &&
-                                        (!cr && cr.error().code == pl::ErrorCode::Cancelled);
-                                }
-                                (void)(*cdev)->close();
-                            } else {
-                                std::cerr << "RFCOMM open failed: " << op.error().message << " os=" << op.error().os_error << "\n";
-                            }
-                        }
-                        srv.join();
-                    } else {
-                        std::cerr << "RFCOMM bind/listen failed errno=" << errno << "\n";
-                    }
-                    ::close(lfd);
-                } else {
-                    std::cerr << "RFCOMM socket failed errno=" << errno << "\n";
-                }
+                for (int cycle = 1; cycle <= kBtCycles; ++cycle) {
+                    bool cyc_rfcomm = false;
+                    bool cyc_cancel = false;
+                    bool cyc_l2cap = false;
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-                /* 1b. L2CAP SOCK_SEQPACKET server + SDK client round-trip */
-                int l2fd = ::socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
-                if (l2fd >= 0) {
-                    BtSecurity sec{BT_SECURITY_LOW, 0};
-                    (void)::setsockopt(l2fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
-                    SockAddrL2 sa{};
-                    sa.l2_family = AF_BLUETOOTH;
-                    sa.l2_psm = htole16_local(0x1001);
-                    sa.l2_bdaddr = bd0;
-                    if (::bind(l2fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0 &&
-                        ::listen(l2fd, 1) == 0) {
-                        std::thread srv([&]() {
-                            struct pollfd pfd{l2fd, POLLIN, 0};
-                            if (::poll(&pfd, 1, 8000) > 0) {
-                                int cfd = ::accept(l2fd, nullptr, nullptr);
-                                if (cfd >= 0) {
-                                    char buf[64]{};
-                                    ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-                                    if (n == 18 && std::memcmp(buf, "PL-L2CAP-PING-2026", 18) == 0) {
-                                        (void)::send(cfd, "PL-L2CAP-PONG-2026", 18, MSG_NOSIGNAL);
+                    /* 1a. RFCOMM server + SDK client round-trip */
+                    int lfd = ::socket(AF_BLUETOOTH, SOCK_STREAM | SOCK_CLOEXEC, BTPROTO_RFCOMM);
+                    if (lfd >= 0) {
+                        BtSecurity sec{BT_SECURITY_LOW, 0};
+                        (void)::setsockopt(lfd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+                        SockAddrRc sa{};
+                        sa.rc_family = AF_BLUETOOTH;
+                        sa.rc_bdaddr = bd0;
+                        sa.rc_channel = 1;
+                        if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0 &&
+                            ::listen(lfd, 1) == 0) {
+                            std::thread srv([&]() {
+                                struct pollfd pfd{lfd, POLLIN, 0};
+                                if (::poll(&pfd, 1, 8000) > 0) {
+                                    int cfd = ::accept(lfd, nullptr, nullptr);
+                                    if (cfd >= 0) {
+                                        char buf[64]{};
+                                        size_t got = 0;
+                                        while (got < 19) {
+                                            ssize_t n = ::recv(cfd, buf + got, 19 - got, 0);
+                                            if (n <= 0) break;
+                                            got += static_cast<size_t>(n);
+                                        }
+                                        if (got == 19 && std::memcmp(buf, "PL-RFCOMM-PING-2026", 19) == 0) {
+                                            (void)::send(cfd, "PL-RFCOMM-PONG-2026", 19, MSG_NOSIGNAL);
+                                        }
+                                        /* Stay open briefly so client tests timeout + cancel */
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                                        ::close(cfd);
                                     }
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                                    ::close(cfd);
+                                }
+                            });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                            std::string uri = "bt:" + actual0 + "?mode=classic_spp&channel=1&local=" + actual1 + "&backend=native";
+                            auto cdev = reg.create_from_uri(uri);
+                            if (cdev) {
+                                auto op = (*cdev)->open(pl::Deadline::from_ms(8000));
+                                if (op) {
+                                    auto* st = (*cdev)->as_stream();
+                                    std::string reply;
+                                    if (st && write_all(st, "PL-RFCOMM-PING-2026", 5000) &&
+                                        read_exact_or_line(st, 19, 5000, reply) &&
+                                        reply == "PL-RFCOMM-PONG-2026") {
+                                        cyc_rfcomm = true;
+                                    }
+                                    if (st && cyc_rfcomm) {
+                                        std::byte tmp[16]{};
+                                        auto tr = st->read(tmp, pl::Deadline::from_ms(120));
+                                        std::stop_source ss;
+                                        ss.request_stop();
+                                        auto cr = st->read(tmp, pl::Deadline::from_ms(2000), ss.get_token());
+                                        cyc_cancel =
+                                            (!tr && tr.error().code == pl::ErrorCode::Timeout) &&
+                                            (!cr && cr.error().code == pl::ErrorCode::Cancelled);
+                                    }
+                                    (void)(*cdev)->close();
+                                } else {
+                                    std::cerr << "cycle " << cycle << " RFCOMM open failed: " << op.error().message
+                                              << " os=" << op.error().os_error << "\n";
+                                    (void)run_cmd("echo '  [diag] btvirt alive?' $(kill -0 $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null && echo YES || echo NO); ls -1 /sys/class/bluetooth 2>&1; btmgmt info 2>&1 || true");
                                 }
                             }
-                        });
-                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                        std::string uri = "bt:" + actual0 + "?mode=classic_l2cap&psm=0x1001&local=" + actual1 + "&backend=native";
-                        auto cdev = reg.create_from_uri(uri);
-                        if (cdev) {
-                            auto op = (*cdev)->open(pl::Deadline::from_ms(8000));
-                            if (op) {
-                                auto* st = (*cdev)->as_stream();
-                                std::string reply;
-                                if (st && write_all(st, "PL-L2CAP-PING-2026", 5000) &&
-                                    read_exact_or_line(st, 18, 5000, reply) &&
-                                    reply == "PL-L2CAP-PONG-2026") {
-                                    bt_l2cap_ok = true;
-                                }
-                                (void)(*cdev)->close();
-                            } else {
-                                std::cerr << "L2CAP open failed: " << op.error().message << " os=" << op.error().os_error << "\n";
-                            }
+                            srv.join();
+                        } else {
+                            std::cerr << "cycle " << cycle << " RFCOMM bind/listen failed errno=" << errno << "\n";
                         }
-                        srv.join();
+                        ::close(lfd);
                     } else {
-                        std::cerr << "L2CAP bind/listen failed errno=" << errno << "\n";
+                        std::cerr << "cycle " << cycle << " RFCOMM socket failed errno=" << errno << "\n";
                     }
-                    ::close(l2fd);
-                } else {
-                    std::cerr << "L2CAP socket failed errno=" << errno << "\n";
+
+                    (void)wait_hci_acl_idle(10000);
+
+                    /* 1b. L2CAP SOCK_SEQPACKET server + SDK client round-trip */
+                    int l2fd = ::socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_L2CAP);
+                    if (l2fd >= 0) {
+                        BtSecurity sec{BT_SECURITY_LOW, 0};
+                        (void)::setsockopt(l2fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+                        SockAddrL2 sa{};
+                        sa.l2_family = AF_BLUETOOTH;
+                        sa.l2_psm = htole16_local(0x1001);
+                        sa.l2_bdaddr = bd0;
+                        if (::bind(l2fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0 &&
+                            ::listen(l2fd, 1) == 0) {
+                            std::thread srv([&]() {
+                                struct pollfd pfd{l2fd, POLLIN, 0};
+                                if (::poll(&pfd, 1, 8000) > 0) {
+                                    int cfd = ::accept(l2fd, nullptr, nullptr);
+                                    if (cfd >= 0) {
+                                        char buf[64]{};
+                                        ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                                        if (n == 18 && std::memcmp(buf, "PL-L2CAP-PING-2026", 18) == 0) {
+                                            (void)::send(cfd, "PL-L2CAP-PONG-2026", 18, MSG_NOSIGNAL);
+                                        }
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                        ::close(cfd);
+                                    }
+                                }
+                            });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                            std::string uri = "bt:" + actual0 + "?mode=classic_l2cap&psm=0x1001&local=" + actual1 + "&backend=native";
+                            auto cdev = reg.create_from_uri(uri);
+                            if (cdev) {
+                                auto op = (*cdev)->open(pl::Deadline::from_ms(8000));
+                                if (op) {
+                                    auto* st = (*cdev)->as_stream();
+                                    std::string reply;
+                                    if (st && write_all(st, "PL-L2CAP-PING-2026", 5000) &&
+                                        read_exact_or_line(st, 18, 5000, reply) &&
+                                        reply == "PL-L2CAP-PONG-2026") {
+                                        cyc_l2cap = true;
+                                    }
+                                    (void)(*cdev)->close();
+                                } else {
+                                    std::cerr << "cycle " << cycle << " L2CAP open failed: " << op.error().message
+                                              << " os=" << op.error().os_error << "\n";
+                                    (void)run_cmd("echo '  [diag] btvirt alive?' $(kill -0 $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null && echo YES || echo NO); ls -1 /sys/class/bluetooth 2>&1; btmgmt info 2>&1 || true");
+                                }
+                            }
+                            srv.join();
+                        } else {
+                            std::cerr << "cycle " << cycle << " L2CAP bind/listen failed errno=" << errno << "\n";
+                        }
+                        ::close(l2fd);
+                    } else {
+                        std::cerr << "cycle " << cycle << " L2CAP socket failed errno=" << errno << "\n";
+                    }
+
+                    if (cyc_rfcomm) rfcomm_passes++;
+                    if (cyc_cancel) cancel_passes++;
+                    if (cyc_l2cap) l2cap_passes++;
+                    std::cout << "BT cycle " << cycle << "/" << kBtCycles
+                              << ": rfcomm=" << cyc_rfcomm
+                              << " timeout_cancel=" << cyc_cancel
+                              << " l2cap=" << cyc_l2cap << std::endl;
+                    if (!cyc_rfcomm || !cyc_l2cap) {
+                        break;
+                    }
+                    if (cycle < kBtCycles) {
+                        (void)wait_hci_acl_idle(10000);
+                    }
                 }
+                bt_rfcomm_ok = (rfcomm_passes == kBtCycles);
+                bt_rfcomm_timeout_cancel_ok = (cancel_passes == kBtCycles);
+                bt_l2cap_ok = (l2cap_passes == kBtCycles);
             }
         } else {
             std::cerr << "ERROR: hci0/hci1 did not appear\n";
             (void)run_cmd("ls -la /sys/class/bluetooth /dev/vhci 2>&1 || true");
+        }
+        if (mgmt_fd >= 0) {
+            ::close(mgmt_fd);
+            mgmt_fd = -1;
         }
         (void)run_cmd("if [ -f /tmp/pl_btvirt_v4.pid ]; then kill $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null || true; fi");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
