@@ -250,6 +250,26 @@ std::pair<uint8_t, uint8_t> find_iface_bulk_eps(const pl::JsonValue& desc, int i
     return {ep_out, ep_in};
 }
 
+uint16_t find_ep_max_packet_size(const pl::JsonValue& desc, int iface_num, uint8_t ep_addr) {
+    auto* ifaces = desc.find("interfaces");
+    if (!ifaces || !ifaces->is_array()) return 0;
+    for (const auto& inf : ifaces->as_array()) {
+        auto* inum = inf.find("bInterfaceNumber");
+        auto* alt = inf.find("bAlternateSetting");
+        if (!inum || inum->as_int() != iface_num || (alt && alt->as_int() != 0)) continue;
+        auto* eps = inf.find("endpoints");
+        if (!eps || !eps->is_array()) continue;
+        for (const auto& ep : eps->as_array()) {
+            auto* addr = ep.find("addr");
+            auto* mps = ep.find("maxPacketSize");
+            if (addr && mps && static_cast<uint8_t>(addr->as_int()) == ep_addr) {
+                return static_cast<uint16_t>(mps->as_int());
+            }
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -392,17 +412,27 @@ int main(int argc, char** argv) {
         CHECK(ss_out != 0 && ss_in != 0 && lb_out != 0 && lb_in != 0);
         CHECK(ep->claim_interface(0, 0).has_value());
 
+        uint16_t ss_in_mps = find_ep_max_packet_size(*desc, 0, ss_in);
+        uint16_t ss_out_mps = find_ep_max_packet_size(*desc, 0, ss_out);
+        CHECK(ss_in_mps > 0 && ss_out_mps > 0);
+        size_t in_mod = ss_in_mps > 0 ? static_cast<size_t>(ss_in_mps) : 512u;
+        size_t out_mod = ss_out_mps > 0 ? static_cast<size_t>(ss_out_mps) : 512u;
+
+        /* Linux f_sourcesink.c (reinit_write_data / check_read_data) generates
+         * pattern=1 ("mod63") per packet: (u8)((i % wMaxPacketSize) % 63). */
         std::vector<std::byte> p1_rx(4096);
         auto r1 = ep->bulk_transfer(ss_in, p1_rx, pl::Deadline::from_ms(2000));
         CHECK(r1.has_value() && *r1 == 4096);
         bool p1_match = true;
         if (r1) {
             for (size_t i = 0; i < *r1; ++i) {
-                if (static_cast<uint8_t>(p1_rx[i]) != static_cast<uint8_t>(i % 63u)) {
+                uint8_t exp = static_cast<uint8_t>((i % in_mod) % 63u);
+                if (static_cast<uint8_t>(p1_rx[i]) != exp) {
                     p1_match = false;
                     std::cerr << "pattern1 mismatch at offset " << i
-                              << ": got=" << static_cast<unsigned>(static_cast<uint8_t>(p1_rx[i]))
-                              << " exp=" << static_cast<unsigned>(i % 63u) << std::endl;
+                              << " (mps=" << in_mod << "): got="
+                              << static_cast<unsigned>(static_cast<uint8_t>(p1_rx[i]))
+                              << " exp=" << static_cast<unsigned>(exp) << std::endl;
                     break;
                 }
             }
@@ -411,11 +441,13 @@ int main(int argc, char** argv) {
         }
         CHECK(p1_match);
 
-        std::vector<std::byte> p1_tx(512);
-        for (size_t i = 0; i < p1_tx.size(); ++i) p1_tx[i] = static_cast<std::byte>(i % 63u);
+        std::vector<std::byte> p1_tx(4096);
+        for (size_t i = 0; i < p1_tx.size(); ++i) {
+            p1_tx[i] = static_cast<std::byte>((i % out_mod) % 63u);
+        }
         auto w1 = ep->bulk_transfer(ss_out, p1_tx, pl::Deadline::from_ms(2000));
-        CHECK(w1.has_value() && *w1 == 512);
-        sslb_pattern1_ok = r1 && *r1 == 4096 && p1_match && w1 && *w1 == 512;
+        CHECK(w1.has_value() && *w1 == 4096);
+        sslb_pattern1_ok = r1 && *r1 == 4096 && p1_match && w1 && *w1 == 4096;
 
         CHECK(ep->release_interface(0).has_value());
 

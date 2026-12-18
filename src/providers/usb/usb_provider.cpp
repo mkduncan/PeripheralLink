@@ -1191,7 +1191,11 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
 
     j["usb_vid"] = static_cast<int64_t>(inst->vid);
     j["usb_pid"] = static_cast<int64_t>(inst->pid);
+#if defined(__linux__)
     j["access_path"] = (!inst->is_virtual && inst->access_path == "auto") ? "usbfs" : inst->access_path;
+#else
+    j["access_path"] = inst->access_path;
+#endif
     j["usb_class"] = inst->usb_class;
     j["is_virtual"] = inst->is_virtual;
 
