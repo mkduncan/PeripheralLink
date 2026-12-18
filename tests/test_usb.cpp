@@ -379,12 +379,31 @@ void test_linux_usbfs_synthetic_sysfs_discovery() {
 }
 #endif
 
+void test_winusb_uri_parsing() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(408);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_usb_provider_descriptor(hub)).has_value());
+
+    auto ok = reg.parse_uri("usb:winusb:1209:0004?guid={7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24}");
+    CHECK(ok.has_value());
+    if (ok) {
+        CHECK(ok->second["access_path"].as_string() == "winusb");
+        CHECK(ok->second["vid"].as_int() == 0x1209);
+        CHECK(ok->second["pid"].as_int() == 0x0004);
+        CHECK(ok->second["interface_guid"].as_string() == "{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24}");
+    }
+    CHECK(!reg.parse_uri("usb:winusb:1209:0004?guid=not-a-guid").has_value());
+    CHECK(!reg.parse_uri("usb:winusb:1209:0004?guid={ZZZZZZZZ-0000-0000-0000-000000000000}").has_value());
+}
+
 } // namespace
 
 int main() {
     test_usb_printer_class_and_three_access_paths();
     test_usb_classes_and_conformance();
     test_usb_uri_and_cancellation();
+    test_winusb_uri_parsing();
 #if defined(__linux__)
     test_linux_usbfs_synthetic_sysfs_discovery();
 #endif

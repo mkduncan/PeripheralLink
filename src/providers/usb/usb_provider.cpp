@@ -27,12 +27,95 @@
   [[maybe_unused]] static const GUID kGuidDevInterfaceUsbPrint = {
       0x28D78FAD, 0x5A12, 0x11D1, {0xAE, 0x5B, 0x00, 0x00, 0xF8, 0x03, 0xA8, 0xC2}
   };
+  /* Standard USB device interface GUID {A5DCBF10-6530-11D2-901F-00C04FB951ED} (GUID_DEVINTERFACE_USB_DEVICE) */
+  static const GUID kGuidDevInterfaceUsbDevice = {
+      0xA5DCBF10, 0x6530, 0x11D2, {0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED}
+  };
   /* Documented USBPRINT IOCTLs (FILE_DEVICE_UNKNOWN = 0x22, method buffered) */
   #ifndef IOCTL_USBPRINT_GET_LPT_STATUS
     #define IOCTL_USBPRINT_GET_LPT_STATUS CTL_CODE(FILE_DEVICE_UNKNOWN, 12, METHOD_BUFFERED, FILE_ANY_ACCESS)
     #define IOCTL_USBPRINT_GET_1284_ID    CTL_CODE(FILE_DEVICE_UNKNOWN, 13, METHOD_BUFFERED, FILE_ANY_ACCESS)
     #define IOCTL_USBPRINT_SOFT_RESET     CTL_CODE(FILE_DEVICE_UNKNOWN, 16, METHOD_BUFFERED, FILE_ANY_ACCESS)
   #endif
+  /* Dynamic winusb.dll ABI structs (matching MSDN winusbio.h/usbspec.h; zero static winusb.lib import) */
+  #pragma pack(push, 1)
+  struct PlWinUsbSetupPacket {
+      UCHAR  RequestType;
+      UCHAR  Request;
+      USHORT Value;
+      USHORT Index;
+      USHORT Length;
+  };
+  struct PlUsbInterfaceDescriptor {
+      UCHAR bLength;
+      UCHAR bDescriptorType;
+      UCHAR bInterfaceNumber;
+      UCHAR bAlternateSetting;
+      UCHAR bNumEndpoints;
+      UCHAR bInterfaceClass;
+      UCHAR bInterfaceSubClass;
+      UCHAR bInterfaceProtocol;
+      UCHAR iInterface;
+  };
+  #pragma pack(pop)
+  struct PlWinUsbPipeInfo {
+      UINT   PipeType; /* 0=Control, 1=Iso, 2=Bulk, 3=Interrupt */
+      UCHAR  PipeId;
+      USHORT MaximumPacketSize;
+      UCHAR  Interval;
+  };
+  using PfnWinUsbInit = BOOL(WINAPI*)(HANDLE, PVOID*);
+  using PfnWinUsbFree = BOOL(WINAPI*)(PVOID);
+  using PfnWinUsbGetDesc = BOOL(WINAPI*)(PVOID, UCHAR, UCHAR, USHORT, PUCHAR, ULONG, PULONG);
+  using PfnWinUsbQueryIface = BOOL(WINAPI*)(PVOID, UCHAR, PlUsbInterfaceDescriptor*);
+  using PfnWinUsbQueryPipe = BOOL(WINAPI*)(PVOID, UCHAR, UCHAR, PlWinUsbPipeInfo*);
+  using PfnWinUsbSetAlt = BOOL(WINAPI*)(PVOID, UCHAR);
+  using PfnWinUsbCtrlXfer = BOOL(WINAPI*)(PVOID, PlWinUsbSetupPacket, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+  using PfnWinUsbReadPipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+  using PfnWinUsbWritePipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+  using PfnWinUsbAbortPipe = BOOL(WINAPI*)(PVOID, UCHAR);
+  using PfnWinUsbResetPipe = BOOL(WINAPI*)(PVOID, UCHAR);
+  using PfnWinUsbGetOvRes = BOOL(WINAPI*)(PVOID, LPOVERLAPPED, LPDWORD, BOOL);
+  struct WinUsbApi {
+      HMODULE mod{nullptr};
+      PfnWinUsbInit init{nullptr};
+      PfnWinUsbFree free_fn{nullptr};
+      PfnWinUsbGetDesc get_desc{nullptr};
+      PfnWinUsbQueryIface query_iface{nullptr};
+      PfnWinUsbQueryPipe query_pipe{nullptr};
+      PfnWinUsbSetAlt set_alt{nullptr};
+      PfnWinUsbCtrlXfer ctrl_xfer{nullptr};
+      PfnWinUsbReadPipe read_pipe{nullptr};
+      PfnWinUsbWritePipe write_pipe{nullptr};
+      PfnWinUsbAbortPipe abort_pipe{nullptr};
+      PfnWinUsbResetPipe reset_pipe{nullptr};
+      PfnWinUsbGetOvRes get_ov_res{nullptr};
+      bool load() {
+          mod = LoadLibraryW(L"winusb.dll");
+          if (!mod) return false;
+          init = reinterpret_cast<PfnWinUsbInit>(GetProcAddress(mod, "WinUsb_Initialize"));
+          free_fn = reinterpret_cast<PfnWinUsbFree>(GetProcAddress(mod, "WinUsb_Free"));
+          get_desc = reinterpret_cast<PfnWinUsbGetDesc>(GetProcAddress(mod, "WinUsb_GetDescriptor"));
+          query_iface = reinterpret_cast<PfnWinUsbQueryIface>(GetProcAddress(mod, "WinUsb_QueryInterfaceSettings"));
+          query_pipe = reinterpret_cast<PfnWinUsbQueryPipe>(GetProcAddress(mod, "WinUsb_QueryPipe"));
+          set_alt = reinterpret_cast<PfnWinUsbSetAlt>(GetProcAddress(mod, "WinUsb_SetCurrentAlternateSetting"));
+          ctrl_xfer = reinterpret_cast<PfnWinUsbCtrlXfer>(GetProcAddress(mod, "WinUsb_ControlTransfer"));
+          read_pipe = reinterpret_cast<PfnWinUsbReadPipe>(GetProcAddress(mod, "WinUsb_ReadPipe"));
+          write_pipe = reinterpret_cast<PfnWinUsbWritePipe>(GetProcAddress(mod, "WinUsb_WritePipe"));
+          abort_pipe = reinterpret_cast<PfnWinUsbAbortPipe>(GetProcAddress(mod, "WinUsb_AbortPipe"));
+          reset_pipe = reinterpret_cast<PfnWinUsbResetPipe>(GetProcAddress(mod, "WinUsb_ResetPipe"));
+          get_ov_res = reinterpret_cast<PfnWinUsbGetOvRes>(GetProcAddress(mod, "WinUsb_GetOverlappedResult"));
+          if (!init || !free_fn || !ctrl_xfer || !read_pipe || !write_pipe || !abort_pipe || !get_ov_res) {
+              unload();
+              return false;
+          }
+          return true;
+      }
+      void unload() {
+          if (mod) { FreeLibrary(mod); mod = nullptr; }
+          *this = WinUsbApi{};
+      }
+  };
 #elif defined(__linux__)
   #include <cstdlib>
   #include <dirent.h>
@@ -65,6 +148,7 @@ constexpr const char* kUsbConfigSchema = R"json({
     "alt_setting": { "type": "integer", "minimum": 0, "maximum": 15 },
     "detach_kernel_driver": { "type": "boolean" },
     "serial_number": { "type": "string", "maxLength": 128 },
+    "interface_guid": { "type": "string", "maxLength": 64 },
     "virtual": { "type": "boolean" }
   },
   "additionalProperties": true
@@ -258,6 +342,7 @@ struct UsbInstance {
     std::string access_path{"auto"}; /* auto, usbprint, winusb, printqueue, usbfs, sim */
     std::string usb_class{"printer"};
     std::string requested_serial;
+    std::string requested_guid;
     uint16_t vid{0x1209u}; /* pid.codes private test VID (0x1209:0x0001..0x000F): for private testing only, not unique, never for physical hardware redistribution */
     uint16_t pid{0x0001u};
     uint8_t requested_config{1};
@@ -281,9 +366,21 @@ struct UsbInstance {
     std::vector<uint8_t> hid_feature_report{0x01, 0x50, 0x4C, 0x00, 0x00, 0x00, 0x00, 0x00};
     std::vector<uint8_t> msc_sector_zero = std::vector<uint8_t>(512, 0x00);
 
+    std::string speed_str;
+    ParsedUsbDescriptors parsed_desc;
+    uint8_t bulk_iface{0};
+    uint8_t default_bulk_out{0};
+    uint8_t default_bulk_in{0};
+    uint8_t default_intr_out{0};
+    uint8_t default_intr_in{0};
+
 #if defined(_WIN32)
     HANDLE win_dev{INVALID_HANDLE_VALUE};
     HANDLE spool_printer{nullptr};
+    WinUsbApi winusb{};
+    PVOID winusb_iface{nullptr};
+    bool is_winusb{false};
+    std::string resolved_dev_path;
 #elif defined(__linux__)
     int usbfs_fd{-1};
     uint32_t usbfs_caps{0};
@@ -293,17 +390,364 @@ struct UsbInstance {
     std::string mfg_str;
     std::string prod_str;
     std::string serial_str;
-    std::string speed_str;
-    ParsedUsbDescriptors parsed_desc;
     std::set<uint8_t> claimed_ifaces;
     std::set<uint8_t> detached_ifaces;
-    uint8_t bulk_iface{0};
-    uint8_t default_bulk_out{0};
-    uint8_t default_bulk_in{0};
-    uint8_t default_intr_out{0};
-    uint8_t default_intr_in{0};
 #endif
 };
+
+bool is_valid_guid_syntax(std::string_view s) noexcept {
+    if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+    }
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+        } else {
+            char c = s[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+    }
+    return true;
+}
+
+#if defined(_WIN32)
+bool parse_win_guid(std::string_view s, GUID& out) noexcept {
+    if (!is_valid_guid_syntax(s)) return false;
+    if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+    }
+    unsigned long d1 = 0;
+    unsigned int d2 = 0, d3 = 0;
+    unsigned int d4[8] = {};
+    char buf[40] = {};
+    std::memcpy(buf, s.data(), 36);
+    int n = std::sscanf(buf, "%8lx-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
+                        &d1, &d2, &d3,
+                        &d4[0], &d4[1], &d4[2], &d4[3], &d4[4], &d4[5], &d4[6], &d4[7]);
+    if (n != 11) return false;
+    out.Data1 = static_cast<DWORD>(d1);
+    out.Data2 = static_cast<WORD>(d2);
+    out.Data3 = static_cast<WORD>(d3);
+    for (int i = 0; i < 8; ++i) out.Data4[i] = static_cast<BYTE>(d4[i]);
+    return true;
+}
+
+void parse_vid_pid_from_id(std::string_view id, uint16_t& vid, uint16_t& pid) noexcept {
+    std::string up(id);
+    for (char& c : up) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    auto vp = up.find("VID_");
+    if (vp != std::string::npos && vp + 8 <= up.size()) {
+        (void)parse_hex_u16(std::string_view(up).substr(vp + 4, 4), vid);
+    }
+    auto pp = up.find("PID_");
+    if (pp != std::string::npos && pp + 8 <= up.size()) {
+        (void)parse_hex_u16(std::string_view(up).substr(pp + 4, 4), pid);
+    }
+}
+
+struct WinUsbDiscoveredDevice {
+    std::string device_path;
+    std::string instance_id;
+    std::string description;
+    std::string manufacturer;
+    std::string service;
+    uint16_t vid{0};
+    uint16_t pid{0};
+};
+
+std::string get_dev_reg_prop_str(HDEVINFO set, SP_DEVINFO_DATA* did, DWORD prop) {
+    DWORD type = 0, need = 0;
+    SetupDiGetDeviceRegistryPropertyA(set, did, prop, &type, nullptr, 0, &need);
+    if (need == 0 || need > 4096) return {};
+    std::string buf(need, '\0');
+    if (!SetupDiGetDeviceRegistryPropertyA(set, did, prop, &type,
+                                           reinterpret_cast<PBYTE>(buf.data()), need, nullptr)) {
+        return {};
+    }
+    while (!buf.empty() && buf.back() == '\0') buf.pop_back();
+    return buf;
+}
+
+void collect_iface_guid_devices(const GUID& guid, bool require_winusb_service,
+                                std::vector<WinUsbDiscoveredDevice>& out,
+                                std::set<std::string>& seen_paths,
+                                std::vector<std::string>* out_extra_guids) {
+    HDEVINFO set = SetupDiGetClassDevsA(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return;
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &guid, idx, &ifData); ++idx) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailA(set, &ifData, nullptr, 0, &need, nullptr);
+        if (need == 0 || need > 8192) continue;
+        std::vector<uint8_t> raw(need, 0u);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A*>(raw.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+        SP_DEVINFO_DATA did{};
+        did.cbSize = sizeof(did);
+        if (!SetupDiGetDeviceInterfaceDetailA(set, &ifData, detail, need, nullptr, &did)) continue;
+        std::string svc = to_lower_ascii(get_dev_reg_prop_str(set, &did, SPDRP_SERVICE));
+        if (require_winusb_service && svc != "winusb") continue;
+        if (out_extra_guids && svc == "winusb") {
+            HKEY hk = SetupDiOpenDevRegKey(set, &did, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+            if (hk != INVALID_HANDLE_VALUE) {
+                DWORD rtype = 0, rlen = 0;
+                if (RegQueryValueExA(hk, "DeviceInterfaceGUIDs", nullptr, &rtype, nullptr, &rlen) == ERROR_SUCCESS &&
+                    rlen > 0 && rlen <= 4096 && (rtype == REG_MULTI_SZ || rtype == REG_SZ)) {
+                    std::string rbuf(rlen, '\0');
+                    if (RegQueryValueExA(hk, "DeviceInterfaceGUIDs", nullptr, &rtype,
+                                         reinterpret_cast<LPBYTE>(rbuf.data()), &rlen) == ERROR_SUCCESS) {
+                        size_t pos = 0;
+                        while (pos < rbuf.size()) {
+                            size_t z = rbuf.find('\0', pos);
+                            std::string tok = rbuf.substr(pos, (z == std::string::npos) ? (rbuf.size() - pos) : (z - pos));
+                            if (!tok.empty()) out_extra_guids->push_back(tok);
+                            if (z == std::string::npos) break;
+                            pos = z + 1;
+                        }
+                    }
+                }
+                rlen = 0;
+                if (RegQueryValueExA(hk, "DeviceInterfaceGUID", nullptr, &rtype, nullptr, &rlen) == ERROR_SUCCESS &&
+                    rlen > 0 && rlen <= 256 && rtype == REG_SZ) {
+                    std::string rbuf(rlen, '\0');
+                    if (RegQueryValueExA(hk, "DeviceInterfaceGUID", nullptr, &rtype,
+                                         reinterpret_cast<LPBYTE>(rbuf.data()), &rlen) == ERROR_SUCCESS) {
+                        while (!rbuf.empty() && rbuf.back() == '\0') rbuf.pop_back();
+                        if (!rbuf.empty()) out_extra_guids->push_back(rbuf);
+                    }
+                }
+                RegCloseKey(hk);
+            }
+        }
+        std::string path(detail->DevicePath);
+        std::string key = to_lower_ascii(path);
+        if (!seen_paths.insert(key).second) continue;
+        WinUsbDiscoveredDevice entry;
+        entry.device_path = path;
+        char instBuf[512] = {};
+        if (SetupDiGetDeviceInstanceIdA(set, &did, instBuf, static_cast<DWORD>(sizeof(instBuf)), nullptr)) {
+            entry.instance_id = instBuf;
+        }
+        entry.description = get_dev_reg_prop_str(set, &did, SPDRP_DEVICEDESC);
+        entry.manufacturer = get_dev_reg_prop_str(set, &did, SPDRP_MFG);
+        entry.service = svc;
+        parse_vid_pid_from_id(entry.instance_id.empty() ? entry.device_path : entry.instance_id, entry.vid, entry.pid);
+        out.push_back(std::move(entry));
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+std::vector<WinUsbDiscoveredDevice> discover_winusb_devices(const std::string& filter_guid) {
+    std::vector<WinUsbDiscoveredDevice> out;
+    std::set<std::string> seen;
+    if (!filter_guid.empty()) {
+        GUID g{};
+        if (parse_win_guid(filter_guid, g)) {
+            collect_iface_guid_devices(g, false, out, seen, nullptr);
+        }
+        return out;
+    }
+    std::vector<std::string> extra_guids;
+    std::vector<WinUsbDiscoveredDevice> base_usb;
+    std::set<std::string> base_seen;
+    collect_iface_guid_devices(kGuidDevInterfaceUsbDevice, true, base_usb, base_seen, &extra_guids);
+    for (const auto& gs : extra_guids) {
+        GUID g{};
+        if (parse_win_guid(gs, g)) {
+            collect_iface_guid_devices(g, false, out, seen, nullptr);
+        }
+    }
+    std::set<std::string> covered_insts;
+    for (const auto& d : out) {
+        if (!d.instance_id.empty()) covered_insts.insert(to_lower_ascii(d.instance_id));
+    }
+    for (auto& d : base_usb) {
+        std::string ik = to_lower_ascii(d.instance_id);
+        if (ik.empty() || !covered_insts.contains(ik)) {
+            if (seen.insert(to_lower_ascii(d.device_path)).second) {
+                out.push_back(std::move(d));
+            }
+        }
+    }
+    return out;
+}
+
+int32_t map_winusb_error(DWORD err) noexcept {
+    switch (err) {
+        case ERROR_SUCCESS: return PL_OK;
+        case ERROR_SEM_TIMEOUT:
+        case WAIT_TIMEOUT: return PL_ERR_TIMEOUT;
+        case ERROR_OPERATION_ABORTED:
+        case ERROR_CANCELLED: return PL_ERR_CANCELLED;
+        case ERROR_GEN_FAILURE: return PL_ERR_STALLED;
+        case ERROR_DEVICE_NOT_CONNECTED:
+        case ERROR_NO_SUCH_DEVICE:
+        case ERROR_DEV_NOT_EXIST:
+        case ERROR_BAD_COMMAND: return PL_ERR_DEVICE_REMOVED;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION: return PL_ERR_BUSY;
+        case ERROR_INVALID_PARAMETER: return PL_ERR_INVALID_ARG;
+        default: return PL_ERR_IO;
+    }
+}
+
+int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h,
+                               uint8_t pipe_id, bool is_ctrl, OVERLAPPED& ov,
+                               BOOL started, DWORD start_err, DWORD sync_done,
+                               uint32_t deadline_ms, std::atomic<bool>& closing,
+                               PlCancelCheckFn cancel_fn, void* cancel_ctx,
+                               size_t* out_actual, int64_t* out_os_err) {
+    if (started) {
+        if (out_actual) *out_actual = sync_done;
+        return PL_OK;
+    }
+    if (start_err != ERROR_IO_PENDING) {
+        if (out_os_err) *out_os_err = static_cast<int64_t>(start_err);
+        return map_winusb_error(start_err);
+    }
+    uint32_t budget = (deadline_ms == 0u) ? 1000u : deadline_ms;
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget);
+    bool cancelled = false;
+    bool timed_out = false;
+    for (;;) {
+        if (closing.load(std::memory_order_acquire) || (cancel_fn && cancel_fn(cancel_ctx))) {
+            cancelled = true;
+            break;
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (now >= end) {
+            timed_out = true;
+            break;
+        }
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+        DWORD slice = static_cast<DWORD>(std::min<int64_t>(std::max<int64_t>(1, rem_ms), 20));
+        DWORD wr = WaitForSingleObject(ov.hEvent, slice);
+        if (wr == WAIT_OBJECT_0) break;
+        if (wr != WAIT_TIMEOUT) {
+            DWORD we = GetLastError();
+            if (out_os_err) *out_os_err = static_cast<int64_t>(we);
+            return PL_ERR_IO;
+        }
+    }
+    if (cancelled || timed_out) {
+        if (!is_ctrl) {
+            (void)api.abort_pipe(iface_h, pipe_id);
+        } else {
+            (void)win_compat::cancel_io_ex(dev_h, &ov);
+        }
+        DWORD drained = 0;
+        (void)api.get_ov_res(iface_h, &ov, &drained, TRUE);
+        if (out_actual) *out_actual = drained;
+        return cancelled ? PL_ERR_CANCELLED : PL_ERR_TIMEOUT;
+    }
+    DWORD done = 0;
+    if (!api.get_ov_res(iface_h, &ov, &done, FALSE)) {
+        DWORD ge = GetLastError();
+        if (out_os_err) *out_os_err = static_cast<int64_t>(ge);
+        return map_winusb_error(ge);
+    }
+    if (out_actual) *out_actual = done;
+    return PL_OK;
+}
+
+int32_t winusb_pipe_xfer(UsbInstance* inst, uint8_t endpoint, uint8_t* data, size_t len,
+                         size_t* out_actual, uint32_t deadline_ms,
+                         PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    std::lock_guard xlk(inst->xfer_mu);
+    WinUsbApi api{};
+    HANDLE dev_h = INVALID_HANDLE_VALUE;
+    PVOID iface_h = nullptr;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened || !inst->is_winusb || !inst->winusb_iface) return PL_ERR_NOT_OPEN;
+        api = inst->winusb;
+        dev_h = inst->win_dev;
+        iface_h = inst->winusb_iface;
+    }
+    if (len > 0xFFFFFFFFu) return PL_ERR_INVALID_ARG;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    uint8_t dummy = 0;
+    PUCHAR ptr = (len > 0 && data) ? data : &dummy;
+    ULONG sync_done = 0;
+    BOOL ok = ((endpoint & 0x80u) != 0u)
+                  ? api.read_pipe(iface_h, endpoint, ptr, static_cast<ULONG>(len), &sync_done, &ov)
+                  : api.write_pipe(iface_h, endpoint, ptr, static_cast<ULONG>(len), &sync_done, &ov);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    int32_t rc = winusb_wait_overlapped(api, dev_h, iface_h, endpoint, false, ov, ok, err, sync_done,
+                                        deadline_ms, inst->closing, cancel_fn, cancel_ctx,
+                                        out_actual, out_os_err);
+    CloseHandle(ov.hEvent);
+    return rc;
+}
+
+int32_t winusb_ctrl_xfer(UsbInstance* inst, uint8_t bm_req_type, uint8_t b_req,
+                         uint16_t w_value, uint16_t w_index,
+                         uint8_t* data, uint16_t w_length, size_t* out_actual,
+                         uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
+                         int64_t* out_os_err) {
+    std::lock_guard xlk(inst->xfer_mu);
+    WinUsbApi api{};
+    HANDLE dev_h = INVALID_HANDLE_VALUE;
+    PVOID iface_h = nullptr;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened || !inst->is_winusb || !inst->winusb_iface) return PL_ERR_NOT_OPEN;
+        api = inst->winusb;
+        dev_h = inst->win_dev;
+        iface_h = inst->winusb_iface;
+    }
+    PlWinUsbSetupPacket pkt{};
+    pkt.RequestType = bm_req_type;
+    pkt.Request = b_req;
+    pkt.Value = w_value;
+    pkt.Index = w_index;
+    pkt.Length = w_length;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    uint8_t dummy = 0;
+    PUCHAR ptr = (w_length > 0 && data) ? data : &dummy;
+    ULONG sync_done = 0;
+    BOOL ok = api.ctrl_xfer(iface_h, pkt, ptr, static_cast<ULONG>(w_length), &sync_done, &ov);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    int32_t rc = winusb_wait_overlapped(api, dev_h, iface_h, 0u, true, ov, ok, err, sync_done,
+                                        deadline_ms, inst->closing, cancel_fn, cancel_ctx,
+                                        out_actual, out_os_err);
+    CloseHandle(ov.hEvent);
+    return rc;
+}
+
+void winusb_refresh_pipes_locked(UsbInstance* inst) {
+    inst->default_bulk_out = 0;
+    inst->default_bulk_in = 0;
+    inst->default_intr_out = 0;
+    inst->default_intr_in = 0;
+    if (!inst->winusb_iface || !inst->winusb.query_iface || !inst->winusb.query_pipe) return;
+    PlUsbInterfaceDescriptor idesc{};
+    if (!inst->winusb.query_iface(inst->winusb_iface, inst->alt_setting, &idesc)) return;
+    for (UCHAR i = 0; i < idesc.bNumEndpoints; ++i) {
+        PlWinUsbPipeInfo pi{};
+        if (!inst->winusb.query_pipe(inst->winusb_iface, inst->alt_setting, i, &pi)) continue;
+        bool is_in = (pi.PipeId & 0x80u) != 0u;
+        if (pi.PipeType == 2u) {
+            if (is_in && inst->default_bulk_in == 0u) inst->default_bulk_in = pi.PipeId;
+            else if (!is_in && inst->default_bulk_out == 0u) inst->default_bulk_out = pi.PipeId;
+        } else if (pi.PipeType == 3u) {
+            if (is_in && inst->default_intr_in == 0u) inst->default_intr_in = pi.PipeId;
+            else if (!is_in && inst->default_intr_out == 0u) inst->default_intr_out = pi.PipeId;
+        }
+    }
+}
+#endif
 
 #if defined(__linux__)
 std::string read_sysfs_line(const std::string& path) {
@@ -810,6 +1254,9 @@ int32_t usb_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
                     if (vl == "1" || vl == "true") cfg["detach_kernel_driver"] = true;
                     else if (vl == "0" || vl == "false") cfg["detach_kernel_driver"] = false;
                     else return PL_ERR_INVALID_ARG;
+                } else if (k == "guid") {
+                    if (!is_valid_guid_syntax(v)) return PL_ERR_INVALID_ARG;
+                    cfg["interface_guid"] = std::string(v);
                 }
             }
         }
@@ -819,6 +1266,11 @@ int32_t usb_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
                 cfg["access_path"] = "usbfs";
             }
             sel_part.remove_prefix(6);
+        } else if (sel_part.starts_with("winusb:")) {
+            if (!cfg.find("access_path") || cfg["access_path"].as_string() == "auto") {
+                cfg["access_path"] = "winusb";
+            }
+            sel_part.remove_prefix(7);
         }
         if (sel_part.starts_with("path=")) {
             sel_part.remove_prefix(5);
@@ -906,6 +1358,7 @@ int32_t usb_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     if (auto* v = j->find("alt_setting"); v && v->is_int()) inst->alt_setting = static_cast<uint8_t>(v->as_int());
     if (auto* v = j->find("detach_kernel_driver"); v && v->is_bool()) inst->detach_kernel_driver = v->as_bool();
     if (auto* v = j->find("serial_number"); v && v->is_string()) inst->requested_serial = v->as_string();
+    if (auto* v = j->find("interface_guid"); v && v->is_string()) inst->requested_guid = v->as_string();
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     inst->is_write_only_queue = (inst->access_path == "printqueue");
     inst->enum_time = std::chrono::steady_clock::now();
@@ -921,6 +1374,14 @@ int32_t usb_close(PlTransportHandle h) {
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_OK;
 #if defined(_WIN32)
+    if (inst->winusb_iface) {
+        if (inst->winusb.free_fn) inst->winusb.free_fn(inst->winusb_iface);
+        inst->winusb_iface = nullptr;
+    }
+    inst->winusb.unload();
+    inst->is_winusb = false;
+    inst->resolved_dev_path.clear();
+    inst->parsed_desc = ParsedUsbDescriptors{};
     if (inst->win_dev != INVALID_HANDLE_VALUE) { CloseHandle(inst->win_dev); inst->win_dev = INVALID_HANDLE_VALUE; }
     if (inst->spool_printer) { ClosePrinter(inst->spool_printer); inst->spool_printer = nullptr; }
 #elif defined(__linux__)
@@ -995,8 +1456,26 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         inst->opened = true;
         return PL_OK;
     }
-    /* Native USBPRINT or WinUSB device interface path (never detaches or rebinds any driver!) */
-    HANDLE fh = CreateFileA(inst->selector.c_str(), GENERIC_READ | GENERIC_WRITE,
+    std::string target_path;
+    bool want_winusb = (inst->access_path == "winusb" || !inst->requested_guid.empty());
+    bool is_dev_path = inst->selector.starts_with("\\\\?\\") || inst->selector.starts_with("\\\\.\\");
+    if (is_dev_path) {
+        target_path = inst->selector;
+    } else if (inst->access_path == "winusb" || inst->access_path == "auto") {
+        auto devs = discover_winusb_devices(inst->requested_guid);
+        for (const auto& d : devs) {
+            if (d.vid == inst->vid && d.pid == inst->pid) {
+                target_path = d.device_path;
+                want_winusb = true;
+                break;
+            }
+        }
+        if (target_path.empty()) return PL_ERR_NOT_FOUND;
+    } else {
+        target_path = inst->selector;
+    }
+
+    HANDLE fh = CreateFileA(target_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (fh == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
@@ -1004,7 +1483,55 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) return PL_ERR_BUSY;
         return PL_ERR_NOT_FOUND;
     }
+    if (want_winusb || inst->access_path == "auto") {
+        WinUsbApi api{};
+        if (api.load()) {
+            PVOID wh = nullptr;
+            if (api.init(fh, &wh) && wh) {
+                inst->winusb = api;
+                inst->winusb_iface = wh;
+                inst->is_winusb = true;
+                inst->resolved_dev_path = target_path;
+                inst->win_dev = fh;
+                if (api.get_desc) {
+                    uint8_t dev_buf[18] = {};
+                    ULONG got = 0;
+                    if (api.get_desc(wh, 0x01u, 0u, 0u, dev_buf, sizeof(dev_buf), &got) && got >= 18u) {
+                        std::vector<uint8_t> raw(dev_buf, dev_buf + 18u);
+                        uint8_t cfg_hdr[9] = {};
+                        ULONG cgot = 0;
+                        if (api.get_desc(wh, 0x02u, 0u, 0u, cfg_hdr, sizeof(cfg_hdr), &cgot) && cgot >= 9u) {
+                            uint16_t tot = read_le16(cfg_hdr + 2u);
+                            if (tot >= 9u && tot <= 4096u) {
+                                std::vector<uint8_t> cbuf(tot, 0u);
+                                ULONG tgot = 0;
+                                if (api.get_desc(wh, 0x02u, 0u, 0u, cbuf.data(), tot, &tgot) && tgot >= 9u) {
+                                    raw.insert(raw.end(), cbuf.begin(), cbuf.begin() + static_cast<std::ptrdiff_t>(tgot));
+                                }
+                            }
+                        }
+                        (void)parse_usb_binary_descriptors(raw.data(), raw.size(), inst->parsed_desc);
+                    }
+                }
+                winusb_refresh_pipes_locked(inst);
+                inst->closing.store(false, std::memory_order_release);
+                inst->opened = true;
+                return PL_OK;
+            }
+            DWORD we = GetLastError();
+            api.unload();
+            if (want_winusb) {
+                CloseHandle(fh);
+                if (out_os_err) *out_os_err = static_cast<int64_t>(we);
+                return map_winusb_error(we);
+            }
+        } else if (want_winusb) {
+            CloseHandle(fh);
+            return PL_ERR_UNSUPPORTED;
+        }
+    }
     inst->win_dev = fh;
+    inst->resolved_dev_path = target_path;
     inst->closing.store(false, std::memory_order_release);
     inst->opened = true;
     return PL_OK;
@@ -1223,6 +1750,8 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["usb_pid"] = static_cast<int64_t>(inst->pid);
 #if defined(__linux__)
     j["access_path"] = (!inst->is_virtual && inst->access_path == "auto") ? "usbfs" : inst->access_path;
+#elif defined(_WIN32)
+    j["access_path"] = (!inst->is_virtual && inst->is_winusb) ? "winusb" : inst->access_path;
 #else
     j["access_path"] = inst->access_path;
 #endif
@@ -1321,7 +1850,7 @@ int32_t usb_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, s
     return usbfs_bulk_transfer_impl(inst, ep_out, const_cast<uint8_t*>(data), len, out_written,
                                     deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
-    std::lock_guard lk(inst->mu);
+    std::unique_lock lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED; /* Use IWriteOnlySink for printqueue! */
 
@@ -1332,6 +1861,13 @@ int32_t usb_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, s
         return PL_OK;
     }
 #if defined(_WIN32)
+    if (inst->is_winusb) {
+        uint8_t ep_out = inst->default_bulk_out;
+        lk.unlock();
+        if (ep_out == 0u) return PL_ERR_UNSUPPORTED;
+        return winusb_pipe_xfer(inst, ep_out, const_cast<uint8_t*>(data), len, out_written,
+                                deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
     /* Proper overlapped WriteFile + CancelIoEx + GetOverlappedResult drain on FILE_FLAG_OVERLAPPED handle */
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1403,7 +1939,7 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
     }
     return usbfs_bulk_transfer_impl(inst, ep_in, buf, cap, out_read, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
-    std::lock_guard lk(inst->mu);
+    std::unique_lock lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED;
     if (inst->ep_in_stalled) return PL_ERR_STALLED;
@@ -1419,6 +1955,13 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
         return PL_OK;
     }
 #if defined(_WIN32)
+    if (inst->is_winusb) {
+        uint8_t ep_in = inst->default_bulk_in;
+        lk.unlock();
+        if (ep_in == 0u) return PL_ERR_UNSUPPORTED;
+        return winusb_pipe_xfer(inst, ep_in, buf, cap, out_read,
+                                deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
     /* Proper overlapped ReadFile + CancelIoEx + GetOverlappedResult drain */
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1525,7 +2068,7 @@ int32_t usb_get_descriptors(PlTransportHandle h, char* out_json, size_t* inout_l
 
     JsonValue j = JsonValue::object();
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     if (!inst->is_virtual && inst->parsed_desc.valid) {
         const auto& pd = inst->parsed_desc;
         j["bcdUSB"] = format_bcd_hex4(pd.bcd_usb);
@@ -1621,6 +2164,18 @@ int32_t usb_claim_iface(PlTransportHandle h, uint8_t iface_num, uint8_t alt_sett
         int64_t os_err = 0;
         return usbfs_claim_locked(inst, iface_num, alt_setting, &os_err);
     }
+#elif defined(_WIN32)
+    if (!inst->is_virtual && inst->is_winusb) {
+        if (!inst->opened || !inst->winusb_iface) return PL_ERR_NOT_OPEN;
+        if (iface_num != 0u) return PL_ERR_UNSUPPORTED;
+        if (inst->winusb.set_alt && !inst->winusb.set_alt(inst->winusb_iface, alt_setting)) {
+            return map_winusb_error(GetLastError());
+        }
+        inst->claimed_iface = iface_num;
+        inst->alt_setting = alt_setting;
+        winusb_refresh_pipes_locked(inst);
+        return PL_OK;
+    }
 #endif
     inst->claimed_iface = iface_num;
     inst->alt_setting = alt_setting;
@@ -1694,6 +2249,18 @@ int32_t usb_control_xfer(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req
         *out_actual = clamped;
         return PL_OK;
     }
+#elif defined(_WIN32)
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        if (!inst->is_virtual && !inst->is_winusb) return PL_ERR_UNSUPPORTED;
+    }
+    if (!inst->is_virtual) {
+        return winusb_ctrl_xfer(inst, bm_req_type, b_req, w_value, w_index,
+                                data, w_length, out_actual, deadline_ms,
+                                cancel_fn, cancel_ctx, out_os_err);
+    }
+    std::lock_guard lk(inst->mu);
 #else
     (void)w_value; (void)w_index; (void)deadline_ms; (void)out_os_err;
     std::lock_guard lk(inst->mu);
@@ -1760,6 +2327,17 @@ int32_t usb_bulk_xfer(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size
         return usbfs_bulk_transfer_impl(inst, endpoint, data, len, out_actual,
                                         deadline_ms, cancel_fn, cancel_ctx, out_os_err);
     }
+#elif defined(_WIN32)
+    bool is_winusb_native = false;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        is_winusb_native = (!inst->is_virtual && inst->is_winusb);
+    }
+    if (is_winusb_native) {
+        return winusb_pipe_xfer(inst, endpoint, data, len, out_actual,
+                                deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
 #endif
 
     if ((endpoint & 0x80u) != 0u) {
@@ -1786,6 +2364,17 @@ int32_t usb_intr_xfer(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size
     if (!is_virt) {
         return usbfs_submit_and_wait(inst, USBDEVFS_URB_TYPE_INTERRUPT, endpoint, data, len,
                                      out_actual, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    }
+#elif defined(_WIN32)
+    bool is_winusb_native = false;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        is_winusb_native = (!inst->is_virtual && inst->is_winusb);
+    }
+    if (is_winusb_native) {
+        return winusb_pipe_xfer(inst, endpoint, data, len, out_actual,
+                                deadline_ms, cancel_fn, cancel_ctx, out_os_err);
     }
 #else
     (void)deadline_ms; (void)out_os_err;
@@ -1820,6 +2409,18 @@ int32_t usb_clear_halt(PlTransportHandle h, uint8_t endpoint, int64_t* out_os_er
         }
         return PL_OK;
     }
+#elif defined(_WIN32)
+    if (!inst->is_virtual && inst->is_winusb) {
+        if (!inst->opened || !inst->winusb_iface) return PL_ERR_NOT_OPEN;
+        if (!inst->winusb.reset_pipe) return PL_ERR_UNSUPPORTED;
+        if (!inst->winusb.reset_pipe(inst->winusb_iface, endpoint)) {
+            DWORD err = GetLastError();
+            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+            return map_winusb_error(err);
+        }
+        return PL_OK;
+    }
+    (void)out_os_err;
 #else
     (void)out_os_err;
 #endif
@@ -1840,6 +2441,7 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
     uint16_t filter_pid = 0;
     std::string sysfs_root = "/sys/bus/usb/devices";
     std::string usbfs_root = "/dev/bus/usb";
+    std::string interface_guid;
 
     if (filter_json && filter_json[0] != '\0') {
         if (auto fj = parse_json(filter_json); fj && fj->is_object()) {
@@ -1858,6 +2460,9 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
             }
             if (auto* v = fj->find("usbfs_root"); v && v->is_string() && !v->as_string().empty()) {
                 usbfs_root = v->as_string();
+            }
+            if (auto* v = fj->find("interface_guid"); v && v->is_string() && !v->as_string().empty()) {
+                interface_guid = v->as_string();
             }
         }
     }
@@ -1905,7 +2510,51 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
         }
     }
 
-#if defined(__linux__)
+    (void)interface_guid;
+#if defined(_WIN32)
+    (void)sysfs_root; (void)usbfs_root;
+    if (include_native) {
+        auto wdevs = discover_winusb_devices(interface_guid);
+        for (const auto& wd : wdevs) {
+            if (has_vid_filter && wd.vid != filter_vid) continue;
+            if (has_pid_filter && wd.pid != filter_pid) continue;
+            char vp[16] = {};
+            std::snprintf(vp, sizeof(vp), "%04x:%04x", static_cast<unsigned>(wd.vid), static_cast<unsigned>(wd.pid));
+            JsonValue d = JsonValue::object();
+            d["logical_device_id"] = "winusb:" + (wd.instance_id.empty() ? wd.device_path : wd.instance_id);
+            d["topology_key"] = "native:usb:" + (wd.instance_id.empty() ? wd.device_path : wd.instance_id);
+            d["transport_kind"] = "usb";
+            d["display_name"] = wd.description.empty()
+                ? ("WinUSB " + std::string(vp))
+                : (wd.description + " (" + std::string(vp) + ")");
+            if (!wd.manufacturer.empty()) d["manufacturer"] = wd.manufacturer;
+            if (!wd.description.empty()) d["model"] = wd.description;
+            d["usb_vid"] = static_cast<int64_t>(wd.vid);
+            d["usb_pid"] = static_cast<int64_t>(wd.pid);
+            d["is_virtual"] = false;
+            /* Reported as unverified until pl_vusb passes on both Windows CI rigs. */
+            d["fidelity"] = "unverified";
+
+            JsonValue bs = JsonValue::array();
+            JsonValue b = JsonValue::object();
+            b["scheme"] = "usb";
+            b["locator"] = "winusb:" + wd.device_path;
+            b["driver_binding"] = "winusb";
+            b["is_virtual"] = false;
+            b["fidelity"] = "unverified";
+            b["priority"] = 20;
+            JsonValue caps = JsonValue::array();
+            caps.push_back("device");
+            caps.push_back("stream");
+            caps.push_back("usb_endpoint");
+            b["capabilities"] = std::move(caps);
+            bs.push_back(std::move(b));
+            d["bindings"] = std::move(bs);
+            arr.push_back(std::move(d));
+        }
+    }
+#elif defined(__linux__)
+    (void)interface_guid;
     if (include_native) {
         auto native_devs = scan_sysfs_usb_devices(sysfs_root, usbfs_root);
         for (const auto& e : native_devs) {
