@@ -2,6 +2,7 @@
 #include "pl/ble_provisioning.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,32 @@
   #include <winsock2.h>
   #include <ws2bth.h>
   #include <bluetoothapis.h>
+#elif defined(__linux__)
+  #include <dirent.h>
+  #include <errno.h>
+  #include <fstream>
+  #include <poll.h>
+  #include <sys/ioctl.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
+  #ifndef AF_BLUETOOTH
+    #define AF_BLUETOOTH 31
+  #endif
+  #ifndef SOL_BLUETOOTH
+    #define SOL_BLUETOOTH 274
+  #endif
+  #ifndef BTPROTO_L2CAP
+    #define BTPROTO_L2CAP 0
+  #endif
+  #ifndef BTPROTO_RFCOMM
+    #define BTPROTO_RFCOMM 3
+  #endif
+  #ifndef BT_SECURITY
+    #define BT_SECURITY 4
+  #endif
+  #ifndef BT_SECURITY_LOW
+    #define BT_SECURITY_LOW 1
+  #endif
 #endif
 
 namespace pl {
@@ -28,6 +55,8 @@ constexpr const char* kBluetoothConfigSchema = R"json({
   "required": ["address"],
   "properties": {
     "address": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "local_address": { "type": "string", "maxLength": 64 },
+    "backend": { "type": "string", "enum": ["auto", "sim", "native"] },
     "mode": { "type": "string", "enum": ["classic_spp", "classic_l2cap", "le_gatt", "hid_hogp"] },
     "channel": { "type": "integer", "minimum": 1, "maximum": 30 },
     "psm": { "type": "integer", "minimum": 1, "maximum": 65535 },
@@ -41,12 +70,152 @@ struct BtProviderCtx {
     std::shared_ptr<SimulationHub> hub;
 };
 
+#if defined(__linux__)
+struct PlBdAddr {
+    uint8_t b[6];
+};
+
+struct PlSockAddrRc {
+    sa_family_t rc_family;
+    PlBdAddr rc_bdaddr;
+    uint8_t rc_channel;
+};
+
+struct PlSockAddrL2 {
+    sa_family_t l2_family;
+    uint16_t l2_psm;
+    PlBdAddr l2_bdaddr;
+    uint16_t l2_cid;
+    uint8_t l2_bdaddr_type;
+};
+
+struct PlBtSecurity {
+    uint8_t level;
+    uint8_t key_size;
+};
+
+inline uint16_t pl_bt_htole16(uint16_t v) noexcept {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return static_cast<uint16_t>((v >> 8) | (v << 8));
+#else
+    return v;
+#endif
+}
+
+bool parse_bdaddr_str(std::string_view s, PlBdAddr& out) noexcept {
+    if (s.size() != 17) return false;
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 6; ++i) {
+        if (i > 0 && s[i * 3 - 1] != ':' && s[i * 3 - 1] != '-') return false;
+        int hi = hex_nibble(s[i * 3]);
+        int lo = hex_nibble(s[i * 3 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        /* Linux kernel bdaddr_t stores bytes in reverse (little-endian) order */
+        out.b[5 - i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+int32_t map_bt_errno(int err) noexcept {
+    switch (err) {
+        case EAFNOSUPPORT:
+        case EPROTONOSUPPORT:
+        case ENOTSUP:
+        case EPROTOTYPE:
+            return PL_ERR_UNSUPPORTED;
+        case EACCES:
+        case EPERM:
+            return PL_ERR_PERMISSION_DENIED;
+        case ENOENT:
+        case EHOSTDOWN:
+        case EHOSTUNREACH:
+        case ENETUNREACH:
+        case ENODEV:
+            return PL_ERR_NOT_FOUND;
+        case EBUSY:
+        case EADDRINUSE:
+        case EADDRNOTAVAIL:
+            return PL_ERR_BUSY;
+        case ECONNREFUSED:
+        case ECONNRESET:
+        case ECONNABORTED:
+        case EPIPE:
+        case ENOTCONN:
+        case ESHUTDOWN:
+            return PL_ERR_DISCONNECTED;
+        case ETIMEDOUT:
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+            return PL_ERR_TIMEOUT;
+        default:
+            return PL_ERR_IO;
+    }
+}
+
+int32_t poll_bt_fd(int fd, short events, uint32_t deadline_ms,
+                   PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
+    for (;;) {
+        if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+        auto now = std::chrono::steady_clock::now();
+        int rem_ms = 0;
+        if (now < end) {
+            auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+            rem_ms = static_cast<int>(std::min<int64_t>(diff, 25));
+            if (rem_ms == 0) rem_ms = 1;
+        }
+        struct pollfd pfd{fd, events, 0};
+        int rc = ::poll(&pfd, 1, rem_ms);
+        if (rc > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err != 0) {
+                    if (out_os_err) *out_os_err = so_err;
+                    return map_bt_errno(so_err);
+                }
+                if (pfd.revents & POLLIN) return PL_OK;
+                return PL_ERR_DISCONNECTED;
+            }
+            return PL_OK;
+        }
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            if (out_os_err) *out_os_err = errno;
+            return map_bt_errno(errno);
+        }
+        if (std::chrono::steady_clock::now() >= end) return PL_ERR_TIMEOUT;
+    }
+}
+
+std::string read_sysfs_line(const std::string& path) {
+    std::ifstream ifs(path);
+    std::string line;
+    if (!ifs || !std::getline(ifs, line)) return {};
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    return line;
+}
+#endif
+
 struct BtInstance {
     BtProviderCtx* pctx{nullptr};
     std::string address;
+    std::string local_address;
+    std::string backend{"auto"};
     std::string mode{"classic_spp"};
     uint8_t rfcomm_channel{1};
+    uint16_t l2cap_psm{0x1001};
     bool is_virtual{true};
+    bool use_native{false};
 
     std::mutex mu;
     bool opened{false};
@@ -57,6 +226,9 @@ struct BtInstance {
     int32_t rssi_dbm{-52};
     std::deque<uint8_t> spp_rx_buf;
     std::deque<std::pair<std::string, std::vector<uint8_t>>> gatt_notifs;
+#if defined(__linux__)
+    int native_fd{-1};
+#endif
 };
 
 int32_t bt_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len) {
@@ -72,10 +244,51 @@ int32_t bt_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len
     while (rest.starts_with("//")) rest.remove_prefix(2);
     if (rest.empty()) return PL_ERR_INVALID_ARG;
 
+    std::string_view query;
+    if (auto qpos = rest.find('?'); qpos != std::string_view::npos) {
+        query = rest.substr(qpos + 1);
+        rest = rest.substr(0, qpos);
+    }
+    if (rest.empty()) return PL_ERR_INVALID_ARG;
+
     JsonValue cfg = JsonValue::object();
     cfg["address"] = std::string(rest);
     cfg["mode"] = (scheme == "ble" || scheme == "sim-ble") ? "le_gatt" : "classic_spp";
-    cfg["virtual"] = (scheme == "sim-bt" || scheme == "sim-ble" || rest.starts_with("02:50:4C") || rest.starts_with("00:00:5E"));
+    bool explicit_sim = (scheme == "sim-bt" || scheme == "sim-ble");
+    bool is_sim_laa = rest.starts_with("02:50:4C") || rest.starts_with("02:50:4c");
+    cfg["virtual"] = (explicit_sim || is_sim_laa);
+    cfg["backend"] = explicit_sim ? "sim" : "auto";
+
+    while (!query.empty()) {
+        auto amp = query.find('&');
+        std::string_view part = (amp == std::string_view::npos) ? query : query.substr(0, amp);
+        query = (amp == std::string_view::npos) ? std::string_view{} : query.substr(amp + 1);
+        auto eq = part.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string_view k = part.substr(0, eq);
+        std::string_view v = part.substr(eq + 1);
+        if (k == "mode" && !v.empty()) {
+            cfg["mode"] = std::string(v);
+        } else if (k == "backend" && (v == "auto" || v == "sim" || v == "native")) {
+            cfg["backend"] = std::string(v);
+            if (v == "native") cfg["virtual"] = false;
+            else if (v == "sim") cfg["virtual"] = true;
+        } else if (k == "local" && !v.empty()) {
+            cfg["local_address"] = std::string(v);
+        } else if (k == "channel" && !v.empty()) {
+            char* ep = nullptr;
+            std::string vs(v);
+            long ch = std::strtol(vs.c_str(), &ep, 0);
+            if (!ep || *ep != '\0' || ch < 1 || ch > 30) return PL_ERR_INVALID_ARG;
+            cfg["channel"] = static_cast<int64_t>(ch);
+        } else if (k == "psm" && !v.empty()) {
+            char* ep = nullptr;
+            std::string vs(v);
+            long psm = std::strtol(vs.c_str(), &ep, 0);
+            if (!ep || *ep != '\0' || psm < 1 || psm > 65535) return PL_ERR_INVALID_ARG;
+            cfg["psm"] = static_cast<int64_t>(psm);
+        }
+    }
 
     std::string s = cfg.dump();
     if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
@@ -103,25 +316,146 @@ int32_t bt_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handle
     auto* inst = new BtInstance();
     inst->pctx = static_cast<BtProviderCtx*>(ctx);
     inst->address = j->find("address")->as_string();
+    if (auto* v = j->find("local_address"); v && v->is_string()) inst->local_address = v->as_string();
+    if (auto* v = j->find("backend"); v && v->is_string()) inst->backend = v->as_string();
     if (auto* v = j->find("mode"); v && v->is_string()) inst->mode = v->as_string();
     if (auto* v = j->find("channel"); v && v->is_int()) inst->rfcomm_channel = static_cast<uint8_t>(v->as_int());
+    if (auto* v = j->find("psm"); v && v->is_int()) inst->l2cap_psm = static_cast<uint16_t>(v->as_int());
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     if (auto* v = j->find("simulate_stale_bond"); v && v->is_bool()) inst->stale_bond_pending = v->as_bool();
+    if (inst->backend == "native") {
+        inst->use_native = true;
+        inst->is_virtual = false;
+    } else if (inst->backend == "sim") {
+        inst->use_native = false;
+        inst->is_virtual = true;
+    } else {
+#if defined(__linux__)
+        inst->use_native = !inst->is_virtual && (inst->mode == "classic_spp" || inst->mode == "classic_l2cap");
+#else
+        inst->use_native = false;
+#endif
+    }
     *out_handle = inst;
     return PL_OK;
 }
 
 void bt_destroy(void*, PlTransportHandle h) {
-    delete static_cast<BtInstance*>(h);
+    auto* inst = static_cast<BtInstance*>(h);
+#if defined(__linux__)
+    if (inst && inst->native_fd >= 0) {
+        ::close(inst->native_fd);
+        inst->native_fd = -1;
+    }
+#endif
+    delete inst;
 }
 
-int32_t bt_open(PlTransportHandle h, uint32_t, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
+int32_t bt_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
     if (inst->opened) return PL_ERR_ALREADY_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
+    if (inst->use_native) {
+#if defined(__linux__)
+        if (inst->mode != "classic_spp" && inst->mode != "classic_l2cap") {
+            return PL_ERR_UNSUPPORTED;
+        }
+        PlBdAddr dst_addr{};
+        if (!parse_bdaddr_str(inst->address, dst_addr)) {
+            return PL_ERR_INVALID_ARG;
+        }
+        bool has_local = !inst->local_address.empty();
+        PlBdAddr src_addr{};
+        if (has_local && !parse_bdaddr_str(inst->local_address, src_addr)) {
+            return PL_ERR_INVALID_ARG;
+        }
+        int sock_type = (inst->mode == "classic_l2cap") ? SOCK_SEQPACKET : SOCK_STREAM;
+        int proto = (inst->mode == "classic_l2cap") ? BTPROTO_L2CAP : BTPROTO_RFCOMM;
+        int fd = ::socket(AF_BLUETOOTH, sock_type | SOCK_NONBLOCK | SOCK_CLOEXEC, proto);
+        if (fd < 0) {
+            if (out_os_err) *out_os_err = errno;
+            return map_bt_errno(errno);
+        }
+        PlBtSecurity sec{BT_SECURITY_LOW, 0};
+        (void)::setsockopt(fd, SOL_BLUETOOTH, BT_SECURITY, &sec, sizeof(sec));
+
+        int crc = -1;
+        if (inst->mode == "classic_l2cap") {
+            if (has_local) {
+                PlSockAddrL2 laddr{};
+                laddr.l2_family = AF_BLUETOOTH;
+                laddr.l2_bdaddr = src_addr;
+                if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&laddr), sizeof(laddr)) != 0) {
+                    int e = errno;
+                    ::close(fd);
+                    if (out_os_err) *out_os_err = e;
+                    return map_bt_errno(e);
+                }
+            }
+            PlSockAddrL2 raddr{};
+            raddr.l2_family = AF_BLUETOOTH;
+            raddr.l2_psm = pl_bt_htole16(inst->l2cap_psm);
+            raddr.l2_bdaddr = dst_addr;
+            crc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&raddr), sizeof(raddr));
+        } else {
+            if (has_local) {
+                PlSockAddrRc laddr{};
+                laddr.rc_family = AF_BLUETOOTH;
+                laddr.rc_bdaddr = src_addr;
+                if (::bind(fd, reinterpret_cast<const struct sockaddr*>(&laddr), sizeof(laddr)) != 0) {
+                    int e = errno;
+                    ::close(fd);
+                    if (out_os_err) *out_os_err = e;
+                    return map_bt_errno(e);
+                }
+            }
+            PlSockAddrRc raddr{};
+            raddr.rc_family = AF_BLUETOOTH;
+            raddr.rc_bdaddr = dst_addr;
+            raddr.rc_channel = inst->rfcomm_channel;
+            crc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&raddr), sizeof(raddr));
+        }
+        if (crc != 0) {
+            int e = errno;
+            if (e != EINPROGRESS && e != EAGAIN && e != EALREADY) {
+                ::close(fd);
+                if (out_os_err) *out_os_err = e;
+                return map_bt_errno(e);
+            }
+            int32_t prc = poll_bt_fd(fd, POLLOUT, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+            if (prc != PL_OK) {
+                ::close(fd);
+                return prc;
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+                int ge = errno;
+                ::close(fd);
+                if (out_os_err) *out_os_err = ge;
+                return map_bt_errno(ge);
+            }
+            if (so_err != 0) {
+                ::close(fd);
+                if (out_os_err) *out_os_err = so_err;
+                return map_bt_errno(so_err);
+            }
+        }
+        inst->native_fd = fd;
+        inst->opened = true;
+        return PL_OK;
+#else
+        (void)deadline_ms;
+        (void)out_os_err;
+        return PL_ERR_UNSUPPORTED;
+#endif
+    }
+
+    (void)deadline_ms;
+    (void)out_os_err;
     if (!inst->is_virtual) {
         /* Physical BT devices are never contacted without explicit owner approval (Section 14) */
         return PL_ERR_NOT_FOUND;
@@ -153,6 +487,12 @@ int32_t bt_close(PlTransportHandle h) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    if (inst->native_fd >= 0) {
+        ::close(inst->native_fd);
+        inst->native_fd = -1;
+    }
+#endif
     inst->opened = false;
     return PL_OK;
 }
@@ -180,6 +520,9 @@ int32_t bt_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["encrypted"] = inst->encrypted;
     j["authenticated"] = inst->authenticated;
     j["is_virtual"] = inst->is_virtual;
+    j["backend"] = inst->use_native ? "af_bluetooth" : "simulated";
+    j["channel"] = static_cast<int64_t>(inst->rfcomm_channel);
+    j["psm"] = static_cast<int64_t>(inst->l2cap_psm);
     /* Instance-level capability separation (BLE GATT NEVER exposes stream capability!) */
     JsonValue caps = JsonValue::array();
     caps.push_back("device");
@@ -208,16 +551,39 @@ int32_t bt_get_state(PlTransportHandle h) {
     return inst->opened ? 1 : 0;
 }
 
-/* Classic RFCOMM / SPP stream path (GATT is NOT hidden behind this) */
+/* Classic RFCOMM / SPP & L2CAP stream path (GATT is NOT hidden behind this) */
 int32_t bt_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* out_written,
-                        uint32_t, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
+                        uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_written) return PL_ERR_INVALID_ARG;
+    if (len > 0 && !data) return PL_ERR_INVALID_ARG;
     *out_written = 0;
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->mode == "le_gatt") return PL_ERR_UNSUPPORTED; /* Use IGattAttribute for BLE GATT! */
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+    if (inst->use_native) {
+#if defined(__linux__)
+        if (inst->native_fd < 0) return PL_ERR_NOT_OPEN;
+        int32_t prc = poll_bt_fd(inst->native_fd, POLLOUT, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        if (prc != PL_OK) return prc;
+        ssize_t n = ::send(inst->native_fd, data, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            int e = errno;
+            if (out_os_err) *out_os_err = e;
+            return map_bt_errno(e);
+        }
+        *out_written = static_cast<size_t>(n);
+        return PL_OK;
+#else
+        (void)deadline_ms;
+        (void)out_os_err;
+        return PL_ERR_UNSUPPORTED;
+#endif
+    }
+    (void)deadline_ms;
+    (void)out_os_err;
 
     if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         auto resp = inst->pctx->hub->reference_printer->feed_bytes("bt", std::span<const uint8_t>(data, len));
@@ -228,14 +594,36 @@ int32_t bt_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, si
 }
 
 int32_t bt_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read,
-                       uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
+                       uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_read) return PL_ERR_INVALID_ARG;
+    if (cap > 0 && !buf) return PL_ERR_INVALID_ARG;
     *out_read = 0;
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->mode == "le_gatt") return PL_ERR_UNSUPPORTED;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+
+    if (inst->use_native) {
+#if defined(__linux__)
+        if (inst->native_fd < 0) return PL_ERR_NOT_OPEN;
+        int32_t prc = poll_bt_fd(inst->native_fd, POLLIN, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        if (prc != PL_OK) return prc;
+        ssize_t n = ::recv(inst->native_fd, buf, cap, 0);
+        if (n < 0) {
+            int e = errno;
+            if (out_os_err) *out_os_err = e;
+            return map_bt_errno(e);
+        }
+        if (n == 0) return PL_ERR_DISCONNECTED;
+        *out_read = static_cast<size_t>(n);
+        return PL_OK;
+#else
+        (void)out_os_err;
+        return PL_ERR_UNSUPPORTED;
+#endif
+    }
+    (void)out_os_err;
 
     if (inst->spp_rx_buf.empty()) {
         if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
@@ -252,6 +640,15 @@ int32_t bt_stream_flush(PlTransportHandle h, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    if (inst->use_native && inst->native_fd >= 0) {
+        uint8_t sink[256];
+        for (int i = 0; i < 64; ++i) {
+            ssize_t n = ::recv(inst->native_fd, sink, sizeof(sink), MSG_DONTWAIT);
+            if (n <= 0) break;
+        }
+    }
+#endif
     inst->spp_rx_buf.clear();
     return PL_OK;
 }
@@ -259,6 +656,17 @@ int32_t bt_stream_avail(PlTransportHandle h, size_t* out_bytes) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    if (inst->use_native && inst->native_fd >= 0) {
+        int n = 0;
+        if (::ioctl(inst->native_fd, FIONREAD, &n) == 0 && n > 0) {
+            *out_bytes = static_cast<size_t>(n);
+            return PL_OK;
+        }
+        *out_bytes = 0;
+        return PL_OK;
+    }
+#endif
     *out_bytes = inst->spp_rx_buf.size();
     return PL_OK;
 }
@@ -480,6 +888,34 @@ int32_t bt_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
         d["bindings"] = std::move(bs);
         arr.push_back(std::move(d));
     }
+#if defined(__linux__)
+    /* Read-only Linux kernel Bluetooth controller enumeration via /sys/class/bluetooth */
+    if (DIR* dir = ::opendir("/sys/class/bluetooth")) {
+        struct dirent* ent = nullptr;
+        while ((ent = ::readdir(dir)) != nullptr) {
+            std::string name(ent->d_name);
+            if (!name.starts_with("hci")) continue;
+            std::string base = "/sys/class/bluetooth/" + name;
+            std::string addr = read_sysfs_line(base + "/address");
+            std::string btype = read_sysfs_line(base + "/type");
+            if (addr.empty()) continue;
+            std::transform(addr.begin(), addr.end(), addr.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            JsonValue d = JsonValue::object();
+            d["logical_device_id"] = "native-bt-" + name;
+            d["topology_key"] = "native:bt:" + name;
+            d["transport_kind"] = "bluetooth";
+            d["display_name"] = "Linux Bluetooth " + name + " (" + addr + ")";
+            d["bt_address"] = addr;
+            d["controller"] = name;
+            d["controller_type"] = btype;
+            d["is_virtual"] = false;
+            d["fidelity"] = "V0";
+            arr.push_back(std::move(d));
+        }
+        ::closedir(dir);
+    }
+#endif
     std::string s = arr.dump();
     if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
     std::memcpy(out_json, s.data(), s.size() + 1);

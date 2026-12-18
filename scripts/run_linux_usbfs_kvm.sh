@@ -16,7 +16,7 @@ mkdir -p "$CACHE_DIR" "$OUT_DIR" "$WORK_DIR" "$IO_DIR/out" "$IO_DIR/stage/bin" "
 trap 'cp -f "$IO_DIR/out/"* "$OUT_DIR/" 2>/dev/null || true' EXIT
 
 test -f "$FRAG_PATH" || { echo "ERROR: Missing kernel config fragment: $FRAG_PATH" >&2; exit 1; }
-for bin in pl-cli test_usb test_linux_usbfs_gadget_v4; do
+for bin in pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4; do
     test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
     cp "$BUILD_DIR/$bin" "$IO_DIR/stage/bin/"
 done
@@ -144,7 +144,7 @@ grep -q 'Hypervisor detected: KVM' /tmp/boot-dmesg.txt || { echo "ERROR: Guest d
 
 test -r /proc/config.gz
 zcat /proc/config.gz > /tmp/proc-config.txt
-for opt in CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_USB_DUMMY_HCD=m; do
+for opt in CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_USB_DUMMY_HCD=m CONFIG_BT_HCIVHCI=m CONFIG_BT_RFCOMM=m CONFIG_MAC80211_HWSIM=m; do
     grep -q "^${opt}$" /tmp/proc-config.txt || { echo "ERROR: Runtime /proc/config.gz missing $opt" >&2; exit 1; }
 done
 
@@ -158,6 +158,17 @@ done
         --pl-cli "$IO_ROOT/stage/bin/pl-cli" \
         --out-json "$GUEST_OUT/usbfs-v4-kvm-summary.json"
 } | tee "$GUEST_OUT/usbfs-v4-test.log"
+
+{
+    echo "=== Running SDK V4 native Bluetooth (RFCOMM/L2CAP) & Wi-Fi (nl80211) verification ==="
+    "$IO_ROOT/stage/bin/test_linux_bt_wifi_v4" \
+        --out-json "$GUEST_OUT/bt-wifi-v4-kvm-summary.json"
+} | tee "$GUEST_OUT/bt-wifi-v4-test.log" || {
+    cp -f /tmp/pl_btvirt_v4.log /tmp/pl_hostapd_v4.log "$GUEST_OUT/" 2>/dev/null || true
+    cat /tmp/pl_btvirt_v4.log 2>/dev/null || true
+    cat /tmp/pl_hostapd_v4.log 2>/dev/null || true
+    exit 1
+}
 
 dmesg > "$GUEST_OUT/guest-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/guest-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
@@ -181,3 +192,6 @@ cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/usbfs-v4-kvm-summary.json"
 grep -q '"status": "pass"' "$OUT_DIR/usbfs-v4-kvm-summary.json"
 cat "$OUT_DIR/usbfs-v4-kvm-summary.json"
+test -f "$OUT_DIR/bt-wifi-v4-kvm-summary.json"
+grep -q '"status": "pass"' "$OUT_DIR/bt-wifi-v4-kvm-summary.json"
+cat "$OUT_DIR/bt-wifi-v4-kvm-summary.json"

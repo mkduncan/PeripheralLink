@@ -408,6 +408,33 @@ int32_t serial_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) 
     j["topology_key"] = (inst->is_virtual ? "virtual:serial:" : "native:serial:") + inst->port;
     j["settings"] = inst->settings.format();
     j["is_bluetooth_serial"] = inst->is_bt_serial;
+#if !defined(_WIN32)
+    if (!inst->is_virtual && inst->opened && inst->posix_fd >= 0) {
+        int m = 0;
+        if (::ioctl(inst->posix_fd, TIOCMGET, &m) == 0) {
+            uint32_t mask = 0;
+            if (m & TIOCM_DTR) mask |= PL_MODEM_DTR;
+            if (m & TIOCM_RTS) mask |= PL_MODEM_RTS;
+            if (m & TIOCM_CTS) mask |= PL_MODEM_CTS;
+            if (m & TIOCM_DSR) mask |= PL_MODEM_DSR;
+            if (m & TIOCM_CAR) mask |= PL_MODEM_DCD;
+            if (m & TIOCM_RNG) mask |= PL_MODEM_RI;
+            inst->modem_lines = mask;
+        }
+    }
+#else
+    if (!inst->is_virtual && inst->opened && inst->win_handle != INVALID_HANDLE_VALUE) {
+        DWORD ms = 0;
+        if (GetCommModemStatus(inst->win_handle, &ms)) {
+            uint32_t mask = inst->modem_lines & (PL_MODEM_DTR | PL_MODEM_RTS);
+            if (ms & MS_CTS_ON)  mask |= PL_MODEM_CTS;
+            if (ms & MS_DSR_ON)  mask |= PL_MODEM_DSR;
+            if (ms & MS_RLSD_ON) mask |= PL_MODEM_DCD;
+            if (ms & MS_RING_ON) mask |= PL_MODEM_RI;
+            inst->modem_lines = mask;
+        }
+    }
+#endif
     j["modem_lines"] = static_cast<int64_t>(inst->modem_lines);
     j["line_errors"] = static_cast<int64_t>(inst->line_errors);
     if (inst->is_virtual && inst->sim_mode == "reference_printer" && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
@@ -686,6 +713,24 @@ int32_t serial_available(PlTransportHandle h, size_t* out_bytes) {
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
     if (inst->is_virtual) { *out_bytes = inst->sim_rx_buf.size(); return PL_OK; }
+#if !defined(_WIN32)
+    if (inst->posix_fd >= 0) {
+        int n = 0;
+        if (::ioctl(inst->posix_fd, FIONREAD, &n) == 0 && n > 0) {
+            *out_bytes = static_cast<size_t>(n);
+            return PL_OK;
+        }
+    }
+#else
+    if (inst->win_handle != INVALID_HANDLE_VALUE) {
+        DWORD errs = 0;
+        COMSTAT cs{};
+        if (ClearCommError(inst->win_handle, &errs, &cs)) {
+            *out_bytes = static_cast<size_t>(cs.cbInQue);
+            return PL_OK;
+        }
+    }
+#endif
     *out_bytes = 0;
     return PL_OK;
 }
@@ -770,16 +815,146 @@ int32_t serial_discover(void* ctx, const char*, char* out_json, size_t* inout_le
     return PL_OK;
 }
 
+int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char* args_c,
+                          char* out_json, size_t* inout_len, uint32_t) {
+    auto* inst = static_cast<SerialInstance*>(h);
+    if (!inst || !action_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
+    std::string_view act(action_c);
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_ERR_NOT_OPEN;
+
+    auto read_lines = [&](uint32_t& out_mask) -> int32_t {
+        if (inst->is_virtual) {
+            out_mask = inst->modem_lines;
+            return PL_OK;
+        }
+#if defined(_WIN32)
+        DWORD ms = 0;
+        if (!GetCommModemStatus(inst->win_handle, &ms)) return PL_ERR_IO;
+        uint32_t mask = inst->modem_lines & (PL_MODEM_DTR | PL_MODEM_RTS);
+        if (ms & MS_CTS_ON)  mask |= PL_MODEM_CTS;
+        if (ms & MS_DSR_ON)  mask |= PL_MODEM_DSR;
+        if (ms & MS_RLSD_ON) mask |= PL_MODEM_DCD;
+        if (ms & MS_RING_ON) mask |= PL_MODEM_RI;
+        inst->modem_lines = mask;
+        out_mask = mask;
+        return PL_OK;
+#else
+        int m = 0;
+        if (::ioctl(inst->posix_fd, TIOCMGET, &m) != 0) {
+            return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
+        }
+        uint32_t mask = 0;
+        if (m & TIOCM_DTR) mask |= PL_MODEM_DTR;
+        if (m & TIOCM_RTS) mask |= PL_MODEM_RTS;
+        if (m & TIOCM_CTS) mask |= PL_MODEM_CTS;
+        if (m & TIOCM_DSR) mask |= PL_MODEM_DSR;
+        if (m & TIOCM_CAR) mask |= PL_MODEM_DCD;
+        if (m & TIOCM_RNG) mask |= PL_MODEM_RI;
+        inst->modem_lines = mask;
+        out_mask = mask;
+        return PL_OK;
+#endif
+    };
+
+    auto lines_to_json = [](uint32_t mask) {
+        JsonValue j = JsonValue::object();
+        j["lines_mask"] = static_cast<int64_t>(mask);
+        j["dtr"] = (mask & PL_MODEM_DTR) != 0u;
+        j["rts"] = (mask & PL_MODEM_RTS) != 0u;
+        j["cts"] = (mask & PL_MODEM_CTS) != 0u;
+        j["dsr"] = (mask & PL_MODEM_DSR) != 0u;
+        j["dcd"] = (mask & PL_MODEM_DCD) != 0u;
+        j["ri"]  = (mask & PL_MODEM_RI) != 0u;
+        return j;
+    };
+
+    JsonValue out = JsonValue::object();
+    if (act == "get_modem_lines") {
+        uint32_t mask = 0;
+        int32_t rc = read_lines(mask);
+        if (rc != PL_OK) return rc;
+        out = lines_to_json(mask);
+    } else if (act == "set_modem_lines") {
+        auto j = parse_json(args_c ? args_c : "{}");
+        if (!j || !j->is_object()) return PL_ERR_INVALID_ARG;
+        bool has_dtr = false, dtr_val = false;
+        bool has_rts = false, rts_val = false;
+        if (auto* v = j->find("dtr"); v && v->is_bool()) { has_dtr = true; dtr_val = v->as_bool(); }
+        if (auto* v = j->find("rts"); v && v->is_bool()) { has_rts = true; rts_val = v->as_bool(); }
+        if (inst->is_virtual) {
+            if (has_dtr) { if (dtr_val) inst->modem_lines |= PL_MODEM_DTR; else inst->modem_lines &= ~PL_MODEM_DTR; }
+            if (has_rts) { if (rts_val) inst->modem_lines |= PL_MODEM_RTS; else inst->modem_lines &= ~PL_MODEM_RTS; }
+            out = lines_to_json(inst->modem_lines);
+        } else {
+#if defined(_WIN32)
+            if (has_dtr) {
+                if (!EscapeCommFunction(inst->win_handle, dtr_val ? SETDTR : CLRDTR)) return PL_ERR_IO;
+                if (dtr_val) inst->modem_lines |= PL_MODEM_DTR; else inst->modem_lines &= ~PL_MODEM_DTR;
+            }
+            if (has_rts) {
+                if (!EscapeCommFunction(inst->win_handle, rts_val ? SETRTS : CLRRTS)) return PL_ERR_IO;
+                if (rts_val) inst->modem_lines |= PL_MODEM_RTS; else inst->modem_lines &= ~PL_MODEM_RTS;
+            }
+#else
+            int m = 0;
+            if (::ioctl(inst->posix_fd, TIOCMGET, &m) != 0) {
+                return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
+            }
+            if (has_dtr) { if (dtr_val) m |= TIOCM_DTR; else m &= ~TIOCM_DTR; }
+            if (has_rts) { if (rts_val) m |= TIOCM_RTS; else m &= ~TIOCM_RTS; }
+            if (::ioctl(inst->posix_fd, TIOCMSET, &m) != 0) {
+                return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
+            }
+#endif
+            uint32_t mask = 0;
+            int32_t rc = read_lines(mask);
+            if (rc != PL_OK) return rc;
+            out = lines_to_json(mask);
+        }
+    } else if (act == "send_break") {
+        uint32_t dur_ms = 250;
+        if (auto j = parse_json(args_c ? args_c : "{}"); j && j->is_object()) {
+            if (auto* v = j->find("duration_ms"); v && v->is_int()) {
+                int64_t dv = v->as_int();
+                if (dv >= 1 && dv <= 5000) dur_ms = static_cast<uint32_t>(dv);
+            }
+        }
+        if (!inst->is_virtual) {
+#if defined(_WIN32)
+            if (!SetCommBreak(inst->win_handle)) return PL_ERR_IO;
+            Sleep(dur_ms);
+            if (!ClearCommBreak(inst->win_handle)) return PL_ERR_IO;
+#else
+            if (::tcsendbreak(inst->posix_fd, 0) != 0) {
+                return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
+            }
+#endif
+        }
+        out["break_sent"] = true;
+        out["duration_ms"] = static_cast<int64_t>(dur_ms);
+    } else {
+        return PL_ERR_UNSUPPORTED;
+    }
+
+    std::string s = out.dump();
+    if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+    std::memcpy(out_json, s.data(), s.size() + 1);
+    *inout_len = s.size();
+    return PL_OK;
+}
+
 int32_t serial_shutdown(void* ctx) {
     delete static_cast<SerialProviderCtx*>(ctx);
     return PL_OK;
 }
 
 const char* const kSerialSchemes[] = {"serial", "sim-serial", nullptr};
-const char* const kSerialCaps[]    = {"device", "stream", nullptr};
+const char* const kSerialCaps[]    = {"device", "stream", "management", nullptr};
 
-const PlDeviceVTableV1 kSerialDevVt = {&serial_open, &serial_close, &serial_reset, &serial_get_info, &serial_get_state};
-const PlStreamVTableV1 kSerialStrVt = {&serial_write, &serial_read, &serial_drain, &serial_flush, &serial_available};
+const PlDeviceVTableV1     kSerialDevVt  = {&serial_open, &serial_close, &serial_reset, &serial_get_info, &serial_get_state};
+const PlStreamVTableV1     kSerialStrVt  = {&serial_write, &serial_read, &serial_drain, &serial_flush, &serial_available};
+const PlManagementVTableV1 kSerialMgmtVt = {&serial_mgmt_query};
 
 } // namespace
 
@@ -805,6 +980,7 @@ PlProviderDescriptorV1 make_serial_provider_descriptor(std::shared_ptr<Simulatio
     d.shutdown = &serial_shutdown;
     d.device_vtable = &kSerialDevVt;
     d.stream_vtable = &kSerialStrVt;
+    d.management_vtable = &kSerialMgmtVt;
     return d;
 }
 
