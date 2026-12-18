@@ -164,6 +164,7 @@ done
     "$IO_ROOT/stage/bin/test_linux_bt_wifi_v4" \
         --out-json "$GUEST_OUT/bt-wifi-v4-kvm-summary.json"
 } | tee "$GUEST_OUT/bt-wifi-v4-test.log" || {
+    dmesg > "$GUEST_OUT/guest-dmesg.txt" 2>/dev/null || true
     cp -f /tmp/pl_btvirt_v4.log /tmp/pl_hostapd_v4.log "$GUEST_OUT/" 2>/dev/null || true
     cat /tmp/pl_btvirt_v4.log 2>/dev/null || true
     cat /tmp/pl_hostapd_v4.log 2>/dev/null || true
