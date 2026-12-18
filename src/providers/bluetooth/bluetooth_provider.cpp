@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -35,8 +36,14 @@
   #ifndef BTPROTO_L2CAP
     #define BTPROTO_L2CAP 0
   #endif
+  #ifndef BTPROTO_HCI
+    #define BTPROTO_HCI 1
+  #endif
   #ifndef BTPROTO_RFCOMM
     #define BTPROTO_RFCOMM 3
+  #endif
+  #ifndef HCIGETDEVINFO
+    #define HCIGETDEVINFO _IOR('H', 211, int)
   #endif
   #ifndef BT_SECURITY
     #define BT_SECURITY 4
@@ -93,6 +100,38 @@ struct PlBtSecurity {
     uint8_t level;
     uint8_t key_size;
 };
+
+struct PlHciDevInfo {
+    uint16_t dev_id;
+    char name[8];
+    PlBdAddr bdaddr;
+    uint32_t flags;
+    uint8_t type;
+    uint8_t features[8];
+    uint32_t pkt_type;
+    uint32_t link_policy;
+    uint32_t link_mode;
+    uint16_t acl_mtu;
+    uint16_t acl_pkts;
+    uint16_t sco_mtu;
+    uint16_t sco_pkts;
+    uint32_t stat[10];
+};
+
+std::string query_hci_bdaddr(uint16_t dev_id) {
+    int fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+    if (fd < 0) return {};
+    PlHciDevInfo di{};
+    di.dev_id = dev_id;
+    int rc = ::ioctl(fd, HCIGETDEVINFO, &di);
+    ::close(fd);
+    if (rc != 0) return {};
+    char buf[18];
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  di.bdaddr.b[5], di.bdaddr.b[4], di.bdaddr.b[3],
+                  di.bdaddr.b[2], di.bdaddr.b[1], di.bdaddr.b[0]);
+    return std::string(buf);
+}
 
 inline uint16_t pl_bt_htole16(uint16_t v) noexcept {
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -889,23 +928,32 @@ int32_t bt_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
         arr.push_back(std::move(d));
     }
 #if defined(__linux__)
-    /* Read-only Linux kernel Bluetooth controller enumeration via /sys/class/bluetooth */
+    /* Read-only Linux kernel Bluetooth controller enumeration via /sys/class/bluetooth + HCIGETDEVINFO */
     if (DIR* dir = ::opendir("/sys/class/bluetooth")) {
         struct dirent* ent = nullptr;
         while ((ent = ::readdir(dir)) != nullptr) {
             std::string name(ent->d_name);
-            if (!name.starts_with("hci")) continue;
+            if (!name.starts_with("hci") || name.size() <= 3) continue;
+            bool all_digits = true;
+            for (size_t i = 3; i < name.size(); ++i) {
+                if (name[i] < '0' || name[i] > '9') { all_digits = false; break; }
+            }
+            if (!all_digits) continue;
+            unsigned long idx = std::strtoul(name.c_str() + 3, nullptr, 10);
+            if (idx > 65535ul) continue;
             std::string base = "/sys/class/bluetooth/" + name;
-            std::string addr = read_sysfs_line(base + "/address");
             std::string btype = read_sysfs_line(base + "/type");
-            if (addr.empty()) continue;
+            std::string addr = query_hci_bdaddr(static_cast<uint16_t>(idx));
+            if (addr.empty()) addr = read_sysfs_line(base + "/address");
             std::transform(addr.begin(), addr.end(), addr.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             JsonValue d = JsonValue::object();
             d["logical_device_id"] = "native-bt-" + name;
             d["topology_key"] = "native:bt:" + name;
             d["transport_kind"] = "bluetooth";
-            d["display_name"] = "Linux Bluetooth " + name + " (" + addr + ")";
+            d["display_name"] = addr.empty()
+                ? ("Linux Bluetooth " + name)
+                : ("Linux Bluetooth " + name + " (" + addr + ")");
             d["bt_address"] = addr;
             d["controller"] = name;
             d["controller_type"] = btype;

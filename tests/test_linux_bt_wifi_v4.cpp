@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -40,8 +41,14 @@
 #ifndef BTPROTO_L2CAP
 #define BTPROTO_L2CAP 0
 #endif
+#ifndef BTPROTO_HCI
+#define BTPROTO_HCI 1
+#endif
 #ifndef BTPROTO_RFCOMM
 #define BTPROTO_RFCOMM 3
+#endif
+#ifndef HCIGETDEVINFO
+#define HCIGETDEVINFO _IOR('H', 211, int)
 #endif
 #ifndef BT_SECURITY
 #define BT_SECURITY 4
@@ -56,6 +63,37 @@ struct BdAddr { uint8_t b[6]; };
 struct SockAddrRc { sa_family_t rc_family; BdAddr rc_bdaddr; uint8_t rc_channel; };
 struct SockAddrL2 { sa_family_t l2_family; uint16_t l2_psm; BdAddr l2_bdaddr; uint16_t l2_cid; uint8_t l2_bdaddr_type; };
 struct BtSecurity { uint8_t level; uint8_t key_size; };
+struct HciDevInfo {
+    uint16_t dev_id;
+    char name[8];
+    BdAddr bdaddr;
+    uint32_t flags;
+    uint8_t type;
+    uint8_t features[8];
+    uint32_t pkt_type;
+    uint32_t link_policy;
+    uint32_t link_mode;
+    uint16_t acl_mtu;
+    uint16_t acl_pkts;
+    uint16_t sco_mtu;
+    uint16_t sco_pkts;
+    uint32_t stat[10];
+};
+
+std::string query_hci_addr(uint16_t idx) {
+    int fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+    if (fd < 0) return {};
+    HciDevInfo di{};
+    di.dev_id = idx;
+    int rc = ::ioctl(fd, HCIGETDEVINFO, &di);
+    ::close(fd);
+    if (rc != 0) return {};
+    char buf[18];
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  di.bdaddr.b[5], di.bdaddr.b[4], di.bdaddr.b[3],
+                  di.bdaddr.b[2], di.bdaddr.b[1], di.bdaddr.b[0]);
+    return std::string(buf);
+}
 
 bool parse_bd(std::string_view s, BdAddr& out) {
     if (s.size() != 17) return false;
@@ -194,8 +232,8 @@ int main(int argc, char** argv) {
         std::string launch = btvirt_bin + " -l2 >/tmp/pl_btvirt_v4.log 2>&1 & echo $! > /tmp/pl_btvirt_v4.pid";
         (void)run_cmd(launch);
 
-        bool ready = wait_for_file("/sys/class/bluetooth/hci0/address", 5000) &&
-                     wait_for_file("/sys/class/bluetooth/hci1/address", 5000);
+        bool ready = wait_for_file("/sys/class/bluetooth/hci0", 5000) &&
+                     wait_for_file("/sys/class/bluetooth/hci1", 5000);
         const std::string srv_addr = "00:00:5E:00:53:20";
         const std::string cli_addr = "00:00:5E:00:53:21";
         if (ready) {
@@ -215,8 +253,10 @@ int main(int argc, char** argv) {
             (void)run_cmd("btmgmt --index 1 power on >/dev/null 2>&1 || true");
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-            std::string actual0 = to_upper(read_file_trim("/sys/class/bluetooth/hci0/address"));
-            std::string actual1 = to_upper(read_file_trim("/sys/class/bluetooth/hci1/address"));
+            std::string actual0 = to_upper(query_hci_addr(0));
+            std::string actual1 = to_upper(query_hci_addr(1));
+            if (actual0.empty()) actual0 = to_upper(read_file_trim("/sys/class/bluetooth/hci0/address"));
+            if (actual1.empty()) actual1 = to_upper(read_file_trim("/sys/class/bluetooth/hci1/address"));
             std::cout << "hci0=" << actual0 << " hci1=" << actual1 << "\n";
 
             auto devs = reg.discover_kind("bluetooth");
@@ -358,6 +398,7 @@ int main(int argc, char** argv) {
             }
         } else {
             std::cerr << "ERROR: hci0/hci1 did not appear\n";
+            (void)run_cmd("ls -la /sys/class/bluetooth /dev/vhci 2>&1 || true");
         }
         (void)run_cmd("if [ -f /tmp/pl_btvirt_v4.pid ]; then kill $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null || true; fi");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
