@@ -125,7 +125,9 @@ def scan_text(
     allowed_str = ", ".join(f"0x{v}" for v in sorted(allowed_vids))
     for m in USB_VID_RE.finditer(text):
         vid = m.group(1).upper()
-        if vid not in allowed_vids:
+        # 0x0000 is the USB-IF reserved/null VID (e.g. Windows PnP USB\VID_0000&PID_000x enumeration fallback),
+        # matching JSON_VID_RE below which already exempts val == 0.
+        if vid != "0000" and vid not in allowed_vids:
             findings.append((location, f"Disallowed USB Vendor ID (allowed: {allowed_str})", m.group(0)))
 
     for m in JSON_VID_RE.finditer(text):
@@ -177,7 +179,7 @@ def scan_git_history(
     check_process_language: bool,
     allow_emails: set[str],
 ) -> None:
-    if not os.path.isdir(os.path.join(repo_root, ".git")):
+    if not os.path.exists(os.path.join(repo_root, ".git")):
         return
 
     # 1. Scan added lines across every reachable commit diff (no file exclusions)
