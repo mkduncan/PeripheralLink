@@ -1,7 +1,7 @@
 # PeripheralLink Extension API & Provider Plugin Specification
 
 **Owner:** PeripheralLink Maintainers.  
-**ABI Version:** `PL_EXTENSION_ABI_VERSION = 1` (`include/pl/extension_abi.h`).
+**ABI Version:** `PL_EXTENSION_ABI_VERSION = 2` (`PL_EXTENSION_ABI_VERSION_V1 = 1` remains supported; `include/pl/extension_abi.h`).
 
 ---
 
@@ -25,8 +25,8 @@
 
 ```c
 typedef struct PlProviderDescriptorV1 {
-    uint32_t struct_size;               /* Must equal sizeof(PlProviderDescriptorV1) */
-    uint32_t abi_version;               /* Must equal PL_EXTENSION_ABI_VERSION (1) */
+    uint32_t struct_size;               /* Must equal v1 prefix size (ABI 1) or sizeof(PlProviderDescriptorV1) (ABI 2) */
+    uint32_t abi_version;               /* PL_EXTENSION_ABI_VERSION_V1 (1) or PL_EXTENSION_ABI_VERSION_V2 (2) */
     const char* provider_id;            /* Unique reverse-DNS or short ID, e.g. "io.github.mkduncan.peripherallink.ext.rfc2217" */
     const char* transport_kind;         /* Open transport kind string, e.g. "rfc2217" */
     const char* display_name;           /* Human-readable name for Studio / CLI */
@@ -60,6 +60,7 @@ typedef struct PlProviderDescriptorV1 {
     const PlGattAttributeVTableV1* gatt_vtable;
     const PlRawFrameVTableV1* frame_vtable;
     const PlManagementVTableV1* management_vtable;
+    const PlUsbEndpointVTableV2* usb_vtable_v2; /* ABI v2 only: cancel-aware USB table (V1 unchanged from v0.1.2) */
 } PlProviderDescriptorV1;
 ```
 

@@ -72,7 +72,7 @@ public:
     };
 
 private:
-    VoidResult register_provider_internal(const PlProviderDescriptorV1& desc,
+    VoidResult register_provider_internal(const PlProviderDescriptorV1* desc,
                                           bool dynamic_plugin,
                                           std::string plugin_path,
                                           void* native_module);

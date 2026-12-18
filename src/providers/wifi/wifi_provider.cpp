@@ -16,7 +16,9 @@
   #include <windows.h>
   #include <wlanapi.h>
 #elif defined(__linux__)
+  #include <cstdlib>
   #include <errno.h>
+  #include <limits.h>
   #include <linux/genetlink.h>
   #include <linux/netlink.h>
   #include <linux/nl80211.h>
@@ -37,6 +39,17 @@
 
 namespace pl {
 namespace {
+
+#if defined(__linux__)
+bool is_mac80211_hwsim_iface(const std::string& ifname) {
+    char resolved[PATH_MAX] = {};
+    std::string p = "/sys/class/net/" + ifname + "/device";
+    if (::realpath(p.c_str(), resolved)) {
+        return std::string_view(resolved).find("mac80211_hwsim") != std::string_view::npos;
+    }
+    return false;
+}
+#endif
 
 constexpr const char* kWifiConfigSchema = R"json({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -566,6 +579,15 @@ int32_t wifi_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["ssid"] = inst->current_ssid;
     j["rssi_dbm"] = static_cast<int64_t>(inst->rssi_dbm);
     j["security_type"] = inst->security_type;
+    if (inst->is_virtual) {
+        j["fidelity"] = "V1";
+    } else {
+#if defined(__linux__)
+        j["fidelity"] = is_mac80211_hwsim_iface(inst->adapter) ? "V4" : "unverified";
+#else
+        j["fidelity"] = "unverified";
+#endif
+    }
     j["ip_stack_note"] = "IP traffic reuses Ethernet/IP provider without duplication (Section 7.6)";
     std::string s = j.dump();
     if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
@@ -786,7 +808,7 @@ int32_t wifi_discover(void*, const char*, char* out_json, size_t* inout_len) {
                         d["transport_kind"] = "wifi";
                         d["display_name"] = std::string(desc);
                         d["is_virtual"] = false;
-                        d["fidelity"] = "V0";
+                        d["fidelity"] = "unverified";
                         arr.push_back(std::move(d));
                     }
                     pFree(list);
@@ -815,7 +837,7 @@ int32_t wifi_discover(void*, const char*, char* out_json, size_t* inout_len) {
                 d["mac"] = fi.mac;
                 d["frequency_mhz"] = static_cast<int64_t>(fi.freq_mhz);
                 d["is_virtual"] = false;
-                d["fidelity"] = "V0";
+                d["fidelity"] = is_mac80211_hwsim_iface(fi.ifname) ? "V4" : "unverified";
                 arr.push_back(std::move(d));
             }
         }

@@ -271,8 +271,10 @@ void test_linux_usbfs_synthetic_sysfs_discovery() {
     write_txt(root / "usb1/idProduct", "0002\n");
     write_txt(root / "usb1/bDeviceClass", "09\n");
 
-    /* 1-1: sslb-like 0x1209:0x0006 with bulk endpoints across 2 interfaces */
-    fs::create_directories(root / "1-1");
+    /* 1-1: sslb-like 0x1209:0x0006 with bulk endpoints across 2 interfaces, symlinked under dummy_hcd.0 (V4) */
+    fs::path dummy_1_1 = root / "backing" / "dummy_hcd.0" / "usb1" / "1-1";
+    fs::create_directories(dummy_1_1);
+    fs::create_directory_symlink(dummy_1_1, root / "1-1");
     write_txt(root / "1-1/busnum", "1\n");
     write_txt(root / "1-1/devnum", "2\n");
     write_txt(root / "1-1/idVendor", "1209\n");
@@ -345,12 +347,12 @@ void test_linux_usbfs_synthetic_sysfs_discovery() {
     bool found_hid = false;
     for (const auto& d : *devs) {
         CHECK(!d.is_virtual);
-        CHECK(d.fidelity == pl::FidelityLevel::V4);
         CHECK(d.usb_vid != 0x1d6bu);
         CHECK(!d.bindings.empty());
         CHECK(d.bindings[0].driver_binding == "usbfs");
-        CHECK(d.bindings[0].fidelity == pl::FidelityLevel::V4);
         if (d.usb_pid == 0x0006u) {
+            CHECK(d.fidelity == pl::FidelityLevel::V4);
+            CHECK(d.bindings[0].fidelity == pl::FidelityLevel::V4);
             found_sslb = true;
             const auto& caps = d.bindings[0].capabilities;
             bool has_stream = std::find(caps.begin(), caps.end(), "stream") != caps.end();
@@ -358,11 +360,16 @@ void test_linux_usbfs_synthetic_sysfs_discovery() {
             CHECK(has_stream && has_ep);
             CHECK(d.bindings[0].locator == "usbfs:/dev/bus/usb/001/002");
         } else if (d.usb_pid == 0x0003u) {
+            CHECK(d.fidelity == pl::FidelityLevel::V0);
+            CHECK(d.bindings[0].fidelity == pl::FidelityLevel::V0);
             found_hid = true;
             const auto& caps = d.bindings[0].capabilities;
             bool has_stream = std::find(caps.begin(), caps.end(), "stream") != caps.end();
             bool has_ep = std::find(caps.begin(), caps.end(), "usb_endpoint") != caps.end();
             CHECK(!has_stream && has_ep);
+        } else {
+            CHECK(d.fidelity == pl::FidelityLevel::V0);
+            CHECK(d.bindings[0].fidelity == pl::FidelityLevel::V0);
         }
     }
     CHECK(found_sslb && found_hid);

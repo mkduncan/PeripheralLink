@@ -17,8 +17,10 @@ extern "C" {
  * through this exact public ABI with zero private core access.
  */
 
-#define PL_EXTENSION_ABI_VERSION UINT32_C(1)
-#define PL_PLUGIN_ENTRY_SYMBOL   "pl_provider_v1_init"
+#define PL_EXTENSION_ABI_VERSION_V1 UINT32_C(1)
+#define PL_EXTENSION_ABI_VERSION_V2 UINT32_C(2)
+#define PL_EXTENSION_ABI_VERSION    PL_EXTENSION_ABI_VERSION_V2
+#define PL_PLUGIN_ENTRY_SYMBOL      "pl_provider_v1_init"
 
 /* Fidelity level bitmask */
 #define PL_FIDELITY_V0 UINT32_C(0x00)
@@ -141,6 +143,24 @@ typedef struct PlUsbEndpointVTableV1 {
     int32_t (*control_transfer)(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req,
                                 uint16_t w_value, uint16_t w_index,
                                 uint8_t* data, uint16_t w_length, size_t* out_actual,
+                                uint32_t deadline_ms, int64_t* out_os_err);
+    int32_t (*bulk_transfer)(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
+                             size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err);
+    int32_t (*interrupt_transfer)(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
+                                  size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err);
+    int32_t (*clear_halt)(PlTransportHandle h, uint8_t endpoint, int64_t* out_os_err);
+} PlUsbEndpointVTableV1;
+
+/* Cancel-aware USB endpoint vtable (new table in ABI v2; V1 above is unchanged from v0.1.2). */
+typedef struct PlUsbEndpointVTableV2 {
+    uint32_t struct_size; /* Must equal sizeof(PlUsbEndpointVTableV2) */
+    uint32_t reserved;    /* Must be 0 */
+    int32_t (*get_descriptors_json)(PlTransportHandle h, char* out_json, size_t* inout_len);
+    int32_t (*claim_interface)(PlTransportHandle h, uint8_t iface_num, uint8_t alt_setting);
+    int32_t (*release_interface)(PlTransportHandle h, uint8_t iface_num);
+    int32_t (*control_transfer)(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req,
+                                uint16_t w_value, uint16_t w_index,
+                                uint8_t* data, uint16_t w_length, size_t* out_actual,
                                 uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
                                 int64_t* out_os_err);
     int32_t (*bulk_transfer)(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
@@ -150,7 +170,7 @@ typedef struct PlUsbEndpointVTableV1 {
                                   size_t* out_actual, uint32_t deadline_ms,
                                   PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err);
     int32_t (*clear_halt)(PlTransportHandle h, uint8_t endpoint, int64_t* out_os_err);
-} PlUsbEndpointVTableV1;
+} PlUsbEndpointVTableV2;
 
 typedef struct PlGattAttributeVTableV1 {
     int32_t (*discover_services_json)(PlTransportHandle h, char* out_json, size_t* inout_len, uint32_t deadline_ms);
@@ -205,6 +225,8 @@ typedef struct PlProviderDescriptorV1 {
     const PlGattAttributeVTableV1* gatt_vtable;
     const PlRawFrameVTableV1*      frame_vtable;
     const PlManagementVTableV1*    management_vtable;
+    /* Added in ABI v2 (only read when abi_version >= PL_EXTENSION_ABI_VERSION_V2 and struct_size >= sizeof(PlProviderDescriptorV1)). */
+    const PlUsbEndpointVTableV2*   usb_vtable_v2;
 } PlProviderDescriptorV1;
 
 typedef int32_t (*PlProviderV1InitFn)(const PlHostApiV1* host_api,

@@ -3,8 +3,8 @@
  * and Wi-Fi (nl80211) KVM Guest Verification.
  *
  * Runs strictly inside a disposable Linux KVM guest with:
- *   - hci_vhci + BlueZ btvirt (2 controllers using RFC 9542 00:00:5E:00:53:20/21)
- *   - mac80211_hwsim + hostapd (2 radios, synthetic SSID PL-Hwsim-TestNet)
+ *   - hci_vhci + BlueZ btvirt (2 controllers; requests RFC 9542 00:00:5E:00:53:20/21 via MGMT_OP_SET_PUBLIC_ADDRESS and logs exact status if hci_vhci lacks set_bdaddr)
+ *   - mac80211_hwsim + hostapd (2 radios, synthetic SSID PL-Hwsim-TestNet, RFC 9542 BSSID 00:00:5E:00:53:30)
  */
 
 #include <algorithm>
@@ -273,17 +273,38 @@ int mgmt_cmd_retry(int fd, uint16_t opcode, uint16_t index,
 /* Configure an HCI controller directly via kernel MGMT socket (bypassing btmgmt CLI
  * index-selection/output-ordering quirks) so HCI_AUTO_OFF is cleared cleanly and
  * both hci0 and hci1 remain powered & connectable across all test cycles. */
-bool configure_hci_mgmt(int mgmt_fd, uint16_t idx, bool discov) {
+/* Attempt to set the controller public address via MGMT_OP_SET_PUBLIC_ADDRESS (0x0039)
+ * while powered off. Returns kernel MGMT status byte (0 = success), or -1 on error. */
+const char* mgmt_status_name(int st) {
+    switch (st) {
+        case 0x00: return "Success";
+        case 0x01: return "Unknown Command";
+        case 0x02: return "Not Connected";
+        case 0x03: return "Failed";
+        case 0x0a: return "Busy";
+        case 0x0b: return "Rejected";
+        case 0x0c: return "Not Supported";
+        case 0x0d: return "Invalid Parameters";
+        case 0x0f: return "Not Powered";
+        case 0x11: return "Invalid Index";
+        default:   return "Other";
+    }
+}
+
+bool configure_hci_mgmt(int mgmt_fd, uint16_t idx, bool discov,
+                        const std::string& want_addr, int& out_set_addr_status) {
     constexpr uint16_t kOpReadInfo = 0x0004;
     constexpr uint16_t kOpSetPowered = 0x0005;
     constexpr uint16_t kOpSetDiscoverable = 0x0006;
     constexpr uint16_t kOpSetConnectable = 0x0007;
     constexpr uint16_t kOpSetSsp = 0x000B;
     constexpr uint16_t kOpSetBredr = 0x002A;
+    constexpr uint16_t kOpSetPublicAddress = 0x0039;
     constexpr uint32_t kPowered = 1u << 0;
     constexpr uint32_t kConnectable = 1u << 1;
     constexpr uint32_t kDiscoverable = 1u << 3;
     constexpr uint32_t kBredr = 1u << 7;
+    out_set_addr_status = -1;
 
     std::vector<uint8_t> data;
     int st = mgmt_cmd_retry(mgmt_fd, kOpReadInfo, idx, nullptr, 0, data);
@@ -301,6 +322,18 @@ bool configure_hci_mgmt(int mgmt_fd, uint16_t idx, bool discov) {
             std::cerr << "configure_hci_mgmt(" << idx << ") SET_POWERED(0) st=0x"
                       << std::hex << st << std::dec << "\n";
             return false;
+        }
+    }
+    BdAddr want_bd{};
+    if (parse_bd(want_addr, want_bd)) {
+        out_set_addr_status = mgmt_cmd_retry(mgmt_fd, kOpSetPublicAddress, idx, want_bd.b, 6, data);
+        if (out_set_addr_status == 0) {
+            std::cout << "hci" << idx << " MGMT_OP_SET_PUBLIC_ADDRESS(" << want_addr << ") -> Success\n";
+        } else {
+            std::cout << "hci" << idx << " MGMT_OP_SET_PUBLIC_ADDRESS(" << want_addr
+                      << ") -> status=0x" << std::hex << out_set_addr_status << std::dec
+                      << " (" << mgmt_status_name(out_set_addr_status)
+                      << "; kernel hci_vhci does not implement hdev->set_bdaddr so btvirt's default address remains)\n";
         }
     }
     st = mgmt_cmd_retry(mgmt_fd, kOpSetBredr, idx, &one, 1, data);
@@ -407,6 +440,9 @@ int main(int argc, char** argv) {
     bool wifi_status_ok = false;
     bool wifi_scan_ok = false;
     bool wifi_assoc_denied_ok = false;
+    int hci0_set_addr_status = -1;
+    int hci1_set_addr_status = -1;
+    std::string wifi_bssid_seen;
     int failures = 0;
 
     pl::DiagnosticsBus diag;
@@ -440,13 +476,11 @@ int main(int argc, char** argv) {
                      wait_for_file("/sys/class/bluetooth/hci1", 5000);
         const std::string srv_addr = "00:00:5E:00:53:20";
         const std::string cli_addr = "00:00:5E:00:53:21";
-        (void)srv_addr;
-        (void)cli_addr;
         int mgmt_fd = -1;
         if (ready) {
             mgmt_fd = open_mgmt_socket();
-            bool cfg0 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 0, true);
-            bool cfg1 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 1, false);
+            bool cfg0 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 0, true, srv_addr, hci0_set_addr_status);
+            bool cfg1 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 1, false, cli_addr, hci1_set_addr_status);
             if (!cfg0 || !cfg1) {
                 std::cerr << "ERROR: configure_hci_mgmt failed mgmt_fd=" << mgmt_fd
                           << " cfg0=" << cfg0 << " cfg1=" << cfg1 << "\n";
@@ -464,8 +498,8 @@ int main(int argc, char** argv) {
             bool found0 = false, found1 = false;
             if (devs) {
                 for (const auto& d : *devs) {
-                    if (d.logical_device_id == "native-bt-hci0") found0 = true;
-                    if (d.logical_device_id == "native-bt-hci1") found1 = true;
+                    if (d.logical_device_id == "native-bt-hci0" && d.fidelity == pl::FidelityLevel::V4) found0 = true;
+                    if (d.logical_device_id == "native-bt-hci1" && d.fidelity == pl::FidelityLevel::V4) found1 = true;
                 }
             }
             bt_discover_ok = found0 && found1;
@@ -658,8 +692,10 @@ int main(int argc, char** argv) {
     } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         (void)run_cmd("ip link set wlan0 down 2>/dev/null || true");
-        (void)run_cmd("ip link set wlan0 address 02:50:4c:57:00:01 2>/dev/null || true");
+        (void)run_cmd("ip link set wlan0 address 00:00:5e:00:53:30 2>/dev/null || true");
         (void)run_cmd("ip link set wlan0 up 2>/dev/null || true");
+        (void)run_cmd("ip link set wlan1 down 2>/dev/null || true");
+        (void)run_cmd("ip link set wlan1 address 00:00:5e:00:53:31 2>/dev/null || true");
         (void)run_cmd("ip link set wlan1 up 2>/dev/null || true");
         {
             std::ofstream hc("/tmp/pl_hostapd_v4.conf");
@@ -680,8 +716,8 @@ int main(int argc, char** argv) {
         bool fw0 = false, fw1 = false;
         if (wdevs) {
             for (const auto& d : *wdevs) {
-                if (d.logical_device_id == "native-wifi-wlan0") fw0 = true;
-                if (d.logical_device_id == "native-wifi-wlan1") fw1 = true;
+                if (d.logical_device_id == "native-wifi-wlan0" && d.fidelity == pl::FidelityLevel::V4) fw0 = true;
+                if (d.logical_device_id == "native-wifi-wlan1" && d.fidelity == pl::FidelityLevel::V4) fw1 = true;
             }
         }
         wifi_discover_ok = fw0 && fw1;
@@ -705,6 +741,9 @@ int main(int argc, char** argv) {
                             auto* sec = n.find("security");
                             if (ss && ss->as_string() == "PL-Hwsim-TestNet") {
                                 std::cout << "Found AP: " << n.dump() << "\n";
+                                if (auto* bs = n.find("bssid"); bs && bs->is_string()) {
+                                    wifi_bssid_seen = to_upper(bs->as_string());
+                                }
                                 if (sec && sec->as_string().find("WPA") != std::string::npos) {
                                     wifi_scan_ok = true;
                                 }
@@ -744,13 +783,16 @@ int main(int argc, char** argv) {
        << "    \"discover_ok\": " << (bt_discover_ok ? "true" : "false") << ",\n"
        << "    \"rfcomm_ok\": " << (bt_rfcomm_ok ? "true" : "false") << ",\n"
        << "    \"rfcomm_timeout_cancel_ok\": " << (bt_rfcomm_timeout_cancel_ok ? "true" : "false") << ",\n"
-       << "    \"l2cap_ok\": " << (bt_l2cap_ok ? "true" : "false") << "\n"
+       << "    \"l2cap_ok\": " << (bt_l2cap_ok ? "true" : "false") << ",\n"
+       << "    \"hci0_set_public_addr_status\": " << hci0_set_addr_status << ",\n"
+       << "    \"hci1_set_public_addr_status\": " << hci1_set_addr_status << "\n"
        << "  },\n"
        << "  \"wifi\": {\n"
        << "    \"discover_ok\": " << (wifi_discover_ok ? "true" : "false") << ",\n"
        << "    \"status_ok\": " << (wifi_status_ok ? "true" : "false") << ",\n"
        << "    \"scan_ok\": " << (wifi_scan_ok ? "true" : "false") << ",\n"
-       << "    \"assoc_denied_ok\": " << (wifi_assoc_denied_ok ? "true" : "false") << "\n"
+       << "    \"assoc_denied_ok\": " << (wifi_assoc_denied_ok ? "true" : "false") << ",\n"
+       << "    \"ap_bssid\": \"" << wifi_bssid_seen << "\"\n"
        << "  }\n"
        << "}\n";
     jf.close();
