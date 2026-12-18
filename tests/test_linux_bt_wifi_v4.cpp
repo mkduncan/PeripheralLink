@@ -172,6 +172,118 @@ int run_cmd(const std::string& cmd) {
     return rc;
 }
 
+std::string capture_cmd(const std::string& cmd, int* out_rc = nullptr) {
+    std::string out;
+    FILE* fp = ::popen(cmd.c_str(), "r");
+    if (!fp) {
+        if (out_rc) *out_rc = -1;
+        return out;
+    }
+    char buf[512];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+        out.append(buf, n);
+    }
+    int rc = ::pclose(fp);
+    if (out_rc) *out_rc = rc;
+    return out;
+}
+
+std::string get_hci_current_settings(int idx) {
+    int rc = -1;
+    std::string out = capture_cmd("btmgmt --index " + std::to_string(idx) + " info 2>&1", &rc);
+    if (rc != 0) return {};
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t nl = out.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
+        auto k = line.find("current settings:");
+        if (k != std::string::npos) {
+            return line.substr(k + std::strlen("current settings:"));
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return {};
+}
+
+bool has_setting(const std::string& settings, const std::string& tok) {
+    std::string padded = " " + settings + " ";
+    return padded.find(" " + tok + " ") != std::string::npos;
+}
+
+/* Wait for kernel HCI_SETUP to finish and power the controller on via MGMT
+ * so HCI_AUTO_OFF is cleared (swallowing 'btmgmt power on' during HCI_SETUP
+ * leaves the controller in temporary auto-off state, dropping powered/HCI_UP
+ * after HCI_AUTO_OFF_TIMEOUT and failing later connects with EHOSTUNREACH). */
+bool configure_hci(int idx, const std::string& pub_addr, bool discov) {
+    const std::string pfx = "btmgmt --index " + std::to_string(idx) + " ";
+    /* 1. Wait until index is visible in MGMT (HCI_SETUP complete) */
+    bool visible = false;
+    for (int i = 0; i < 100; ++i) {
+        int rc = -1;
+        std::string info = capture_cmd(pfx + "info 2>&1", &rc);
+        if (rc == 0 && info.find("current settings:") != std::string::npos) {
+            visible = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!visible) {
+        std::cerr << "configure_hci(" << idx << "): controller never became visible in btmgmt\n";
+        return false;
+    }
+
+    auto run_mgmt_retry = [&](const std::string& sub) -> bool {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            int rc = -1;
+            std::string out = capture_cmd(pfx + sub + " 2>&1", &rc);
+            if (rc == 0) return true;
+            if (out.find("Busy") == std::string::npos &&
+                out.find("In Progress") == std::string::npos &&
+                out.find("Invalid Index") == std::string::npos) {
+                std::cerr << "configure_hci(" << idx << ") '" << sub << "' rc=" << rc
+                          << " out=" << out;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        std::cerr << "configure_hci(" << idx << ") '" << sub << "' timed out retrying Busy\n";
+        return false;
+    };
+
+    /* 2. Power off explicitly and wait for 'powered' to clear */
+    (void)run_mgmt_retry("power off");
+    for (int i = 0; i < 40; ++i) {
+        if (!has_setting(get_hci_current_settings(idx), "powered")) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    /* 3. Optional public-addr (btvirt may not implement set_bdaddr) */
+    (void)capture_cmd(pfx + "public-addr " + pub_addr + " 2>&1");
+
+    /* 4. Configure BR/EDR, connectable, optional discoverable, SSP off, power on */
+    if (!run_mgmt_retry("bredr on")) return false;
+    if (!run_mgmt_retry("connectable on")) return false;
+    if (discov && !run_mgmt_retry("discov on")) return false;
+    if (!run_mgmt_retry("ssp off")) return false;
+    if (!run_mgmt_retry("power on")) return false;
+
+    /* 5. Verify final MGMT current settings */
+    for (int i = 0; i < 40; ++i) {
+        std::string cur = get_hci_current_settings(idx);
+        bool ok = has_setting(cur, "powered") && has_setting(cur, "connectable") &&
+                  (!discov || has_setting(cur, "discoverable"));
+        if (ok) {
+            std::cout << "hci" << idx << " configured: current settings:" << cur << std::endl;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::cerr << "configure_hci(" << idx << "): unexpected settings: "
+              << get_hci_current_settings(idx) << "\n";
+    return false;
+}
+
 std::string read_file_trim(const std::string& p) {
     std::ifstream f(p);
     std::string s;
@@ -272,21 +384,12 @@ int main(int argc, char** argv) {
         const std::string srv_addr = "00:00:5E:00:53:20";
         const std::string cli_addr = "00:00:5E:00:53:21";
         if (ready) {
-            (void)run_cmd("btmgmt --index 0 power off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 public-addr " + srv_addr + " >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 bredr on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 connectable on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 discov on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 ssp off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 0 power on >/dev/null 2>&1 || true");
-
-            (void)run_cmd("btmgmt --index 1 power off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 public-addr " + cli_addr + " >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 bredr on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 connectable on >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 ssp off >/dev/null 2>&1 || true");
-            (void)run_cmd("btmgmt --index 1 power on >/dev/null 2>&1 || true");
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            bool cfg0 = configure_hci(0, srv_addr, true);
+            bool cfg1 = configure_hci(1, cli_addr, false);
+            if (!cfg0 || !cfg1) {
+                std::cerr << "ERROR: configure_hci failed cfg0=" << cfg0 << " cfg1=" << cfg1 << "\n";
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
             std::string actual0 = to_upper(query_hci_addr(0));
             std::string actual1 = to_upper(query_hci_addr(1));
