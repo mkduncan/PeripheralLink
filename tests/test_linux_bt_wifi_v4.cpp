@@ -48,6 +48,12 @@
 #ifndef BTPROTO_RFCOMM
 #define BTPROTO_RFCOMM 3
 #endif
+#ifndef HCI_DEV_NONE
+#define HCI_DEV_NONE 0xffff
+#endif
+#ifndef HCI_CHANNEL_CONTROL
+#define HCI_CHANNEL_CONTROL 3
+#endif
 #ifndef HCIGETDEVINFO
 #define HCIGETDEVINFO _IOR('H', 211, int)
 #endif
@@ -64,6 +70,7 @@ struct BdAddr { uint8_t b[6]; };
 struct SockAddrRc { sa_family_t rc_family; BdAddr rc_bdaddr; uint8_t rc_channel; };
 struct SockAddrL2 { sa_family_t l2_family; uint16_t l2_psm; BdAddr l2_bdaddr; uint16_t l2_cid; uint8_t l2_bdaddr_type; };
 struct BtSecurity { uint8_t level; uint8_t key_size; };
+struct SockAddrHci { sa_family_t hci_family; unsigned short hci_dev; unsigned short hci_channel; };
 struct HciDevInfo {
     uint16_t dev_id;
     char name[8];
@@ -172,116 +179,160 @@ int run_cmd(const std::string& cmd) {
     return rc;
 }
 
-std::string capture_cmd(const std::string& cmd, int* out_rc = nullptr) {
-    std::string out;
-    FILE* fp = ::popen(cmd.c_str(), "r");
-    if (!fp) {
-        if (out_rc) *out_rc = -1;
-        return out;
-    }
-    char buf[512];
-    while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-        out.append(buf, n);
-    }
-    int rc = ::pclose(fp);
-    if (out_rc) *out_rc = rc;
-    return out;
+uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+void write_le16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
 }
 
-std::string get_hci_current_settings(int idx) {
-    int rc = -1;
-    std::string out = capture_cmd("btmgmt --index " + std::to_string(idx) + " info 2>&1", &rc);
-    if (rc != 0) return {};
-    size_t pos = 0;
-    while (pos < out.size()) {
-        size_t nl = out.find('\n', pos);
-        std::string line = (nl == std::string::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
-        auto k = line.find("current settings:");
-        if (k != std::string::npos) {
-            return line.substr(k + std::strlen("current settings:"));
-        }
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
+int open_mgmt_socket() {
+    int fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
+    if (fd < 0) return -1;
+    SockAddrHci sa{};
+    sa.hci_family = AF_BLUETOOTH;
+    sa.hci_dev = HCI_DEV_NONE;
+    sa.hci_channel = HCI_CHANNEL_CONTROL;
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+        ::close(fd);
+        return -1;
     }
-    return {};
+    return fd;
 }
 
-bool has_setting(const std::string& settings, const std::string& tok) {
-    std::string padded = " " + settings + " ";
-    return padded.find(" " + tok + " ") != std::string::npos;
-}
-
-/* Wait for kernel HCI_SETUP to finish and power the controller on via MGMT
- * so HCI_AUTO_OFF is cleared (swallowing 'btmgmt power on' during HCI_SETUP
- * leaves the controller in temporary auto-off state, dropping powered/HCI_UP
- * after HCI_AUTO_OFF_TIMEOUT and failing later connects with EHOSTUNREACH). */
-bool configure_hci(int idx, const std::string& pub_addr, bool discov) {
-    const std::string pfx = "btmgmt --index " + std::to_string(idx) + " ";
-    /* 1. Wait until index is visible in MGMT (HCI_SETUP complete) */
-    bool visible = false;
-    for (int i = 0; i < 100; ++i) {
-        int rc = -1;
-        std::string info = capture_cmd(pfx + "info 2>&1", &rc);
-        if (rc == 0 && info.find("current settings:") != std::string::npos) {
-            visible = true;
+/* Synchronous Linux Bluetooth MGMT (HCI_CHANNEL_CONTROL) transaction.
+ * Returns kernel MGMT status byte (0 = success), or -1 on transport/timeout error. */
+int mgmt_cmd(int fd, uint16_t opcode, uint16_t index,
+             const uint8_t* params, uint16_t param_len,
+             std::vector<uint8_t>& out_data, int timeout_ms = 5000) {
+    std::vector<uint8_t> req(6 + param_len);
+    write_le16(&req[0], opcode);
+    write_le16(&req[2], index);
+    write_le16(&req[4], param_len);
+    if (param_len > 0 && params) std::memcpy(&req[6], params, param_len);
+    if (::write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
+        std::cerr << "mgmt write opcode=0x" << std::hex << opcode << std::dec
+                  << " idx=" << index << " errno=" << errno << "\n";
+        return -1;
+    }
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    uint8_t buf[1024];
+    while (std::chrono::steady_clock::now() < end) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end - std::chrono::steady_clock::now()).count();
+        struct pollfd pfd{fd, POLLIN, 0};
+        int prc = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem)));
+        if (prc <= 0) {
+            if (prc < 0 && errno == EINTR) continue;
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (!visible) {
-        std::cerr << "configure_hci(" << idx << "): controller never became visible in btmgmt\n";
-        return false;
-    }
-
-    auto run_mgmt_retry = [&](const std::string& sub) -> bool {
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            int rc = -1;
-            std::string out = capture_cmd(pfx + sub + " 2>&1", &rc);
-            if (rc == 0) return true;
-            if (out.find("Busy") == std::string::npos &&
-                out.find("In Progress") == std::string::npos &&
-                out.find("Invalid Index") == std::string::npos) {
-                std::cerr << "configure_hci(" << idx << ") '" << sub << "' rc=" << rc
-                          << " out=" << out;
-                return false;
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 6) continue;
+        uint16_t ev = read_le16(&buf[0]);
+        uint16_t ev_idx = read_le16(&buf[2]);
+        uint16_t ev_len = read_le16(&buf[4]);
+        if (n < static_cast<ssize_t>(6 + ev_len)) continue;
+        if ((ev == 0x0001u || ev == 0x0002u) && ev_idx == index && ev_len >= 3) {
+            uint16_t resp_op = read_le16(&buf[6]);
+            if (resp_op == opcode) {
+                uint8_t status = buf[8];
+                out_data.assign(buf + 9, buf + 6 + ev_len);
+                return static_cast<int>(status);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
-        std::cerr << "configure_hci(" << idx << ") '" << sub << "' timed out retrying Busy\n";
+    }
+    std::cerr << "mgmt timeout opcode=0x" << std::hex << opcode << std::dec
+              << " idx=" << index << "\n";
+    return -1;
+}
+
+int mgmt_cmd_retry(int fd, uint16_t opcode, uint16_t index,
+                   const uint8_t* params, uint16_t param_len,
+                   std::vector<uint8_t>& out_data) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        int st = mgmt_cmd(fd, opcode, index, params, param_len, out_data);
+        if (st == 0) return 0;
+        /* Retry BUSY (0x0A), IN_PROGRESS (0x0E), INVALID_INDEX (0x11) during HCI_SETUP */
+        if (st != 0x0a && st != 0x0e && st != 0x11) return st;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    return 0x0a;
+}
+
+/* Configure an HCI controller directly via kernel MGMT socket (bypassing btmgmt CLI
+ * index-selection/output-ordering quirks) so HCI_AUTO_OFF is cleared cleanly and
+ * both hci0 and hci1 remain powered & connectable across all test cycles. */
+bool configure_hci_mgmt(int mgmt_fd, uint16_t idx, bool discov) {
+    constexpr uint16_t kOpReadInfo = 0x0004;
+    constexpr uint16_t kOpSetPowered = 0x0005;
+    constexpr uint16_t kOpSetDiscoverable = 0x0006;
+    constexpr uint16_t kOpSetConnectable = 0x0007;
+    constexpr uint16_t kOpSetSsp = 0x000B;
+    constexpr uint16_t kOpSetBredr = 0x002A;
+    constexpr uint32_t kPowered = 1u << 0;
+    constexpr uint32_t kConnectable = 1u << 1;
+    constexpr uint32_t kDiscoverable = 1u << 3;
+    constexpr uint32_t kBredr = 1u << 7;
+
+    std::vector<uint8_t> data;
+    int st = mgmt_cmd_retry(mgmt_fd, kOpReadInfo, idx, nullptr, 0, data);
+    if (st != 0 || data.size() < 17) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") READ_INFO failed st=0x"
+                  << std::hex << st << std::dec << " len=" << data.size() << "\n";
         return false;
-    };
-
-    /* 2. Power off explicitly and wait for 'powered' to clear */
-    (void)run_mgmt_retry("power off");
-    for (int i = 0; i < 40; ++i) {
-        if (!has_setting(get_hci_current_settings(idx), "powered")) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    uint32_t cur = read_le32(&data[13]);
 
-    /* 3. Optional public-addr (btvirt may not implement set_bdaddr) */
-    (void)capture_cmd(pfx + "public-addr " + pub_addr + " 2>&1");
-
-    /* 4. Configure BR/EDR, connectable, optional discoverable, SSP off, power on */
-    if (!run_mgmt_retry("bredr on")) return false;
-    if (!run_mgmt_retry("connectable on")) return false;
-    if (discov && !run_mgmt_retry("discov on")) return false;
-    if (!run_mgmt_retry("ssp off")) return false;
-    if (!run_mgmt_retry("power on")) return false;
-
-    /* 5. Verify final MGMT current settings */
-    for (int i = 0; i < 40; ++i) {
-        std::string cur = get_hci_current_settings(idx);
-        bool ok = has_setting(cur, "powered") && has_setting(cur, "connectable") &&
-                  (!discov || has_setting(cur, "discoverable"));
-        if (ok) {
-            std::cout << "hci" << idx << " configured: current settings:" << cur << std::endl;
-            return true;
+    uint8_t zero = 0, one = 1;
+    if (cur & kPowered) {
+        st = mgmt_cmd_retry(mgmt_fd, kOpSetPowered, idx, &zero, 1, data);
+        if (st != 0) {
+            std::cerr << "configure_hci_mgmt(" << idx << ") SET_POWERED(0) st=0x"
+                      << std::hex << st << std::dec << "\n";
+            return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    std::cerr << "configure_hci(" << idx << "): unexpected settings: "
-              << get_hci_current_settings(idx) << "\n";
-    return false;
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetBredr, idx, &one, 1, data);
+    if (st != 0 && st != 0x0d /* rejected if already fixed */) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_BREDR(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetSsp, idx, &zero, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_SSP(0) st=0x"
+                  << std::hex << st << std::dec << "\n";
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetConnectable, idx, &one, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_CONNECTABLE(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+        return false;
+    }
+    st = mgmt_cmd_retry(mgmt_fd, kOpSetPowered, idx, &one, 1, data);
+    if (st != 0) {
+        std::cerr << "configure_hci_mgmt(" << idx << ") SET_POWERED(1) st=0x"
+                  << std::hex << st << std::dec << "\n";
+        return false;
+    }
+    if (discov) {
+        uint8_t dp[3] = {1u, 0u, 0u}; /* discoverable=1 (general), timeout=0 (indefinite) */
+        st = mgmt_cmd_retry(mgmt_fd, kOpSetDiscoverable, idx, dp, 3, data);
+        if (st != 0) {
+            std::cerr << "configure_hci_mgmt(" << idx << ") SET_DISCOVERABLE(1) st=0x"
+                      << std::hex << st << std::dec << "\n";
+            return false;
+        }
+    }
+    uint32_t final_settings = (data.size() >= 4) ? read_le32(&data[0]) : 0u;
+    uint32_t want = kPowered | kConnectable | kBredr | (discov ? kDiscoverable : 0u);
+    std::cout << "hci" << idx << " MGMT configured: settings=0x" << std::hex << final_settings
+              << " want_mask=0x" << want << std::dec << std::endl;
+    return (final_settings & want) == want;
 }
 
 std::string read_file_trim(const std::string& p) {
@@ -383,11 +434,17 @@ int main(int argc, char** argv) {
                      wait_for_file("/sys/class/bluetooth/hci1", 5000);
         const std::string srv_addr = "00:00:5E:00:53:20";
         const std::string cli_addr = "00:00:5E:00:53:21";
+        (void)srv_addr;
+        (void)cli_addr;
+        int mgmt_fd = -1;
         if (ready) {
-            bool cfg0 = configure_hci(0, srv_addr, true);
-            bool cfg1 = configure_hci(1, cli_addr, false);
+            mgmt_fd = open_mgmt_socket();
+            bool cfg0 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 0, true);
+            bool cfg1 = (mgmt_fd >= 0) && configure_hci_mgmt(mgmt_fd, 1, false);
             if (!cfg0 || !cfg1) {
-                std::cerr << "ERROR: configure_hci failed cfg0=" << cfg0 << " cfg1=" << cfg1 << "\n";
+                std::cerr << "ERROR: configure_hci_mgmt failed mgmt_fd=" << mgmt_fd
+                          << " cfg0=" << cfg0 << " cfg1=" << cfg1 << "\n";
+                (void)run_cmd("btmgmt info 2>&1 || true");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
@@ -571,6 +628,10 @@ int main(int argc, char** argv) {
         } else {
             std::cerr << "ERROR: hci0/hci1 did not appear\n";
             (void)run_cmd("ls -la /sys/class/bluetooth /dev/vhci 2>&1 || true");
+        }
+        if (mgmt_fd >= 0) {
+            ::close(mgmt_fd);
+            mgmt_fd = -1;
         }
         (void)run_cmd("if [ -f /tmp/pl_btvirt_v4.pid ]; then kill $(cat /tmp/pl_btvirt_v4.pid) 2>/dev/null || true; fi");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
