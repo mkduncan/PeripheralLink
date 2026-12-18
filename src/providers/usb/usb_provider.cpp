@@ -21,6 +21,7 @@
   #endif
   #include <windows.h>
   #include <setupapi.h>
+  #include <cfgmgr32.h>
   #include <winspool.h>
   #include <winioctl.h>
   /* USBPRINT device interface GUID {28D78FAD-5A12-11D1-AE5B-0000F803A8C2} (documented WDK usbprint.h) */
@@ -459,6 +460,7 @@ struct WinUsbDiscoveredDevice {
     std::string service;
     uint16_t vid{0};
     uint16_t pid{0};
+    bool is_pl_vusb{false};
 };
 
 std::string get_dev_reg_prop_str(HDEVINFO set, SP_DEVINFO_DATA* did, DWORD prop) {
@@ -539,6 +541,25 @@ void collect_iface_guid_devices(const GUID& guid, bool require_winusb_service,
         entry.manufacturer = get_dev_reg_prop_str(set, &did, SPDRP_MFG);
         entry.service = svc;
         parse_vid_pid_from_id(entry.instance_id.empty() ? entry.device_path : entry.instance_id, entry.vid, entry.pid);
+        if (entry.vid == 0x1209u && entry.pid == 0x0004u && to_lower_ascii(entry.service) == "winusb") {
+            DEVINST cur = did.DevInst;
+            for (int depth = 0; depth < 4; ++depth) {
+                DEVINST parent = 0;
+                if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS) break;
+                char pbuf[512] = {};
+                if (CM_Get_Device_IDA(parent, pbuf, static_cast<ULONG>(sizeof(pbuf)), 0) == CR_SUCCESS) {
+                    std::string up = pbuf;
+                    for (char& ch : up) {
+                        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                    }
+                    if (up.rfind("ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\", 0) == 0) {
+                        entry.is_pl_vusb = true;
+                        break;
+                    }
+                }
+                cur = parent;
+            }
+        }
         out.push_back(std::move(entry));
     }
     SetupDiDestroyDeviceInfoList(set);
@@ -639,6 +660,7 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
     if (cancelled || timed_out) {
         if (!is_ctrl) {
             (void)api.abort_pipe(iface_h, pipe_id);
+            (void)win_compat::cancel_io_ex(dev_h, &ov);
         } else {
             (void)win_compat::cancel_io_ex(dev_h, &ov);
         }
@@ -2532,8 +2554,9 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
             d["usb_vid"] = static_cast<int64_t>(wd.vid);
             d["usb_pid"] = static_cast<int64_t>(wd.pid);
             d["is_virtual"] = false;
-            /* Reported as unverified until pl_vusb passes on both Windows CI rigs. */
-            d["fidelity"] = "unverified";
+            /* Report V4 strictly for PeripheralLink's verified pl_vusb WinUSB devnode; never for physical devices. */
+            const char* fid = wd.is_pl_vusb ? "V4" : "unverified";
+            d["fidelity"] = fid;
 
             JsonValue bs = JsonValue::array();
             JsonValue b = JsonValue::object();
@@ -2541,7 +2564,7 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
             b["locator"] = "winusb:" + wd.device_path;
             b["driver_binding"] = "winusb";
             b["is_virtual"] = false;
-            b["fidelity"] = "unverified";
+            b["fidelity"] = fid;
             b["priority"] = 20;
             JsonValue caps = JsonValue::array();
             caps.push_back("device");
@@ -2663,7 +2686,7 @@ PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHu
     d.provider_id = "io.github.mkduncan.peripherallink.usb";
     d.transport_kind = "usb";
     d.display_name = "USB (Printer Class, WinUSB, USBPRINT, PrintQueue, Linux usbfs, CDC, HID, Vendor, Composite)";
-    d.version = "0.1.2";
+    d.version = "0.2.0";
     d.uri_schemes = kUsbSchemes;
     d.capabilities = kUsbCaps;
     d.config_schema_json = kUsbConfigSchema;

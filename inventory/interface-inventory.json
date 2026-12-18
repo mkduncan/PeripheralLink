@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.1.2",
+  "release": "0.2.0",
   "generated_at": "2026-12-07T07:02:47Z",
   "status_vocabulary": {
     "canonical": [
@@ -13,7 +13,7 @@
     "architectural_non_target_marker": "not_applicable",
     "policy": "Every evaluated target uses strictly five canonical statuses (verified, implemented but unverified, experimental, blocked, deferred). Fidelity levels outside a backend-specific item's architectural scope (for example, V4 USB controller emulation on V3-only VHF or PTY) are marked 'not_applicable'."
   },
-  "stage_note": "Pre-1.0 (v0.1.2) interface inventory. Every evaluated cell uses canonical statuses (verified, implemented but unverified, experimental, blocked, deferred) plus 'not_applicable' for architecturally out-of-scope fidelity cells.",
+  "stage_note": "Pre-1.0 (v0.2.0) interface inventory. Every evaluated cell uses canonical statuses (verified, implemented but unverified, experimental, blocked, deferred) plus 'not_applicable' for architecturally out-of-scope fidelity cells.",
   "entries": [
     {
       "id": "serial-rs232",
@@ -287,23 +287,22 @@
       "status_by_fidelity": {
         "V1": "not_applicable",
         "V2": "verified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, UMDF 2.33), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), and hosted windows-2025 load with framework verifier enabled (49080355806: VerifierOn=1, HELLO + PING) pass; no COM port or serial data yet.",
+      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.2.0 (0389b87): UMDF 2.33 driver test-signed with a throwaway certificate and loaded with framework verifier enabled on hosted windows-2025 (50311844823) and Server 2025 Eval KVM (50311844841); COM3, serial IOCTLs, .NET SerialPort oracle, and pinned-SDK pl-cli.exe parity pass.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test + hosted driver load",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
       ],
-      "limitations": "Requires test-signing inside a disposable Windows VM (never on developer host) or WHQL/EV signing for production.",
+      "limitations": "Requires test-signing with a throwaway certificate inside a disposable Windows VM (never on a developer host); production release requires separate EV attestation.",
       "blockers": [
-        "COM port naming and ~30 serial IOCTLs open"
+        "No physical hardware / EV attestation (V5)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "implemented but unverified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       }
@@ -484,15 +483,16 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Generic bulk/control/interrupt USB path verified at V1 (simulated) and V4 on Linux via direct-ioctl usbfs (50245989443, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 pattern=0/pattern=1/loopback/timeout/cancel, zero new dependencies); Windows WinUSB and macOS IOKit remain unverified.",
+      "stage_note": "Verified at V1 (simulated), V4 on Linux via direct-ioctl usbfs (50276575626, dummy_hcd sslb/printer/acm), and V4 on Windows via dynamic winusb.dll strictly against pl_vusb (PeripheralLink-Virtualization v0.2.0 0389b87, hosted 50311844823 and KVM 50311844841, 1..4096 B + ZLP, EP0, timeout, WinUsb_AbortPipe cancel); physical devices report unverified; macOS IOKit unimplemented.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50245989443, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_linux_usbfs_gadget_v4 (50276575626)",
+        "test_windows_winusb_v4 (Virt 50311844823, 50311844841, docs/evidence/winusb-v4-hosted.json, docs/evidence/winusb-v4-guest.json)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
         "No physical USB hardware (V5)",
-        "Windows WinUSB live binding open (Windows V4)"
+        "macOS IOKit unimplemented"
       ],
       "status": {
         "V1": "verified",
@@ -959,23 +959,22 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + UdeCx 1.1), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + PING), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; presents a controller with no child device yet.",
+      "stage_note": "Complete (V4) in PeripheralLink-Virtualization v0.2.0 (0389b87): test-signed with a throwaway certificate and loaded on hosted windows-2025 (50311844823, framework verifier) and Server 2025 Eval KVM under Driver Verifier (50311844841, 0x001209bb, 0 bugchecks); 5 in-box class drivers bound and SDK WinUSB V4 1..4096 B loopback passes.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test + hosted/KVM driver loads",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
       ],
       "limitations": "Requires WDK + disposable test-signing Windows VM for kernel binary build, install, and usbprint.sys binding verification.",
       "blockers": [
-        "Manual broker URB queue, MS OS 2.0 descriptors, and child device data open"
+        "No physical USB hardware / EV attestation (V5)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "implemented but unverified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -1005,23 +1004,22 @@
       "status_by_fidelity": {
         "V1": "not_applicable",
         "V2": "verified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, KMDF 1.33 + VHF), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + SUBMIT_INPUT), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; accepts one input report with nothing read back yet.",
+      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.2.0 (0389b87): test-signed with a throwaway certificate and loaded on hosted windows-2025 (50311844823, framework verifier) and Server 2025 Eval KVM under Driver Verifier (50311844841, 0x001209bb, 0 bugchecks); 3 HID personalities Input/Output/Feature round-trips pass.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_usb_hid.cpp (in-process unit test + hosted/KVM driver loads",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
       ],
       "limitations": "Bypasses USB host controller stack (usbhub3.sys/hidusb.sys); does not test USB descriptors, URBs, or USB stalls.",
       "blockers": [
-        "HID client report round-trip and remaining IOCTLs open before claiming V3"
+        "No physical HID hardware / EV attestation (V5)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "implemented but unverified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       }
@@ -1053,23 +1051,23 @@
       "status_by_fidelity": {
         "V1": "not_applicable",
         "V2": "not_applicable",
-        "V3": "blocked",
-        "V4": "blocked",
+        "V3": "verified",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "POSIX orchestrator (linux/usb/pl_usb_virt.sh) and ConfigFS guide verified with sh -n and WSL2 preflight (clean exit 3); dummy_hcd/ConfigFS/UHID absent in default WSL2 kernel.",
+      "stage_note": "Verified in PeripheralLink-Virtualization linux-guest-rig.yml (50311844882, v0.2.0 0389b87): dummy_hcd ConfigFS printer/acm/hid V4 bidirectional data and /dev/uhid V3 round-trip.",
       "evidence": [
-        "PeripheralLink-Virtualization/linux/usb/pl_usb_virt.sh (WSL2 sh -n + preflight PASS)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml (50311844882)"
       ],
       "limitations": "UHID is V3 HID-only (not USB bus emulation); dummy_hcd/ConfigFS/FunctionFS provide V4 USB bus emulation on full Linux kernels/VMs.",
       "blockers": [
-        "dummy_hcd, ConfigFS gadget, and /dev/uhid unavailable in default WSL2 kernel without custom kernel or Linux VM"
+        "Absent in default WSL2 kernel (runs in CI KVM guests)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "not_applicable",
-        "V3": "blocked",
-        "V4": "blocked",
+        "V3": "verified",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -1101,24 +1099,22 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "QEMU QMP client tested against local loopback Mock QMP server only (V2 mock); live QEMU guest V4 execution blocked (QEMU absent).",
+      "stage_note": "pl_qemu_cli verified at V4 against live QEMU 8.2.2 in PeripheralLink-Virtualization linux-guest-rig.yml (50311844882, v0.2.0 0389b87): KVM/WHPX/TCG selection, QGA, serial/USB/NIC hot-plug/unplug, snapshot, reset, quit.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp (mock QMP only",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml (50311844882)"
       ],
       "limitations": "WSL2 compiles CONFIG_USBIP_VHCI_HCD=m but lacks usbip userspace utilities and kernel headers; QEMU absent on host.",
       "blockers": [
-        "QEMU binaries absent on host (V4)",
-        "usbip userspace tools and privileged vhci attach absent in WSL2"
+        "QEMU not installed on local host (runs in CI KVM)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -2109,23 +2105,22 @@
       "status_by_fidelity": {
         "V1": "not_applicable",
         "V2": "verified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "C11 core unit-tested; MSBuild (.vcxproj, WDK 10.0.26100.6584, NetAdapterCx 2.5), /analyze (0), InfVerif /v /u, Inf2Cat, signtool verify /v /pa, CodeQL (0), hosted windows-2025 load (49080355806: VerifierOn=1, HELLO + SET_LINK_STATE), and Server 2025 Eval KVM guest load under Driver Verifier (49073090586: 0x001209bb, 0 bugchecks) pass; completes TX packets without forwarding yet.",
+      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.2.0 (0389b87): test-signed with a throwaway certificate and loaded on hosted windows-2025 (50311844823, framework verifier) and Server 2025 Eval KVM under Driver Verifier (50311844841, 0x001209bb, 0 bugchecks); UDP 192.0.2.2 <-> 192.0.2.1 TX/RX and isolation checks pass.",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_serial_net.cpp (in-process unit test + hosted/KVM driver loads",
-        "see docs/VERIFICATION.md)"
+        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
       ],
       "limitations": "Strictly isolated virtual adapter; never bridges to physical NIC or modifies default gateway.",
       "blockers": [
-        "Broker TX/RX packet datapath open"
+        "No physical NIC hardware / EV attestation (V5)"
       ],
       "status": {
         "V1": "not_applicable",
         "V2": "implemented but unverified",
-        "V3": "blocked",
+        "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       }
@@ -3509,29 +3504,28 @@
   ],
   "summary_counts_by_fidelity": {
     "V1": {
-      "verified": 40,
+      "verified": 49,
       "not_applicable": 16,
-      "implemented but unverified": 9,
       "deferred": 9
     },
     "V2": {
-      "implemented but unverified": 51,
+      "verified": 44,
       "not_applicable": 7,
-      "verified": 7,
+      "implemented but unverified": 14,
       "deferred": 9
     },
     "V3": {
-      "verified": 6,
-      "implemented but unverified": 14,
-      "blocked": 36,
+      "verified": 22,
+      "blocked": 31,
       "not_applicable": 7,
+      "implemented but unverified": 3,
       "deferred": 9,
       "experimental": 2
     },
     "V4": {
-      "blocked": 52,
+      "blocked": 51,
       "not_applicable": 5,
-      "verified": 7,
+      "verified": 8,
       "deferred": 8,
       "experimental": 2
     },

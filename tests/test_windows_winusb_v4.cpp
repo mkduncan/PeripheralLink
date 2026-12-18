@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
                         bulk_sizes_ok = false;
                         break;
                     }
-                    std::cout << "WINUSB_BULK_OK sz=" << sz << "\n";
+                    std::cout << "WINUSB_BULK_OK sz=" << sz << "\n" << std::flush;
                 }
                 CHECK(bulk_sizes_ok);
 
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
     }
 
     if (g_failures == 0) {
-        std::cout << "SDK_WINDOWS_WINUSB_V4_OK\n";
+        std::cout << "SDK_WINDOWS_WINUSB_V4_OK\n" << std::flush;
         return 0;
     }
     std::cerr << "SDK_WINDOWS_WINUSB_V4_FAILED failures=" << g_failures << "\n";

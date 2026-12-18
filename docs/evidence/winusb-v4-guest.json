@@ -1,0 +1,13 @@
+{
+  "status": "pass",
+  "failures": 0,
+  "discover_guid_ok": true,
+  "discover_auto_ok": true,
+  "control_ok": true,
+  "bulk_sizes_ok": true,
+  "sizes": [1, 63, 64, 256, 512, 513, 4096],
+  "zlp_512_ok": true,
+  "timeout_ok": true,
+  "cancel_abort_pipe_ok": true,
+  "post_cancel_ok": true
+}

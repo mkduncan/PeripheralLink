@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.1.2 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.2.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -104,7 +104,7 @@ target_link_libraries(peripherallink PUBLIC ${PL_CONTRACT_TARGET})
 if(WIN32)
     # Note: wlanapi.dll is loaded dynamically at runtime via LoadLibraryW (avoids static wlanapi.dll
     # imports on systems without WLAN; built for Windows 7 PE 6.01; never run on Windows 7, Vista, or XP).
-    target_link_libraries(peripherallink PUBLIC ws2_32 winspool setupapi iphlpapi advapi32)
+    target_link_libraries(peripherallink PUBLIC ws2_32 winspool setupapi iphlpapi advapi32 cfgmgr32)
     target_compile_definitions(peripherallink PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     if(PL_LEGACY_TARGET STREQUAL "win7")
         target_compile_definitions(peripherallink PUBLIC _WIN32_WINNT=0x0601 WINVER=0x0601 NTDDI_VERSION=0x06010000 PL_LEGACY_WIN7=1)
