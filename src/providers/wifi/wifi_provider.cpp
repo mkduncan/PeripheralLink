@@ -275,7 +275,7 @@ public:
                 else if (t == NL80211_ATTR_WIPHY && l == 4) std::memcpy(&info.wiphy, p, 4);
                 else if (t == NL80211_ATTR_IFTYPE && l == 4) std::memcpy(&info.iftype, p, 4);
                 else if (t == NL80211_ATTR_WIPHY_FREQ && l == 4) std::memcpy(&info.freq_mhz, p, 4);
-                else if (t == NL80211_ATTR_TX_POWER_LEVEL && l == 4) std::memcpy(&info.tx_power_mbm, p, 4);
+                else if (t == NL80211_ATTR_WIPHY_TX_POWER_LEVEL && l == 4) std::memcpy(&info.tx_power_mbm, p, 4);
                 else if (t == NL80211_ATTR_IFNAME && l > 0) {
                     info.ifname.assign(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), l));
                 } else if (t == NL80211_ATTR_MAC && l == 6) {
