@@ -180,7 +180,7 @@ public:
         if (name == cap::kDatagram && desc_.datagram_vtable) return static_cast<IDatagram*>(this);
         if (name == cap::kMessage && desc_.message_vtable) return static_cast<IMessage*>(this);
         if (name == cap::kWriteOnlySink && desc_.sink_vtable) return static_cast<IWriteOnlySink*>(this);
-        if (name == cap::kUsbEndpoint && desc_.usb_vtable) return static_cast<IUsbEndpoint*>(this);
+        if (name == cap::kUsbEndpoint && (desc_.usb_vtable || desc_.usb_vtable_v2)) return static_cast<IUsbEndpoint*>(this);
         if (name == cap::kGattAttribute && desc_.gatt_vtable) return static_cast<IGattAttribute*>(this);
         if (name == cap::kRawFrame && desc_.frame_vtable) return static_cast<IRawFrame*>(this);
         if (name == cap::kManagement && desc_.management_vtable) return static_cast<IManagement*>(this);
@@ -339,33 +339,44 @@ public:
 
     /* IUsbEndpoint */
     Result<JsonValue> descriptors() const override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->get_descriptors_json) {
+        auto fn = (desc_.usb_vtable_v2 && desc_.usb_vtable_v2->get_descriptors_json)
+                      ? desc_.usb_vtable_v2->get_descriptors_json
+                      : (desc_.usb_vtable ? desc_.usb_vtable->get_descriptors_json : nullptr);
+        if (!fn) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.descriptors", desc_.provider_id, "descriptors"));
         }
         std::string buf;
         int32_t rc = call_growing_str(8192, buf, [&](char* p, size_t* l) {
-            return desc_.usb_vtable->get_descriptors_json(handle_, p, l);
+            return fn(handle_, p, l);
         });
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB descriptors failed", desc_.provider_id, "descriptors"));
         return parse_json(buf);
     }
 
     VoidResult claim_interface(uint8_t iface_num, uint8_t alt_setting) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->claim_interface) return {};
-        int32_t rc = desc_.usb_vtable->claim_interface(handle_, iface_num, alt_setting);
+        auto fn = (desc_.usb_vtable_v2 && desc_.usb_vtable_v2->claim_interface)
+                      ? desc_.usb_vtable_v2->claim_interface
+                      : (desc_.usb_vtable ? desc_.usb_vtable->claim_interface : nullptr);
+        if (!fn) return {};
+        int32_t rc = fn(handle_, iface_num, alt_setting);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB claim_interface failed", desc_.provider_id, "claim_interface"));
         return {};
     }
 
     VoidResult release_interface(uint8_t iface_num) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->release_interface) return {};
-        int32_t rc = desc_.usb_vtable->release_interface(handle_, iface_num);
+        auto fn = (desc_.usb_vtable_v2 && desc_.usb_vtable_v2->release_interface)
+                      ? desc_.usb_vtable_v2->release_interface
+                      : (desc_.usb_vtable ? desc_.usb_vtable->release_interface : nullptr);
+        if (!fn) return {};
+        int32_t rc = fn(handle_, iface_num);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB release_interface failed", desc_.provider_id, "release_interface"));
         return {};
     }
 
     Result<size_t> control_transfer(const UsbControlSetup& setup, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->control_transfer) {
+        const bool has_v2 = desc_.usb_vtable_v2 && desc_.usb_vtable_v2->control_transfer;
+        const bool has_v1 = desc_.usb_vtable && desc_.usb_vtable->control_transfer;
+        if (!has_v2 && !has_v1) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.control_transfer", desc_.provider_id, "control_transfer"));
         }
         /* Prevent buffer overflow when setup.w_length exceeds caller span */
@@ -375,50 +386,80 @@ public:
         if (deadline.expired()) return std::unexpected(Error::make(ErrorCode::Timeout, "Deadline expired", desc_.provider_id, "control_transfer"));
         size_t actual = 0;
         int64_t os_err = 0;
-        int32_t rc = desc_.usb_vtable->control_transfer(handle_, setup.bm_request_type, setup.b_request,
-                                                        setup.w_value, setup.w_index,
-                                                        reinterpret_cast<uint8_t*>(data.data()), setup.w_length,
-                                                        &actual, clamp_deadline_ms(deadline),
-                                                        &stop_token_check, &stop, &os_err);
+        int32_t rc = PL_OK;
+        if (has_v2) {
+            rc = desc_.usb_vtable_v2->control_transfer(handle_, setup.bm_request_type, setup.b_request,
+                                                       setup.w_value, setup.w_index,
+                                                       reinterpret_cast<uint8_t*>(data.data()), setup.w_length,
+                                                       &actual, clamp_deadline_ms(deadline),
+                                                       &stop_token_check, &stop, &os_err);
+        } else {
+            if (stop.stop_requested()) return std::unexpected(Error::make(ErrorCode::Cancelled, "USB control transfer cancelled", desc_.provider_id, "control_transfer"));
+            rc = desc_.usb_vtable->control_transfer(handle_, setup.bm_request_type, setup.b_request,
+                                                    setup.w_value, setup.w_index,
+                                                    reinterpret_cast<uint8_t*>(data.data()), setup.w_length,
+                                                    &actual, clamp_deadline_ms(deadline), &os_err);
+        }
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB control transfer failed", desc_.provider_id, "control_transfer", os_err));
         if (actual > setup.w_length) return std::unexpected(Error::make(ErrorCode::Protocol, "USB control actual > w_length", desc_.provider_id, "control_transfer"));
         return actual;
     }
 
     Result<size_t> bulk_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->bulk_transfer) {
+        const bool has_v2 = desc_.usb_vtable_v2 && desc_.usb_vtable_v2->bulk_transfer;
+        const bool has_v1 = desc_.usb_vtable && desc_.usb_vtable->bulk_transfer;
+        if (!has_v2 && !has_v1) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.bulk_transfer", desc_.provider_id, "bulk_transfer"));
         }
         if (deadline.expired()) return std::unexpected(Error::make(ErrorCode::Timeout, "Deadline expired", desc_.provider_id, "bulk_transfer"));
         size_t actual = 0;
         int64_t os_err = 0;
-        int32_t rc = desc_.usb_vtable->bulk_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
-                                                     data.size(), &actual, clamp_deadline_ms(deadline),
-                                                     &stop_token_check, &stop, &os_err);
+        int32_t rc = PL_OK;
+        if (has_v2) {
+            rc = desc_.usb_vtable_v2->bulk_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
+                                                    data.size(), &actual, clamp_deadline_ms(deadline),
+                                                    &stop_token_check, &stop, &os_err);
+        } else {
+            if (stop.stop_requested()) return std::unexpected(Error::make(ErrorCode::Cancelled, "USB bulk transfer cancelled", desc_.provider_id, "bulk_transfer"));
+            rc = desc_.usb_vtable->bulk_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
+                                                 data.size(), &actual, clamp_deadline_ms(deadline), &os_err);
+        }
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB bulk transfer failed", desc_.provider_id, "bulk_transfer", os_err));
         if (actual > data.size()) return std::unexpected(Error::make(ErrorCode::Protocol, "USB bulk actual > data.size()", desc_.provider_id, "bulk_transfer"));
         return actual;
     }
 
     Result<size_t> interrupt_transfer(uint8_t endpoint, std::span<std::byte> data, Deadline deadline, std::stop_token stop) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->interrupt_transfer) {
+        const bool has_v2 = desc_.usb_vtable_v2 && desc_.usb_vtable_v2->interrupt_transfer;
+        const bool has_v1 = desc_.usb_vtable && desc_.usb_vtable->interrupt_transfer;
+        if (!has_v2 && !has_v1) {
             return std::unexpected(Error::make(ErrorCode::Unsupported, "No usb.interrupt_transfer", desc_.provider_id, "interrupt_transfer"));
         }
         if (deadline.expired()) return std::unexpected(Error::make(ErrorCode::Timeout, "Deadline expired", desc_.provider_id, "interrupt_transfer"));
         size_t actual = 0;
         int64_t os_err = 0;
-        int32_t rc = desc_.usb_vtable->interrupt_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
-                                                          data.size(), &actual, clamp_deadline_ms(deadline),
-                                                          &stop_token_check, &stop, &os_err);
+        int32_t rc = PL_OK;
+        if (has_v2) {
+            rc = desc_.usb_vtable_v2->interrupt_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
+                                                         data.size(), &actual, clamp_deadline_ms(deadline),
+                                                         &stop_token_check, &stop, &os_err);
+        } else {
+            if (stop.stop_requested()) return std::unexpected(Error::make(ErrorCode::Cancelled, "USB interrupt transfer cancelled", desc_.provider_id, "interrupt_transfer"));
+            rc = desc_.usb_vtable->interrupt_transfer(handle_, endpoint, reinterpret_cast<uint8_t*>(data.data()),
+                                                      data.size(), &actual, clamp_deadline_ms(deadline), &os_err);
+        }
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB interrupt transfer failed", desc_.provider_id, "interrupt_transfer", os_err));
         if (actual > data.size()) return std::unexpected(Error::make(ErrorCode::Protocol, "USB interrupt actual > data.size()", desc_.provider_id, "interrupt_transfer"));
         return actual;
     }
 
     VoidResult clear_halt(uint8_t endpoint) override {
-        if (!desc_.usb_vtable || !desc_.usb_vtable->clear_halt) return {};
+        auto fn = (desc_.usb_vtable_v2 && desc_.usb_vtable_v2->clear_halt)
+                      ? desc_.usb_vtable_v2->clear_halt
+                      : (desc_.usb_vtable ? desc_.usb_vtable->clear_halt : nullptr);
+        if (!fn) return {};
         int64_t os_err = 0;
-        int32_t rc = desc_.usb_vtable->clear_halt(handle_, endpoint, &os_err);
+        int32_t rc = fn(handle_, endpoint, &os_err);
         if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "USB clear_halt failed", desc_.provider_id, "clear_halt", os_err));
         return {};
     }
@@ -590,6 +631,7 @@ private:
                     else if (fs == "V3") identity_.fidelity = FidelityLevel::V3;
                     else if (fs == "V4") identity_.fidelity = FidelityLevel::V4;
                     else if (fs == "V5") identity_.fidelity = FidelityLevel::V5;
+                    else if (fs == "unverified") identity_.fidelity = FidelityLevel::V0;
                 }
                 if (auto* cs = j->find("capabilities"); cs && cs->is_array() && !cs->as_array().empty()) {
                     instance_caps_.clear();
@@ -652,7 +694,7 @@ FidelityLevel parse_fidelity_str(std::string_view s) noexcept {
     if (s == "V3") return FidelityLevel::V3;
     if (s == "V4") return FidelityLevel::V4;
     if (s == "V5") return FidelityLevel::V5;
-    return FidelityLevel::V1;
+    return FidelityLevel::V0;
 }
 
 } // namespace
@@ -697,18 +739,39 @@ ProviderRegistry::~ProviderRegistry() {
 VoidResult ProviderRegistry::register_provider(const PlProviderDescriptorV1& desc,
                                                bool dynamic_plugin,
                                                std::string plugin_path) {
-    return register_provider_internal(desc, dynamic_plugin, std::move(plugin_path), nullptr);
+    return register_provider_internal(&desc, dynamic_plugin, std::move(plugin_path), nullptr);
 }
 
-VoidResult ProviderRegistry::register_provider_internal(const PlProviderDescriptorV1& desc,
+VoidResult ProviderRegistry::register_provider_internal(const PlProviderDescriptorV1* desc_ptr,
                                                         bool dynamic_plugin,
                                                         std::string plugin_path,
                                                         void* native_module) {
-    if (desc.struct_size != sizeof(PlProviderDescriptorV1)) {
-        return std::unexpected(Error::make(ErrorCode::VersionMismatch, "PlProviderDescriptorV1 struct_size mismatch", "registry", "register"));
+    if (!desc_ptr) {
+        return std::unexpected(Error::make(ErrorCode::InvalidArg, "Null provider descriptor", "registry", "register"));
     }
-    if (desc.abi_version != PL_EXTENSION_ABI_VERSION) {
-        return std::unexpected(Error::make(ErrorCode::VersionMismatch, "Unsupported provider extension ABI version", "registry", "register"));
+    constexpr size_t kDescV1Size =
+        offsetof(PlProviderDescriptorV1, management_vtable) + sizeof(PlProviderDescriptorV1::management_vtable);
+    constexpr size_t kDescV2Size = sizeof(PlProviderDescriptorV1);
+    const uint32_t abi_ver = desc_ptr->abi_version;
+    const uint32_t struct_sz = desc_ptr->struct_size;
+    if (abi_ver == PL_EXTENSION_ABI_VERSION_V1) {
+        if (struct_sz != kDescV1Size) {
+            return std::unexpected(Error::make(ErrorCode::VersionMismatch, "PlProviderDescriptorV1 (ABI v1) struct_size mismatch", "registry", "register"));
+        }
+    } else if (abi_ver == PL_EXTENSION_ABI_VERSION_V2) {
+        if (struct_sz != kDescV2Size) {
+            return std::unexpected(Error::make(ErrorCode::VersionMismatch, "PlProviderDescriptorV1 (ABI v2) struct_size mismatch", "registry", "register"));
+        }
+    } else {
+        return std::unexpected(Error::make(ErrorCode::VersionMismatch,
+            "Unsupported provider extension ABI version " + std::to_string(abi_ver) + " (supported: 1, 2)",
+            "registry", "register"));
+    }
+    /* Copy strictly struct_sz bytes so ABI v1 callers passing a v0.1.2-sized struct are never read past EOF. */
+    PlProviderDescriptorV1 desc{};
+    std::memcpy(&desc, desc_ptr, struct_sz);
+    if (desc.usb_vtable_v2 && desc.usb_vtable_v2->struct_size != sizeof(PlUsbEndpointVTableV2)) {
+        return std::unexpected(Error::make(ErrorCode::VersionMismatch, "PlUsbEndpointVTableV2 struct_size mismatch", "registry", "register"));
     }
     if (!desc.provider_id || !desc.transport_kind || !desc.create_instance || !desc.destroy_instance || !desc.device_vtable) {
         return std::unexpected(Error::make(ErrorCode::InvalidArg, "Incomplete provider descriptor", "registry", "register"));
@@ -799,6 +862,12 @@ VoidResult ProviderRegistry::load_plugin(std::string_view shared_library_path) {
 
     PlProviderDescriptorV1 desc{};
     int32_t rc = init_fn(&host_api_, &desc);
+    if (rc == PL_ERR_VERSION_MISMATCH) {
+        PlHostApiV1 host_v1 = host_api_;
+        host_v1.abi_version = PL_EXTENSION_ABI_VERSION_V1;
+        std::memset(&desc, 0, sizeof(desc));
+        rc = init_fn(&host_v1, &desc);
+    }
     if (rc != PL_OK) {
 #if defined(_WIN32)
         FreeLibrary(static_cast<HMODULE>(mod));
@@ -808,9 +877,10 @@ VoidResult ProviderRegistry::load_plugin(std::string_view shared_library_path) {
         return std::unexpected(Error::from_status(rc, "Plugin init failed", "registry", "load_plugin"));
     }
 
-    auto reg = register_provider_internal(desc, true, path, mod);
+    auto reg = register_provider_internal(&desc, true, path, mod);
     if (!reg) {
-        if (desc.shutdown) desc.shutdown(desc.provider_ctx);
+        constexpr size_t kShutdownEnd = offsetof(PlProviderDescriptorV1, shutdown) + sizeof(desc.shutdown);
+        if (desc.struct_size >= kShutdownEnd && desc.shutdown) desc.shutdown(desc.provider_ctx);
 #if defined(_WIN32)
         FreeLibrary(static_cast<HMODULE>(mod));
 #else
@@ -941,6 +1011,7 @@ Result<DevicePtr> ProviderRegistry::create_device(std::string_view transport_kin
     id.display_name = desc.display_name ? desc.display_name : desc.transport_kind;
     id.logical_device_id = std::string(desc.transport_kind) + ":" + std::to_string(reinterpret_cast<uintptr_t>(handle));
     if (auto* v = config.find("virtual"); v && v->is_bool()) id.is_virtual = v->as_bool();
+    id.fidelity = id.is_virtual ? FidelityLevel::V1 : FidelityLevel::V0;
     if (auto* v = config.find("endpoint"); v && v->is_string()) id.display_name = v->as_string();
     if (auto* v = config.find("port"); v && v->is_string()) id.display_name = v->as_string();
 

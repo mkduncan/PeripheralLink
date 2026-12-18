@@ -34,9 +34,11 @@
     #define IOCTL_USBPRINT_SOFT_RESET     CTL_CODE(FILE_DEVICE_UNKNOWN, 16, METHOD_BUFFERED, FILE_ANY_ACCESS)
   #endif
 #elif defined(__linux__)
+  #include <cstdlib>
   #include <dirent.h>
   #include <errno.h>
   #include <fcntl.h>
+  #include <limits.h>
   #include <poll.h>
   #include <sys/ioctl.h>
   #include <sys/stat.h>
@@ -287,6 +289,7 @@ struct UsbInstance {
     uint32_t usbfs_caps{0};
     std::string resolved_dev_path;
     std::string sysfs_dev_dir;
+    bool is_dummy_hcd{false};
     std::string mfg_str;
     std::string prod_str;
     std::string serial_str;
@@ -384,8 +387,27 @@ struct SysfsUsbEntry {
     std::string product;
     std::string serial;
     std::string speed;
+    bool is_dummy_hcd{false};
     ParsedUsbDescriptors descriptors;
 };
+
+bool is_dummy_hcd_sysfs_device(const std::string& sysfs_dev_dir, const std::string& sysfs_root, uint32_t bus_num) {
+    char resolved[PATH_MAX] = {};
+    if (::realpath(sysfs_dev_dir.c_str(), resolved)) {
+        std::string_view rv(resolved);
+        if (rv.find("/dummy_hcd.") != std::string_view::npos || rv.find("/dummy_hcd/") != std::string_view::npos) {
+            return true;
+        }
+    }
+    std::string drv_link = sysfs_root + "/usb" + std::to_string(bus_num) + "/../driver";
+    ssize_t n = ::readlink(drv_link.c_str(), resolved, sizeof(resolved) - 1);
+    if (n > 0) {
+        resolved[n] = '\0';
+        std::string_view dv(resolved);
+        if (dv == "dummy_hcd" || dv.ends_with("/dummy_hcd")) return true;
+    }
+    return false;
+}
 
 std::vector<SysfsUsbEntry> scan_sysfs_usb_devices(const std::string& sysfs_root, const std::string& usbfs_root) {
     std::vector<SysfsUsbEntry> out;
@@ -442,6 +464,7 @@ std::vector<SysfsUsbEntry> scan_sysfs_usb_devices(const std::string& sysfs_root,
         e.product = read_sysfs_line(dpath + "/product");
         e.serial = read_sysfs_line(dpath + "/serial");
         e.speed = read_sysfs_line(dpath + "/speed");
+        e.is_dummy_hcd = is_dummy_hcd_sysfs_device(dpath, sysfs_root, bus_num);
 
         std::vector<uint8_t> raw;
         if (read_file_bytes(dpath + "/descriptors", raw)) {
@@ -919,6 +942,7 @@ int32_t usb_close(PlTransportHandle h) {
     inst->claimed_ifaces.clear();
     inst->detached_ifaces.clear();
     inst->resolved_dev_path.clear();
+    inst->is_dummy_hcd = false;
 #endif
     inst->opened = false;
     return PL_OK;
@@ -1029,11 +1053,14 @@ int32_t usb_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
 
     if (matched) {
         inst->sysfs_dev_dir = matched->sysfs_path;
+        inst->is_dummy_hcd = matched->is_dummy_hcd;
         inst->mfg_str = matched->manufacturer;
         inst->prod_str = matched->product;
         inst->serial_str = matched->serial;
         inst->speed_str = matched->speed;
         inst->parsed_desc = matched->descriptors;
+    } else {
+        inst->is_dummy_hcd = false;
     }
 
     std::vector<uint8_t> raw_desc;
@@ -1179,7 +1206,7 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["topology_key"] = inst->is_virtual ? "virtual:ref-lp1"
                                          : ("native:usb:" + (inst->resolved_dev_path.empty() ? inst->selector : inst->resolved_dev_path));
     if (!inst->is_virtual) {
-        j["fidelity"] = "V4";
+        j["fidelity"] = inst->is_dummy_hcd ? "V4" : "unverified";
         if (!inst->mfg_str.empty()) j["manufacturer"] = inst->mfg_str;
         if (!inst->prod_str.empty()) j["model"] = inst->prod_str;
         if (!inst->serial_str.empty()) j["serial_number"] = inst->serial_str;
@@ -1187,6 +1214,9 @@ int32_t usb_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
 #else
     j["display_name"] = "USB[" + inst->usb_class + ":" + inst->access_path + "] " + inst->selector;
     j["topology_key"] = inst->is_virtual ? "virtual:ref-lp1" : ("native:usb:" + inst->selector);
+    if (!inst->is_virtual) {
+        j["fidelity"] = "unverified";
+    }
 #endif
 
     j["usb_vid"] = static_cast<int64_t>(inst->vid);
@@ -1911,8 +1941,9 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
             d["usb_vid"] = static_cast<int64_t>(e.vid);
             d["usb_pid"] = static_cast<int64_t>(e.pid);
             d["usb_class"] = cls_name;
+            const char* native_fid = e.is_dummy_hcd ? "V4" : "unverified";
             d["is_virtual"] = false;
-            d["fidelity"] = "V4";
+            d["fidelity"] = native_fid;
 
             JsonValue bs = JsonValue::array();
             JsonValue b = JsonValue::object();
@@ -1920,7 +1951,7 @@ int32_t usb_discover(void* ctx, const char* filter_json, char* out_json, size_t*
             b["locator"] = "usbfs:" + e.dev_node;
             b["driver_binding"] = "usbfs";
             b["is_virtual"] = false;
-            b["fidelity"] = "V4";
+            b["fidelity"] = native_fid;
             b["priority"] = 10;
             JsonValue caps = JsonValue::array();
             caps.push_back("device");
@@ -1949,10 +1980,29 @@ int32_t usb_shutdown(void* ctx) {
 const char* const kUsbSchemes[] = {"usb", "sim-usb", "printqueue", nullptr};
 const char* const kUsbCaps[]    = {"device", "stream", "write_only_sink", "usb_endpoint", nullptr};
 
+int32_t usb_control_xfer_v1(PlTransportHandle h, uint8_t bm_req_type, uint8_t b_req,
+                            uint16_t w_value, uint16_t w_index,
+                            uint8_t* data, uint16_t w_length, size_t* out_actual,
+                            uint32_t deadline_ms, int64_t* out_os_err) {
+    return usb_control_xfer(h, bm_req_type, b_req, w_value, w_index, data, w_length,
+                            out_actual, deadline_ms, nullptr, nullptr, out_os_err);
+}
+
+int32_t usb_bulk_xfer_v1(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
+                         size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err) {
+    return usb_bulk_xfer(h, endpoint, data, len, out_actual, deadline_ms, nullptr, nullptr, out_os_err);
+}
+
+int32_t usb_intr_xfer_v1(PlTransportHandle h, uint8_t endpoint, uint8_t* data, size_t len,
+                         size_t* out_actual, uint32_t deadline_ms, int64_t* out_os_err) {
+    return usb_intr_xfer(h, endpoint, data, len, out_actual, deadline_ms, nullptr, nullptr, out_os_err);
+}
+
 const PlDeviceVTableV1       kUsbDevVt  = {&usb_open, &usb_close, &usb_reset, &usb_get_info, &usb_get_state};
 const PlStreamVTableV1       kUsbStrVt  = {&usb_stream_write, &usb_stream_read, &usb_stream_drain, &usb_stream_flush, &usb_stream_avail};
 const PlWriteOnlySinkVTableV1 kUsbSnkVt = {&usb_sink_write, &usb_sink_drain};
-const PlUsbEndpointVTableV1  kUsbEpVt   = {&usb_get_descriptors, &usb_claim_iface, &usb_release_iface, &usb_control_xfer, &usb_bulk_xfer, &usb_intr_xfer, &usb_clear_halt};
+const PlUsbEndpointVTableV1  kUsbEpVt   = {&usb_get_descriptors, &usb_claim_iface, &usb_release_iface, &usb_control_xfer_v1, &usb_bulk_xfer_v1, &usb_intr_xfer_v1, &usb_clear_halt};
+const PlUsbEndpointVTableV2  kUsbEpVtV2 = {sizeof(PlUsbEndpointVTableV2), 0u, &usb_get_descriptors, &usb_claim_iface, &usb_release_iface, &usb_control_xfer, &usb_bulk_xfer, &usb_intr_xfer, &usb_clear_halt};
 
 } // namespace
 
@@ -1980,6 +2030,7 @@ PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHu
     d.stream_vtable = &kUsbStrVt;
     d.sink_vtable = &kUsbSnkVt;
     d.usb_vtable = &kUsbEpVt;
+    d.usb_vtable_v2 = &kUsbEpVtV2;
     return d;
 }
 

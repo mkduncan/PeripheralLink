@@ -233,6 +233,10 @@ if(PL_BUILD_TESTS)
     pl_apply_flags(test_soak_stress)
     add_test(NAME soak_stress COMMAND test_soak_stress)
 
+    add_executable(test_plugin_abi_compat tests/test_plugin_abi_compat.cpp)
+    target_link_libraries(test_plugin_abi_compat PRIVATE peripherallink)
+    pl_apply_flags(test_plugin_abi_compat)
+
     add_executable(pl_benchmark benchmarks/pl_benchmark.cpp)
     target_link_libraries(pl_benchmark PRIVATE peripherallink)
     pl_apply_flags(pl_benchmark)

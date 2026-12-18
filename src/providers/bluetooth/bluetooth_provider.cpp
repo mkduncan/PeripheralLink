@@ -23,6 +23,7 @@
   #include <dirent.h>
   #include <errno.h>
   #include <fstream>
+  #include <limits.h>
   #include <poll.h>
   #include <sys/ioctl.h>
   #include <sys/socket.h>
@@ -118,7 +119,8 @@ struct PlHciDevInfo {
     uint32_t stat[10];
 };
 
-std::string query_hci_bdaddr(uint16_t dev_id) {
+std::string query_hci_bdaddr(uint16_t dev_id, bool* out_is_vhci = nullptr) {
+    if (out_is_vhci) *out_is_vhci = false;
     int fd = ::socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     if (fd < 0) return {};
     PlHciDevInfo di{};
@@ -126,11 +128,53 @@ std::string query_hci_bdaddr(uint16_t dev_id) {
     int rc = ::ioctl(fd, HCIGETDEVINFO, &di);
     ::close(fd);
     if (rc != 0) return {};
+    /* Linux hci_core.c packs (dev_type & 0x03) << 4 | (bus & 0x0f); HCI_VIRTUAL == 0 (hci_vhci). */
+    if (out_is_vhci) {
+        *out_is_vhci = ((di.type & 0x0Fu) == 0u);
+    }
     char buf[18];
     std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
                   di.bdaddr.b[5], di.bdaddr.b[4], di.bdaddr.b[3],
                   di.bdaddr.b[2], di.bdaddr.b[1], di.bdaddr.b[0]);
     return std::string(buf);
+}
+
+bool is_hci_vhci_sysfs(const std::string& hci_name) {
+    char resolved[PATH_MAX] = {};
+    std::string p = "/sys/class/bluetooth/" + hci_name;
+    if (::realpath(p.c_str(), resolved)) {
+        std::string_view rv(resolved);
+        return rv.find("/virtual/bluetooth/") != std::string_view::npos ||
+               rv.find("/vhci") != std::string_view::npos;
+    }
+    return false;
+}
+
+bool local_bdaddr_is_vhci(const std::string& local_addr_upper) {
+    DIR* dir = ::opendir("/sys/class/bluetooth");
+    if (!dir) return false;
+    bool found = false;
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(dir)) != nullptr) {
+        std::string name(ent->d_name);
+        if (!name.starts_with("hci") || name.size() <= 3) continue;
+        bool all_digits = true;
+        for (size_t i = 3; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') { all_digits = false; break; }
+        }
+        if (!all_digits) continue;
+        unsigned long idx = std::strtoul(name.c_str() + 3, nullptr, 10);
+        if (idx > 65535ul) continue;
+        bool vhci = false;
+        std::string addr = query_hci_bdaddr(static_cast<uint16_t>(idx), &vhci);
+        if (!vhci) vhci = is_hci_vhci_sysfs(name);
+        if (local_addr_upper.empty() || addr == local_addr_upper) {
+            found = vhci;
+            if (!local_addr_upper.empty() || found) break;
+        }
+    }
+    ::closedir(dir);
+    return found;
 }
 
 inline uint16_t pl_bt_htole16(uint16_t v) noexcept {
@@ -255,6 +299,7 @@ struct BtInstance {
     uint16_t l2cap_psm{0x1001};
     bool is_virtual{true};
     bool use_native{false};
+    bool is_vhci{false};
 
     std::mutex mu;
     bool opened{false};
@@ -484,6 +529,7 @@ int32_t bt_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cance
             }
         }
         inst->native_fd = fd;
+        inst->is_vhci = local_bdaddr_is_vhci(inst->local_address);
         inst->opened = true;
         return PL_OK;
 #else
@@ -560,6 +606,7 @@ int32_t bt_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["authenticated"] = inst->authenticated;
     j["is_virtual"] = inst->is_virtual;
     j["backend"] = inst->use_native ? "af_bluetooth" : "simulated";
+    j["fidelity"] = inst->is_virtual ? "V1" : (inst->is_vhci ? "V4" : "unverified");
     j["channel"] = static_cast<int64_t>(inst->rfcomm_channel);
     j["psm"] = static_cast<int64_t>(inst->l2cap_psm);
     /* Instance-level capability separation (BLE GATT NEVER exposes stream capability!) */
@@ -943,7 +990,9 @@ int32_t bt_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
             if (idx > 65535ul) continue;
             std::string base = "/sys/class/bluetooth/" + name;
             std::string btype = read_sysfs_line(base + "/type");
-            std::string addr = query_hci_bdaddr(static_cast<uint16_t>(idx));
+            bool is_vhci = false;
+            std::string addr = query_hci_bdaddr(static_cast<uint16_t>(idx), &is_vhci);
+            if (!is_vhci) is_vhci = is_hci_vhci_sysfs(name);
             if (addr.empty()) addr = read_sysfs_line(base + "/address");
             std::transform(addr.begin(), addr.end(), addr.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -958,7 +1007,7 @@ int32_t bt_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
             d["controller"] = name;
             d["controller_type"] = btype;
             d["is_virtual"] = false;
-            d["fidelity"] = "V0";
+            d["fidelity"] = is_vhci ? "V4" : "unverified";
             arr.push_back(std::move(d));
         }
         ::closedir(dir);

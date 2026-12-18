@@ -389,10 +389,10 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS printer 0x1209:0x0001: REQ-USB-007 busy without ?detach=1, GET_DEVICE_ID, GET_PORT_STATUS, bulk OUT/IN vs /dev/g_printer0, pl-cli --json send); Windows WinUSB/USBPRINT and macOS IOKit remain simulated/unverified.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50245989443, kernel 6.12.122 KVM ConfigFS printer 0x1209:0x0001: REQ-USB-007 busy without ?detach=1, GET_DEVICE_ID, GET_PORT_STATUS, bulk OUT/IN vs /dev/g_printer0, pl-cli --json send); Windows WinUSB/USBPRINT and macOS IOKit remain simulated/unverified.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50245989443, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Physical USB electrical signaling, VBUS droop, and real silicon USB PHY timing cannot be verified without hardware.",
       "blockers": [
@@ -484,10 +484,10 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Generic bulk/control/interrupt USB path verified at V1 (simulated) and V4 on Linux via direct-ioctl usbfs (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 pattern=0/pattern=1/loopback/timeout/cancel, zero new dependencies); Windows WinUSB and macOS IOKit remain unverified.",
+      "stage_note": "Generic bulk/control/interrupt USB path verified at V1 (simulated) and V4 on Linux via direct-ioctl usbfs (50245989443, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 pattern=0/pattern=1/loopback/timeout/cancel, zero new dependencies); Windows WinUSB and macOS IOKit remain unverified.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50245989443, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
@@ -577,10 +577,10 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS acm 0x1209:0x0002: CDC SET/GET_LINE_CODING, SET_CONTROL_LINE_STATE, bulk OUT/IN vs /dev/ttyGS0); Windows usbser and macOS IOKit remain unverified.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50245989443, kernel 6.12.122 KVM ConfigFS acm 0x1209:0x0002: CDC SET/GET_LINE_CODING, SET_CONTROL_LINE_STATE, bulk OUT/IN vs /dev/ttyGS0); Windows usbser and macOS IOKit remain unverified.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50245989443, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "OS class driver exposes CDC-ACM as a COM/ttyACM port; virtual attach requires UdeCx or dummy_hcd.",
       "blockers": [
@@ -679,10 +679,10 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50207577452, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 SourceSink pattern=0/pattern=1 4096 B IN/OUT and Loopback 1..4096 B + ZLP); Windows WinUSB remains unverified.",
+      "stage_note": "Simulated V1 verified and native Linux usbfs V4 verified in CI (50245989443, kernel 6.12.122 KVM ConfigFS sslb 0x1209:0x0006 SourceSink pattern=0/pattern=1 4096 B IN/OUT and Loopback 1..4096 B + ZLP); Windows WinUSB remains unverified.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50207577452, docs/evidence/usbfs-v4-kvm-summary.json)"
+        "test_linux_usbfs_gadget_v4 (Linux V4, CI 50245989443, docs/evidence/usbfs-v4-kvm-summary.json)"
       ],
       "limitations": "Requires WinUSB or usbfs binding on real OS; no product-specific bulk endpoints hardcoded.",
       "blockers": [
@@ -1484,10 +1484,10 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux AF_BLUETOOTH BTPROTO_RFCOMM verified at V4 in CI (50218134168, kernel 6.12.122 KVM hci_vhci + btvirt: discover, byte-for-byte ping/pong, timeout, std::stop_token cancel, zero external dependencies); Windows/macOS native BT remain unimplemented.",
+      "stage_note": "Simulated V1 verified and native Linux AF_BLUETOOTH BTPROTO_RFCOMM verified at V4 in CI (50245989443, kernel 6.12.122 KVM hci_vhci + btvirt: discover, byte-for-byte ping/pong, timeout, std::stop_token cancel, zero external dependencies); Windows/macOS native BT remain unimplemented.",
       "evidence": [
         "test_bluetooth_wifi (V1)",
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50245989443, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Software simulation and virtual HCI cannot model 2.4 GHz RF interference, baseband hopping, or antenna path loss.",
       "blockers": [
@@ -1534,9 +1534,9 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Native Linux AF_BLUETOOTH BTPROTO_L2CAP verified at V4 in CI (50218134168, kernel 6.12.122 KVM hci_vhci + btvirt: byte-for-byte ping/pong, zero external dependencies); Windows/macOS native L2CAP remain unimplemented.",
+      "stage_note": "Native Linux AF_BLUETOOTH BTPROTO_L2CAP verified at V4 in CI (50245989443, kernel 6.12.122 KVM hci_vhci + btvirt: byte-for-byte ping/pong, zero external dependencies); Windows/macOS native L2CAP remain unimplemented.",
       "evidence": [
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50245989443, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Windows user-mode Winsock does not provide direct raw L2CAP sockets without kernel profile driver (BRB); clearly reported on Windows.",
       "blockers": [
@@ -2227,7 +2227,7 @@
     {
       "id": "wifi-discovery-scan-assoc",
       "family": "wifi",
-      "subtype": "Wi-Fi Adapter Discovery, Scan, Connection State, Security/RSSI & Opt-In Association",
+      "subtype": "Wi-Fi Adapter Discovery, Scan, Connection State & Security/RSSI (Read-Only; Opt-In Association Refused by Design)",
       "semantics": [
         "device",
         "management"
@@ -2250,15 +2250,15 @@
       },
       "status_by_fidelity": {
         "V1": "verified",
-        "V2": "verified",
+        "V2": "implemented but unverified",
         "V3": "blocked",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), and explicit-association denial verified at V4 in CI (50218134168, kernel 6.12.122 KVM, zero external dependencies); native Wi-Fi association remains refused/unimplemented; Windows wlanapi lists adapters only (V0).",
+      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), and explicit-association denial verified at V4 in CI (50245989443, kernel 6.12.122 KVM, zero external dependencies); native Wi-Fi association is refused by design and no data passes; Windows wlanapi lists adapters only (unverified).",
       "evidence": [
         "test_bluetooth_wifi (V1)",
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50218134168, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50245989443, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Software simulation and mac80211_hwsim cannot verify RF multipath, channel noise floor, or regulatory domain hardware enforcement.",
       "blockers": [

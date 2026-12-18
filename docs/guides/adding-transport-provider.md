@@ -25,7 +25,7 @@ PL_EXPORT PlStatus pl_provider_v1_init(
 ```
 
 Checklist of invariants verified by the Provider Conformance Kit:
-1. **ABI Version Guard:** Reject `host_api->abi_version != PL_EXTENSION_ABI_VERSION` with `PL_ERR_VERSION_MISMATCH`.
+1. **ABI Version Guard:** Reject `host_api->abi_version != PL_EXTENSION_ABI_VERSION` with `PL_ERR_VERSION_MISMATCH`. (The host probes `PL_EXTENSION_ABI_VERSION_V2` (`2`) first and automatically retries `PL_EXTENSION_ABI_VERSION_V1` (`1`) when a `v0.1.2` plugin returns `PL_ERR_VERSION_MISMATCH`, copying strictly `out_descriptor->struct_size` bytes.)
 2. **Open Metadata & Schema:** Populate `provider_id` (reverse-DNS), `transport_kind`, `uri_schemes` (NULL-terminated), `capabilities` (subset of `device`, `stream`, `datagram`, `message`, `write_only_sink`, `usb_endpoint`, `gatt_attribute`, `raw_frame`, `management`), and a Draft 2020-12 `config_schema_json`.
 3. **Strict URI & Config Validation:** Reject ASCII control characters (`0x00–0x1F`, `0x7F`), empty targets, and schema violations with `PL_ERR_INVALID_ARG` or `PL_ERR_SCHEMA_INVALID`.
 4. **Honest Capability VTables:** Implement ONLY the orthogonal capability vtables (`PlStreamVTableV1`, `PlDatagramVTableV1`, etc.) that match your transport's true semantics. Never disguise write-only sinks or attribute protocols as fake streams.

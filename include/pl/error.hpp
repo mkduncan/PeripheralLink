@@ -136,14 +136,14 @@ enum class FidelityLevel : uint8_t {
 
 inline std::string_view fidelity_name(FidelityLevel f) noexcept {
     switch (f) {
-        case FidelityLevel::V0: return "V0";
+        case FidelityLevel::V0: return "unverified";
         case FidelityLevel::V1: return "V1";
         case FidelityLevel::V2: return "V2";
         case FidelityLevel::V3: return "V3";
         case FidelityLevel::V4: return "V4";
         case FidelityLevel::V5: return "V5";
     }
-    return "V0";
+    return "unverified";
 }
 
 /* Reject C0 control characters and DEL in fields interpolated into commands or headers (Section 9.5) */

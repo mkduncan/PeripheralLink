@@ -72,9 +72,15 @@ jobs:
       - name: Verify Exact Pinned SHAs & 4-Repo Hygiene
         run: |
           set -euo pipefail
-          test "$(git -C PeripheralLink-Contract rev-parse HEAD)" = "${{ steps.lock.outputs.contract_sha }}"
-          test "$(git -C PeripheralLink-Virtualization rev-parse HEAD)" = "${{ steps.lock.outputs.virt_sha }}"
-          test "$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)" = "${{ steps.lock.outputs.rfc_sha }}"
+          for pair in \
+            "PeripheralLink-Contract:${{ steps.lock.outputs.contract_sha }}" \
+            "PeripheralLink-Virtualization:${{ steps.lock.outputs.virt_sha }}" \
+            "PeripheralLink-Provider-Rfc2217:${{ steps.lock.outputs.rfc_sha }}"; do
+            dir="${pair%%:*}"; exp="${pair#*:}"
+            got="$(git -C "$dir" rev-parse HEAD)"
+            echo "Pinned ${dir}: ${got}"
+            test "$got" = "$exp"
+          done
           python3 PeripheralLink/scripts/hygiene_scan.py --allowed-vid 1209 \
             PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
       - name: Verify Exact-Commit Green CI Gate
@@ -119,7 +125,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C PeripheralLink-Contract rev-parse HEAD)" = "${{ needs.resolve-and-gate.outputs.contract_sha }}"
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.resolve-and-gate.outputs.contract_sha }}"
       - name: Install Ninja & jsonschema (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build python3-jsonschema

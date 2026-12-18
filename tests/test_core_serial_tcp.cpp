@@ -647,6 +647,7 @@ void test_capability_gating_and_fidelity_defaults() {
     auto mock_disc = reg.discover_kind("mockcap");
     CHECK(mock_disc.has_value() && mock_disc->size() == 1);
     CHECK((*mock_disc)[0].fidelity == pl::FidelityLevel::V0);
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V0) == "unverified");
 }
 
 void test_c_abi_close_device_before_session_no_uaf() {
