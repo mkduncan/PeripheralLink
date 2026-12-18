@@ -22,3 +22,5 @@ CMakeUserPresets.json
 *.p12
 *.pvk
 *.spc
+__pycache__/
+*.pyc
