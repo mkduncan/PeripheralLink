@@ -16,6 +16,8 @@
     "assoc_denied_ok": true,
     "assoc_ok": true,
     "udp_ok": true,
+    "sdk_udp_ok": true,
+    "sdk_udp_bind_invalid_rejected_ok": true,
     "non_hwsim_unverified_ok": true,
     "ap_bssid": "00:00:5E:00:53:30"
   }

@@ -419,7 +419,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.3.1"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.4.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -676,7 +676,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.3.1";
+    mock.version = "0.4.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";

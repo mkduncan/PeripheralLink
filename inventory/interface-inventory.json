@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.3.1",
+  "release": "0.4.0",
   "generated_at": "2026-12-19",
   "status_vocabulary": {
     "canonical": [
@@ -2256,7 +2256,7 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant (in v0.3.x, UDP across isolated pl-ap netns is sent by python3 in test script), and unverified label on wifi:lo verified at V4 in CI (50453409685, 4a43596, kernel 6.12.122 KVM); Windows wlanapi lists adapters only (unverified).",
+      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant, bidirectional UDP via SDK UDP provider bound to wlan1 (SO_BINDTODEVICE, rx=2->4, tx=4->6, bad_iface_rejected=1), and unverified label on wifi:lo verified at V4 in CI (50527516111, 82ab7a0, kernel 6.12.122 KVM); Windows wlanapi lists adapters only (unverified).",
       "evidence": [
         "test_bluetooth_wifi (V1)",
         "test_linux_bt_wifi_v4 (Linux V4, CI 50453409685, docs/evidence/bt-wifi-v4-kvm-summary.json)"
@@ -2352,7 +2352,7 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified V4 in PeripheralLink ci.yml (50453409685, nl80211 discovery/status/scan, default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant (in v0.3.x, UDP across isolated pl-ap netns is sent by python3 in test script), unverified on wifi:lo) and PeripheralLink-Virtualization (50475457755).",
+      "stage_note": "Verified V4 in PeripheralLink ci.yml (50527516111, 82ab7a0, nl80211 discovery/status/scan, default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK, SDK UDP round-trip over wlan1 via SO_BINDTODEVICE, unverified on wifi:lo) and PeripheralLink-Virtualization (50513674306).",
       "evidence": [
         "PeripheralLink 50453409685",
         "PeripheralLink-Virtualization 50448709762"

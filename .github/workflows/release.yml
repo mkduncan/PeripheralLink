@@ -345,13 +345,14 @@ jobs:
               f"`wifi_provider.cpp` `{np_cov['wifi_provider.cpp']['line_percent']:.2f}%`, "
               f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
           )
-          delta_lines = tot['lines']['percent'] - 73.82
+          delta_lines = tot['lines']['percent'] - 73.86
           cmp_line = (
-              "### Comparison vs `v0.3.0`\n"
-              f"- **Merged line coverage delta vs `v0.3.0` (`73.82%`, `9368/12691`, `50453409685`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`).\n"
-              "- **Label change:** `hci_vhci` Bluetooth fidelity label unified from `V4` to **`V3`** to match `PeripheralLink-Virtualization`.\n"
-              "- **New test gates:** non-vacuous 5-node injected WinUSB device tree check (`other_native_injected_checked=4`) and `--self-test-planted-v4` wired into Windows Modern x64 CI; dynamic exact-commit coverage download in `release.yml`.\n"
-              "- **Companion rig fix:** `PeripheralLink-Virtualization` `v0.3.1` (`2133765`) gates `forced-bugcheck-cdb-self-test` on push and dry-run, fixes `dev=105` `PL_CSTATUS_NOT_FOUND` (`comp_fail=0` across 5 consecutive guest runs), and removes non-functional hosted volatile Driver Verifier calls.\n"
+              "### Comparison vs `v0.3.1`\n"
+              f"- **Merged line coverage delta vs `v0.3.1` (`73.86%`, `9391/12715`, `50491252671`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`).\n"
+              "- **Wi-Fi UDP through SDK:** `ethernet_provider.cpp` adds `bind_interface` (`SO_BINDTODEVICE` on Linux) and strict `::bind()`; `test_linux_bt_wifi_v4` sends and receives UDP over `wlan1` using the SDK UDP provider (`SDK_WIFI_UDP_ROUNDTRIP_OK`, `sdk_udp_ok: true`, `sdk_udp_bind_invalid_rejected_ok: true`).\n"
+              "- **Real `pl-cli record` and `replay`:** self-contained FIPS 180-4 SHA-256 JSONL header/footer verification (`entries_sha256`, `payload_sha256`), byte-for-byte replay across 3 transports, and 4 tamper-rejection cases (exit `3`) verified on Windows, Linux, and macOS.\n"
+              "- **Java JNI runtime matrix:** `PeripheralLinkJavaTest` passes sequentially on Eclipse Temurin `17`, `11`, and `8` (x64) via `$env:JAVA_HOME\\bin\\java.exe`.\n"
+              "- **Companion `PeripheralLink-Virtualization` `v0.4.0` (`bb60ca5`):** adds QEMU TCG (`--accel tcg`, `24/24` flags `True`) without KVM and hosted `windows-2025` `pl_vserial` null-modem pair (`VSERIAL_SINGLE_PORT_FAIL_OK`, `SDK_PL_VSERIAL_NULLMODEM_V3_OK`).\n"
               "- **Regressions:** None.\n\n"
           )
           notes = (
@@ -363,12 +364,12 @@ jobs:
               f"  - `mkduncan/PeripheralLink-Contract`: `{os.environ['CT_TAG']}` (`{os.environ['CT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Virtualization`: `{os.environ['VT_TAG']}` (`{os.environ['VT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Provider-Rfc2217`: `{os.environ['RF_TAG']}` (`{os.environ['RF_SHA']}`)\n"
-              "- **Companion `PeripheralLink-Virtualization` `v0.3.1` Rig Runs (`2133765`, pinned `SDK v0.3.0` `4a43596`):** "
-              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50475457702`, "
-              "Linux KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50475457755`, "
-              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50475457675`, "
-              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50475457720` (and 5th guest run `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50479358965`), "
-              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50487455896`.\n\n"
+              "- **Companion `PeripheralLink-Virtualization` `v0.4.0` Rig Runs (`bb60ca5`, pinned `SDK v0.3.1` `b8a750c`):** "
+              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50513674314`, "
+              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50513674306`, "
+              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50513674307`, "
+              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50513674374`, "
+              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50521673564`.\n\n"
               + cov_line
               + cmp_line
               + "### Extension ABI v1/v2 Compatibility\n"
@@ -377,12 +378,12 @@ jobs:
               "- **Behavior of `v0.1.2` plugins:** `ProviderRegistry::load_plugin()` probes ABI v2 first and automatically retries ABI v1 (`PL_EXTENSION_ABI_VERSION_V1 = 1`) on `PL_ERR_VERSION_MISMATCH`, copying strictly `out_descriptor->struct_size` bytes. Plugins compiled against `v0.1.2` continue working unchanged; unsupported ABI versions are refused with `VersionMismatch`.\n\n"
               "### Verified Fidelity Labels (Per Path)\n"
               "- **Linux native USB (`usbfs`):** **V4** on `dummy_hcd` (control/bulk 1..4096 B + ZLP, timeout, cancellation, interrupt OUT/IN + timeout on `hid` `0x1209:0x0003`, alternate settings `0->1->0` + invalid alt rejection + bidirectional bulk frame on CDC ECM `0x1209:0x0007`, and mid-transfer UDC unplug returning `ErrorCode::DeviceRemoved`; `sslb`, `printer`, `acm`, `hid`, `ecm`); `unverified` otherwise.\n"
-              "- **Windows native USB (`winusb.dll`, dynamic):** **V4** strictly on `PeripheralLink-Virtualization`'s `pl_vusb` devnode (`0x1209:0x0004` under `ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\`, control/bulk 1..4096 B + ZLP, timeout, `WinUsb_AbortPipe`+`CancelIoEx` cancellation, `5/5` hosted + `5/5` guest with `comp_fail=0` across 5 consecutive guest runs in `PeripheralLink-Virtualization` `v0.3.1` using pinned `SDK v0.3.0` `4a43596`); `unverified` otherwise (in `v0.3.1`, the `unverified` label assertion is unit-tested via a 5-node injected device tree with `other_native_injected_checked=4` and `--self-test-planted-v4` fails non-zero; live `other_native_live_checked=0` in clean VMs).\n"
+              "- **Windows native USB (`winusb.dll`, dynamic):** **V4** strictly on `PeripheralLink-Virtualization`'s `pl_vusb` devnode (`0x1209:0x0004` under `ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\`, control/bulk 1..4096 B + ZLP, timeout, `WinUsb_AbortPipe`+`CancelIoEx` cancellation, `5/5` hosted + `5/5` guest with `comp_fail=0` in `PeripheralLink-Virtualization` `v0.4.0` using pinned `SDK v0.3.1` `b8a750c`); `unverified` otherwise (the `unverified` label assertion is unit-tested via a 5-node injected device tree with `other_native_injected_checked=4` and `--self-test-planted-v4` fails non-zero; live `other_native_live_checked=0` in clean VMs).\n"
               "- **Linux native Bluetooth (`AF_BLUETOOTH` RFCOMM/L2CAP):** **V3** on `hci_vhci` (unified across both repositories to match `PeripheralLink-Virtualization`); `unverified` otherwise.\n"
-              "- **Linux native Wi-Fi (`nl80211`):** **V4** on `mac80211_hwsim` (discovery, status, scan; association refused by default with `PermissionDenied`; opt-in `allow_explicit_associate` associates via ephemeral `wpa_supplicant` without touching host profiles; note: in `v0.3.x`, the UDP exchange across isolated `pl-ap` netns is sent by `python3` in the test script, not through the SDK UDP provider); `unverified` otherwise (verified on `wifi:lo`).\n"
-              "- **Serial:** **V3** over Linux PTY (`/dev/pts/*`), Linux `pl_vtty` on `6.6.165` LTS and `6.12.122` LTS (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY; clean unload logged; Ubuntu `6.8` ran module C runtime test only, not the SDK test), and Windows `pl_vserial` (single `COM3` in both Windows rigs plus KVM null-modem pair DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data under `VerifierOn=1`, with `--single` failing on an unpaired COM port, using pinned `SDK v0.3.0` `4a43596` in `PeripheralLink-Virtualization` `v0.3.1`); `unverified` on physical hardware.\n"
+              "- **Linux native Wi-Fi (`nl80211` + SDK UDP):** **V4** on `mac80211_hwsim` (discovery, status, scan; association refused by default with `PermissionDenied`; opt-in `allow_explicit_associate` associates via ephemeral `wpa_supplicant` without touching host profiles; UDP payload exchange runs through the SDK UDP provider bound to `wlan1` via `SO_BINDTODEVICE`, with invalid-interface negative check and rising `wlan1` RX/TX counters); `unverified` otherwise (verified on `wifi:lo`).\n"
+              "- **Serial:** **V3** over Linux PTY (`/dev/pts/*`), Linux `pl_vtty` on `6.6.165` LTS and `6.12.122` LTS (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY; clean unload logged; Ubuntu `6.8` ran module C runtime test only, not the SDK test), and Windows `pl_vserial` (single `COM3` plus null-modem pair DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data with `--single` failing on an unpaired COM port in both KVM under `VerifierOn=1` and hosted `windows-2025`, using pinned `SDK v0.3.1` `b8a750c` in `PeripheralLink-Virtualization` `v0.4.0`); `unverified` on physical hardware.\n"
               "- **Ethernet / IP:** **V3** over Linux two-namespace `veth`; **V2** loopback TCP across Windows/Linux/macOS.\n"
-              "- **Out-of-tree RFC 2217 plugin (`v0.2.0`):** **V3** against `ser2net` PTY in `PeripheralLink-Provider-Rfc2217` `main` `1b22032` CI (run `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50462180867`, `27/27` plus `sdk_loader_rejects_missing_plugin` through `ProviderRegistry::load_plugin()` for both `v0.1.2` ABI v1 headers and pinned `SDK v0.3.0` `4a43596` headers).\n"
+              "- **Out-of-tree RFC 2217 plugin (`v0.2.1`):** **V3** against `ser2net` PTY in `PeripheralLink-Provider-Rfc2217` `v0.2.1` (`989f562`) CI (run `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50494367548`, release `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50497150581`, `27/27` plus `sdk_loader_rejects_missing_plugin` through `ProviderRegistry::load_plugin()` for both `v0.1.2` ABI v1 headers and pinned `SDK v0.3.1` `b8a750c` headers).\n"
               "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
               "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
               "### Packages, Integrity & Notes\n"
