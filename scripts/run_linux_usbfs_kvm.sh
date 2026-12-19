@@ -33,11 +33,13 @@ OUT_DIR="${OUT_DIR:-/tmp/pl-usbfs-kvm-out}"
 WORK_DIR="${WORK_DIR:-/tmp/pl-debug-kernel-work}"
 IO_DIR="${IO_DIR:-${RUNNER_TEMP:-$PWD/.pl-usbfs-vng-io}/pl-usbfs-vng}"
 FRAG_PATH="$VIRT_ROOT/rigs/linux/kasan-lockdep.config"
+EXTRA_FRAG="$SDK_ROOT/scripts/sdk-kvm-extra.config"
 
 mkdir -p "$CACHE_DIR" "$OUT_DIR" "$WORK_DIR" "$IO_DIR/out" "$IO_DIR/stage/bin" "$IO_DIR/stage/virt"
 trap 'cp -f "$IO_DIR/out/"* "$OUT_DIR/" 2>/dev/null || true' EXIT
 
 test -f "$FRAG_PATH" || { echo "ERROR: Missing kernel config fragment: $FRAG_PATH" >&2; exit 1; }
+test -f "$EXTRA_FRAG" || { echo "ERROR: Missing extra kernel config fragment: $EXTRA_FRAG" >&2; exit 1; }
 for bin in pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4; do
     test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
     cp "$BUILD_DIR/$bin" "$IO_DIR/stage/bin/"
@@ -51,7 +53,7 @@ if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     exit 1
 fi
 
-FRAG_SHA="$(sha256sum "$FRAG_PATH" | awk '{print $1}')"
+FRAG_SHA="$(cat "$FRAG_PATH" "$EXTRA_FRAG" | sha256sum | awk '{print $1}')"
 STAMP="${KVER}:${PINNED_KERNEL_SHA256}:${FRAG_SHA}"
 
 if [ -f "$CACHE_DIR/bzImage" ] && [ -f "$CACHE_DIR/STAMP" ] && [ -f "$CACHE_DIR/PGP_VERIFIED" ] && [ -d "$CACHE_DIR/mods/lib/modules" ] && [ "$(cat "$CACHE_DIR/STAMP")" = "$STAMP" ] && [ "$(cat "$CACHE_DIR/PGP_VERIFIED")" = "true" ]; then
@@ -104,14 +106,14 @@ else
 
     SRC="$WORK_DIR/src"
     make -C "$SRC" x86_64_defconfig
-    "$SRC/scripts/kconfig/merge_config.sh" -m -O "$SRC" "$SRC/.config" "$FRAG_PATH"
+    "$SRC/scripts/kconfig/merge_config.sh" -m -O "$SRC" "$SRC/.config" "$FRAG_PATH" "$EXTRA_FRAG"
     make -C "$SRC" olddefconfig
 
     for opt in \
         CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_MODULES=y \
         CONFIG_USB_DUMMY_HCD=m CONFIG_USB_CONFIGFS=m CONFIG_USB_CONFIGFS_F_LB_SS=y \
         CONFIG_USB_CONFIGFS_ACM=y CONFIG_USB_CONFIGFS_F_PRINTER=y \
-        CONFIG_USB_PRINTER=m CONFIG_USB_ACM=m; do
+        CONFIG_USB_CONFIGFS_ECM=y CONFIG_USB_PRINTER=m CONFIG_USB_ACM=m; do
         grep -q "^${opt}$" "$SRC/.config" || { echo "ERROR: Missing $opt in merged .config" >&2; exit 1; }
     done
 
@@ -146,11 +148,12 @@ grep -q 'Hypervisor detected: KVM' /tmp/boot-dmesg.txt || { echo "ERROR: Guest d
 
 test -r /proc/config.gz
 zcat /proc/config.gz > /tmp/proc-config.txt
-for opt in CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_USB_DUMMY_HCD=m CONFIG_BT_HCIVHCI=m CONFIG_BT_RFCOMM=m CONFIG_MAC80211_HWSIM=m; do
+for opt in CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_USB_DUMMY_HCD=m CONFIG_USB_CONFIGFS_ECM=y CONFIG_BT_HCIVHCI=m CONFIG_BT_RFCOMM=m CONFIG_MAC80211_HWSIM=m; do
     grep -q "^${opt}$" /tmp/proc-config.txt || { echo "ERROR: Runtime /proc/config.gz missing $opt" >&2; exit 1; }
 done
 
 export LLVM_PROFILE_FILE="$GUEST_OUT/kvm-%p.profraw"
+GUEST_FAIL=0
 {
     echo "=== Running SDK unit test_usb ==="
     "$IO_ROOT/stage/bin/test_usb"
@@ -160,19 +163,23 @@ export LLVM_PROFILE_FILE="$GUEST_OUT/kvm-%p.profraw"
         --virt-root "$IO_ROOT/stage/virt" \
         --pl-cli "$IO_ROOT/stage/bin/pl-cli" \
         --out-json "$GUEST_OUT/usbfs-v4-kvm-summary.json"
-} | tee "$GUEST_OUT/usbfs-v4-test.log"
+} | tee "$GUEST_OUT/usbfs-v4-test.log" || GUEST_FAIL=1
 
 {
     echo "=== Running SDK V4 native Bluetooth (RFCOMM/L2CAP) & Wi-Fi (nl80211) verification ==="
     "$IO_ROOT/stage/bin/test_linux_bt_wifi_v4" \
         --out-json "$GUEST_OUT/bt-wifi-v4-kvm-summary.json"
 } | tee "$GUEST_OUT/bt-wifi-v4-test.log" || {
-    dmesg > "$GUEST_OUT/guest-dmesg.txt" 2>/dev/null || true
+    GUEST_FAIL=1
     cp -f /tmp/pl_btvirt_v4.log /tmp/pl_hostapd_v4.log "$GUEST_OUT/" 2>/dev/null || true
     cat /tmp/pl_btvirt_v4.log 2>/dev/null || true
     cat /tmp/pl_hostapd_v4.log 2>/dev/null || true
-    exit 1
 }
+if [ "$GUEST_FAIL" -ne 0 ]; then
+    dmesg > "$GUEST_OUT/guest-dmesg.txt" 2>/dev/null || true
+    chmod -R a+rX "$GUEST_OUT"
+    exit 1
+fi
 
 dmesg > "$GUEST_OUT/guest-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/guest-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
@@ -202,7 +209,9 @@ for p in sys.argv[1:]:
     assert d.get("status") == "pass", f"{p}: status != pass ({d})"
     assert int(d.get("failures", 1)) == 0, f"{p}: failures != 0 ({d})"
 u = json.load(open(sys.argv[1], encoding="utf-8"))
-assert u["gadgets"]["sslb_0x1209_0x0006"]["alt_setting_ok"] is True, "alt_setting_ok failed"
+assert u["gadgets"]["ecm_0x1209_0x0007"]["alt_setting_ok"] is True, "ecm alt_setting_ok failed"
+assert u["gadgets"]["ecm_0x1209_0x0007"]["invalid_alt_rejected_ok"] is True, "ecm invalid_alt_rejected_ok failed"
+assert u["gadgets"]["ecm_0x1209_0x0007"]["alt1_bulk_ok"] is True, "ecm alt1_bulk_ok failed"
 assert u["gadgets"]["sslb_0x1209_0x0006"]["unplug_ok"] is True, "unplug_ok failed"
 assert u["gadgets"]["hid_0x1209_0x0003"]["timeout_ok"] is True, "hid timeout_ok failed"
 assert u["gadgets"]["hid_0x1209_0x0003"]["interrupt_ok"] is True, "hid interrupt_ok failed"

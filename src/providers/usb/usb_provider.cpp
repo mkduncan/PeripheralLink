@@ -1143,11 +1143,26 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
 
     if (urb.status != 0) {
         int err = (urb.status < 0) ? -urb.status : urb.status;
-        if (err == ECONNRESET || err == ENOENT || err == EPROTO || err == EILSEQ) {
-            uint32_t probe_caps = 0;
-            if (usbfs_ioctl_retry(fd, USBDEVFS_GET_CAPABILITIES, &probe_caps) < 0 && errno == ENODEV) {
-                if (out_os_err) *out_os_err = ENODEV;
-                return PL_ERR_DEVICE_REMOVED;
+        if (err == ECONNRESET || err == ENOENT || err == EPROTO || err == EILSEQ || err == ETIME) {
+            /* dummy_hcd and real HCDs may complete an in-flight URB with -EPROTO/-EILSEQ
+             * milliseconds before hub_event sets USB_STATE_NOTATTACHED (ENODEV/POLLHUP). */
+            for (int attempt = 0; attempt < 25; ++attempt) {
+                uint32_t probe_caps = 0;
+                if (usbfs_ioctl_retry(fd, USBDEVFS_GET_CAPABILITIES, &probe_caps) < 0 &&
+                    (errno == ENODEV || errno == ESHUTDOWN)) {
+                    if (out_os_err) *out_os_err = ENODEV;
+                    return PL_ERR_DEVICE_REMOVED;
+                }
+                if (attempt + 1 < 25) {
+                    struct pollfd hpfd{};
+                    hpfd.fd = fd;
+                    hpfd.events = POLLERR | POLLHUP;
+                    (void)::poll(&hpfd, 1, 10);
+                    if ((hpfd.revents & (POLLERR | POLLHUP)) != 0) {
+                        if (out_os_err) *out_os_err = ENODEV;
+                        return PL_ERR_DEVICE_REMOVED;
+                    }
+                }
             }
         }
         if (out_os_err) *out_os_err = err;

@@ -22,6 +22,11 @@
 #include <sstream>
 #include <stop_token>
 #include <string>
+#include <arpa/inet.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -338,11 +343,13 @@ int main(int argc, char** argv) {
     bool sslb_loopback_ok = false;
     bool sslb_timeout_ok = false;
     bool sslb_cancel_ok = false;
-    bool sslb_alt_setting_ok = false;
     bool sslb_unplug_ok = false;
     bool printer_req_usb_007_ok = false;
     bool hid_timeout_ok = false;
     bool hid_interrupt_ok = false;
+    bool ecm_alt_setting_ok = false;
+    bool ecm_invalid_alt_rejected_ok = false;
+    bool ecm_alt1_bulk_ok = false;
     bool printer_ctrl_and_bulk_ok = false;
     bool printer_cli_ok = false;
     bool acm_ctrl_and_bulk_ok = false;
@@ -486,42 +493,6 @@ int main(int argc, char** argv) {
         auto w1 = ep->bulk_transfer(ss_out, p1_tx, pl::Deadline::from_ms(2000));
         CHECK(w1.has_value() && *w1 == 4096);
         sslb_pattern1_ok = r1 && *r1 == 4096 && p1_match && w1 && *w1 == 4096;
-
-        /* Alternate-setting switch 0 -> 1 -> 0 on SourceSink interface 0 (already claimed) */
-        {
-            bool alt1_present = has_iface_alt(*desc, 0, 1);
-            std::cout << "SourceSink iface 0 alt1_present=" << alt1_present << std::endl;
-            CHECK(alt1_present);
-            if (alt1_present) {
-                auto c1 = ep->claim_interface(0, 1);
-                CHECK(c1.has_value());
-                std::vector<std::byte> gi(1, std::byte{0xFF});
-                auto g1 = ep->control_transfer({0x81, 0x0A, 0, 0, 1}, gi, pl::Deadline::from_ms(1000));
-                bool alt1_ok = (c1.has_value() && g1 && *g1 == 1 && static_cast<uint8_t>(gi[0]) == 1u);
-                CHECK(alt1_ok);
-                auto c0 = ep->claim_interface(0, 0);
-                CHECK(c0.has_value());
-                gi[0] = std::byte{0xFF};
-                auto g0 = ep->control_transfer({0x81, 0x0A, 0, 0, 1}, gi, pl::Deadline::from_ms(1000));
-                bool alt0_ok = (c0.has_value() && g0 && *g0 == 1 && static_cast<uint8_t>(gi[0]) == 0u);
-                CHECK(alt0_ok);
-                /* Verify bulk IN still returns pattern=1 after alt-setting round-trip */
-                std::vector<std::byte> post_rx(512);
-                auto pr = ep->bulk_transfer(ss_in, post_rx, pl::Deadline::from_ms(2000));
-                bool post_match = pr.has_value() && *pr == 512;
-                if (post_match) {
-                    for (size_t i = 0; i < 512; ++i) {
-                        if (static_cast<uint8_t>(post_rx[i]) != static_cast<uint8_t>((i % in_mod) % 63u)) {
-                            post_match = false;
-                            break;
-                        }
-                    }
-                }
-                CHECK(post_match);
-                sslb_alt_setting_ok = (alt1_ok && alt0_ok && post_match);
-                std::cout << "USB_ALT_SETTING_OK=" << sslb_alt_setting_ok << std::endl;
-            }
-        }
 
         CHECK(ep->release_interface(0).has_value());
 
@@ -959,6 +930,161 @@ int main(int argc, char** argv) {
     }
     CHECK(run_cmd({"/bin/sh", usb_script, "gadget-down", "hid"}) == 0);
 
+    /* =========================================================================
+     * 5. ConfigFS CDC ECM (0x1209:0x0007): Alternate settings 0 -> 1 -> 0,
+     *    invalid alt rejection, and bidirectional bulk Ethernet frame on alt 1
+     *    (dummy_hcd omits isoc endpoints so f_sourcesink exposes alt 0 only;
+     *     CDC ECM data interface 1 uses bulk-only alt 0 = 0 eps, alt 1 = 2 eps).
+     * ========================================================================= */
+    std::cout << "=== [5/5] ConfigFS ecm (0x1209:0x0007) alternate settings via native Linux usbfs ===" << std::endl;
+    (void)run_cmd({"/sbin/modprobe", "usb_f_ecm"});
+    {
+        const std::string eg = "/sys/kernel/config/usb_gadget/pl_vusb_ecm";
+        const char* up_cmd =
+            "set -e; G=/sys/kernel/config/usb_gadget/pl_vusb_ecm; "
+            "rm -rf \"$G/configs/c.1/ecm.usb0\" 2>/dev/null || true; "
+            "if [ -f \"$G/UDC\" ]; then printf '\\n' > \"$G/UDC\" 2>/dev/null || true; fi; "
+            "rmdir \"$G/configs/c.1/strings/0x409\" \"$G/configs/c.1\" \"$G/functions/ecm.usb0\" \"$G/strings/0x409\" \"$G\" 2>/dev/null || true; "
+            "UDC=$(basename $(ls -d /sys/class/udc/dummy_udc* | head -n1)); "
+            "mkdir -p \"$G/strings/0x409\" \"$G/configs/c.1/strings/0x409\" \"$G/functions/ecm.usb0\"; "
+            "echo 0x1209 > \"$G/idVendor\"; echo 0x0007 > \"$G/idProduct\"; echo 0x0200 > \"$G/bcdUSB\"; "
+            "echo 0x02 > \"$G/bDeviceClass\"; echo 64 > \"$G/bMaxPacketSize0\"; "
+            "echo 'PeripheralLink Lab' > \"$G/strings/0x409/manufacturer\"; "
+            "echo 'PL-VECM-01' > \"$G/strings/0x409/product\"; "
+            "echo 'PL-VECM-0001' > \"$G/strings/0x409/serialnumber\"; "
+            "echo 'ECM Config 1' > \"$G/configs/c.1/strings/0x409/configuration\"; "
+            "echo '00:00:5e:00:53:50' > \"$G/functions/ecm.usb0/dev_addr\"; "
+            "echo '00:00:5e:00:53:51' > \"$G/functions/ecm.usb0/host_addr\"; "
+            "ln -s \"$G/functions/ecm.usb0\" \"$G/configs/c.1/ecm.usb0\"; "
+            "echo \"$UDC\" > \"$G/UDC\"";
+        CHECK(run_cmd({"/bin/sh", "-c", up_cmd}) == 0);
+        std::string ecm_sys = wait_and_prepare_usbfs(0x1209, 0x0007, reg);
+        CHECK(!ecm_sys.empty());
+        if (!ecm_sys.empty()) {
+            std::string g_ifname = read_text(eg + "/functions/ecm.usb0/ifname");
+            if (g_ifname.empty()) g_ifname = "usb0";
+            auto dev = reg.create_from_uri("usb:1209:0007?config=1&detach=1");
+            CHECK(dev.has_value() && (*dev)->open(pl::Deadline::from_ms(2000)).has_value());
+            if (dev) {
+                auto* ep = (*dev)->as_usb();
+                auto desc = ep ? ep->descriptors() : pl::Result<pl::JsonValue>(std::unexpected(pl::Error::make(pl::ErrorCode::Unsupported, "no ep")));
+                CHECK(desc.has_value());
+                if (desc) {
+                    bool has_a0 = has_iface_alt(*desc, 1, 0);
+                    bool has_a1 = has_iface_alt(*desc, 1, 1);
+                    auto [a0_out, a0_in] = find_iface_eps(*desc, 1, 0, "bulk");
+                    auto [a1_out, a1_in] = find_iface_eps(*desc, 1, 1, "bulk");
+                    std::cout << "ECM iface 1: has_a0=" << has_a0 << " has_a1=" << has_a1
+                              << " a0=(0x" << std::hex << int(a0_out) << ",0x" << int(a0_in)
+                              << ") a1=(0x" << int(a1_out) << ",0x" << int(a1_in) << ")" << std::dec << std::endl;
+                    CHECK(has_a0 && has_a1 && a0_out == 0 && a0_in == 0 && a1_out != 0 && a1_in != 0);
+
+                    auto c0 = ep->claim_interface(1, 0);
+                    std::vector<std::byte> gi(1, std::byte{0xFF});
+                    auto g0 = ep->control_transfer({0x81, 0x0A, 0, 1, 1}, gi, pl::Deadline::from_ms(1000));
+                    bool init_a0_ok = (c0.has_value() && g0 && *g0 == 1 && static_cast<uint8_t>(gi[0]) == 0u);
+                    CHECK(init_a0_ok);
+
+                    auto cbad = ep->claim_interface(1, 9);
+                    ecm_invalid_alt_rejected_ok = !cbad.has_value();
+                    CHECK(ecm_invalid_alt_rejected_ok);
+
+                    auto c1 = ep->claim_interface(1, 1);
+                    gi[0] = std::byte{0xFF};
+                    auto g1 = ep->control_transfer({0x81, 0x0A, 0, 1, 1}, gi, pl::Deadline::from_ms(1000));
+                    bool sw_a1_ok = (c1.has_value() && g1 && *g1 == 1 && static_cast<uint8_t>(gi[0]) == 1u);
+                    CHECK(sw_a1_ok);
+
+                    if (sw_a1_ok && a1_out != 0 && a1_in != 0) {
+                        (void)run_cmd({"/sbin/ip", "link", "set", g_ifname, "up"});
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        int psock = ::socket(AF_PACKET, SOCK_RAW, htons(0x88B5));
+                        unsigned ifidx = if_nametoindex(g_ifname.c_str());
+                        CHECK(psock >= 0 && ifidx != 0);
+                        if (psock >= 0 && ifidx != 0) {
+                            struct sockaddr_ll sll{};
+                            sll.sll_family = AF_PACKET;
+                            sll.sll_protocol = htons(0x88B5);
+                            sll.sll_ifindex = static_cast<int>(ifidx);
+                            CHECK(::bind(psock, reinterpret_cast<struct sockaddr*>(&sll), sizeof(sll)) == 0);
+
+                            /* Host -> Gadget (60-byte IEEE 802.1 local-experimental EtherType 0x88B5) */
+                            std::array<uint8_t, 60> h2g{};
+                            const uint8_t mac_dev[6]  = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x50};
+                            const uint8_t mac_host[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0x51};
+                            std::memcpy(h2g.data(), mac_dev, 6);
+                            std::memcpy(h2g.data() + 6, mac_host, 6);
+                            h2g[12] = 0x88; h2g[13] = 0xB5;
+                            for (size_t i = 14; i < h2g.size(); ++i) h2g[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+
+                            bool got_h2g = false;
+                            std::thread rx_thr([&]() {
+                                struct pollfd pfd{psock, POLLIN, 0};
+                                if (::poll(&pfd, 1, 2000) > 0 && (pfd.revents & POLLIN)) {
+                                    uint8_t buf[128]{};
+                                    ssize_t n = ::recv(psock, buf, sizeof(buf), 0);
+                                    if (n == static_cast<ssize_t>(h2g.size()) && std::memcmp(buf, h2g.data(), h2g.size()) == 0) {
+                                        got_h2g = true;
+                                    }
+                                }
+                            });
+                            std::vector<std::byte> tx_b(h2g.size());
+                            std::memcpy(tx_b.data(), h2g.data(), h2g.size());
+                            auto bw = ep->bulk_transfer(a1_out, tx_b, pl::Deadline::from_ms(2000));
+                            rx_thr.join();
+                            CHECK(bw.has_value() && *bw == h2g.size() && got_h2g);
+
+                            /* Gadget -> Host */
+                            std::array<uint8_t, 60> g2h{};
+                            std::memcpy(g2h.data(), mac_host, 6);
+                            std::memcpy(g2h.data() + 6, mac_dev, 6);
+                            g2h[12] = 0x88; g2h[13] = 0xB5;
+                            for (size_t i = 14; i < g2h.size(); ++i) g2h[i] = static_cast<uint8_t>((i * 11u + 9u) & 0xFFu);
+                            bool got_g2h = false;
+                            std::thread tx_thr([&]() {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                                (void)::send(psock, g2h.data(), g2h.size(), 0);
+                            });
+                            auto rd_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                            while (!got_g2h && std::chrono::steady_clock::now() < rd_end) {
+                                std::vector<std::byte> rx_b(1600, std::byte{0});
+                                auto br = ep->bulk_transfer(a1_in, rx_b, pl::Deadline::from_ms(1000));
+                                if (!br) break;
+                                if (*br == g2h.size() && std::memcmp(rx_b.data(), g2h.data(), g2h.size()) == 0) {
+                                    got_g2h = true;
+                                }
+                            }
+                            tx_thr.join();
+                            CHECK(got_g2h);
+                            ecm_alt1_bulk_ok = (bw && *bw == h2g.size() && got_h2g && got_g2h);
+                            ::close(psock);
+                        } else if (psock >= 0) {
+                            ::close(psock);
+                        }
+                    }
+
+                    auto c0b = ep->claim_interface(1, 0);
+                    gi[0] = std::byte{0xFF};
+                    auto g0b = ep->control_transfer({0x81, 0x0A, 0, 1, 1}, gi, pl::Deadline::from_ms(1000));
+                    bool back_a0_ok = (c0b.has_value() && g0b && *g0b == 1 && static_cast<uint8_t>(gi[0]) == 0u);
+                    CHECK(back_a0_ok);
+                    ecm_alt_setting_ok = (has_a0 && has_a1 && init_a0_ok && sw_a1_ok && back_a0_ok);
+                    std::cout << "USB_ECM_ALT_SETTING_OK=" << ecm_alt_setting_ok
+                              << " invalid_rejected=" << ecm_invalid_alt_rejected_ok
+                              << " alt1_bulk_ok=" << ecm_alt1_bulk_ok << std::endl;
+                    CHECK(ep->release_interface(1).has_value());
+                }
+                CHECK((*dev)->close().has_value());
+            }
+        }
+        const char* dn_cmd =
+            "G=/sys/kernel/config/usb_gadget/pl_vusb_ecm; "
+            "if [ -f \"$G/UDC\" ]; then printf '\\n' > \"$G/UDC\" 2>/dev/null || true; fi; "
+            "rm -f \"$G/configs/c.1/ecm.usb0\" 2>/dev/null || true; "
+            "rmdir \"$G/configs/c.1/strings/0x409\" \"$G/configs/c.1\" \"$G/functions/ecm.usb0\" \"$G/strings/0x409\" \"$G\" 2>/dev/null || true";
+        (void)run_cmd({"/bin/sh", "-c", dn_cmd});
+    }
+
     pl::JsonValue report = pl::JsonValue::object();
     report["status"] = (g_fail == 0) ? "pass" : "fail";
     report["failures"] = static_cast<int64_t>(g_fail);
@@ -970,7 +1096,6 @@ int main(int argc, char** argv) {
     j_sslb["loopback_ok"] = sslb_loopback_ok;
     j_sslb["timeout_ok"] = sslb_timeout_ok;
     j_sslb["cancel_ok"] = sslb_cancel_ok;
-    j_sslb["alt_setting_ok"] = sslb_alt_setting_ok;
     j_sslb["unplug_ok"] = sslb_unplug_ok;
     gadgets["sslb_0x1209_0x0006"] = std::move(j_sslb);
     pl::JsonValue j_prn = pl::JsonValue::object();
@@ -985,6 +1110,11 @@ int main(int argc, char** argv) {
     j_hid["timeout_ok"] = hid_timeout_ok;
     j_hid["interrupt_ok"] = hid_interrupt_ok;
     gadgets["hid_0x1209_0x0003"] = std::move(j_hid);
+    pl::JsonValue j_ecm = pl::JsonValue::object();
+    j_ecm["alt_setting_ok"] = ecm_alt_setting_ok;
+    j_ecm["invalid_alt_rejected_ok"] = ecm_invalid_alt_rejected_ok;
+    j_ecm["alt1_bulk_ok"] = ecm_alt1_bulk_ok;
+    gadgets["ecm_0x1209_0x0007"] = std::move(j_ecm);
     report["gadgets"] = std::move(gadgets);
 
     CHECK(write_text(out_json, report.dump(2) + "\n"));

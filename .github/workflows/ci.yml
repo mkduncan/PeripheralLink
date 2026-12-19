@@ -702,7 +702,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: /tmp/pl-debug-kernel-cache
-          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
+          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config', 'PeripheralLink/scripts/sdk-kvm-extra.config') }}
       - name: Boot Linux 6.12.122 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
         run: |
           SDK_ROOT="$PWD/PeripheralLink" \
