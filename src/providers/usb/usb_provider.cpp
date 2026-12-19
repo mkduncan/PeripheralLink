@@ -542,25 +542,19 @@ void collect_iface_guid_devices(const GUID& guid, bool require_winusb_service,
         entry.manufacturer = get_dev_reg_prop_str(set, &did, SPDRP_MFG);
         entry.service = svc;
         parse_vid_pid_from_id(entry.instance_id.empty() ? entry.device_path : entry.instance_id, entry.vid, entry.pid);
-        if (entry.vid == 0x1209u && entry.pid == 0x0004u && to_lower_ascii(entry.service) == "winusb") {
-            DEVINST cur = did.DevInst;
-            for (int depth = 0; depth < 4; ++depth) {
-                DEVINST parent = 0;
-                if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS) break;
-                char pbuf[512] = {};
-                if (CM_Get_Device_IDA(parent, pbuf, static_cast<ULONG>(sizeof(pbuf)), 0) == CR_SUCCESS) {
-                    std::string up = pbuf;
-                    for (char& ch : up) {
-                        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-                    }
-                    if (up.rfind("ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\", 0) == 0) {
-                        entry.is_pl_vusb = true;
-                        break;
-                    }
-                }
-                cur = parent;
+        std::vector<std::string> ancestors;
+        ancestors.reserve(4);
+        DEVINST cur = did.DevInst;
+        for (int depth = 0; depth < 4; ++depth) {
+            DEVINST parent = 0;
+            if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS) break;
+            char pbuf[512] = {};
+            if (CM_Get_Device_IDA(parent, pbuf, static_cast<ULONG>(sizeof(pbuf)), 0) == CR_SUCCESS) {
+                ancestors.emplace_back(pbuf);
             }
+            cur = parent;
         }
+        entry.is_pl_vusb = (classify_winusb_fidelity(entry.vid, entry.pid, entry.service, ancestors) == FidelityLevel::V4);
         out.push_back(std::move(entry));
     }
     SetupDiDestroyDeviceInfoList(set);
@@ -2719,6 +2713,33 @@ const PlUsbEndpointVTableV2  kUsbEpVtV2 = {sizeof(PlUsbEndpointVTableV2), 0u, &u
 
 } // namespace
 
+FidelityLevel classify_winusb_fidelity(uint16_t vid, uint16_t pid,
+                                       std::string_view service,
+                                       std::span<const std::string> ancestor_instance_ids) noexcept {
+    if (vid != 0x1209u || pid != 0x0004u) return FidelityLevel::V0;
+    if (service.size() != 6u) return FidelityLevel::V0;
+    constexpr char kWinUsb[] = "winusb";
+    for (size_t i = 0; i < 6u; ++i) {
+        unsigned char c = static_cast<unsigned char>(service[i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != kWinUsb[i]) return FidelityLevel::V0;
+    }
+    constexpr std::string_view kPrefix = "ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\";
+    const size_t max_depth = std::min<size_t>(ancestor_instance_ids.size(), 4u);
+    for (size_t depth = 0; depth < max_depth; ++depth) {
+        const std::string& anc = ancestor_instance_ids[depth];
+        if (anc.size() < kPrefix.size()) continue;
+        bool match = true;
+        for (size_t i = 0; i < kPrefix.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(anc[i]);
+            if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
+            if (static_cast<char>(c) != kPrefix[i]) { match = false; break; }
+        }
+        if (match) return FidelityLevel::V4;
+    }
+    return FidelityLevel::V0;
+}
+
 PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHub> sim_hub) {
     auto* ctx = new UsbProviderCtx{std::move(sim_hub)};
     PlProviderDescriptorV1 d{};
@@ -2727,7 +2748,7 @@ PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHu
     d.provider_id = "io.github.mkduncan.peripherallink.usb";
     d.transport_kind = "usb";
     d.display_name = "USB (Printer Class, WinUSB, USBPRINT, PrintQueue, Linux usbfs, CDC, HID, Vendor, Composite)";
-    d.version = "0.3.0";
+    d.version = "0.3.1";
     d.uri_schemes = kUsbSchemes;
     d.capabilities = kUsbCaps;
     d.config_schema_json = kUsbConfigSchema;

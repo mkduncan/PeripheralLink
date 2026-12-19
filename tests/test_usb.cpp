@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "pl/diagnostics.hpp"
 #include "pl/providers.hpp"
 #include "pl/registry.hpp"
+#include "winusb_label_check.hpp"
 #include "pl/session.hpp"
 
 namespace {
@@ -419,6 +421,28 @@ void test_winusb_uri_parsing() {
 #endif
 }
 
+void test_winusb_fidelity_injected_device_tree() {
+    auto ok = pl::winusb_check::run_injected_winusb_tree_check(false, false);
+    CHECK(ok.ok);
+    CHECK(ok.found_pl_vusb && ok.pl_vusb_seen == 1 && ok.pl_vusb_fidelity == "V4");
+    CHECK(ok.other_native_checked == 4);
+
+    std::ostringstream sink_dev;
+    auto bad_dev = pl::winusb_check::run_injected_winusb_tree_check(true, false, sink_dev);
+    CHECK(!bad_dev.ok && bad_dev.failures >= 1);
+    CHECK(sink_dev.str().find("expected=unverified") != std::string::npos);
+
+    std::ostringstream sink_bind;
+    auto bad_bind = pl::winusb_check::run_injected_winusb_tree_check(false, true, sink_bind);
+    CHECK(!bad_bind.ok && bad_bind.failures >= 1);
+    CHECK(sink_bind.str().find("non-pl_vusb binding") != std::string::npos);
+
+    if (ok.ok && !bad_dev.ok && !bad_bind.ok) {
+        std::cout << "WINUSB_INJECTED_TREE_AND_PLANTED_V4_FAIL_OK other_native_injected_checked="
+                  << ok.other_native_checked << "\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -426,6 +450,7 @@ int main() {
     test_usb_classes_and_conformance();
     test_usb_uri_and_cancellation();
     test_winusb_uri_parsing();
+    test_winusb_fidelity_injected_device_tree();
 #if defined(__linux__)
     test_linux_usbfs_synthetic_sysfs_discovery();
 #endif

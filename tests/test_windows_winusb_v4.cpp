@@ -14,6 +14,7 @@
 #include "pl/diagnostics.hpp"
 #include "pl/providers.hpp"
 #include "pl/registry.hpp"
+#include "winusb_label_check.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -51,12 +53,6 @@ std::string json_escape(std::string_view s) {
     return out;
 }
 
-bool has_winusb_binding(const pl::DeviceIdentity& d) {
-    for (const auto& b : d.bindings) {
-        if (b.driver_binding == "winusb") return true;
-    }
-    return false;
-}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -65,6 +61,17 @@ int main(int argc, char** argv) {
     std::string lab_commit = "unset";
     std::string sdk_commit = "unset";
     std::string rig_name = "unset";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--self-test-planted-v4") == 0) {
+            auto bad = pl::winusb_check::run_injected_winusb_tree_check(true, false);
+            if (!bad.ok && bad.failures >= 1) {
+                std::cerr << "WINUSB_PLANTED_V4_REJECTED failures=" << bad.failures << "\n";
+                return 1;
+            }
+            std::cerr << "ERROR: planted V4 was NOT rejected\n";
+            return 0;
+        }
+    }
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--json-out") == 0) {
             json_out = argv[++i];
@@ -89,7 +96,9 @@ int main(int argc, char** argv) {
     bool label_assert_ok = true;
     std::string pl_vusb_fidelity = "missing";
     int pl_vusb_seen = 0;
-    int other_native_checked = 0;
+    int other_native_live_checked = 0;
+    int other_native_injected_checked = 0;
+    bool planted_v4_rejected = false;
     bool ctrl_ok = false;
     bool bulk_sizes_ok = true;
     bool zlp_ok = false;
@@ -98,45 +107,16 @@ int main(int argc, char** argv) {
     bool post_cancel_ok = false;
 
     auto verify_discovered_labels = [&](const char* phase, const std::vector<pl::DeviceIdentity>& devs, bool& found_pl_vusb) {
-        for (const auto& d : devs) {
-            if (d.is_virtual) continue;
-            const std::string_view dfid = pl::fidelity_name(d.fidelity);
-            const bool is_target = (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u && has_winusb_binding(d));
-            if (is_target) {
-                found_pl_vusb = true;
-                pl_vusb_fidelity = std::string(dfid);
-                ++pl_vusb_seen;
-                if (dfid != "V4") {
-                    std::cerr << "FAIL [" << phase << "]: pl_vusb device fidelity=" << dfid
-                              << " expected=V4 key=" << d.topology_key << "\n";
-                    label_assert_ok = false;
-                    ++g_failures;
-                }
-                for (const auto& b : d.bindings) {
-                    if (b.driver_binding == "winusb" && pl::fidelity_name(b.fidelity) != "V4") {
-                        std::cerr << "FAIL [" << phase << "]: pl_vusb winusb binding fidelity="
-                                  << pl::fidelity_name(b.fidelity) << " expected=V4\n";
-                        label_assert_ok = false;
-                        ++g_failures;
-                    }
-                }
-            } else {
-                ++other_native_checked;
-                if (dfid != "unverified") {
-                    std::cerr << "FAIL [" << phase << "]: non-pl_vusb device fidelity=" << dfid
-                              << " expected=unverified key=" << d.topology_key << "\n";
-                    label_assert_ok = false;
-                    ++g_failures;
-                }
-                for (const auto& b : d.bindings) {
-                    if (!b.is_virtual && pl::fidelity_name(b.fidelity) != "unverified") {
-                        std::cerr << "FAIL [" << phase << "]: non-pl_vusb binding fidelity="
-                                  << pl::fidelity_name(b.fidelity) << " expected=unverified\n";
-                        label_assert_ok = false;
-                        ++g_failures;
-                    }
-                }
-            }
+        auto s = pl::winusb_check::validate_winusb_discovery_labels(phase, devs);
+        if (s.found_pl_vusb) {
+            found_pl_vusb = true;
+            pl_vusb_fidelity = s.pl_vusb_fidelity;
+        }
+        pl_vusb_seen += s.pl_vusb_seen;
+        other_native_live_checked += s.other_native_checked;
+        if (!s.ok) {
+            label_assert_ok = false;
+            g_failures += s.failures;
         }
     };
 
@@ -160,6 +140,23 @@ int main(int argc, char** argv) {
         if (devs) verify_discovered_labels("discover_auto", *devs, discover_auto_ok);
         CHECK(discover_auto_ok);
     }
+    /* 2b. Injected non-pl_vusb device tree + planted V4 negative check (guarantees non-vacuous unverified coverage) */
+    {
+        auto inj_ok = pl::winusb_check::run_injected_winusb_tree_check(false, false);
+        other_native_injected_checked = inj_ok.other_native_checked;
+        if (!inj_ok.ok || !inj_ok.found_pl_vusb || other_native_injected_checked < 1) {
+            label_assert_ok = false;
+            g_failures += (inj_ok.failures > 0 ? inj_ok.failures : 1);
+        }
+        std::ostringstream sink;
+        auto inj_bad = pl::winusb_check::run_injected_winusb_tree_check(true, false, sink);
+        planted_v4_rejected = (!inj_bad.ok && inj_bad.failures >= 1);
+        if (!planted_v4_rejected) {
+            std::cerr << "FAIL [injected_tree]: planted V4 on non-pl_vusb device was not rejected\n";
+            label_assert_ok = false;
+            ++g_failures;
+        }
+    }
     if (!discover_guid_ok || !discover_auto_ok || pl_vusb_seen < 2) {
         label_assert_ok = false;
     }
@@ -167,7 +164,10 @@ int main(int argc, char** argv) {
     if (label_assert_ok) {
         std::cout << "WINUSB_LABEL_ASSERT_OK pl_vusb_fidelity=" << pl_vusb_fidelity
                   << " pl_vusb_seen=" << pl_vusb_seen
-                  << " other_native_checked=" << other_native_checked << "\n" << std::flush;
+                  << " other_native_live_checked=" << other_native_live_checked
+                  << " other_native_injected_checked=" << other_native_injected_checked
+                  << " planted_v4_rejected=" << (planted_v4_rejected ? "true" : "false")
+                  << "\n" << std::flush;
     }
 
     /* 3. Open WinUSB device via SDK URI */
@@ -324,7 +324,9 @@ int main(int argc, char** argv) {
            << "  \"label_assert_ok\": " << (label_assert_ok ? "true" : "false") << ",\n"
            << "  \"pl_vusb_fidelity\": \"" << json_escape(pl_vusb_fidelity) << "\",\n"
            << "  \"pl_vusb_seen\": " << pl_vusb_seen << ",\n"
-           << "  \"other_native_checked\": " << other_native_checked << ",\n"
+           << "  \"other_native_live_checked\": " << other_native_live_checked << ",\n"
+           << "  \"other_native_injected_checked\": " << other_native_injected_checked << ",\n"
+           << "  \"planted_v4_rejected\": " << (planted_v4_rejected ? "true" : "false") << ",\n"
            << "  \"control_ok\": " << (ctrl_ok ? "true" : "false") << ",\n"
            << "  \"bulk_sizes_ok\": " << (bulk_sizes_ok ? "true" : "false") << ",\n"
            << "  \"sizes\": [1, 63, 64, 256, 512, 513, 4096],\n"

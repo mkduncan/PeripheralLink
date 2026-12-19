@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.3.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.3.1 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)

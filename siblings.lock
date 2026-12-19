@@ -8,8 +8,8 @@
     },
     {
       "repo": "mkduncan/PeripheralLink-Virtualization",
-      "tag": "v0.3.0",
-      "sha": "5de8c96dca73dc385c36d8f4696c39f975bdec2e"
+      "tag": "v0.3.1",
+      "sha": "2133765b586a8136ec7ea2fbc3f0a5ee9642a339"
     },
     {
       "repo": "mkduncan/PeripheralLink-Provider-Rfc2217",

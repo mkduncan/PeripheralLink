@@ -2,6 +2,17 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+- **Non-vacuous WinUSB `"unverified"` label assertion (`include/pl/providers.hpp`, `src/providers/usb/usb_provider.cpp`, `tests/winusb_label_check.hpp`, `tests/test_usb.cpp`, `tests/test_windows_winusb_v4.cpp`, `.github/workflows/ci.yml`):** Extracted cross-platform `pl::classify_winusb_fidelity(vid, pid, service, ancestor_instance_ids)` (used directly by Windows `collect_iface_guid_devices()`). Added a shared 5-node injected device tree check (1 `pl_vusb` V4 + 4 non-`pl_vusb` `unverified` including spoofed `0x1209:0x0004` under `PCI\...`, wrong PID, wrong service, and depth-5 ancestor) with an explicit ground-truth expected map (`other_native_injected_checked=4`, while live `other_native_live_checked=0` in the clean VM), plus `--self-test-planted-v4` wired into Windows Modern x64 CI (clearing `$PSNativeCommandUseErrorActionPreference` and resetting `$global:LASTEXITCODE = 0` after the expected exit `1`).
+- **Consistent `hci_vhci` fidelity label (`src/providers/bluetooth/bluetooth_provider.cpp`, `tests/test_linux_bt_wifi_v4.cpp`):** Unified `hci_vhci` Bluetooth reporting to **V3** (matching `PeripheralLink-Virtualization`) instead of **V4**.
+- **Exact-commit dynamic release coverage (`.github/workflows/release.yml`):** Added `permissions.actions: read` and downloaded `sdk-llvm-cov-report` dynamically from the exact tagged commit's `ci.yml` run (failing if missing) instead of hardcoding an earlier commit's coverage figures, and added `### Comparison vs v0.3.0`.
+- **Corrected claims & UTC changelog date:** Appended a dated correction section to the `v0.3.0` GitHub release notes covering all 5 gaps (Wi-Fi UDP sent by test script `python3`, Ubuntu `6.8` running module C runtime test only, exact-commit `4a43596` `50453409685` coverage `73.82%` lines `9368/12691`, vacuous live `other_native_checked=0`, and `hci_vhci` V3 vs V4 mismatch); updated `README.md`, `docs/`, `verification/`, and `inventory/`; added `test_python_udp_ok` to `test_linux_bt_wifi_v4.cpp` JSON output; corrected `[0.2.1]` section date from `2026-12-18` to `2026-12-19` UTC.
+
+### Changed
+- **Version bump & sibling pin:** Bumped version from `0.3.0` to `0.3.1` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md`, tests, and docs. Updated `siblings.lock` to pin `mkduncan/PeripheralLink-Virtualization` `v0.3.1` (`2133765b586a8136ec7ea2fbc3f0a5ee9642a339`).
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed
@@ -12,7 +23,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **Opt-in Linux Wi-Fi association (`src/providers/wifi/wifi_provider.cpp`, `tests/test_linux_bt_wifi_v4.cpp`, `tests/test_bluetooth_wifi.cpp`):** Association remains refused by default (`ErrorCode::PermissionDenied`). Callers setting `allow_explicit_associate: true` can now invoke `associate` / `disassociate` on Linux via an ephemeral `wpa_supplicant` child with mode-`0600` temp config/log (never touching host saved profiles; killed and unlinked on disassociate/reset/close/destroy). Added KVM `mac80211_hwsim` test placing `wlan0` in isolated `pl-ap` netns and proving WPA2-PSK association, UDP round-trip across `192.0.2.2 <-> 192.0.2.1` (non-zero RX/TX counters), disassociation, default refusal, and `unverified` (`V0`) label on non-`mac80211_hwsim` interface `wifi:lo`. Updated `test_bluetooth_wifi.cpp` on Linux to accept `NotFound || Unsupported` for absent `wlan0` when `allow_explicit_associate=true`.
 - **Merged LLVM coverage including KVM native tests (`.github/workflows/ci.yml`, `scripts/run_linux_usbfs_kvm.sh`):** Built `linux-v4-usbfs-kvm` with the `clang-19` `coverage` preset (identical flags to `linux-clang-coverage`), collected `kvm-*.profraw` (`retention-days: 1`), merged unit + KVM `.profraw` files via `llvm-profdata-19`, included `test_linux_usbfs_gadget_v4` and `test_linux_bt_wifi_v4` objects in `llvm-cov-19`, recorded explicit sources in `coverage-report.txt` and `coverage-summary.json`, and asserted non-zero covered lines for `usb_provider.cpp`, `bluetooth_provider.cpp`, `wifi_provider.cpp`, and `serial_provider.cpp`.
 
-## [0.2.1] - 2026-12-18
+## [0.2.1] - 2026-12-19
 
 ### Fixed
 - **Linux `ProviderRegistry::load_plugin()` double-`dlerror()` crash:** Saved the return value of `dlerror()` in `src/core/registry.cpp` before constructing the error message when `dlopen()` fails (previously `dlerror() ? dlerror() : ""` cleared the error on the first call and passed `NULL` to `std::string::operator+`, crashing with `SIGSEGV` in `PeripheralLink-Provider-Rfc2217` run `50374274946` against SDK `v0.2.0` `4646cd1`). Added `test_load_plugin_missing_path()` in `tests/test_tier2_extensions.cpp`.

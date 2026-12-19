@@ -606,7 +606,7 @@ int32_t bt_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     j["authenticated"] = inst->authenticated;
     j["is_virtual"] = inst->is_virtual;
     j["backend"] = inst->use_native ? "af_bluetooth" : "simulated";
-    j["fidelity"] = inst->is_virtual ? "V1" : (inst->is_vhci ? "V4" : "unverified");
+    j["fidelity"] = inst->is_virtual ? "V1" : (inst->is_vhci ? "V3" : "unverified");
     j["channel"] = static_cast<int64_t>(inst->rfcomm_channel);
     j["psm"] = static_cast<int64_t>(inst->l2cap_psm);
     /* Instance-level capability separation (BLE GATT NEVER exposes stream capability!) */
@@ -1007,7 +1007,7 @@ int32_t bt_discover(void* ctx, const char*, char* out_json, size_t* inout_len) {
             d["controller"] = name;
             d["controller_type"] = btype;
             d["is_virtual"] = false;
-            d["fidelity"] = is_vhci ? "V4" : "unverified";
+            d["fidelity"] = is_vhci ? "V3" : "unverified";
             arr.push_back(std::move(d));
         }
         ::closedir(dir);
@@ -1043,7 +1043,7 @@ PlProviderDescriptorV1 make_bluetooth_provider_descriptor(std::shared_ptr<Simula
     d.provider_id = "io.github.mkduncan.peripherallink.bluetooth";
     d.transport_kind = "bluetooth";
     d.display_name = "Bluetooth (Classic RFCOMM/SPP, L2CAP, BLE GATT & Wi-Fi Provisioning)";
-    d.version = "0.3.0";
+    d.version = "0.3.1";
     d.uri_schemes = kBtSchemes;
     d.capabilities = kBtCaps;
     d.config_schema_json = kBluetoothConfigSchema;

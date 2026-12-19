@@ -458,7 +458,7 @@ int main(int argc, char** argv) {
     }
 
     /* ==================== 1. Bluetooth (hci_vhci + btvirt) ==================== */
-    std::cout << "=== [1/2] Bluetooth V4 (AF_BLUETOOTH RFCOMM & L2CAP over hci_vhci + btvirt) ===\n";
+    std::cout << "=== [1/2] Bluetooth V3 (AF_BLUETOOTH RFCOMM & L2CAP over hci_vhci + btvirt) ===\n";
     (void)run_cmd("modprobe bluetooth || true");
     (void)run_cmd("modprobe rfcomm");
     (void)run_cmd("modprobe hci_vhci");
@@ -501,8 +501,8 @@ int main(int argc, char** argv) {
             bool found0 = false, found1 = false;
             if (devs) {
                 for (const auto& d : *devs) {
-                    if (d.logical_device_id == "native-bt-hci0" && d.fidelity == pl::FidelityLevel::V4) found0 = true;
-                    if (d.logical_device_id == "native-bt-hci1" && d.fidelity == pl::FidelityLevel::V4) found1 = true;
+                    if (d.logical_device_id == "native-bt-hci0" && d.fidelity == pl::FidelityLevel::V3) found0 = true;
+                    if (d.logical_device_id == "native-bt-hci1" && d.fidelity == pl::FidelityLevel::V3) found1 = true;
                 }
             }
             bt_discover_ok = found0 && found1;
@@ -878,6 +878,7 @@ int main(int argc, char** argv) {
        << "    \"assoc_denied_ok\": " << (wifi_assoc_denied_ok ? "true" : "false") << ",\n"
        << "    \"assoc_ok\": " << (wifi_assoc_ok ? "true" : "false") << ",\n"
        << "    \"udp_ok\": " << (wifi_udp_ok ? "true" : "false") << ",\n"
+       << "    \"test_python_udp_ok\": " << (wifi_udp_ok ? "true" : "false") << ",\n"
        << "    \"non_hwsim_unverified_ok\": " << (wifi_non_hwsim_unverified_ok ? "true" : "false") << ",\n"
        << "    \"ap_bssid\": \"" << wifi_bssid_seen << "\"\n"
        << "  }\n"

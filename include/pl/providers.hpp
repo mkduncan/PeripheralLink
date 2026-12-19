@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -46,6 +47,12 @@ struct PortOwnershipDiagnosis {
 
     [[nodiscard]] JsonValue to_json() const;
 };
+
+/* Classify Windows WinUSB fidelity strictly from VID/PID, service, and up to 4 ancestor instance IDs.
+ * Returns V4 only for 0x1209:0x0004 bound to winusb under ROOT\PERIPHERALLINK_VUSBCONTROLLER\; V0 otherwise. */
+FidelityLevel classify_winusb_fidelity(uint16_t vid, uint16_t pid,
+                                       std::string_view service,
+                                       std::span<const std::string> ancestor_instance_ids) noexcept;
 
 PortOwnershipDiagnosis diagnose_port_ownership(std::string_view port_name, int64_t os_error = 0);
 

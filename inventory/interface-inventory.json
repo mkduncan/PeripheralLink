@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.3.0",
+  "release": "0.3.1",
   "generated_at": "2026-12-19",
   "status_vocabulary": {
     "canonical": [
@@ -291,9 +291,9 @@
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.3.0 (5de8c96): UMDF 2.33 test-signed with a throwaway certificate and loaded in a disposable VM (50448709764); VerifierOn=1 read back before test in both hosted (50448709767) and guest (50448709764) rigs; SDK v0.2.1 pl-cli parity + KVM null-modem pair modem-line/RI/break/data proof + --single fail.",
+      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.3.1 (2133765): UMDF 2.33 test-signed with a throwaway certificate and loaded in a disposable VM (50475457720); VerifierOn=1 read back before test in both hosted (50475457675) and guest (50475457720) rigs; SDK v0.3.0 pl-cli parity + KVM null-modem pair modem-line/RI/break/data proof + --single fail.",
       "evidence": [
-        "PeripheralLink-Virtualization 50448709767, 50448709764"
+        "PeripheralLink-Virtualization 50475457675, 50475457720, 50479358965"
       ],
       "limitations": "Requires test-signing with a throwaway certificate inside a disposable Windows VM (never on a developer host); production release requires separate EV attestation.",
       "blockers": [
@@ -338,9 +338,9 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.0 (5de8c96, 50448709762) and 1cd6f8b (50398248342): pl_qemu_cli virtserialport echo, DEVICE_DELETED, and removal verified via QGA (WHPX/TCG untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.1 (2133765, 50475457755) and 1cd6f8b (50398248342): pl_qemu_cli virtserialport echo, DEVICE_DELETED, and removal verified via QGA (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization linux-guest-rig.yml 50448709762",
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50475457755",
         "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "Timing across QEMU VM boundary is non-deterministic; captured rather than asserted deterministic.",
@@ -485,11 +485,11 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Verified V1 (sim), V4 on Linux via direct-ioctl usbfs (50433756626, 6b28f24: control/bulk/interrupt/alt-setting/mid-transfer unplug across sslb/printer/acm/hid/ecm), and V4 on Windows via dynamic winusb.dll strictly on pl_vusb (PeripheralLink-Virtualization v0.3.0 5de8c96, 50448709767/50448709764, SDK v0.2.1 5957a4a, 5/5 per rig); macOS IOKit unimplemented.",
+      "stage_note": "Verified V1 (sim), V4 on Linux via direct-ioctl usbfs (50453409685, 4a43596: control/bulk/interrupt/alt-setting/mid-transfer unplug across sslb/printer/acm/hid/ecm), and V4 on Windows via dynamic winusb.dll strictly on pl_vusb (PeripheralLink-Virtualization v0.3.1 2133765, 50475457675/50475457720/50479358965, SDK v0.3.0 4a43596, 5/5 per rig, comp_fail=0 across 5 guest runs; unverified unit-tested via injected tree + --self-test-planted-v4 in v0.3.1); macOS IOKit unimplemented.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (50433756626, docs/evidence/usbfs-v4-kvm-summary.json)",
-        "test_windows_winusb_v4 (50448709767, 50448709764)"
+        "test_linux_usbfs_gadget_v4 (50453409685, v0.3.0 exact commit 4a43596)",
+        "test_windows_winusb_v4 (50475457675, 50475457720, 50479358965)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
@@ -964,9 +964,9 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Complete (V4) in PeripheralLink-Virtualization v0.3.0 (5de8c96): test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (0x001209bb, 50448709764, 0 bugchecks); all 5 class drivers bound; SDK v0.2.1 5957a4a WinUSB 5/5 hosted (50448709767) and guest (50448709764).",
+      "stage_note": "Complete (V4) in PeripheralLink-Virtualization v0.3.1 (2133765): test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (0x001209bb, 50475457720, 0 bugchecks); all 5 class drivers bound; comp_fail=0 across 5 consecutive guest runs; SDK v0.3.0 4a43596 WinUSB 5/5 hosted (50475457675) and guest (50475457720, 50479358965).",
       "evidence": [
-        "PeripheralLink-Virtualization 50448709767, 50448709764"
+        "PeripheralLink-Virtualization 50475457675, 50475457720, 50479358965"
       ],
       "limitations": "Requires WDK + disposable test-signing Windows VM for kernel binary build, install, and usbprint.sys binding verification.",
       "blockers": [
@@ -1104,9 +1104,9 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.0 (5de8c96, 50448709762) and 1cd6f8b (50398248342): pl_qemu_cli USB binary descriptor read (52 B), DEVICE_DELETED, removal, and --planted-fault usb gate (WHPX/TCG untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.1 (2133765, 50475457755) and 1cd6f8b (50398248342): pl_qemu_cli USB binary descriptor read (52 B), DEVICE_DELETED, removal, and --planted-fault usb gate (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization linux-guest-rig.yml 50448709762",
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50475457755",
         "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "WSL2 compiles CONFIG_USBIP_VHCI_HCD=m but lacks usbip userspace utilities and kernel headers; QEMU absent on host.",
@@ -1484,10 +1484,10 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux AF_BLUETOOTH BTPROTO_RFCOMM verified at V4 in CI (50245989443, kernel 6.12.122 KVM hci_vhci + btvirt: discover, byte-for-byte ping/pong, timeout, std::stop_token cancel, zero external dependencies); Windows/macOS native BT remain unimplemented.",
+      "stage_note": "Simulated V1 verified and native Linux AF_BLUETOOTH BTPROTO_RFCOMM verified at V3 in CI (50453409685, kernel 6.12.122 KVM hci_vhci + btvirt: discover, byte-for-byte ping/pong, timeout, std::stop_token cancel, zero external dependencies); Windows/macOS native BT remain unimplemented.",
       "evidence": [
         "test_bluetooth_wifi (V1)",
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50245989443, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V3, CI 50453409685)"
       ],
       "limitations": "Software simulation and virtual HCI cannot model 2.4 GHz RF interference, baseband hopping, or antenna path loss.",
       "blockers": [
@@ -1534,9 +1534,9 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Native Linux AF_BLUETOOTH BTPROTO_L2CAP verified at V4 in CI (50245989443, kernel 6.12.122 KVM hci_vhci + btvirt: byte-for-byte ping/pong, zero external dependencies); Windows/macOS native L2CAP remain unimplemented.",
+      "stage_note": "Native Linux AF_BLUETOOTH BTPROTO_L2CAP verified at V3 in CI (50453409685, kernel 6.12.122 KVM hci_vhci + btvirt: byte-for-byte ping/pong, zero external dependencies); Windows/macOS native L2CAP remain unimplemented.",
       "evidence": [
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50245989443, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V3, CI 50453409685)"
       ],
       "limitations": "Windows user-mode Winsock does not provide direct raw L2CAP sockets without kernel profile driver (BRB); clearly reported on Windows.",
       "blockers": [
@@ -1631,7 +1631,7 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V3 verified in KVM CI.",
       "evidence": [
         "test_bluetooth_wifi (V1 simulated",
         "see docs/VERIFICATION.md)"
@@ -1683,7 +1683,7 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior and bounded Protobuf codec verified (random RFC 4122 v4 UUIDs; not a vendor UUID). Classic BT RFCOMM/L2CAP is verified V4 on Linux hci_vhci (50328192311); native BLE GATT remains unimplemented.",
+      "stage_note": "Simulated V1 behavior and bounded Protobuf codec verified (random RFC 4122 v4 UUIDs; not a vendor UUID). Classic BT RFCOMM/L2CAP is verified V3 on Linux hci_vhci (50453409685); native BLE GATT remains unimplemented.",
       "evidence": [
         "test_bluetooth_wifi (V1 simulated",
         "50328192311)"
@@ -1774,7 +1774,7 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified in CI KVM guests: PeripheralLink-Virtualization linux-guest-rig.yml (50311844882) creates hci0/hci1 via hci_vhci + btvirt + btsnoop (V3); SDK ci.yml linux-v4-usbfs-kvm (50328192311, 4646cd1, Linux 6.12.122 KASAN+UBSAN+lockdep) passes 3 RFCOMM/L2CAP cycles + timeout/cancel across 2 hci_vhci controllers (V4).",
+      "stage_note": "Verified in CI KVM guests: PeripheralLink-Virtualization linux-guest-rig.yml (50311844882) creates hci0/hci1 via hci_vhci + btvirt + btsnoop (V3); SDK ci.yml linux-v4-usbfs-kvm (50328192311, 4646cd1, Linux 6.12.122 KASAN+UBSAN+lockdep) passes 3 RFCOMM/L2CAP cycles + timeout/cancel across 2 hci_vhci controllers (V3, unified in v0.3.1).",
       "evidence": [
         "PeripheralLink ci.yml 50328192311 (docs/evidence/bt-wifi-v4-kvm-summary.json)",
         "Virt 50311844882"
@@ -2207,9 +2207,9 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.0 (5de8c96, 50448709762) and 1cd6f8b (50398248342): pl_qemu_cli isolated NIC ICMP ping (198.51.100.15->198.51.100.2), DEVICE_DELETED, and removal (WHPX/TCG untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.3.1 (2133765, 50475457755) and 1cd6f8b (50398248342): pl_qemu_cli isolated NIC ICMP ping (198.51.100.15->198.51.100.2), DEVICE_DELETED, and removal (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization linux-guest-rig.yml 50448709762",
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50475457755",
         "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "Isolated QEMU socket/user networking only; never bridged to physical host interfaces.",
@@ -2256,10 +2256,10 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant + UDP round-trip across isolated pl-ap netns, and unverified label on wifi:lo verified at V4 in CI (50433756626, 6b28f24, kernel 6.12.122 KVM); Windows wlanapi lists adapters only (unverified).",
+      "stage_note": "Simulated V1 verified and native Linux nl80211 discovery, status, live scan (PL-Hwsim-TestNet from hostapd over mac80211_hwsim), default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant (in v0.3.x, UDP across isolated pl-ap netns is sent by python3 in test script), and unverified label on wifi:lo verified at V4 in CI (50453409685, 4a43596, kernel 6.12.122 KVM); Windows wlanapi lists adapters only (unverified).",
       "evidence": [
         "test_bluetooth_wifi (V1)",
-        "test_linux_bt_wifi_v4 (Linux V4, CI 50433756626, docs/evidence/bt-wifi-v4-kvm-summary.json)"
+        "test_linux_bt_wifi_v4 (Linux V4, CI 50453409685, docs/evidence/bt-wifi-v4-kvm-summary.json)"
       ],
       "limitations": "Software simulation and mac80211_hwsim cannot verify RF multipath, channel noise floor, or regulatory domain hardware enforcement.",
       "blockers": [
@@ -2352,9 +2352,9 @@
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Verified V4 in PeripheralLink ci.yml (50433756626, nl80211 discovery/status/scan, default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant + UDP round-trip across isolated pl-ap netns, unverified on wifi:lo) and PeripheralLink-Virtualization (50448709762).",
+      "stage_note": "Verified V4 in PeripheralLink ci.yml (50453409685, nl80211 discovery/status/scan, default PermissionDenied refusal, opt-in allow_explicit_associate WPA2-PSK via ephemeral wpa_supplicant (in v0.3.x, UDP across isolated pl-ap netns is sent by python3 in test script), unverified on wifi:lo) and PeripheralLink-Virtualization (50475457755).",
       "evidence": [
-        "PeripheralLink 50433756626 (docs/evidence/bt-wifi-v4-kvm-summary.json)",
+        "PeripheralLink 50453409685",
         "PeripheralLink-Virtualization 50448709762"
       ],
       "limitations": "Although WSL2 kernel has CONFIG_MAC80211_HWSIM=m, hostapd and wpa_supplicant are absent and module loading requires a privileged Linux VM.",
@@ -2834,7 +2834,7 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V4 blocked.",
+      "stage_note": "Simulated V1 behavior and codec verified; native OS Bluetooth transport not yet implemented; Linux hci_vhci V3 verified in KVM CI.",
       "evidence": [
         "test_bluetooth_wifi (V1 simulated",
         "see docs/VERIFICATION.md)"
