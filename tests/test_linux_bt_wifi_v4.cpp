@@ -806,15 +806,18 @@ int main(int argc, char** argv) {
                         std::string s = read_file_trim(p);
                         return s.empty() ? 0ULL : std::strtoull(s.c_str(), nullptr, 10);
                     };
-                    uint64_t rx0 = read_cnt("/sys/class/net/wlan1/statistics/rx_packets");
-                    uint64_t tx0 = read_cnt("/sys/class/net/wlan1/statistics/tx_packets");
+                    (void)run_cmd("rm -f /tmp/pl_wifi_udp_srv.ready /tmp/pl_wifi_udp_srv.log");
                     (void)run_cmd(
                         "ip netns exec pl-ap python3 -c \""
                         "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(8); "
-                        "s.bind(('192.0.2.1',19202)); d,a=s.recvfrom(256); "
+                        "s.bind(('192.0.2.1',19202)); open('/tmp/pl_wifi_udp_srv.ready','w').close(); "
+                        "d,a=s.recvfrom(256); "
                         "s.sendto(b'PL-WIFI-UDP-PONG-2026' if d==b'PL-WIFI-UDP-PING-2026' else b'BAD', a); s.close()"
                         "\" >/tmp/pl_wifi_udp_srv.log 2>&1 & echo $! > /tmp/pl_wifi_udp_srv.pid");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    bool srv_ready = wait_for_file("/tmp/pl_wifi_udp_srv.ready", 5000);
+                    if (!srv_ready) {
+                        std::cerr << "ERROR: AP UDP server did not signal bind readiness within 5000 ms\n";
+                    }
                     /* Negative gate: invalid bind_interface must fail open (never silently ignore). */
                     {
                         pl::JsonValue bad_ucfg = pl::JsonValue::object();
@@ -831,12 +834,15 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    uint64_t rx0 = read_cnt("/sys/class/net/wlan1/statistics/rx_packets");
+                    uint64_t tx0 = read_cnt("/sys/class/net/wlan1/statistics/tx_packets");
+
                     /* Positive test: send & receive UDP through SDK ethernet provider bound to wlan1. */
                     std::string udp_reply;
                     std::string udp_peer;
                     bool sdk_send_ok = false;
                     bool sdk_recv_ok = false;
-                    {
+                    if (srv_ready) {
                         pl::JsonValue ucfg = pl::JsonValue::object();
                         ucfg["host"] = "192.0.2.1";
                         ucfg["port"] = static_cast<int64_t>(19202);
@@ -861,10 +867,14 @@ int main(int argc, char** argv) {
                                         udp_reply.assign(reinterpret_cast<const char*>(rx_buf.data()), rr->first);
                                         udp_peer = rr->second;
                                     } else {
-                                        std::cerr << "SDK UDP recv_from failed: " << rr.error().message << "\n";
+                                        std::cerr << "SDK UDP recv_from failed: code=" << static_cast<int>(rr.error().code)
+                                                  << " os_err=" << rr.error().os_error
+                                                  << " msg=" << rr.error().message << "\n";
                                     }
                                 } else {
-                                    std::cerr << "SDK UDP send_to failed: " << sr.error().message << "\n";
+                                    std::cerr << "SDK UDP send_to failed: code=" << static_cast<int>(sr.error().code)
+                                              << " os_err=" << sr.error().os_error
+                                              << " msg=" << sr.error().message << "\n";
                                 }
                             } else {
                                 std::cerr << "SDK UDP capability mismatch (dg=" << (dg != nullptr)
@@ -889,13 +899,15 @@ int main(int argc, char** argv) {
                                   << " tx=" << tx0 << "->" << tx1
                                   << " bad_iface_rejected=" << wifi_udp_bad_iface_rejected_ok << std::endl;
                     } else {
-                        std::cerr << "SDK_WIFI_UDP_ROUNDTRIP_FAIL send=" << sdk_send_ok
+                        std::cerr << "SDK_WIFI_UDP_ROUNDTRIP_FAIL srv_ready=" << srv_ready
+                                  << " send=" << sdk_send_ok
                                   << " recv=" << sdk_recv_ok << " reply=" << udp_reply
                                   << " peer=" << udp_peer << " rx=" << rx0 << "->" << rx1
                                   << " tx=" << tx0 << "->" << tx1
                                   << " bad_iface_rejected=" << wifi_udp_bad_iface_rejected_ok << std::endl;
+                        (void)run_cmd("cat /tmp/pl_wifi_udp_srv.log 2>/dev/null || true");
                     }
-                    (void)run_cmd("if [ -f /tmp/pl_wifi_udp_srv.pid ]; then kill $(cat /tmp/pl_wifi_udp_srv.pid) 2>/dev/null || true; fi");
+                    (void)run_cmd("if [ -f /tmp/pl_wifi_udp_srv.pid ]; then kill $(cat /tmp/pl_wifi_udp_srv.pid) 2>/dev/null || true; fi; rm -f /tmp/pl_wifi_udp_srv.ready");
                     (void)run_cmd("ip addr del 192.0.2.2/24 dev wlan1 2>/dev/null || true");
 
                     auto dr = emgmt->query("disassociate", pl::JsonValue::object(), pl::Deadline::from_ms(3000));
