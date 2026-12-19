@@ -1,9 +1,9 @@
-# PeripheralLink — Engineering Case Study & Architecture Overview (`v0.2.0`)
+# PeripheralLink — Engineering Case Study & Architecture Overview (`v0.2.1`)
 
 ## 1. Repository Overview (4-Repository Architecture)
 
-1. **[`PeripheralLink`](https://github.com/mkduncan/PeripheralLink) (Connectivity SDK, Simulator & Tools — pre-1.0 `v0.2.0`):**
-   Vendor-neutral C++23 hardware connectivity SDK spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi with zero third-party runtime dependencies, an open C Extension ABI (`v2`, backwards-compatible with `v1`), a deterministic discrete-event simulator, `pl-cli` (including CLI-only bounded `--probe <cidr>`), a Win32+GDI+ diagnostic viewer (`pl-studio`), Java 8 bytecode JNI bindings (`--release 8`, verified on CI default x64 JDK & local OpenJDK 21 x64), and a policy-gated MCP virtual-lab server (`pl-mcp-server`).
+1. **[`PeripheralLink`](https://github.com/mkduncan/PeripheralLink) (Connectivity SDK, Simulator & Tools — pre-1.0 `v0.2.1`):**
+   Vendor-neutral C++23 hardware connectivity SDK spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi with zero third-party runtime dependencies, an open C Extension ABI (`v2`, backwards-compatible with `v1`), a deterministic discrete-event simulator, `pl-cli` (including CLI-only bounded `--probe <cidr>`), a Win32+GDI+ diagnostic viewer (`pl-studio`), Java 8 bytecode JNI bindings (`--release 8`, verified on CI Eclipse Temurin `17.0.21.1+2` x64 & local OpenJDK 21 x64), and a policy-gated MCP virtual-lab server (`pl-mcp-server`).
 2. **[`PeripheralLink-Contract`](https://github.com/mkduncan/PeripheralLink-Contract) (Canonical Shared Wire Contract — `v0.1.1`, wire major `1`):**
    Freestanding C11 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only) binary wire contract (`PLK1`) with explicit little-endian codecs, IEEE 802.3 header CRC-32, checked overflow arithmetic, decode-then-encode round-trip fuzzing, and capability negotiation shared across user-mode code and virtual device driver cores.
 3. **[`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (Virtual Devices & Emulation):**

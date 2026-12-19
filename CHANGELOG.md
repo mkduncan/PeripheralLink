@@ -2,9 +2,15 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.2.1] - 2026-12-18
+
+### Fixed
+- **Linux `ProviderRegistry::load_plugin()` double-`dlerror()` crash:** Saved the return value of `dlerror()` in `src/core/registry.cpp` before constructing the error message when `dlopen()` fails (previously `dlerror() ? dlerror() : ""` cleared the error on the first call and passed `NULL` to `std::string::operator+`, crashing with `SIGSEGV` in `PeripheralLink-Provider-Rfc2217` run `50374274946` against SDK `v0.2.0` `4646cd1`). Added `test_load_plugin_missing_path()` in `tests/test_tier2_extensions.cpp`.
+- **Release-notes gate formatting:** Changed the `siblings.lock` group line in `.github/workflows/release.yml` from a trailing-colon bullet (`:**`) to a subheading (`###`) so `scripts/check_release_notes.py` does not flag it as an empty value (caught in dry-run `50401247802`).
 
 ### Changed
+- **Version bump & sibling pin:** Bumped version from `0.2.0` to `0.2.1` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md`, tests, and docs. Pinned `mkduncan/PeripheralLink-Virtualization` in `siblings.lock` to `v0.2.1` (`7402f2e825f78e24d25a3d97106306ad8a01d159`).
+- **Stamped WinUSB evidence:** Archived stamped `docs/evidence/winusb-v4-hosted.json` (`50398248336`) and `docs/evidence/winusb-v4-guest.json` (`50398248288`) from `PeripheralLink-Virtualization` `main` `1cd6f8b` running SDK commit `9ff8fe5` (`label_assert_ok: true`, `pl_vusb_fidelity: "V4"`, `5/5` iterations on both rigs at `100` ms poll timeout).
 - Added `--run-id`, `--lab-commit`, `--sdk-commit`, and `--rig` metadata flags plus explicit `"V4"` (`pl_vusb`) and `"unverified"` (all other native USB devices) fidelity label assertions (`WINUSB_LABEL_ASSERT_OK`) to `tests/test_windows_winusb_v4.cpp`, and stored `is_pl_vusb` on `UsbInstance` so `usb_get_info` matches discovery fidelity on Windows.
 - Added a unit guard in `tests/test_usb.cpp` checking `fidelity_name(V0) == "unverified"` and non-`pl_vusb` Windows native discovery labels.
 - Removed unused `rfc_sha` output from `.github/workflows/ci.yml` (`hygiene` job; `release.yml` retains it for the 4-repo hygiene scan).

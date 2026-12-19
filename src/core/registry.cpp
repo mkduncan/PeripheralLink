@@ -792,7 +792,7 @@ VoidResult ProviderRegistry::register_provider_internal(const PlProviderDescript
     entry->info.provider_id = desc.provider_id;
     entry->info.transport_kind = desc.transport_kind;
     entry->info.display_name = desc.display_name ? desc.display_name : desc.transport_kind;
-    entry->info.version = desc.version ? desc.version : "0.2.0";
+    entry->info.version = desc.version ? desc.version : "0.2.1";
     entry->info.config_schema = std::move(schema);
     entry->info.supported_fidelity_mask = desc.supported_fidelity_mask;
     entry->info.dynamic_plugin = dynamic_plugin;
@@ -851,7 +851,8 @@ VoidResult ProviderRegistry::load_plugin(std::string_view shared_library_path) {
 #else
     mod = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!mod) {
-        return std::unexpected(Error::make(ErrorCode::NotFound, std::string("dlopen failed: ") + (dlerror() ? dlerror() : ""), "registry", "load_plugin"));
+        const char* dlerr = dlerror();
+        return std::unexpected(Error::make(ErrorCode::NotFound, std::string("dlopen failed: ") + (dlerr ? dlerr : "unknown"), "registry", "load_plugin"));
     }
     init_fn = reinterpret_cast<PlProviderV1InitFn>(dlsym(mod, PL_PLUGIN_ENTRY_SYMBOL));
     if (!init_fn) {

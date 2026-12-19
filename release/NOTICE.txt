@@ -1,4 +1,4 @@
-PeripheralLink Suite (v0.2.0) — License & Certification Notice
+PeripheralLink Suite (v0.2.1) — License & Certification Notice
 ==============================================================
 
 1. LICENSE
@@ -6,8 +6,8 @@ PeripheralLink Suite (v0.2.0) — License & Certification Notice
    All four repositories are licensed under the MIT License (SPDX: MIT):
      - PeripheralLink:                  MIT
      - PeripheralLink-Contract:         MIT
-     - PeripheralLink-Virtualization:   MIT (all current files; any future out-of-tree
-                                        Linux kernel .ko calling EXPORT_SYMBOL_GPL must
+     - PeripheralLink-Virtualization:   MIT (except linux/kmod/pl_vtty/ under
+                                        GPL-2.0-only; any kernel .ko calling GPL symbols must
                                         carry a separate GPL-2.0-only license)
      - PeripheralLink-Provider-Rfc2217: MIT
 

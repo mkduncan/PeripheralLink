@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.2.0",
-  "generated_at": "2026-12-07T07:02:47Z",
+  "release": "0.2.1",
+  "generated_at": "2026-12-18",
   "status_vocabulary": {
     "canonical": [
       "verified",
@@ -286,14 +286,14 @@
       },
       "status_by_fidelity": {
         "V1": "not_applicable",
-        "V2": "verified",
+        "V2": "implemented but unverified",
         "V3": "verified",
         "V4": "not_applicable",
         "V5": "not_applicable"
       },
-      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.2.0 (0389b87): UMDF 2.33 driver test-signed with a throwaway certificate and loaded with framework verifier enabled on hosted windows-2025 (50311844823) and Server 2025 Eval KVM (50311844841); COM3, serial IOCTLs, .NET SerialPort oracle, and pinned-SDK pl-cli.exe parity pass.",
+      "stage_note": "Complete (V3) in PeripheralLink-Virtualization v0.2.1 (7402f2e): UMDF 2.33 test-signed with a throwaway certificate and loaded in a disposable VM (50411236431); VerifierOn=1 read back before test in both hosted (50411236473) and guest (50411236431) rigs; SDK 9ff8fe5 pl-cli parity.",
       "evidence": [
-        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
+        "PeripheralLink-Virtualization 50411236473, 50411236431"
       ],
       "limitations": "Requires test-signing with a throwaway certificate inside a disposable Windows VM (never on a developer host); production release requires separate EV attestation.",
       "blockers": [
@@ -335,13 +335,13 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Mock QMP V2 unit tests pass; live KVM guest hot-plug ran in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87) using virtio-serial-port, but guest-side byte echo and removal-event checks are pending in pl_qemu_cli (KVM only; WHPX/TCG untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.2.1 (7402f2e, 50411236429) and 1cd6f8b (50398248342): pl_qemu_cli virtserialport echo, DEVICE_DELETED, and removal verified via QGA (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp",
-        "linux-guest-rig.yml 50311844882 (control plane only)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50411236429",
+        "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "Timing across QEMU VM boundary is non-deterministic; captured rather than asserted deterministic.",
       "blockers": [
@@ -353,7 +353,7 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -485,11 +485,11 @@
         "V4": "verified",
         "V5": "blocked"
       },
-      "stage_note": "Verified at V1 (simulated), V4 on Linux via direct-ioctl usbfs (50328192311, 4646cd1, dummy_hcd sslb/printer/acm), and V4 on Windows via dynamic winusb.dll against pl_vusb at SDK commit 3485783 (PeripheralLink-Virtualization v0.2.0 0389b87, hosted 50311844823 and KVM 50311844841, 1..4096 B + ZLP, EP0, timeout, cancel; SDK v0.2.0 4646cd1 pending lab pin update); other devices report unverified; macOS IOKit unimplemented.",
+      "stage_note": "Verified V1 (simulated), V4 on Linux via direct-ioctl usbfs (50374821754, 9ff8fe5), and V4 on Windows via dynamic winusb.dll strictly on pl_vusb (PeripheralLink-Virtualization v0.2.1 7402f2e, 50411236473/50411236431, SDK 9ff8fe5, WINUSB_LABEL_ASSERT_OK, 5/5 per rig); macOS IOKit unimplemented.",
       "evidence": [
         "test_usb (V1)",
-        "test_linux_usbfs_gadget_v4 (50328192311)",
-        "test_windows_winusb_v4 (SDK 3485783 in Virt 50311844823/50311844841)"
+        "test_linux_usbfs_gadget_v4 (50374821754)",
+        "test_windows_winusb_v4 (50411236473, 50411236431, docs/evidence/winusb-v4-hosted.json, docs/evidence/winusb-v4-guest.json)"
       ],
       "limitations": "Linux usbfs requires udev permissions for non-root access; Windows WinUSB requires device bound to winusb.sys.",
       "blockers": [
@@ -959,14 +959,14 @@
       },
       "status_by_fidelity": {
         "V1": "not_applicable",
-        "V2": "verified",
+        "V2": "implemented but unverified",
         "V3": "not_applicable",
         "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Complete (V4) in PeripheralLink-Virtualization v0.2.0 (0389b87): test-signed with a throwaway certificate and loaded on hosted windows-2025 (50311844823, framework verifier) and Server 2025 Eval KVM under Driver Verifier (50311844841, 0x001209bb, 0 bugchecks); 5 in-box class drivers bound and SDK WinUSB V4 1..4096 B loopback passes.",
+      "stage_note": "Complete (V4) in PeripheralLink-Virtualization v0.2.1 (7402f2e): test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (0x001209bb, 50411236431, 0 bugchecks); all 5 class drivers bound; SDK 9ff8fe5 WinUSB 5/5 hosted (50411236473) and guest (50411236431).",
       "evidence": [
-        "PeripheralLink-Virtualization windows-driver-rig.yml (50311844823), windows-guest-rig.yml (50311844841)"
+        "PeripheralLink-Virtualization 50411236473, 50411236431"
       ],
       "limitations": "Requires WDK + disposable test-signing Windows VM for kernel binary build, install, and usbprint.sys binding verification.",
       "blockers": [
@@ -1101,12 +1101,13 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Mock QMP V2 unit tests pass; pl_qemu_cli ran live QEMU 8.2.2 under KVM only in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87), but hot-plug results were hard-coded true without guest-side USB descriptor reads or DEVICE_DELETED waits (WHPX/TCG untested; usb-redir untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.2.1 (7402f2e, 50411236429) and 1cd6f8b (50398248342): pl_qemu_cli USB binary descriptor read (52 B), DEVICE_DELETED, removal, and --planted-fault usb gate (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization linux-guest-rig.yml 50311844882 (KVM control plane only)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50411236429",
+        "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "WSL2 compiles CONFIG_USBIP_VHCI_HCD=m but lacks usbip userspace utilities and kernel headers; QEMU absent on host.",
       "blockers": [
@@ -1117,7 +1118,7 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -2203,13 +2204,13 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "Mock QMP V2 unit tests pass; live KVM guest virtio-net-pci hot-plug ran in PeripheralLink-Virtualization 50311844882 (v0.2.0 0389b87), but guest-side ping across the NIC is pending in pl_qemu_cli (KVM only; WHPX/TCG untested).",
+      "stage_note": "Verified V4 (KVM-only) in PeripheralLink-Virtualization v0.2.1 (7402f2e, 50411236429) and 1cd6f8b (50398248342): pl_qemu_cli isolated NIC ICMP ping (198.51.100.15->198.51.100.2), DEVICE_DELETED, and removal (WHPX/TCG untested).",
       "evidence": [
-        "PeripheralLink-Virtualization/tests/test_virt_qemu_qmp.cpp",
-        "linux-guest-rig.yml 50311844882 (control plane only)"
+        "PeripheralLink-Virtualization linux-guest-rig.yml 50411236429",
+        "qemu-real-qmp-qga-summary-50398248342.json"
       ],
       "limitations": "Isolated QEMU socket/user networking only; never bridged to physical host interfaces.",
       "blockers": [
@@ -2220,7 +2221,7 @@
         "V1": "not_applicable",
         "V2": "verified",
         "V3": "not_applicable",
-        "V4": "implemented but unverified",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -2348,12 +2349,13 @@
         "V1": "not_applicable",
         "V2": "not_applicable",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       },
-      "stage_note": "POSIX orchestrator (linux/wifi/pl_wifi_virt.sh) verified with sh -n and WSL2 preflight (exit 3); root/hostapd/wpa_supplicant/iw absent in WSL2.",
+      "stage_note": "Verified V4 in PeripheralLink-Virtualization linux-guest-rig.yml (50411236429, WPA2 + UDP round-trip + auth rejection, 0 dmesg warnings) and PeripheralLink ci.yml (50374821754, nl80211 read-only scan/status).",
       "evidence": [
-        "PeripheralLink-Virtualization/linux/wifi/pl_wifi_virt.sh (WSL2 sh -n + preflight PASS)"
+        "PeripheralLink-Virtualization 50411236429",
+        "PeripheralLink 50374821754"
       ],
       "limitations": "Although WSL2 kernel has CONFIG_MAC80211_HWSIM=m, hostapd and wpa_supplicant are absent and module loading requires a privileged Linux VM.",
       "blockers": [
@@ -2364,7 +2366,7 @@
         "V1": "not_applicable",
         "V2": "not_applicable",
         "V3": "not_applicable",
-        "V4": "blocked",
+        "V4": "verified",
         "V5": "not_applicable"
       }
     },
@@ -3119,15 +3121,13 @@
       "status_by_fidelity": {
         "V1": "verified",
         "V2": "verified",
-        "V3": "verified",
+        "V3": "blocked",
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "Out-of-tree PeripheralLink-Provider-Rfc2217 plugin verified at V1 (sim) and V2 (self-tested local loopback TCP) with zero core SDK edits; third-party RFC 2217 server interop (V3/V5) untested/blocked.",
+      "stage_note": "Verified V1 (sim), V2 (loopback TCP), and V3 (ser2net 4.6.0 PTY, 27/27 through SDK ProviderRegistry::load_plugin() for both v0.1.2 and v0.2.0 headers in PeripheralLink-Provider-Rfc2217 50376366902).",
       "evidence": [
-        "PeripheralLink-Provider-Rfc2217/docs/VERIFICATION.md",
-        "test_tier2_extensions",
-        "PeripheralLinkJavaTest"
+        "PeripheralLink-Provider-Rfc2217 ci.yml 50376366902"
       ],
       "limitations": "Must compile and pass full Provider Conformance Kit strictly against public extension ABI with zero core edits.",
       "blockers": [
@@ -3515,25 +3515,25 @@
       "deferred": 9
     },
     "V2": {
-      "verified": 44,
+      "verified": 42,
       "not_applicable": 7,
-      "implemented but unverified": 14,
+      "implemented but unverified": 16,
       "deferred": 9
     },
     "V3": {
-      "verified": 23,
-      "blocked": 31,
+      "verified": 22,
+      "blocked": 32,
       "not_applicable": 6,
       "implemented but unverified": 3,
       "deferred": 9,
       "experimental": 2
     },
     "V4": {
-      "blocked": 46,
+      "blocked": 45,
       "not_applicable": 5,
-      "implemented but unverified": 4,
-      "verified": 9,
+      "verified": 13,
       "deferred": 8,
+      "implemented but unverified": 1,
       "experimental": 2
     },
     "V5": {

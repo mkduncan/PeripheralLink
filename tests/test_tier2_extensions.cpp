@@ -136,7 +136,17 @@ void test_out_of_tree_rfc2217_plugin_if_present() {
 
 } // namespace
 
+void test_load_plugin_missing_path() {
+    pl::DiagnosticsBus diag;
+    pl::ProviderRegistry reg(diag);
+    auto empty_r = reg.load_plugin("");
+    CHECK(!empty_r.has_value() && empty_r.error().code == pl::ErrorCode::InvalidArg);
+    auto miss_r = reg.load_plugin("/nonexistent/pl_provider_missing.so");
+    CHECK(!miss_r.has_value() && miss_r.error().code == pl::ErrorCode::NotFound && !miss_r.error().message.empty());
+}
+
 int main() {
+    test_load_plugin_missing_path();
     test_tier2_protocols();
     test_device_model_library_json();
     test_out_of_tree_rfc2217_plugin_if_present();
