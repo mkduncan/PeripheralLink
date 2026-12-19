@@ -100,6 +100,9 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-release-0.2.1` | `5957a4a` | PR #18 (FF-merged into `main` at `5957a4a`) | Fast-forward merged & remote branch deleted; PR head `50416568992` (`15/15`), `main` `50417820241` (`15/15`), dry-run `50419038936` (`5/5`), tagged `v0.2.1` (`50420686087`, `5/5`) |
 | `work/sdk-phase-b` | `6b28f24` | PR #19 (FF-merged into `main` at `6b28f24`) | Fast-forward merged & remote branch deleted; prior `b7cb1a3` (`50430923336`) caught `dummy_hcd` no-isoc & `EPROTO` timing; head `50432318327` (`15/15`) and `main` `50433756626` (`15/15`) passed |
 | `work/sdk-release-0.3.0` | `4a43596` | PR #20 (FF-merged into `main` at `4a43596`) | Fast-forward merged & remote branch deleted; PR head `50452968024` (`15/15`), `main` `50453409685` (`15/15`), dry-run `50454040482` (`5/5`), tagged `v0.3.0` (`50454674986`, `5/5`, 6/6 digests verified) |
+| `work/sdk-record-v0.3.0` | `2191219` | PR #21 (FF-merged into `main` at `2191219`) | Fast-forward merged & remote branch deleted; PR head `50455354508` (`15/15`), `main` `50456981712` (`15/15`, records only) |
+| `work/sdk-0.3.1` | `b8a750c` | PR #22 (FF-merged into `main` at `b8a750c`) | Fast-forward merged & remote branch deleted; `main` `50491252671` (`15/15`), dry-run `50492794746` (`5/5`), tagged `v0.3.1` (`50493557653`, `5/5`, 6/6 digests verified) |
+| `work/sdk-items-7-8-9` | `82ab7a0` | PR #23 (FF-merged into `main` at `82ab7a0`) | Fast-forward merged & remote branch deleted; prior `9cc5279` (`50522612553`, `13/1/1`) caught AP UDP bind startup race; head `50525798671` (`15/15`) and `main` `50527516111` (`15/15`) passed |
 
 ### Verified Release Asset Digests (`v0.3.1`)
 
