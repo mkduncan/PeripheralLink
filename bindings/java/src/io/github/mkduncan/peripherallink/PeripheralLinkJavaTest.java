@@ -79,7 +79,10 @@ public final class PeripheralLinkJavaTest {
             // 6. Diagnostics ring-buffer polling
             String diag = pl.pollDiagnosticsJson(32);
             if (!diag.startsWith("[")) throw new AssertionError("Invalid diagnostics JSON");
-            System.out.println("JAVA_JNI_8PLUS_TEST_PASSED (SDK=" + pl.sdkVersion() + ", ABI=v" + pl.abiVersion() + ")");
+            System.out.println("JAVA_JNI_8PLUS_TEST_PASSED (SDK=" + pl.sdkVersion() + ", ABI=v" + pl.abiVersion()
+                + ", java.version=" + System.getProperty("java.version")
+                + ", java.vendor=" + System.getProperty("java.vendor")
+                + ", os.arch=" + System.getProperty("os.arch") + ")");
         }
     }
 }

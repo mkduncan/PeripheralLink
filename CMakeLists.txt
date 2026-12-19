@@ -256,6 +256,9 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_active_probe
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_probe.py"
                              "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_record_replay
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_record_replay.py"
+                             "$<TARGET_FILE:pl-cli>")
         endif()
     endif()
 endif()

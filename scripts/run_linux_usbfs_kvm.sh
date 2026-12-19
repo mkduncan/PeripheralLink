@@ -219,9 +219,13 @@ bw = json.load(open(sys.argv[2], encoding="utf-8"))
 assert bw["wifi"]["assoc_denied_ok"] is True, "wifi assoc_denied_ok failed"
 assert bw["wifi"]["assoc_ok"] is True, "wifi assoc_ok failed"
 assert bw["wifi"]["udp_ok"] is True, "wifi udp_ok failed"
+assert bw["wifi"]["sdk_udp_ok"] is True, "wifi sdk_udp_ok failed"
+assert bw["wifi"]["sdk_udp_bind_invalid_rejected_ok"] is True, "wifi sdk_udp_bind_invalid_rejected_ok failed"
+assert "test_python_udp_ok" not in bw["wifi"], "legacy test_python_udp_ok must not be present"
 assert bw["wifi"]["non_hwsim_unverified_ok"] is True, "wifi non_hwsim_unverified_ok failed"
 print("KVM_V4_PHASE_B_JSON_GATES_OK")
 PY
+grep -q 'SDK_WIFI_UDP_ROUNDTRIP_OK' "$OUT_DIR/bt-wifi-v4-test.log" || { echo "ERROR: Missing SDK_WIFI_UDP_ROUNDTRIP_OK in bt-wifi-v4-test.log" >&2; exit 1; }
 if [ "${REQUIRE_PROFRAW:-0}" = "1" ]; then
     cnt=$(ls -1 "$OUT_DIR"/kvm-*.profraw 2>/dev/null | wc -l | tr -d ' ')
     echo "Collected KVM .profraw files: $cnt"

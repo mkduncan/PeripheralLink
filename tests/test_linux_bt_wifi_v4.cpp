@@ -442,6 +442,8 @@ int main(int argc, char** argv) {
     bool wifi_assoc_denied_ok = false;
     bool wifi_assoc_ok = false;
     bool wifi_udp_ok = false;
+    bool wifi_sdk_udp_ok = false;
+    bool wifi_udp_bad_iface_rejected_ok = false;
     bool wifi_non_hwsim_unverified_ok = false;
     int hci0_set_addr_status = -1;
     int hci1_set_addr_status = -1;
@@ -452,7 +454,8 @@ int main(int argc, char** argv) {
     auto hub = pl::SimulationHub::create_default(4242);
     pl::ProviderRegistry reg(diag);
     if (!reg.register_provider(pl::make_bluetooth_provider_descriptor(hub)) ||
-        !reg.register_provider(pl::make_wifi_provider_descriptor(hub))) {
+        !reg.register_provider(pl::make_wifi_provider_descriptor(hub)) ||
+        !reg.register_provider(pl::make_ethernet_provider_descriptor(hub))) {
         std::cerr << "Failed to register providers\n";
         return 1;
     }
@@ -812,16 +815,86 @@ int main(int argc, char** argv) {
                         "s.sendto(b'PL-WIFI-UDP-PONG-2026' if d==b'PL-WIFI-UDP-PING-2026' else b'BAD', a); s.close()"
                         "\" >/tmp/pl_wifi_udp_srv.log 2>&1 & echo $! > /tmp/pl_wifi_udp_srv.pid");
                     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                    int urc = run_cmd(
-                        "python3 -c \""
-                        "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(5); "
-                        "s.bind(('192.0.2.2',0)); s.sendto(b'PL-WIFI-UDP-PING-2026',('192.0.2.1',19202)); "
-                        "d,_=s.recvfrom(256); print('UDP_REPLY:',d); sys.exit(0 if d==b'PL-WIFI-UDP-PONG-2026' else 1)"
-                        "\"");
+                    /* Negative gate: invalid bind_interface must fail open (never silently ignore). */
+                    {
+                        pl::JsonValue bad_ucfg = pl::JsonValue::object();
+                        bad_ucfg["host"] = "192.0.2.1";
+                        bad_ucfg["port"] = static_cast<int64_t>(19202);
+                        bad_ucfg["protocol"] = "udp";
+                        bad_ucfg["bind_interface"] = "pl_no_such_if99";
+                        bad_ucfg["virtual"] = false;
+                        auto bad_udp = reg.create_device("ethernet", bad_ucfg);
+                        if (bad_udp) {
+                            auto bad_open = (*bad_udp)->open(pl::Deadline::from_ms(1000));
+                            wifi_udp_bad_iface_rejected_ok = !bad_open.has_value();
+                            if (bad_open) (void)(*bad_udp)->close();
+                        }
+                    }
+
+                    /* Positive test: send & receive UDP through SDK ethernet provider bound to wlan1. */
+                    std::string udp_reply;
+                    std::string udp_peer;
+                    bool sdk_send_ok = false;
+                    bool sdk_recv_ok = false;
+                    {
+                        pl::JsonValue ucfg = pl::JsonValue::object();
+                        ucfg["host"] = "192.0.2.1";
+                        ucfg["port"] = static_cast<int64_t>(19202);
+                        ucfg["protocol"] = "udp";
+                        ucfg["local_bind"] = "192.0.2.2";
+                        ucfg["bind_interface"] = "wlan1";
+                        ucfg["virtual"] = false;
+                        auto udp_dev = reg.create_device("ethernet", ucfg);
+                        if (udp_dev && (*udp_dev)->open(pl::Deadline::from_ms(2000))) {
+                            auto* dg = (*udp_dev)->as_datagram();
+                            auto* st_null = (*udp_dev)->as_stream();
+                            if (dg && !st_null) {
+                                const std::string_view ping = "PL-WIFI-UDP-PING-2026";
+                                std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(ping.data()), ping.size());
+                                auto sr = dg->send_to(tx, "", pl::Deadline::from_ms(2000));
+                                sdk_send_ok = sr.has_value();
+                                if (sdk_send_ok) {
+                                    std::vector<std::byte> rx_buf(256);
+                                    auto rr = dg->recv_from(rx_buf, pl::Deadline::from_ms(5000));
+                                    if (rr.has_value()) {
+                                        sdk_recv_ok = true;
+                                        udp_reply.assign(reinterpret_cast<const char*>(rx_buf.data()), rr->first);
+                                        udp_peer = rr->second;
+                                    } else {
+                                        std::cerr << "SDK UDP recv_from failed: " << rr.error().message << "\n";
+                                    }
+                                } else {
+                                    std::cerr << "SDK UDP send_to failed: " << sr.error().message << "\n";
+                                }
+                            } else {
+                                std::cerr << "SDK UDP capability mismatch (dg=" << (dg != nullptr)
+                                          << " stream=" << (st_null != nullptr) << ")\n";
+                            }
+                            (void)(*udp_dev)->close();
+                        } else {
+                            std::cerr << "SDK UDP open failed\n";
+                        }
+                    }
                     uint64_t rx1 = read_cnt("/sys/class/net/wlan1/statistics/rx_packets");
                     uint64_t tx1 = read_cnt("/sys/class/net/wlan1/statistics/tx_packets");
-                    std::cout << "WIFI_UDP urc=" << urc << " rx=" << rx0 << "->" << rx1 << " tx=" << tx0 << "->" << tx1 << std::endl;
-                    wifi_udp_ok = (urc == 0 && rx1 > rx0 && tx1 > tx0);
+                    wifi_sdk_udp_ok = (sdk_send_ok && sdk_recv_ok &&
+                                       udp_reply == "PL-WIFI-UDP-PONG-2026" &&
+                                       udp_peer == "192.0.2.1:19202" &&
+                                       rx1 > rx0 && tx1 > tx0);
+                    wifi_udp_ok = wifi_sdk_udp_ok && wifi_udp_bad_iface_rejected_ok;
+                    if (wifi_udp_ok) {
+                        std::cout << "SDK_WIFI_UDP_ROUNDTRIP_OK iface=wlan1 sent=PL-WIFI-UDP-PING-2026 recv="
+                                  << udp_reply << " peer=" << udp_peer
+                                  << " rx=" << rx0 << "->" << rx1
+                                  << " tx=" << tx0 << "->" << tx1
+                                  << " bad_iface_rejected=" << wifi_udp_bad_iface_rejected_ok << std::endl;
+                    } else {
+                        std::cerr << "SDK_WIFI_UDP_ROUNDTRIP_FAIL send=" << sdk_send_ok
+                                  << " recv=" << sdk_recv_ok << " reply=" << udp_reply
+                                  << " peer=" << udp_peer << " rx=" << rx0 << "->" << rx1
+                                  << " tx=" << tx0 << "->" << tx1
+                                  << " bad_iface_rejected=" << wifi_udp_bad_iface_rejected_ok << std::endl;
+                    }
                     (void)run_cmd("if [ -f /tmp/pl_wifi_udp_srv.pid ]; then kill $(cat /tmp/pl_wifi_udp_srv.pid) 2>/dev/null || true; fi");
                     (void)run_cmd("ip addr del 192.0.2.2/24 dev wlan1 2>/dev/null || true");
 
@@ -878,7 +951,8 @@ int main(int argc, char** argv) {
        << "    \"assoc_denied_ok\": " << (wifi_assoc_denied_ok ? "true" : "false") << ",\n"
        << "    \"assoc_ok\": " << (wifi_assoc_ok ? "true" : "false") << ",\n"
        << "    \"udp_ok\": " << (wifi_udp_ok ? "true" : "false") << ",\n"
-       << "    \"test_python_udp_ok\": " << (wifi_udp_ok ? "true" : "false") << ",\n"
+       << "    \"sdk_udp_ok\": " << (wifi_sdk_udp_ok ? "true" : "false") << ",\n"
+       << "    \"sdk_udp_bind_invalid_rejected_ok\": " << (wifi_udp_bad_iface_rejected_ok ? "true" : "false") << ",\n"
        << "    \"non_hwsim_unverified_ok\": " << (wifi_non_hwsim_unverified_ok ? "true" : "false") << ",\n"
        << "    \"ap_bssid\": \"" << wifi_bssid_seen << "\"\n"
        << "  }\n"

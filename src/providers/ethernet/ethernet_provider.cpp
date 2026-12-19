@@ -37,6 +37,9 @@
   #include <poll.h>
   #include <sys/socket.h>
   #include <unistd.h>
+  #if defined(__linux__)
+    #include <net/if.h>
+  #endif
   using PlSocket = int;
   constexpr PlSocket kInvalidSocket = -1;
   static int64_t last_sock_err() { return static_cast<int64_t>(errno); }
@@ -79,6 +82,7 @@ constexpr const char* kEthernetConfigSchema = R"json({
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "protocol": { "type": "string", "enum": ["tcp", "udp"] },
     "local_bind": { "type": "string" },
+    "bind_interface": { "type": "string", "minLength": 1, "maxLength": 64 },
     "keepalive": { "type": "boolean" },
     "virtual": { "type": "boolean" },
     "sim_mode": { "type": "string", "enum": ["none", "reference_printer", "echo"] }
@@ -98,6 +102,7 @@ struct EthernetInstance {
     uint16_t port{9100};
     std::string protocol{"tcp"};
     std::string local_bind;
+    std::string bind_interface;
     bool keepalive{true};
     bool is_virtual{false};
     std::string sim_mode{"none"};
@@ -129,6 +134,32 @@ int32_t eth_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
     if (scheme == "sim-tcp" || scheme == "sim-udp") {
         cfg["virtual"] = true;
         cfg["sim_mode"] = "reference_printer";
+    }
+
+    auto qpos = rest.find('?');
+    if (qpos != std::string_view::npos) {
+        std::string_view query = rest.substr(qpos + 1);
+        rest = rest.substr(0, qpos);
+        if (rest.empty() || query.empty()) return PL_ERR_INVALID_ARG;
+        while (!query.empty()) {
+            auto amp = query.find('&');
+            std::string_view pair = (amp == std::string_view::npos) ? query : query.substr(0, amp);
+            if (amp == std::string_view::npos) query = {};
+            else query.remove_prefix(amp + 1);
+            auto eq = pair.find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq + 1 >= pair.size()) return PL_ERR_INVALID_ARG;
+            std::string_view key = pair.substr(0, eq);
+            std::string_view val = pair.substr(eq + 1);
+            if (contains_control_chars(val)) return PL_ERR_INVALID_ARG;
+            if (key == "local_bind") {
+                cfg["local_bind"] = std::string(val);
+            } else if (key == "bind_interface") {
+                if (val.size() > 64) return PL_ERR_INVALID_ARG;
+                cfg["bind_interface"] = std::string(val);
+            } else {
+                return PL_ERR_INVALID_ARG;
+            }
+        }
     }
 
     std::string host;
@@ -177,6 +208,13 @@ int32_t eth_validate_config(void*, const char* json_cfg, char* err_buf, size_t e
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid host");
         return PL_ERR_INVALID_ARG;
     }
+    if (auto* bi = j->find("bind_interface")) {
+        if (!bi->is_string() || bi->as_string().empty() || bi->as_string().size() > 64 ||
+            contains_control_chars(bi->as_string())) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid bind_interface");
+            return PL_ERR_INVALID_ARG;
+        }
+    }
     return PL_OK;
 }
 
@@ -192,6 +230,7 @@ int32_t eth_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     if (auto* v = j->find("port"); v && v->is_int()) inst->port = static_cast<uint16_t>(v->as_int());
     if (auto* v = j->find("protocol"); v && v->is_string()) inst->protocol = v->as_string();
     if (auto* v = j->find("local_bind"); v && v->is_string()) inst->local_bind = v->as_string();
+    if (auto* v = j->find("bind_interface"); v && v->is_string()) inst->bind_interface = v->as_string();
     if (auto* v = j->find("keepalive"); v && v->is_bool()) inst->keepalive = v->as_bool();
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     if (auto* v = j->find("sim_mode"); v && v->is_string()) {
@@ -204,6 +243,48 @@ int32_t eth_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
 
 void eth_destroy(void*, PlTransportHandle h) {
     delete static_cast<EthernetInstance*>(h);
+}
+
+static bool apply_socket_binds(PlSocket s, int family, int socktype,
+                               const std::string& bind_interface,
+                               const std::string& local_bind,
+                               int64_t& out_err) {
+    if (!bind_interface.empty()) {
+#if defined(__linux__)
+        if (bind_interface.size() >= IFNAMSIZ) {
+            out_err = EINVAL;
+            return false;
+        }
+        if (::setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, bind_interface.c_str(),
+                         static_cast<socklen_t>(bind_interface.size() + 1)) != 0) {
+            out_err = last_sock_err();
+            return false;
+        }
+#else
+        (void)s; (void)family; (void)socktype; (void)local_bind;
+        out_err = 0;
+        return false;
+#endif
+    }
+    if (!local_bind.empty()) {
+        struct addrinfo bhints{};
+        bhints.ai_family = family;
+        bhints.ai_socktype = socktype;
+        struct addrinfo* bres = nullptr;
+        int grc = getaddrinfo(local_bind.c_str(), "0", &bhints, &bres);
+        if (grc != 0 || !bres) {
+            out_err = last_sock_err();
+            return false;
+        }
+        int brc = ::bind(s, bres->ai_addr, static_cast<int>(bres->ai_addrlen));
+        int64_t berr = (brc != 0) ? last_sock_err() : 0;
+        freeaddrinfo(bres);
+        if (brc != 0) {
+            out_err = berr;
+            return false;
+        }
+    }
+    return true;
 }
 
 int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
@@ -241,6 +322,12 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         return PL_OK;
     }
 
+#if !defined(__linux__)
+    if (!inst->bind_interface.empty()) {
+        return PL_ERR_UNSUPPORTED;
+    }
+#endif
+
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = (inst->protocol == "udp") ? SOCK_DGRAM : SOCK_STREAM;
@@ -253,26 +340,23 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
 
     if (inst->protocol == "udp") {
         PlSocket s = kInvalidSocket;
+        int64_t last_err = 0;
         for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
             s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (s == kInvalidSocket) continue;
-            if (!inst->local_bind.empty()) {
-                struct addrinfo bhints{};
-                bhints.ai_family = rp->ai_family;
-                bhints.ai_socktype = rp->ai_socktype;
-                struct addrinfo* bres = nullptr;
-                if (getaddrinfo(inst->local_bind.c_str(), "0", &bhints, &bres) == 0 && bres) {
-                    (void)::bind(s, bres->ai_addr, static_cast<int>(bres->ai_addrlen));
-                    freeaddrinfo(bres);
-                }
+            if (s == kInvalidSocket) { last_err = last_sock_err(); continue; }
+            if (!apply_socket_binds(s, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, last_err)) {
+                close_sock(s);
+                s = kInvalidSocket;
+                continue;
             }
             if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
+            last_err = last_sock_err();
             close_sock(s);
             s = kInvalidSocket;
         }
         freeaddrinfo(res);
         if (s == kInvalidSocket) {
-            if (out_os_err) *out_os_err = last_sock_err();
+            if (out_os_err) *out_os_err = last_err;
             return PL_ERR_IO;
         }
         inst->sock = s;
@@ -291,15 +375,12 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         PlSocket cand = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (cand == kInvalidSocket) { if (out_os_err) *out_os_err = last_sock_err(); last_rc = PL_ERR_IO; continue; }
 
-        if (!inst->local_bind.empty()) {
-            struct addrinfo bhints{};
-            bhints.ai_family = rp->ai_family;
-            bhints.ai_socktype = rp->ai_socktype;
-            struct addrinfo* bres = nullptr;
-            if (getaddrinfo(inst->local_bind.c_str(), "0", &bhints, &bres) == 0 && bres) {
-                (void)::bind(cand, bres->ai_addr, static_cast<int>(bres->ai_addrlen));
-                freeaddrinfo(bres);
-            }
+        int64_t bind_err = 0;
+        if (!apply_socket_binds(cand, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, bind_err)) {
+            if (out_os_err) *out_os_err = bind_err;
+            close_sock(cand);
+            last_rc = PL_ERR_IO;
+            continue;
         }
 
 #if defined(_WIN32)

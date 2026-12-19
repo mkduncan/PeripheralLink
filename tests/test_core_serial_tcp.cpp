@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -398,6 +399,56 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     std::filesystem::remove(jsonl);
     std::filesystem::remove(pcap);
     std::filesystem::remove(bts);
+
+    /* FIPS 180-4 SHA-256 known-answer vectors */
+    auto sha_str = [](std::string_view sv) {
+        return pl::TrafficRecorder::sha256_hex(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sv.data()), sv.size()));
+    };
+    CHECK(sha_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(sha_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sha_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    /* Verified JSONL round-trip + tamper checks */
+    pl::TrafficRecorder vrec(32);
+    const std::string tmsg = "@ID?\r\n";
+    const std::string rmsg = "PL-REF-LP1\r\n";
+    vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Tx, "tx",
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(tmsg.data()), tmsg.size()));
+    vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
+    auto vjsonl = tmp / "pl_test_verified.jsonl";
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.3.1"};
+    std::string e_sha, p_sha;
+    CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
+    CHECK(e_sha.size() == 64 && p_sha.size() == 64);
+    auto vimp = pl::TrafficRecorder::import_verified_jsonl(vjsonl.string());
+    CHECK(vimp.has_value() && vimp->entries.size() == 2 && vimp->entries_sha256 == e_sha && vimp->payload_sha256 == p_sha);
+    {
+        std::ifstream in(vjsonl, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        /* Mutate header seed */
+        auto pos = content.find("\"sim_seed\":42");
+        CHECK(pos != std::string::npos);
+        if (pos != std::string::npos) {
+            std::string bad_hdr = content;
+            bad_hdr[pos + 11] = '9';
+            std::ofstream out(vjsonl, std::ios::binary | std::ios::trunc);
+            out << bad_hdr;
+            out.close();
+            CHECK(!pl::TrafficRecorder::import_verified_jsonl(vjsonl.string()).has_value());
+        }
+        /* Append trailing garbage */
+        {
+            std::ofstream out(vjsonl, std::ios::binary | std::ios::trunc);
+            out << content << "{}\n";
+            out.close();
+            CHECK(!pl::TrafficRecorder::import_verified_jsonl(vjsonl.string()).has_value());
+        }
+    }
+    std::filesystem::remove(vjsonl);
 }
 
 void test_conformance_kit_and_c_abi() {
@@ -583,6 +634,16 @@ void test_capability_gating_and_fidelity_defaults() {
     CHECK(udp_dev.has_value());
     CHECK((*udp_dev)->as_datagram() != nullptr);
     CHECK((*udp_dev)->as_stream() == nullptr);
+
+    /* Ethernet URI query parameters (local_bind & bind_interface) + strict rejection */
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?local_bind=192.0.2.2&bind_interface=wlan1").has_value());
+    CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?").has_value());
+    CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?bind_interface=").has_value());
+    CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?unknown_key=1").has_value());
+    auto bad_bi_empty = pl::parse_json("{\"host\":\"192.0.2.1\",\"bind_interface\":\"\"}");
+    auto bad_bi_type  = pl::parse_json("{\"host\":\"192.0.2.1\",\"bind_interface\":123}");
+    CHECK(bad_bi_empty && !reg.create_device("ethernet", *bad_bi_empty).has_value());
+    CHECK(bad_bi_type && !reg.create_device("ethernet", *bad_bi_type).has_value());
 
     /* Synthetic provider with undeclared fidelity and empty capabilities:
      * (1) non-virtual discovery entry defaults to V0 (NEVER V5);

@@ -124,14 +124,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
-      - name: Run CTest (9/9 incl. Draft 2020-12 Schema & CLI Active Probe)
+      - name: Run CTest (10/10 incl. Draft 2020-12 Schema, CLI Active Probe & Record/Replay)
         shell: pwsh
         working-directory: PeripheralLink
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           ctest --test-dir build/${{ matrix.preset }}-${{ matrix.arch }} --output-on-failure
-      - name: Run MCP E2E & Python V2 TCP Oracle
+      - name: Run MCP E2E, V2 TCP Oracle & CLI Record/Replay
         shell: pwsh
         working-directory: PeripheralLink
         run: |
@@ -139,6 +139,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+          python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -161,19 +162,69 @@ jobs:
           if ($plantedRc -eq 0) { throw "Expected test_windows_winusb_v4.exe --self-test-planted-v4 to fail" }
           Write-Host "WINUSB_PLANTED_V4_SELF_TEST_OK (rc=$plantedRc)"
           $global:LASTEXITCODE = 0
-      - name: Verify Java 8 Bytecode (--release 8) & Runtime JNI (x64)
+      - name: Setup Temurin 17 for Java 8 Bytecode Compile & JNI Test
+        if: ${{ matrix.run_java_jni == true }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI on Temurin 17 (x64)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
         working-directory: PeripheralLink
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          javac -version
-          java -version
+          & "$env:JAVA_HOME\bin\javac.exe" -version
+          & "$env:JAVA_HOME\bin\java.exe" -version
           New-Item -ItemType Directory -Force -Path build/java-classes | Out-Null
-          javac --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          & "$env:JAVA_HOME\bin\javac.exe" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
           $jniDll = (Resolve-Path "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll").Path
-          java -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll"
+          $out17 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out17
+          if ($out17 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out17 -notmatch 'java\.version=17\.') {
+            throw "Temurin 17 JNI check failed or wrong JVM version: $out17"
+          }
+      - name: Setup Temurin 11 for Java JNI Test
+        if: ${{ matrix.run_java_jni == true }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+      - name: Run JNI Test on Temurin 11 (x64)
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          $jniDll = (Resolve-Path "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll").Path
+          $out11 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out11
+          if ($out11 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out11 -notmatch 'java\.version=11\.') {
+            throw "Temurin 11 JNI check failed or wrong JVM version: $out11"
+          }
+      - name: Setup Temurin 8 for Java JNI Test
+        if: ${{ matrix.run_java_jni == true }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '8'
+      - name: Run JNI Test on Temurin 8 (x64)
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          $jniDll = (Resolve-Path "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll").Path
+          $out8 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out8
+          if ($out8 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out8 -notmatch 'java\.version=1\.8\.') {
+            throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
+          }
       - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
         if: ${{ matrix.run_studio_capture == true }}
         shell: pwsh
@@ -266,12 +317,13 @@ jobs:
         run: |
           cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }}
           cmake --build build/${{ matrix.preset }} --parallel 4
-      - name: Run CTest & V2 TCP Oracle
+      - name: Run CTest, V2 TCP Oracle & CLI Record/Replay
         if: ${{ matrix.run_fuzz == false }}
         working-directory: PeripheralLink
         run: |
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
+          python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.preset == 'linux-x64-modern' || matrix.preset == 'clang-san' }}
         working-directory: PeripheralLink
@@ -337,6 +389,7 @@ jobs:
           export LLVM_PROFILE_FILE="$PWD/build/coverage/prof-%p-%m.profraw"
           ctest --test-dir build/coverage --output-on-failure
           python3 scripts/test_tcp_oracle.py build/coverage/pl-cli
+          python3 scripts/test_cli_record_replay.py build/coverage/pl-cli
           python3 scripts/test_mcp_server.py build/coverage/pl-mcp-server
           UNIT_CNT=$(ls -1 build/coverage/prof-*.profraw | wc -l | tr -d ' ')
           KVM_CNT=$(ls -1 build/coverage/kvm-profraw/kvm-*.profraw | wc -l | tr -d ' ')
@@ -445,6 +498,7 @@ jobs:
           cmake --build build/${{ matrix.preset }} --parallel 4
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
 
   linux-installed-contract:
     name: Linux Installed Contract Package Consumer Check

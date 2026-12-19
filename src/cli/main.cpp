@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -130,11 +131,65 @@ void print_usage() {
               << "  virtual <list|create|remove> Manage virtual devices\n"
               << "  fault <inject|list>          Inject or list deterministic simulator faults\n"
               << "  scenario run                 Execute multi-interface reference scenario\n"
-              << "  record <file>                Record a reference session to JSONL/PCAPNG/btsnoop\n"
-              << "  replay <file>                Replay and validate a recorded JSONL session\n"
+              << "  record <file> [uri]          Record a deterministic reference session with SHA-256 integrity footer\n"
+              << "  replay <file> [uri]          Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify                       Run Provider Conformance Kit across registered providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n";
+}
+
+void register_all_builtin_providers(pl::ProviderRegistry& reg,
+                                    const std::shared_ptr<pl::SimulationHub>& hub) {
+#ifdef PL_ENABLE_SERIAL
+    (void)reg.register_provider(pl::make_serial_provider_descriptor(hub));
+#endif
+#ifdef PL_ENABLE_ETHERNET
+    (void)reg.register_provider(pl::make_ethernet_provider_descriptor(hub));
+#endif
+#ifdef PL_ENABLE_USB
+    (void)reg.register_provider(pl::make_usb_provider_descriptor(hub));
+#endif
+#ifdef PL_ENABLE_PARALLEL
+    (void)reg.register_provider(pl::make_parallel_provider_descriptor(hub));
+#endif
+#ifdef PL_ENABLE_BLUETOOTH
+    (void)reg.register_provider(pl::make_bluetooth_provider_descriptor(hub));
+#endif
+#ifdef PL_ENABLE_WIFI
+    (void)reg.register_provider(pl::make_wifi_provider_descriptor(hub));
+#endif
+}
+
+std::string bytes_to_hex_cli(const std::vector<uint8_t>& b) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(b.size() * 2);
+    for (uint8_t x : b) {
+        out.push_back(kHex[x >> 4]);
+        out.push_back(kHex[x & 0x0Fu]);
+    }
+    return out;
+}
+
+std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms) {
+    std::vector<uint8_t> out;
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
+    uint8_t chunk[512];
+    while (std::chrono::steady_clock::now() < end) {
+        std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
+        auto rr = stream->read(rx_span, pl::Deadline::from_ms(100));
+        if (!rr) {
+            if (!out.empty()) break;
+            if (rr.error().code == pl::ErrorCode::Timeout) continue;
+            break;
+        }
+        if (*rr == 0) continue;
+        out.insert(out.end(), chunk, chunk + *rr);
+        if (std::find(out.begin(), out.end(), static_cast<uint8_t>('\n')) != out.end()) {
+            break;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -159,24 +214,7 @@ int main(int argc, char** argv) {
     pl::ProfileStore profiles;
     profiles.register_builtin_profiles();
 
-#ifdef PL_ENABLE_SERIAL
-    (void)registry.register_provider(pl::make_serial_provider_descriptor(sim_hub));
-#endif
-#ifdef PL_ENABLE_ETHERNET
-    (void)registry.register_provider(pl::make_ethernet_provider_descriptor(sim_hub));
-#endif
-#ifdef PL_ENABLE_USB
-    (void)registry.register_provider(pl::make_usb_provider_descriptor(sim_hub));
-#endif
-#ifdef PL_ENABLE_PARALLEL
-    (void)registry.register_provider(pl::make_parallel_provider_descriptor(sim_hub));
-#endif
-#ifdef PL_ENABLE_BLUETOOTH
-    (void)registry.register_provider(pl::make_bluetooth_provider_descriptor(sim_hub));
-#endif
-#ifdef PL_ENABLE_WIFI
-    (void)registry.register_provider(pl::make_wifi_provider_descriptor(sim_hub));
-#endif
+    register_all_builtin_providers(registry, sim_hub);
 
     if (!opt.plugin_path.empty()) {
         auto lr = registry.load_plugin(opt.plugin_path);
@@ -505,8 +543,229 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    /* Subcommands: scenario & provision are active; virtual/fault/record/replay are pre-1.0 stubs */
-    if (cmd == "virtual" || cmd == "fault" || cmd == "record" || cmd == "replay") {
+    /* Subcommands: record & replay are live; virtual/fault remain pre-1.0 stubs */
+    if (cmd == "record") {
+        if (opt.positional.size() < 2) { print_usage(); return 2; }
+        const std::string& out_path = opt.positional[1];
+        const std::string uri = opt.positional.size() >= 3 ? opt.positional[2] : "sim-tcp:192.0.2.10:9100";
+        const uint64_t sim_seed = 42;
+
+        pl::DiagnosticsBus rec_diag(1024);
+        auto rec_hub = pl::SimulationHub::create_default(sim_seed);
+        pl::ProviderRegistry rec_reg(rec_diag);
+        register_all_builtin_providers(rec_reg, rec_hub);
+
+        auto dev = rec_reg.create_from_uri(uri);
+        if (!dev) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record"; err["error"] = dev.error().message;
+            print_result(err, opt.json_output, "ERROR: " + dev.error().message);
+            return 1;
+        }
+        auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms));
+        if (!op) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record"; err["error"] = op.error().message;
+            print_result(err, opt.json_output, "ERROR: " + op.error().message);
+            return 1;
+        }
+        auto* stream = (*dev)->as_stream();
+        if (!stream) {
+            (void)(*dev)->close();
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record"; err["error"] = "Target URI does not expose a stream interface";
+            print_result(err, opt.json_output, "ERROR: Target URI does not expose a stream interface");
+            return 1;
+        }
+
+        const std::vector<std::string> cmds = {
+            "@ID?\r\n",
+            "@STAT?\r\n",
+            "@SET media.darkness=22\r\n",
+            "@GET media.darkness\r\n",
+            "@PRINT 2\r\n",
+            "@STAT?\r\n"
+        };
+        pl::TrafficRecorder recorder(1024);
+        recorder.set_redact_credentials(true);
+        size_t tx_bytes = 0;
+        size_t rx_bytes = 0;
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            const std::string& c = cmds[i];
+            std::string corr = "cli-rec-" + std::to_string(i + 1);
+            std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(c.data()), c.size());
+            auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
+            if (!wr || *wr != c.size()) {
+                (void)(*dev)->close();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "record";
+                err["error"] = wr ? "Short write during record" : wr.error().message;
+                print_result(err, opt.json_output, "ERROR: write failed during record");
+                return 1;
+            }
+            tx_bytes += *wr;
+            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
+
+            auto rx = read_reply_bytes(stream, opt.timeout_ms);
+            if (rx.empty()) {
+                (void)(*dev)->close();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "record";
+                err["error"] = "Empty reply for command index " + std::to_string(i + 1);
+                print_result(err, opt.json_output, "ERROR: empty reply during record");
+                return 1;
+            }
+            rx_bytes += rx.size();
+            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Rx, "rx", rx);
+        }
+        (void)(*dev)->close();
+
+        pl::SessionMetadata meta;
+        meta.format_version = 1;
+        meta.target_uri = uri;
+        meta.profile_id = opt.profile_id;
+        meta.sim_seed = sim_seed;
+        meta.sdk_version = pl_sdk_version();
+
+        std::string entries_sha;
+        std::string payload_sha;
+        auto exp = recorder.export_verified_jsonl(out_path, meta, &entries_sha, &payload_sha);
+        if (!exp) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record"; err["error"] = exp.error().message;
+            print_result(err, opt.json_output, "ERROR: " + exp.error().message);
+            return 1;
+        }
+
+        pl::JsonValue out = pl::JsonValue::object();
+        out["ok"] = true;
+        out["command"] = "record";
+        out["file"] = out_path;
+        out["uri"] = uri;
+        out["profile_id"] = opt.profile_id;
+        out["sim_seed"] = static_cast<int64_t>(sim_seed);
+        out["commands"] = static_cast<int64_t>(cmds.size());
+        out["entries"] = static_cast<int64_t>(recorder.size());
+        out["tx_bytes"] = static_cast<int64_t>(tx_bytes);
+        out["rx_bytes"] = static_cast<int64_t>(rx_bytes);
+        out["entries_sha256"] = entries_sha;
+        out["payload_sha256"] = payload_sha;
+        print_result(out, opt.json_output,
+                     "Recorded " + std::to_string(cmds.size()) + " exchanges to " + out_path + " (sha256=" + entries_sha + ")");
+        return 0;
+    }
+
+    if (cmd == "replay") {
+        if (opt.positional.size() < 2) { print_usage(); return 2; }
+        const std::string& in_path = opt.positional[1];
+        auto loaded = pl::TrafficRecorder::import_verified_jsonl(in_path);
+        if (!loaded) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "replay";
+            err["file"] = in_path;
+            err["tampered"] = true;
+            err["error"] = loaded.error().message;
+            print_result(err, opt.json_output, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
+            return 3;
+        }
+
+        std::vector<std::pair<const pl::RecordedEntry*, const pl::RecordedEntry*>> pairs;
+        for (size_t i = 0; i + 1 < loaded->entries.size(); i += 2) {
+            if (loaded->entries[i].direction != pl::RecordDirection::Tx ||
+                loaded->entries[i + 1].direction != pl::RecordDirection::Rx) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "replay"; err["file"] = in_path;
+                err["error"] = "Expected alternating Tx/Rx pairs in recording";
+                print_result(err, opt.json_output, "ERROR: expected alternating Tx/Rx pairs");
+                return 3;
+            }
+            pairs.emplace_back(&loaded->entries[i], &loaded->entries[i + 1]);
+        }
+        if (pairs.empty() || (loaded->entries.size() % 2u) != 0u) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "replay"; err["file"] = in_path;
+            err["error"] = "Recording contains empty or unpaired Tx/Rx entries";
+            print_result(err, opt.json_output, "ERROR: empty or unpaired recording");
+            return 3;
+        }
+
+        const std::string uri = opt.positional.size() >= 3 ? opt.positional[2] : loaded->meta.target_uri;
+        pl::DiagnosticsBus rep_diag(1024);
+        auto rep_hub = pl::SimulationHub::create_default(loaded->meta.sim_seed);
+        pl::ProviderRegistry rep_reg(rep_diag);
+        register_all_builtin_providers(rep_reg, rep_hub);
+
+        auto dev = rep_reg.create_from_uri(uri);
+        if (!dev || !(*dev)->open(pl::Deadline::from_ms(opt.timeout_ms))) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "replay"; err["uri"] = uri;
+            err["error"] = dev ? "Failed to open replay target URI" : dev.error().message;
+            print_result(err, opt.json_output, "ERROR: failed to open replay target");
+            return 1;
+        }
+        auto* stream = (*dev)->as_stream();
+        if (!stream) {
+            (void)(*dev)->close();
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "replay"; err["error"] = "Replay target URI lacks stream interface";
+            print_result(err, opt.json_output, "ERROR: replay target lacks stream interface");
+            return 1;
+        }
+
+        size_t tx_bytes = 0;
+        size_t rx_bytes = 0;
+        for (const auto& [tx_e, rx_e] : pairs) {
+            std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(tx_e->payload.data()), tx_e->payload.size());
+            auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
+            if (!wr || *wr != tx_e->payload.size()) {
+                (void)(*dev)->close();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "replay";
+                err["error"] = wr ? "Short write during replay" : wr.error().message;
+                print_result(err, opt.json_output, "ERROR: write failed during replay");
+                return 1;
+            }
+            tx_bytes += *wr;
+            auto live_rx = read_reply_bytes(stream, opt.timeout_ms);
+            rx_bytes += live_rx.size();
+            if (live_rx != rx_e->payload) {
+                (void)(*dev)->close();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["command"] = "replay";
+                err["file"] = in_path;
+                err["uri"] = uri;
+                err["byte_exact"] = false;
+                err["mismatch_seq"] = static_cast<int64_t>(rx_e->seq);
+                err["expected_hex"] = bytes_to_hex_cli(rx_e->payload);
+                err["actual_hex"] = bytes_to_hex_cli(live_rx);
+                err["error"] = "Replay byte mismatch at seq " + std::to_string(rx_e->seq);
+                print_result(err, opt.json_output, "ERROR: replay byte mismatch at seq " + std::to_string(rx_e->seq));
+                return 3;
+            }
+        }
+        (void)(*dev)->close();
+
+        pl::JsonValue out = pl::JsonValue::object();
+        out["ok"] = true;
+        out["command"] = "replay";
+        out["file"] = in_path;
+        out["uri"] = uri;
+        out["entries_verified"] = static_cast<int64_t>(loaded->entries.size());
+        out["exchanges_replayed"] = static_cast<int64_t>(pairs.size());
+        out["tx_bytes"] = static_cast<int64_t>(tx_bytes);
+        out["rx_bytes"] = static_cast<int64_t>(rx_bytes);
+        out["byte_exact"] = true;
+        out["entries_sha256"] = loaded->entries_sha256;
+        out["payload_sha256"] = loaded->payload_sha256;
+        print_result(out, opt.json_output,
+                     "Replay PASSED byte-for-byte (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)");
+        return 0;
+    }
+
+    if (cmd == "virtual" || cmd == "fault") {
         pl::JsonValue out = pl::JsonValue::object();
         out["ok"] = false;
         out["status"] = "not_implemented";

@@ -2,6 +2,13 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Interface-bound UDP/TCP sockets & Wi-Fi UDP via SDK (`src/providers/ethernet/ethernet_provider.cpp`, `tests/test_linux_bt_wifi_v4.cpp`, `scripts/run_linux_usbfs_kvm.sh`):** Added `bind_interface` (`SO_BINDTODEVICE` on Linux, `PL_ERR_UNSUPPORTED` on non-Linux) and strict `::bind()` error checking for `local_bind` (plus `?local_bind=&bind_interface=` URI query support). Replaced the `python3` UDP client in `test_linux_bt_wifi_v4` with the SDK's own UDP provider bound to `wlan1` (`SDK_WIFI_UDP_ROUNDTRIP_OK`), added negative test asserting an invalid interface fails open, replaced `test_python_udp_ok` with `sdk_udp_ok` and `sdk_udp_bind_invalid_rejected_ok`, and gated `run_linux_usbfs_kvm.sh` on both.
+- **Real `pl-cli record` & `replay` with FIPS 180-4 SHA-256 integrity (`include/pl/recorder.hpp`, `src/core/recorder.cpp`, `src/cli/main.cpp`, `scripts/test_cli_record_replay.py`, `CMakeLists.txt`, `.github/workflows/ci.yml`):** Added self-contained FIPS 180-4 SHA-256 (`TrafficRecorder::sha256_hex`), `export_verified_jsonl`/`import_verified_jsonl` with LF-only header/footer integrity verification (`entries_sha256` and `payload_sha256`), and full `pl-cli record <file> [uri]` and `pl-cli replay <file> [uri]` subcommands against `PL-REF-LP1`. Added `scripts/test_cli_record_replay.py` (CTest `cli_record_replay` + explicit Windows/Linux/macOS CI runs) verifying 3 transports (`sim-tcp`, `sim-serial`, `sim-usb`), independent Python `hashlib` digest verification, byte-for-byte replay, and 4 tamper-rejection cases (exit `3`).
+- **Java JNI matrix on Temurin 8, 11, and 17 (`bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java`, `.github/workflows/ci.yml`):** Extended `PeripheralLinkJavaTest` to print `java.version`, `java.vendor`, and `os.arch`, and ran it sequentially under `actions/setup-java@v4` Eclipse Temurin `17`, `11`, and `8` using `"$env:JAVA_HOME\bin\java.exe"` directly.
+
 ## [0.3.1] - 2026-12-19
 
 ### Fixed

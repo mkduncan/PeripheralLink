@@ -43,9 +43,26 @@ struct RecordedEntry {
     static Result<RecordedEntry> from_json(const JsonValue& j);
 };
 
+struct SessionMetadata {
+    uint32_t format_version{1};
+    std::string target_uri;
+    std::string profile_id;
+    uint64_t sim_seed{42};
+    std::string sdk_version;
+};
+
+struct VerifiedSession {
+    SessionMetadata meta;
+    std::vector<RecordedEntry> entries;
+    std::string entries_sha256;
+    std::string payload_sha256;
+};
+
 class TrafficRecorder {
 public:
     explicit TrafficRecorder(size_t max_entries = 10000);
+
+    static std::string sha256_hex(std::span<const uint8_t> data);
 
     void set_enabled(bool enabled) noexcept { enabled_ = enabled; }
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
@@ -67,6 +84,13 @@ public:
 
     VoidResult export_jsonl(std::string_view file_path) const;
     Result<size_t> import_jsonl(std::string_view file_path);
+
+    /* Export/import integrity-checked session JSONL with header, footer & FIPS 180-4 SHA-256 digests */
+    VoidResult export_verified_jsonl(std::string_view file_path,
+                                     const SessionMetadata& meta,
+                                     std::string* out_entries_sha256 = nullptr,
+                                     std::string* out_payload_sha256 = nullptr) const;
+    static Result<VerifiedSession> import_verified_jsonl(std::string_view file_path);
 
     /* Export Ethernet/IP (link_type=1) or USB (link_type=220) records to PCAPNG */
     VoidResult export_pcapng(std::string_view file_path, uint16_t link_type = 1,

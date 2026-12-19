@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""
+Verify `pl-cli record` and `pl-cli replay`:
+1. Records deterministic 6-exchange sessions against PL-REF-LP1 across
+   sim-tcp, sim-serial, and sim-usb.
+2. Independently recomputes FIPS 180-4 SHA-256 digests (`entries_sha256` and
+   `payload_sha256`) using Python's hashlib and asserts exact match.
+3. Replays each recording byte-for-byte against a fresh simulator instance.
+4. Refuses tampered recordings (exit code 3, ok=false) across 4 tamper cases:
+   - 1-nibble flip in Rx payload_hex
+   - truncated footer line
+   - appended trailing line after footer
+   - forged valid footer hashes with mutated Rx payload_hex (caught by live replay mismatch)
+"""
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def compute_hashes(raw_lines):
+    body = "".join(line + "\n" for line in raw_lines[:-1]).encode("utf-8")
+    entries_sha = hashlib.sha256(body).hexdigest()
+    h = hashlib.sha256()
+    for line in raw_lines[1:-1]:
+        e = json.loads(line)
+        payload = bytes.fromhex(e["payload_hex"])
+        h.update(struct.pack(">BI", int(e["direction"]), len(payload)))
+        h.update(payload)
+    return entries_sha, h.hexdigest()
+
+
+def run_cli(cli_exe, args):
+    return subprocess.run(
+        [cli_exe] + args,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: test_cli_record_replay.py <path-to-pl-cli>", file=sys.stderr)
+        return 2
+    cli_exe = sys.argv[1]
+    transports = [
+        "sim-tcp:192.0.2.10:9100",
+        "sim-serial:ref-lp1@115200,8N1,none",
+        "sim-usb:usbprint:ref-lp1",
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="pl_rec_replay_") as tmpdir:
+        tmp = Path(tmpdir)
+        for idx, uri in enumerate(transports):
+            rec_path = tmp / f"session_{idx}.jsonl"
+            r_rec = run_cli(cli_exe, ["--json", "record", str(rec_path), uri])
+            assert r_rec.returncode == 0, f"record failed ({uri}): {r_rec.returncode} {r_rec.stdout} {r_rec.stderr}"
+            rec_j = json.loads(r_rec.stdout)
+            assert rec_j["ok"] is True
+            assert rec_j["commands"] == 6
+            assert rec_j["entries"] == 12
+            assert rec_j["tx_bytes"] > 0 and rec_j["rx_bytes"] > 0
+
+            raw = rec_path.read_bytes().decode("utf-8")
+            assert raw.endswith("\n") and "\r\n" not in raw, "Expected LF-only JSONL"
+            lines = raw[:-1].split("\n")
+            assert len(lines) == 14, f"Expected 1 header + 12 entries + 1 footer, got {len(lines)}"
+            hdr = json.loads(lines[0])
+            ftr = json.loads(lines[-1])
+            assert hdr["record_type"] == "pl_session_header"
+            assert hdr["format_version"] == 1
+            assert ftr["record_type"] == "pl_session_footer"
+            assert ftr["entry_count"] == 12
+
+            for e_line in lines[1:-1]:
+                e = json.loads(e_line)
+                assert e["redacted"] is False, f"Unexpected redaction in reference session: {e}"
+
+            exp_esha, exp_psha = compute_hashes(lines)
+            assert exp_esha == ftr["entries_sha256"] == rec_j["entries_sha256"], "entries_sha256 mismatch"
+            assert exp_psha == ftr["payload_sha256"] == rec_j["payload_sha256"], "payload_sha256 mismatch"
+
+            r_rep = run_cli(cli_exe, ["--json", "replay", str(rec_path)])
+            assert r_rep.returncode == 0, f"replay failed ({uri}): {r_rep.returncode} {r_rep.stdout} {r_rep.stderr}"
+            rep_j = json.loads(r_rep.stdout)
+            assert rep_j["ok"] is True
+            assert rep_j["byte_exact"] is True
+            assert rep_j["exchanges_replayed"] == 6
+            assert rep_j["entries_verified"] == 12
+            assert rep_j["entries_sha256"] == exp_esha
+            assert rep_j["payload_sha256"] == exp_psha
+
+        # Tamper tests against the first recorded session
+        base_lines = (tmp / "session_0.jsonl").read_bytes().decode("utf-8")[:-1].split("\n")
+
+        # 1. Flip one nibble in the first Rx payload_hex
+        t1_lines = list(base_lines)
+        rx_entry = json.loads(t1_lines[2])
+        ph = rx_entry["payload_hex"]
+        rx_entry["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+        t1_lines[2] = json.dumps(rx_entry, separators=(",", ":"))
+        t1 = tmp / "tamper_flip.jsonl"
+        t1.write_bytes(("\n".join(t1_lines) + "\n").encode("utf-8"))
+        r1 = run_cli(cli_exe, ["--json", "replay", str(t1)])
+        assert r1.returncode == 3, f"Expected exit 3 on flipped nibble, got {r1.returncode}: {r1.stdout}"
+        assert json.loads(r1.stdout)["ok"] is False
+
+        # 2. Truncated footer
+        t2 = tmp / "tamper_no_footer.jsonl"
+        t2.write_bytes(("\n".join(base_lines[:-1]) + "\n").encode("utf-8"))
+        r2 = run_cli(cli_exe, ["--json", "replay", str(t2)])
+        assert r2.returncode == 3, f"Expected exit 3 on missing footer, got {r2.returncode}: {r2.stdout}"
+        assert json.loads(r2.stdout)["ok"] is False
+
+        # 3. Trailing garbage line appended after footer
+        t3 = tmp / "tamper_trailing.jsonl"
+        t3.write_bytes(("\n".join(base_lines + ["{}"]) + "\n").encode("utf-8"))
+        r3 = run_cli(cli_exe, ["--json", "replay", str(t3)])
+        assert r3.returncode == 3, f"Expected exit 3 on trailing line, got {r3.returncode}: {r3.stdout}"
+        assert json.loads(r3.stdout)["ok"] is False
+
+        # 4. Forged valid SHA-256 footer with mutated Rx payload (caught by live replay mismatch)
+        t4_lines = list(base_lines)
+        rx4 = json.loads(t4_lines[2])
+        rx4["payload_hex"] = bytes(b"FORGED\r\n").hex()
+        t4_lines[2] = json.dumps(rx4, separators=(",", ":"))
+        new_esha, new_psha = compute_hashes(t4_lines)
+        ftr4 = json.loads(t4_lines[-1])
+        ftr4["entries_sha256"] = new_esha
+        ftr4["payload_sha256"] = new_psha
+        t4_lines[-1] = json.dumps(ftr4, separators=(",", ":"))
+        t4 = tmp / "tamper_forged_hash.jsonl"
+        t4.write_bytes(("\n".join(t4_lines) + "\n").encode("utf-8"))
+        r4 = run_cli(cli_exe, ["--json", "replay", str(t4)])
+        assert r4.returncode == 3, f"Expected exit 3 on forged-hash live mismatch, got {r4.returncode}: {r4.stdout}"
+        j4 = json.loads(r4.stdout)
+        assert j4["ok"] is False and j4.get("byte_exact") is False, f"Expected byte_exact=false: {j4}"
+
+    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, tamper_cases=4)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
