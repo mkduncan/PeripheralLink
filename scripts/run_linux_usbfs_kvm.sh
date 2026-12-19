@@ -150,6 +150,7 @@ for opt in CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_USB_DUMMY
     grep -q "^${opt}$" /tmp/proc-config.txt || { echo "ERROR: Runtime /proc/config.gz missing $opt" >&2; exit 1; }
 done
 
+export LLVM_PROFILE_FILE="$GUEST_OUT/kvm-%p.profraw"
 {
     echo "=== Running SDK unit test_usb ==="
     "$IO_ROOT/stage/bin/test_usb"
@@ -200,4 +201,20 @@ for p in sys.argv[1:]:
     print(json.dumps(d, indent=2))
     assert d.get("status") == "pass", f"{p}: status != pass ({d})"
     assert int(d.get("failures", 1)) == 0, f"{p}: failures != 0 ({d})"
+u = json.load(open(sys.argv[1], encoding="utf-8"))
+assert u["gadgets"]["sslb_0x1209_0x0006"]["alt_setting_ok"] is True, "alt_setting_ok failed"
+assert u["gadgets"]["sslb_0x1209_0x0006"]["unplug_ok"] is True, "unplug_ok failed"
+assert u["gadgets"]["hid_0x1209_0x0003"]["timeout_ok"] is True, "hid timeout_ok failed"
+assert u["gadgets"]["hid_0x1209_0x0003"]["interrupt_ok"] is True, "hid interrupt_ok failed"
+bw = json.load(open(sys.argv[2], encoding="utf-8"))
+assert bw["wifi"]["assoc_denied_ok"] is True, "wifi assoc_denied_ok failed"
+assert bw["wifi"]["assoc_ok"] is True, "wifi assoc_ok failed"
+assert bw["wifi"]["udp_ok"] is True, "wifi udp_ok failed"
+assert bw["wifi"]["non_hwsim_unverified_ok"] is True, "wifi non_hwsim_unverified_ok failed"
+print("KVM_V4_PHASE_B_JSON_GATES_OK")
 PY
+if [ "${REQUIRE_PROFRAW:-0}" = "1" ]; then
+    cnt=$(ls -1 "$OUT_DIR"/kvm-*.profraw 2>/dev/null | wc -l | tr -d ' ')
+    echo "Collected KVM .profraw files: $cnt"
+    test "$cnt" -ge 1 || { echo "ERROR: REQUIRE_PROFRAW=1 but no kvm-*.profraw found in $OUT_DIR" >&2; exit 1; }
+fi

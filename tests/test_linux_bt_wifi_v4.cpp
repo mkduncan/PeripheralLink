@@ -440,6 +440,9 @@ int main(int argc, char** argv) {
     bool wifi_status_ok = false;
     bool wifi_scan_ok = false;
     bool wifi_assoc_denied_ok = false;
+    bool wifi_assoc_ok = false;
+    bool wifi_udp_ok = false;
+    bool wifi_non_hwsim_unverified_ok = false;
     int hci0_set_addr_status = -1;
     int hci1_set_addr_status = -1;
     std::string wifi_bssid_seen;
@@ -691,9 +694,33 @@ int main(int argc, char** argv) {
         failures++;
     } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        (void)run_cmd("ip link set wlan0 down 2>/dev/null || true");
-        (void)run_cmd("ip link set wlan0 address 00:00:5e:00:53:30 2>/dev/null || true");
-        (void)run_cmd("ip link set wlan0 up 2>/dev/null || true");
+        auto wdevs = reg.discover_kind("wifi");
+        bool fw0 = false, fw1 = false;
+        if (wdevs) {
+            for (const auto& d : *wdevs) {
+                if (d.logical_device_id == "native-wifi-wlan0" && d.fidelity == pl::FidelityLevel::V4) fw0 = true;
+                if (d.logical_device_id == "native-wifi-wlan1" && d.fidelity == pl::FidelityLevel::V4) fw1 = true;
+            }
+        }
+        wifi_discover_ok = fw0 && fw1;
+
+        /* Verify non-mac80211_hwsim interface reports fidelity == "unverified" (V0) */
+        {
+            auto non_hw = reg.create_from_uri("wifi:lo");
+            if (non_hw && (*non_hw)->open(pl::Deadline::from_ms(500))) {
+                wifi_non_hwsim_unverified_ok = ((*non_hw)->identity().fidelity == pl::FidelityLevel::V0);
+                (void)(*non_hw)->close();
+            }
+        }
+
+        /* Place AP phy (wlan0) into isolated netns pl-ap so UDP traverses mac80211_hwsim rather than loopback */
+        (void)run_cmd("mkdir -p /var/run/netns && ip netns del pl-ap 2>/dev/null || true");
+        (void)run_cmd("ip netns add pl-ap");
+        std::string ap_phy = read_file_trim("/sys/class/net/wlan0/phy80211/name");
+        if (ap_phy.empty()) ap_phy = "phy0";
+        (void)run_cmd("iw phy " + ap_phy + " set netns name pl-ap");
+        (void)run_cmd("ip netns exec pl-ap ip link set lo up");
+        (void)run_cmd("ip netns exec pl-ap ip link set wlan0 down && ip netns exec pl-ap ip link set wlan0 address 00:00:5e:00:53:30 && ip netns exec pl-ap ip addr add 192.0.2.1/24 dev wlan0 && ip netns exec pl-ap ip link set wlan0 up");
         (void)run_cmd("ip link set wlan1 down 2>/dev/null || true");
         (void)run_cmd("ip link set wlan1 address 00:00:5e:00:53:31 2>/dev/null || true");
         (void)run_cmd("ip link set wlan1 up 2>/dev/null || true");
@@ -709,18 +736,8 @@ int main(int argc, char** argv) {
                << "wpa_key_mgmt=WPA-PSK\n"
                << "rsn_pairwise=CCMP\n";
         }
-        (void)run_cmd("hostapd -B -P /tmp/pl_hostapd_v4.pid /tmp/pl_hostapd_v4.conf >/tmp/pl_hostapd_v4.log 2>&1");
+        (void)run_cmd("ip netns exec pl-ap hostapd -B -P /tmp/pl_hostapd_v4.pid /tmp/pl_hostapd_v4.conf >/tmp/pl_hostapd_v4.log 2>&1");
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-        auto wdevs = reg.discover_kind("wifi");
-        bool fw0 = false, fw1 = false;
-        if (wdevs) {
-            for (const auto& d : *wdevs) {
-                if (d.logical_device_id == "native-wifi-wlan0" && d.fidelity == pl::FidelityLevel::V4) fw0 = true;
-                if (d.logical_device_id == "native-wifi-wlan1" && d.fidelity == pl::FidelityLevel::V4) fw1 = true;
-            }
-        }
-        wifi_discover_ok = fw0 && fw1;
 
         auto sta = reg.create_from_uri("wifi:wlan1");
         if (sta && (*sta)->open(pl::Deadline::from_ms(2000))) {
@@ -761,8 +778,70 @@ int main(int argc, char** argv) {
             }
             (void)(*sta)->close();
         }
+
+        /* Opt-in explicit association + real UDP round-trip across mac80211_hwsim */
+        if (wifi_scan_ok && wifi_assoc_denied_ok) {
+            pl::JsonValue ecfg = pl::JsonValue::object();
+            ecfg["adapter"] = "wlan1";
+            ecfg["virtual"] = false;
+            ecfg["allow_explicit_associate"] = true;
+            auto esta = reg.create_device("wifi", ecfg);
+            if (esta && (*esta)->open(pl::Deadline::from_ms(2000))) {
+                auto* emgmt = (*esta)->as_management();
+                pl::JsonValue aa = pl::JsonValue::object();
+                aa["ssid"] = "PL-Hwsim-TestNet";
+                aa["passphrase"] = "pl-ephemeral-test-pass";
+                auto ar = emgmt ? emgmt->query("associate", aa, pl::Deadline::from_ms(15000))
+                                : pl::Result<pl::JsonValue>(std::unexpected(pl::Error::make(pl::ErrorCode::Unsupported, "no mgmt")));
+                if (ar && ar->find("associated") && ar->find("associated")->as_bool() &&
+                    ar->find("fidelity") && ar->find("fidelity")->as_string() == "V4") {
+                    wifi_assoc_ok = true;
+                    std::cout << "WIFI_EXPLICIT_ASSOC_OK: " << ar->dump() << std::endl;
+
+                    (void)run_cmd("ip addr flush dev wlan1 && ip addr add 192.0.2.2/24 dev wlan1 && ip link set wlan1 up");
+                    auto read_cnt = [](const char* p) -> uint64_t {
+                        std::string s = read_file_trim(p);
+                        return s.empty() ? 0ULL : std::strtoull(s.c_str(), nullptr, 10);
+                    };
+                    uint64_t rx0 = read_cnt("/sys/class/net/wlan1/statistics/rx_packets");
+                    uint64_t tx0 = read_cnt("/sys/class/net/wlan1/statistics/tx_packets");
+                    (void)run_cmd(
+                        "ip netns exec pl-ap python3 -c \""
+                        "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(8); "
+                        "s.bind(('192.0.2.1',19202)); d,a=s.recvfrom(256); "
+                        "s.sendto(b'PL-WIFI-UDP-PONG-2026' if d==b'PL-WIFI-UDP-PING-2026' else b'BAD', a); s.close()"
+                        "\" >/tmp/pl_wifi_udp_srv.log 2>&1 & echo $! > /tmp/pl_wifi_udp_srv.pid");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    int urc = run_cmd(
+                        "python3 -c \""
+                        "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(5); "
+                        "s.bind(('192.0.2.2',0)); s.sendto(b'PL-WIFI-UDP-PING-2026',('192.0.2.1',19202)); "
+                        "d,_=s.recvfrom(256); print('UDP_REPLY:',d); sys.exit(0 if d==b'PL-WIFI-UDP-PONG-2026' else 1)"
+                        "\"");
+                    uint64_t rx1 = read_cnt("/sys/class/net/wlan1/statistics/rx_packets");
+                    uint64_t tx1 = read_cnt("/sys/class/net/wlan1/statistics/tx_packets");
+                    std::cout << "WIFI_UDP urc=" << urc << " rx=" << rx0 << "->" << rx1 << " tx=" << tx0 << "->" << tx1 << std::endl;
+                    wifi_udp_ok = (urc == 0 && rx1 > rx0 && tx1 > tx0);
+                    (void)run_cmd("if [ -f /tmp/pl_wifi_udp_srv.pid ]; then kill $(cat /tmp/pl_wifi_udp_srv.pid) 2>/dev/null || true; fi");
+                    (void)run_cmd("ip addr del 192.0.2.2/24 dev wlan1 2>/dev/null || true");
+
+                    auto dr = emgmt->query("disassociate", pl::JsonValue::object(), pl::Deadline::from_ms(3000));
+                    if (!dr || !dr->find("associated") || dr->find("associated")->as_bool()) {
+                        std::cerr << "wifi disassociate failed\n";
+                        wifi_assoc_ok = false;
+                    }
+                } else {
+                    std::cerr << "wifi explicit associate failed: " << (ar ? ar->dump() : ar.error().message) << "\n";
+                    (void)run_cmd("cat /tmp/pl-wpa-*.log /tmp/pl_hostapd_v4.log 2>/dev/null | tail -n 40 || true");
+                }
+                (void)(*esta)->close();
+            }
+        }
+
         (void)run_cmd("if [ -f /tmp/pl_hostapd_v4.pid ]; then kill $(cat /tmp/pl_hostapd_v4.pid) 2>/dev/null || true; fi");
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        (void)run_cmd("ip netns del pl-ap 2>/dev/null || true");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         for (int i = 0; i < 10; ++i) {
             if (run_cmd("modprobe -r mac80211_hwsim 2>/dev/null") == 0) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -772,8 +851,13 @@ int main(int argc, char** argv) {
     if (!wifi_status_ok) failures++;
     if (!wifi_scan_ok) failures++;
     if (!wifi_assoc_denied_ok) failures++;
+    if (!wifi_assoc_ok) failures++;
+    if (!wifi_udp_ok) failures++;
+    if (!wifi_non_hwsim_unverified_ok) failures++;
     std::cout << "Wi-Fi results: discover=" << wifi_discover_ok << " status=" << wifi_status_ok
-              << " scan=" << wifi_scan_ok << " assoc_denied=" << wifi_assoc_denied_ok << "\n";
+              << " scan=" << wifi_scan_ok << " assoc_denied=" << wifi_assoc_denied_ok
+              << " assoc=" << wifi_assoc_ok << " udp=" << wifi_udp_ok
+              << " non_hwsim_unverified=" << wifi_non_hwsim_unverified_ok << "\n";
 
     std::ofstream jf(out_json);
     jf << "{\n"
@@ -792,6 +876,9 @@ int main(int argc, char** argv) {
        << "    \"status_ok\": " << (wifi_status_ok ? "true" : "false") << ",\n"
        << "    \"scan_ok\": " << (wifi_scan_ok ? "true" : "false") << ",\n"
        << "    \"assoc_denied_ok\": " << (wifi_assoc_denied_ok ? "true" : "false") << ",\n"
+       << "    \"assoc_ok\": " << (wifi_assoc_ok ? "true" : "false") << ",\n"
+       << "    \"udp_ok\": " << (wifi_udp_ok ? "true" : "false") << ",\n"
+       << "    \"non_hwsim_unverified_ok\": " << (wifi_non_hwsim_unverified_ok ? "true" : "false") << ",\n"
        << "    \"ap_bssid\": \"" << wifi_bssid_seen << "\"\n"
        << "  }\n"
        << "}\n";

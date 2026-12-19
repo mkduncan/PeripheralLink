@@ -25,6 +25,13 @@
   #include <net/if.h>
   #include <poll.h>
   #include <sys/socket.h>
+  #include <atomic>
+  #include <fcntl.h>
+  #include <fstream>
+  #include <signal.h>
+  #include <sys/stat.h>
+  #include <sys/wait.h>
+  #include <thread>
   #include <unistd.h>
   #ifndef SOL_NETLINK
     #define SOL_NETLINK 270
@@ -490,7 +497,67 @@ struct WifiInstance {
     std::string current_bssid;
     int32_t rssi_dbm{-45};
     std::string security_type{"WPA2-PSK"};
+#if defined(__linux__)
+    pid_t wpa_pid{-1};
+    std::string wpa_conf_path;
+    std::string wpa_log_path;
+#endif
 };
+
+#if defined(__linux__)
+std::atomic<uint64_t> g_wpa_seq{1};
+
+bool is_safe_ifname(std::string_view s) {
+    if (s.empty() || s.size() >= IFNAMSIZ) return false;
+    for (unsigned char c : s) {
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
+bool is_safe_wpa_quoted(std::string_view s, size_t min_len, size_t max_len) {
+    if (s.size() < min_len || s.size() > max_len) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7Fu || c == '"' || c == '\\') return false;
+    }
+    return true;
+}
+
+std::string find_wpa_supplicant_bin() {
+    for (const char* cand : {"/sbin/wpa_supplicant", "/usr/sbin/wpa_supplicant", "/bin/wpa_supplicant", "/usr/bin/wpa_supplicant"}) {
+        if (::access(cand, X_OK) == 0) return cand;
+    }
+    return {};
+}
+
+void stop_wpa_locked(WifiInstance* inst) {
+    if (!inst) return;
+    if (inst->wpa_pid > 0) {
+        pid_t pid = inst->wpa_pid;
+        (void)::kill(pid, SIGTERM);
+        int status = 0;
+        bool exited = false;
+        for (int i = 0; i < 25; ++i) {
+            pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) { exited = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!exited) {
+            (void)::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        inst->wpa_pid = -1;
+    }
+    if (!inst->wpa_conf_path.empty()) {
+        (void)::unlink(inst->wpa_conf_path.c_str());
+        inst->wpa_conf_path.clear();
+    }
+    if (!inst->wpa_log_path.empty()) {
+        (void)::unlink(inst->wpa_log_path.c_str());
+        inst->wpa_log_path.clear();
+    }
+}
+#endif
 
 int32_t wifi_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len) {
     if (!uri_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
@@ -539,7 +606,16 @@ int32_t wifi_create(void* ctx, const char* json_cfg, PlTransportHandle* out_hand
     return PL_OK;
 }
 
-void wifi_destroy(void*, PlTransportHandle h) { delete static_cast<WifiInstance*>(h); }
+void wifi_destroy(void*, PlTransportHandle h) {
+    auto* inst = static_cast<WifiInstance*>(h);
+    if (inst) {
+#if defined(__linux__)
+        std::lock_guard lk(inst->mu);
+        stop_wpa_locked(inst);
+#endif
+    }
+    delete inst;
+}
 
 int32_t wifi_open(PlTransportHandle h, uint32_t, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
     auto* inst = static_cast<WifiInstance*>(h);
@@ -556,6 +632,12 @@ int32_t wifi_close(PlTransportHandle h) {
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
     inst->opened = false;
+#if defined(__linux__)
+    stop_wpa_locked(inst);
+    inst->associated = false;
+    inst->current_ssid.clear();
+    inst->current_bssid.clear();
+#endif
     return PL_OK;
 }
 
@@ -563,8 +645,12 @@ int32_t wifi_reset(PlTransportHandle h, uint32_t, int64_t*) {
     auto* inst = static_cast<WifiInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+#if defined(__linux__)
+    stop_wpa_locked(inst);
+#endif
     inst->associated = false;
     inst->current_ssid.clear();
+    inst->current_bssid.clear();
     return PL_OK;
 }
 
@@ -613,9 +699,14 @@ int32_t wifi_mgmt_query(PlTransportHandle h, const char* action_c, const char* a
 
     JsonValue out = JsonValue::object();
     if (!inst->is_virtual) {
-        /* Never mutate host saved Wi-Fi credentials or associate without explicit support/approval */
+        /* Never mutate host saved Wi-Fi credentials or associate without explicit caller opt-in */
         if (act == "associate" || act == "disassociate") {
-            return inst->allow_explicit_associate ? PL_ERR_UNSUPPORTED : PL_ERR_PERMISSION_DENIED;
+            if (!inst->allow_explicit_associate) {
+                return PL_ERR_PERMISSION_DENIED;
+            }
+#if !defined(__linux__)
+            return PL_ERR_UNSUPPORTED;
+#endif
         }
 #if defined(__linux__)
         uint32_t ifindex = if_nametoindex(inst->adapter.c_str());
@@ -659,6 +750,123 @@ int32_t wifi_mgmt_query(PlTransportHandle h, const char* action_c, const char* a
             out["backend"] = "nl80211";
             out["triggered"] = triggered;
             out["networks"] = std::move(nets);
+        } else if (act == "disassociate") {
+            stop_wpa_locked(inst);
+            inst->associated = false;
+            inst->current_ssid.clear();
+            inst->current_bssid.clear();
+            out["adapter"] = inst->adapter;
+            out["backend"] = "nl80211";
+            out["associated"] = false;
+        } else if (act == "associate") {
+            if (!is_safe_ifname(inst->adapter)) return PL_ERR_INVALID_ARG;
+            auto j = parse_json(args_c ? args_c : "{}");
+            if (!j || !j->is_object()) return PL_ERR_INVALID_ARG;
+            std::string ssid = (j->find("ssid") && j->find("ssid")->is_string()) ? j->find("ssid")->as_string() : "";
+            std::string pass = (j->find("passphrase") && j->find("passphrase")->is_string()) ? j->find("passphrase")->as_string() : "";
+            if (!is_safe_wpa_quoted(ssid, 1u, 32u)) return PL_ERR_INVALID_ARG;
+            if (!pass.empty() && !is_safe_wpa_quoted(pass, 8u, 63u)) return PL_ERR_INVALID_ARG;
+            std::string wpa_bin = find_wpa_supplicant_bin();
+            if (wpa_bin.empty()) return PL_ERR_UNSUPPORTED;
+
+            stop_wpa_locked(inst);
+            uint64_t seq = g_wpa_seq.fetch_add(1u, std::memory_order_relaxed);
+            std::string conf_p = "/tmp/pl-wpa-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".conf";
+            std::string log_p = "/tmp/pl-wpa-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".log";
+            int cfd = ::open(conf_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (cfd < 0) return PL_ERR_IO;
+            std::string cfg = "ap_scan=1\nnetwork={\n  ssid=\"" + ssid + "\"\n  scan_ssid=1\n";
+            if (pass.empty()) {
+                cfg += "  key_mgmt=NONE\n";
+            } else {
+                cfg += "  psk=\"" + pass + "\"\n";
+            }
+            cfg += "}\n";
+            size_t off = 0;
+            bool wok = true;
+            while (off < cfg.size()) {
+                ssize_t n = ::write(cfd, cfg.data() + off, cfg.size() - off);
+                if (n > 0) off += static_cast<size_t>(n);
+                else if (n < 0 && errno == EINTR) continue;
+                else { wok = false; break; }
+            }
+            (void)::close(cfd);
+            if (!wok) { (void)::unlink(conf_p.c_str()); return PL_ERR_IO; }
+            int lfd_init = ::open(log_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (lfd_init < 0) { (void)::unlink(conf_p.c_str()); return PL_ERR_IO; }
+            (void)::close(lfd_init);
+
+            pid_t pid = ::fork();
+            if (pid < 0) { (void)::unlink(conf_p.c_str()); (void)::unlink(log_p.c_str()); return PL_ERR_IO; }
+            if (pid == 0) {
+                int dfd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+                if (dfd >= 0) { (void)::dup2(dfd, STDIN_FILENO); (void)::dup2(dfd, STDOUT_FILENO); (void)::dup2(dfd, STDERR_FILENO); ::close(dfd); }
+                char* const argv[] = {
+                    const_cast<char*>(wpa_bin.c_str()),
+                    const_cast<char*>("-D"), const_cast<char*>("nl80211"),
+                    const_cast<char*>("-i"), const_cast<char*>(inst->adapter.c_str()),
+                    const_cast<char*>("-c"), const_cast<char*>(conf_p.c_str()),
+                    const_cast<char*>("-f"), const_cast<char*>(log_p.c_str()),
+                    nullptr
+                };
+                ::execv(wpa_bin.c_str(), argv);
+                _exit(127);
+            }
+            inst->wpa_pid = pid;
+            inst->wpa_conf_path = conf_p;
+            inst->wpa_log_path = log_p;
+
+            uint32_t wait_ms = (deadline_ms > 0u) ? deadline_ms : 10000u;
+            auto end_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+            bool linked = false;
+            std::string bssid;
+            int32_t rssi = 0;
+            bool proc_died = false;
+            while (std::chrono::steady_clock::now() < end_tp) {
+                int st = 0;
+                pid_t wr = ::waitpid(pid, &st, WNOHANG);
+                if (wr == pid) { inst->wpa_pid = -1; proc_died = true; break; }
+                std::ifstream lf(log_p);
+                std::string ltxt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+                bool ctrl_done = (ltxt.find("CTRL-EVENT-CONNECTED") != std::string::npos);
+                if (ltxt.find("WRONG_KEY") != std::string::npos || ltxt.find("4-Way Handshake failed") != std::string::npos) {
+                    stop_wpa_locked(inst);
+                    return PL_ERR_SECURITY;
+                }
+                bool carrier_up = false;
+                {
+                    std::ifstream cf("/sys/class/net/" + inst->adapter + "/carrier");
+                    std::string cs;
+                    if (std::getline(cf, cs) && !cs.empty() && cs[0] == '1') carrier_up = true;
+                }
+                std::vector<nl80211_native::NlBssInfo> bss_list;
+                if (nl.get_scan(ifindex, bss_list, 1000u) == PL_OK) {
+                    for (const auto& b : bss_list) {
+                        if (b.associated && (b.ssid.empty() || b.ssid == ssid)) {
+                            bssid = b.bssid;
+                            rssi = b.rssi_dbm;
+                            if (pass.empty() || ctrl_done || carrier_up) { linked = true; break; }
+                        }
+                    }
+                }
+                if (!linked && (ctrl_done || carrier_up)) { linked = true; }
+                if (linked) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+            if (!linked) {
+                stop_wpa_locked(inst);
+                return proc_died ? PL_ERR_IO : PL_ERR_TIMEOUT;
+            }
+            inst->associated = true;
+            inst->current_ssid = ssid;
+            inst->current_bssid = bssid;
+            inst->rssi_dbm = rssi;
+            out["adapter"] = inst->adapter;
+            out["backend"] = "nl80211";
+            out["associated"] = true;
+            out["ssid"] = ssid;
+            out["bssid"] = bssid;
+            out["fidelity"] = is_mac80211_hwsim_iface(inst->adapter) ? "V4" : "unverified";
         } else if (act == "status") {
             std::vector<nl80211_native::NlIfaceInfo> ifaces;
             int32_t lrc = nl.list_interfaces(ifaces, 1500u);

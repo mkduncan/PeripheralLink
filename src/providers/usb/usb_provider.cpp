@@ -996,45 +996,47 @@ int32_t usbfs_claim_locked(UsbInstance* inst, uint8_t iface_num, uint8_t alt_set
     if (inst->usbfs_fd < 0) return PL_ERR_NOT_OPEN;
     unsigned int ifn = iface_num;
 
-    if (!inst->detach_kernel_driver) {
-        /* REQ-USB-007: never detach an attached kernel driver unless explicitly requested */
-        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
-            int err = errno;
-            if (out_os_err) *out_os_err = err;
-            return map_linux_errno(err);
-        }
-    } else {
-        struct usbdevfs_getdriver gd{};
-        gd.interface = ifn;
-        bool had_drv = (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_GETDRIVER, &gd) == 0);
-
-        struct usbdevfs_disconnect_claim dc{};
-        dc.interface = ifn;
-        dc.flags = 0;
-        if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_DISCONNECT_CLAIM, &dc) < 0) {
-            int dc_err = errno;
-            if (dc_err == ENOTTY || dc_err == EINVAL) {
-                if (had_drv) {
-                    struct usbdevfs_ioctl cmd{};
-                    cmd.ifno = static_cast<int>(ifn);
-                    cmd.ioctl_code = USBDEVFS_DISCONNECT;
-                    cmd.data = nullptr;
-                    (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_IOCTL, &cmd);
-                }
-                if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
-                    int err = errno;
-                    if (out_os_err) *out_os_err = err;
-                    return map_linux_errno(err);
-                }
-            } else {
-                if (out_os_err) *out_os_err = dc_err;
-                return map_linux_errno(dc_err);
+    if (inst->claimed_ifaces.count(iface_num) == 0u) {
+        if (!inst->detach_kernel_driver) {
+            /* REQ-USB-007: never detach an attached kernel driver unless explicitly requested */
+            if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
+                int err = errno;
+                if (out_os_err) *out_os_err = err;
+                return map_linux_errno(err);
             }
-        }
-        if (had_drv) inst->detached_ifaces.insert(iface_num);
-    }
+        } else {
+            struct usbdevfs_getdriver gd{};
+            gd.interface = ifn;
+            bool had_drv = (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_GETDRIVER, &gd) == 0);
 
-    inst->claimed_ifaces.insert(iface_num);
+            struct usbdevfs_disconnect_claim dc{};
+            dc.interface = ifn;
+            dc.flags = 0;
+            if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_DISCONNECT_CLAIM, &dc) < 0) {
+                int dc_err = errno;
+                if (dc_err == ENOTTY || dc_err == EINVAL) {
+                    if (had_drv) {
+                        struct usbdevfs_ioctl cmd{};
+                        cmd.ifno = static_cast<int>(ifn);
+                        cmd.ioctl_code = USBDEVFS_DISCONNECT;
+                        cmd.data = nullptr;
+                        (void)usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_IOCTL, &cmd);
+                    }
+                    if (usbfs_ioctl_retry(inst->usbfs_fd, USBDEVFS_CLAIMINTERFACE, &ifn) < 0) {
+                        int err = errno;
+                        if (out_os_err) *out_os_err = err;
+                        return map_linux_errno(err);
+                    }
+                } else {
+                    if (out_os_err) *out_os_err = dc_err;
+                    return map_linux_errno(dc_err);
+                }
+            }
+            if (had_drv) inst->detached_ifaces.insert(iface_num);
+        }
+
+        inst->claimed_ifaces.insert(iface_num);
+    }
 
     struct usbdevfs_setinterface si{};
     si.interface = iface_num;
@@ -1141,6 +1143,13 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
 
     if (urb.status != 0) {
         int err = (urb.status < 0) ? -urb.status : urb.status;
+        if (err == ECONNRESET || err == ENOENT || err == EPROTO || err == EILSEQ) {
+            uint32_t probe_caps = 0;
+            if (usbfs_ioctl_retry(fd, USBDEVFS_GET_CAPABILITIES, &probe_caps) < 0 && errno == ENODEV) {
+                if (out_os_err) *out_os_err = ENODEV;
+                return PL_ERR_DEVICE_REMOVED;
+            }
+        }
         if (out_os_err) *out_os_err = err;
         return map_linux_errno(err, true);
     }

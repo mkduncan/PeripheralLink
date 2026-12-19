@@ -147,7 +147,8 @@ void test_wifi_provider_and_safety_guard() {
 #endif
     (void)(*hwifi)->close();
 
-    /* Even with allow_explicit_associate=true, native Wi-Fi associate returns Unsupported instead of faking success */
+    /* With allow_explicit_associate=true, an absent Linux adapter returns NotFound (or Unsupported without cfg80211/wpa_supplicant);
+     * on non-Linux, native association remains Unsupported. */
     pl::JsonValue explicit_cfg = pl::JsonValue::object();
     explicit_cfg["adapter"] = "wlan0";
     explicit_cfg["virtual"] = false;
@@ -155,7 +156,11 @@ void test_wifi_provider_and_safety_guard() {
     auto hwifi2 = reg.create_device("wifi", explicit_cfg);
     CHECK(hwifi2 && (*hwifi2)->open(pl::Deadline::from_ms(500)).has_value());
     auto native_assoc = (*hwifi2)->as_management()->query("associate", assoc_args, pl::Deadline::from_ms(500));
+#if defined(__linux__)
+    CHECK(!native_assoc.has_value() && (native_assoc.error().code == pl::ErrorCode::NotFound || native_assoc.error().code == pl::ErrorCode::Unsupported));
+#else
     CHECK(!native_assoc.has_value() && native_assoc.error().code == pl::ErrorCode::Unsupported);
+#endif
     (void)(*hwifi2)->close();
 
     /* Discovered non-virtual Wi-Fi entries must never claim V5 */

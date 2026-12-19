@@ -228,6 +228,40 @@ bool write_exact_fd(int fd, const std::vector<uint8_t>& src, int timeout_ms) {
     return true;
 }
 
+std::pair<uint8_t, uint8_t> find_iface_eps(const pl::JsonValue& desc, int iface_num, int alt_want, std::string_view ep_type) {
+    uint8_t ep_out = 0, ep_in = 0;
+    auto* ifaces = desc.find("interfaces");
+    if (!ifaces || !ifaces->is_array()) return {0, 0};
+    for (const auto& inf : ifaces->as_array()) {
+        auto* inum = inf.find("bInterfaceNumber");
+        auto* alt = inf.find("bAlternateSetting");
+        int a_val = alt ? static_cast<int>(alt->as_int()) : 0;
+        if (!inum || inum->as_int() != iface_num || a_val != alt_want) continue;
+        auto* eps = inf.find("endpoints");
+        if (!eps || !eps->is_array()) continue;
+        for (const auto& ep : eps->as_array()) {
+            auto* addr = ep.find("addr");
+            auto* tp = ep.find("type");
+            if (!addr || !tp || tp->as_string() != ep_type) continue;
+            uint8_t a = static_cast<uint8_t>(addr->as_int());
+            if ((a & 0x80u) != 0u) ep_in = a;
+            else ep_out = a;
+        }
+    }
+    return {ep_out, ep_in};
+}
+
+bool has_iface_alt(const pl::JsonValue& desc, int iface_num, int alt_want) {
+    auto* ifaces = desc.find("interfaces");
+    if (!ifaces || !ifaces->is_array()) return false;
+    for (const auto& inf : ifaces->as_array()) {
+        auto* inum = inf.find("bInterfaceNumber");
+        auto* alt = inf.find("bAlternateSetting");
+        if (inum && inum->as_int() == iface_num && alt && alt->as_int() == alt_want) return true;
+    }
+    return false;
+}
+
 std::pair<uint8_t, uint8_t> find_iface_bulk_eps(const pl::JsonValue& desc, int iface_num) {
     uint8_t ep_out = 0, ep_in = 0;
     auto* ifaces = desc.find("interfaces");
@@ -304,7 +338,11 @@ int main(int argc, char** argv) {
     bool sslb_loopback_ok = false;
     bool sslb_timeout_ok = false;
     bool sslb_cancel_ok = false;
+    bool sslb_alt_setting_ok = false;
+    bool sslb_unplug_ok = false;
     bool printer_req_usb_007_ok = false;
+    bool hid_timeout_ok = false;
+    bool hid_interrupt_ok = false;
     bool printer_ctrl_and_bulk_ok = false;
     bool printer_cli_ok = false;
     bool acm_ctrl_and_bulk_ok = false;
@@ -449,6 +487,42 @@ int main(int argc, char** argv) {
         CHECK(w1.has_value() && *w1 == 4096);
         sslb_pattern1_ok = r1 && *r1 == 4096 && p1_match && w1 && *w1 == 4096;
 
+        /* Alternate-setting switch 0 -> 1 -> 0 on SourceSink interface 0 (already claimed) */
+        {
+            bool alt1_present = has_iface_alt(*desc, 0, 1);
+            std::cout << "SourceSink iface 0 alt1_present=" << alt1_present << std::endl;
+            CHECK(alt1_present);
+            if (alt1_present) {
+                auto c1 = ep->claim_interface(0, 1);
+                CHECK(c1.has_value());
+                std::vector<std::byte> gi(1, std::byte{0xFF});
+                auto g1 = ep->control_transfer({0x81, 0x0A, 0, 0, 1}, gi, pl::Deadline::from_ms(1000));
+                bool alt1_ok = (c1.has_value() && g1 && *g1 == 1 && static_cast<uint8_t>(gi[0]) == 1u);
+                CHECK(alt1_ok);
+                auto c0 = ep->claim_interface(0, 0);
+                CHECK(c0.has_value());
+                gi[0] = std::byte{0xFF};
+                auto g0 = ep->control_transfer({0x81, 0x0A, 0, 0, 1}, gi, pl::Deadline::from_ms(1000));
+                bool alt0_ok = (c0.has_value() && g0 && *g0 == 1 && static_cast<uint8_t>(gi[0]) == 0u);
+                CHECK(alt0_ok);
+                /* Verify bulk IN still returns pattern=1 after alt-setting round-trip */
+                std::vector<std::byte> post_rx(512);
+                auto pr = ep->bulk_transfer(ss_in, post_rx, pl::Deadline::from_ms(2000));
+                bool post_match = pr.has_value() && *pr == 512;
+                if (post_match) {
+                    for (size_t i = 0; i < 512; ++i) {
+                        if (static_cast<uint8_t>(post_rx[i]) != static_cast<uint8_t>((i % in_mod) % 63u)) {
+                            post_match = false;
+                            break;
+                        }
+                    }
+                }
+                CHECK(post_match);
+                sslb_alt_setting_ok = (alt1_ok && alt0_ok && post_match);
+                std::cout << "USB_ALT_SETTING_OK=" << sslb_alt_setting_ok << std::endl;
+            }
+        }
+
         CHECK(ep->release_interface(0).has_value());
 
         /* Loopback Interface 1: Timeout + Cancel + Byte-for-Byte Multi-Size Round-Trips */
@@ -542,7 +616,33 @@ int main(int argc, char** argv) {
         }
         sslb_loopback_ok = all_lb_ok;
 
-        CHECK(ep->release_interface(1).has_value());
+        /* Mid-transfer unplug: unbind UDC while bulk IN URB is blocked on idle loopback pipe */
+        {
+            std::thread unplugger([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                (void)write_text(gdir + "/UDC", "\n");
+            });
+            std::vector<std::byte> tmp(64);
+            auto t0 = std::chrono::steady_clock::now();
+            auto ur = ep->bulk_transfer(lb_in, tmp, pl::Deadline::from_ms(5000));
+            auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            unplugger.join();
+            std::cout << "Mid-transfer unplug: has_val=" << ur.has_value()
+                      << " code=" << (ur ? 0 : static_cast<int>(ur.error().code))
+                      << " os_err=" << (ur ? 0 : ur.error().os_error)
+                      << " dt_ms=" << dt << std::endl;
+            CHECK(!ur.has_value() && ur.error().code == pl::ErrorCode::DeviceRemoved && dt < 3000);
+            auto ur2 = ep->bulk_transfer(lb_in, tmp, pl::Deadline::from_ms(500));
+            bool post_err_ok = (!ur2.has_value() &&
+                                (ur2.error().code == pl::ErrorCode::DeviceRemoved ||
+                                 ur2.error().code == pl::ErrorCode::Disconnected ||
+                                 ur2.error().code == pl::ErrorCode::Io));
+            CHECK(post_err_ok);
+            sslb_unplug_ok = (!ur.has_value() && ur.error().code == pl::ErrorCode::DeviceRemoved && dt < 3000 && post_err_ok);
+            std::cout << "USB_MID_TRANSFER_UNPLUG_OK=" << sslb_unplug_ok << std::endl;
+        }
+
+        (void)ep->release_interface(1);
         CHECK((*dev)->close().has_value());
     }
     CHECK(run_cmd({"/bin/sh", usb_script, "gadget-down", "sslb"}) == 0);
@@ -787,6 +887,78 @@ int main(int argc, char** argv) {
     }
     CHECK(run_cmd({"/bin/sh", usb_script, "gadget-down", "acm"}) == 0);
 
+    /* =========================================================================
+     * 4. ConfigFS hid (0x1209:0x0003): Interrupt OUT/IN & Timeout vs /dev/hidg0
+     * ========================================================================= */
+    std::cout << "=== [4/4] ConfigFS hid (0x1209:0x0003) interrupt transfers via native Linux usbfs ===" << std::endl;
+    (void)run_cmd({"/sbin/modprobe", "usbhid"});
+    CHECK(run_cmd({"/bin/sh", usb_script, "gadget-up", "hid"}) == 0);
+    std::string hid_sys = wait_and_prepare_usbfs(0x1209, 0x0003, reg);
+    CHECK(!hid_sys.empty());
+    {
+        auto dline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < dline) {
+            std::string hmm = read_text("/sys/class/hidg/hidg0/dev");
+            if (!hmm.empty()) (void)ensure_char_node("/dev/hidg0", hmm);
+            struct stat st{};
+            if (::stat("/dev/hidg0", &st) == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    {
+        int hfd = ::open("/dev/hidg0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        CHECK(hfd >= 0);
+        auto dev = reg.create_from_uri("usb:1209:0003?detach=1");
+        CHECK(dev.has_value() && (*dev)->open(pl::Deadline::from_ms(2000)).has_value());
+        auto* ep = (*dev)->as_usb();
+        CHECK(ep != nullptr);
+        auto desc = ep->descriptors();
+        CHECK(desc.has_value());
+        CHECK(ep->claim_interface(0, 0).has_value());
+        auto [int_out, int_in] = find_iface_eps(*desc, 0, 0, "interrupt");
+        std::cout << "HID interrupt eps: out=0x" << std::hex << int(int_out) << " in=0x" << int(int_in) << std::dec << std::endl;
+        CHECK(int_out != 0 && int_in != 0);
+
+        /* Interrupt IN timeout on idle pipe */
+        {
+            std::array<std::byte, 9> tmp{};
+            auto tr = ep->interrupt_transfer(int_in, tmp, pl::Deadline::from_ms(120));
+            hid_timeout_ok = (!tr.has_value() && tr.error().code == pl::ErrorCode::Timeout);
+            CHECK(hid_timeout_ok);
+        }
+
+        /* Interrupt OUT (host -> /dev/hidg0, 9-byte Report ID 1) */
+        const std::vector<uint8_t> out_bytes = {0x01, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18};
+        std::vector<std::byte> out_buf(out_bytes.size());
+        std::memcpy(out_buf.data(), out_bytes.data(), out_bytes.size());
+        std::vector<uint8_t> got_g;
+        bool out_recv_ok = false;
+        std::thread hr_thr([&]() {
+            if (hfd >= 0) out_recv_ok = read_exact_fd(hfd, got_g, out_bytes.size(), 3000) && got_g == out_bytes;
+        });
+        auto iw = ep->interrupt_transfer(int_out, out_buf, pl::Deadline::from_ms(3000));
+        hr_thr.join();
+        CHECK(iw.has_value() && *iw == out_bytes.size());
+        CHECK(out_recv_ok);
+
+        /* Interrupt IN (/dev/hidg0 -> host, 9-byte Report ID 1) */
+        const std::vector<uint8_t> in_bytes = {0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+        bool in_send_ok = (hfd >= 0) && write_exact_fd(hfd, in_bytes, 3000);
+        CHECK(in_send_ok);
+        std::vector<std::byte> in_buf(in_bytes.size(), std::byte{0});
+        auto ir = ep->interrupt_transfer(int_in, in_buf, pl::Deadline::from_ms(3000));
+        bool in_match = ir.has_value() && *ir == in_bytes.size() &&
+                        std::memcmp(in_buf.data(), in_bytes.data(), in_bytes.size()) == 0;
+        CHECK(in_match);
+        hid_interrupt_ok = (iw && *iw == out_bytes.size() && out_recv_ok && in_send_ok && in_match);
+        std::cout << "USB_INTERRUPT_HID_OK=" << hid_interrupt_ok << std::endl;
+
+        CHECK(ep->release_interface(0).has_value());
+        CHECK((*dev)->close().has_value());
+        if (hfd >= 0) ::close(hfd);
+    }
+    CHECK(run_cmd({"/bin/sh", usb_script, "gadget-down", "hid"}) == 0);
+
     pl::JsonValue report = pl::JsonValue::object();
     report["status"] = (g_fail == 0) ? "pass" : "fail";
     report["failures"] = static_cast<int64_t>(g_fail);
@@ -798,6 +970,8 @@ int main(int argc, char** argv) {
     j_sslb["loopback_ok"] = sslb_loopback_ok;
     j_sslb["timeout_ok"] = sslb_timeout_ok;
     j_sslb["cancel_ok"] = sslb_cancel_ok;
+    j_sslb["alt_setting_ok"] = sslb_alt_setting_ok;
+    j_sslb["unplug_ok"] = sslb_unplug_ok;
     gadgets["sslb_0x1209_0x0006"] = std::move(j_sslb);
     pl::JsonValue j_prn = pl::JsonValue::object();
     j_prn["req_usb_007_no_detach_busy_ok"] = printer_req_usb_007_ok;
@@ -807,6 +981,10 @@ int main(int argc, char** argv) {
     pl::JsonValue j_acm = pl::JsonValue::object();
     j_acm["control_and_bulk_ok"] = acm_ctrl_and_bulk_ok;
     gadgets["acm_0x1209_0x0002"] = std::move(j_acm);
+    pl::JsonValue j_hid = pl::JsonValue::object();
+    j_hid["timeout_ok"] = hid_timeout_ok;
+    j_hid["interrupt_ok"] = hid_interrupt_ok;
+    gadgets["hid_0x1209_0x0003"] = std::move(j_hid);
     report["gadgets"] = std::move(gadgets);
 
     CHECK(write_text(out_json, report.dump(2) + "\n"));
