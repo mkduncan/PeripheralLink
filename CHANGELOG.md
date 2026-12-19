@@ -2,7 +2,10 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-19
+
+### Changed
+- **Version bump, sibling pins & archived `6b28f24` evidence:** Bumped version from `0.2.1` to `0.3.0` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.3.x`), tests, and docs. Updated `siblings.lock` to pin `mkduncan/PeripheralLink-Virtualization` `v0.3.0` (`5de8c96dca73dc385c36d8f4696c39f975bdec2e`) and `mkduncan/PeripheralLink-Provider-Rfc2217` `v0.2.0` (`7de6e00516b911b63b0dca678d7b052a8efbba9c`). Archived `main` `6b28f24` (`50433756626`) `docs/evidence/usbfs-v4-kvm-summary.json`, `docs/evidence/bt-wifi-v4-kvm-summary.json`, and `docs/evidence/coverage-summary-50433756626.json` (`73.83%` merged lines, `15` unit + `4` KVM `.profraw`).
 
 ### Added
 - **Linux USB interrupt transfers, alternate settings & mid-transfer unplug (`src/providers/usb/usb_provider.cpp`, `tests/test_linux_usbfs_gadget_v4.cpp`):** Guarded `USBDEVFS_CLAIMINTERFACE` when the interface is already claimed so `claim_interface(iface, alt)` switches alternate settings cleanly (`USBDEVFS_SETINTERFACE`), and bounded-polled `USBDEVFS_GET_CAPABILITIES` / `POLLERR|POLLHUP` (up to `250` ms) after `ECONNRESET`/`ENOENT`/`EPROTO`/`EILSEQ`/`ETIME` URB errors to return `ErrorCode::DeviceRemoved` even when `dummy_hcd` completes the URB before async `hub_event` detaches `udev`. Added KVM `dummy_hcd` assertions for `hid` (`0x1209:0x0003`, `/dev/hidg0`) interrupt IN timeout + bidirectional 9-byte interrupt OUT/IN, CDC ECM (`0x1209:0x0007`, via `scripts/sdk-kvm-extra.config` `CONFIG_USB_CONFIGFS_ECM=y` since `dummy_hcd` omits isochronous endpoints) alt-setting `0 -> 1 -> 0` + invalid alt rejection + bidirectional 60-byte Ethernet frame transfer on alt 1, and mid-transfer UDC unbind (`ErrorCode::DeviceRemoved` + subsequent transfer failure).

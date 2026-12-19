@@ -4,6 +4,15 @@
     "acm_0x1209_0x0002": {
       "control_and_bulk_ok": true
     },
+    "ecm_0x1209_0x0007": {
+      "alt1_bulk_ok": true,
+      "alt_setting_ok": true,
+      "invalid_alt_rejected_ok": true
+    },
+    "hid_0x1209_0x0003": {
+      "interrupt_ok": true,
+      "timeout_ok": true
+    },
     "printer_0x1209_0x0001": {
       "control_and_bulk_ok": true,
       "pl_cli_send_ok": true,
@@ -14,7 +23,8 @@
       "loopback_ok": true,
       "pattern0_ok": true,
       "pattern1_ok": true,
-      "timeout_ok": true
+      "timeout_ok": true,
+      "unplug_ok": true
     }
   },
   "kernel": "6.12.122",

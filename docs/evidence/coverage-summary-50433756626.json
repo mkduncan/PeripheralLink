@@ -1,0 +1,64 @@
+{
+  "run_id": "50433756626",
+  "commit": "6b28f24641ac3f33a614690a0f565805ae7c7720",
+  "tool": "llvm-cov-19",
+  "unit_profraw_count": 15,
+  "kvm_profraw_count": 4,
+  "sources": [
+    "unit CTest + V2 TCP oracle + MCP server (15 profraw files)",
+    "linux-v4-usbfs-kvm Linux 6.12.122 guest native tests (4 profraw files: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)"
+  ],
+  "totals": {
+    "branches": {
+      "count": 9430,
+      "covered": 4562,
+      "notcovered": 4868,
+      "percent": 48.377518557794275
+    },
+    "functions": {
+      "count": 728,
+      "covered": 551,
+      "percent": 75.68681318681318
+    },
+    "instantiations": {
+      "count": 749,
+      "covered": 569,
+      "percent": 75.9679572763685
+    },
+    "lines": {
+      "count": 12691,
+      "covered": 9370,
+      "percent": 73.83184934205343
+    },
+    "mcdc": {
+      "count": 0,
+      "covered": 0,
+      "notcovered": 0,
+      "percent": 0
+    },
+    "regions": {
+      "count": 13351,
+      "covered": 8831,
+      "notcovered": 4520,
+      "percent": 66.14485806306644
+    }
+  },
+  "native_providers": {
+    "usb_provider.cpp": {
+      "covered_lines": 1373,
+      "line_percent": 86.41
+    },
+    "bluetooth_provider.cpp": {
+      "covered_lines": 640,
+      "line_percent": 77.48
+    },
+    "wifi_provider.cpp": {
+      "covered_lines": 949,
+      "line_percent": 86.98
+    },
+    "serial_provider.cpp": {
+      "covered_lines": 403,
+      "line_percent": 63.07
+    }
+  }
+}

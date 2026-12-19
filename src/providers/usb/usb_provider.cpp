@@ -2727,7 +2727,7 @@ PlProviderDescriptorV1 make_usb_provider_descriptor(std::shared_ptr<SimulationHu
     d.provider_id = "io.github.mkduncan.peripherallink.usb";
     d.transport_kind = "usb";
     d.display_name = "USB (Printer Class, WinUSB, USBPRINT, PrintQueue, Linux usbfs, CDC, HID, Vendor, Composite)";
-    d.version = "0.2.1";
+    d.version = "0.3.0";
     d.uri_schemes = kUsbSchemes;
     d.capabilities = kUsbCaps;
     d.config_schema_json = kUsbConfigSchema;

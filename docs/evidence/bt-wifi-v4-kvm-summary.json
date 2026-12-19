@@ -14,6 +14,9 @@
     "status_ok": true,
     "scan_ok": true,
     "assoc_denied_ok": true,
+    "assoc_ok": true,
+    "udp_ok": true,
+    "non_hwsim_unverified_ok": true,
     "ap_bssid": "00:00:5E:00:53:30"
   }
 }
