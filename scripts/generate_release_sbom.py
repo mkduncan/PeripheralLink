@@ -83,8 +83,24 @@ def main() -> int:
                 with open(os.path.join(deps_dir, fname), "r", encoding="utf-8") as f:
                     d = json.load(f)
                 plat = d.get("platform", fname)
+                for sb in d.get("shipped_binaries", []):
+                    components.append({
+                        "type": sb.get("type", "application"),
+                        "name": sb["name"],
+                        "version": ver,
+                        "hashes": [{"alg": "SHA-256", "content": sb["sha256"]}],
+                        "properties": [
+                            {"name": "peripherallink:platform", "value": plat},
+                            {"name": "peripherallink:archive_path", "value": sb.get("archive_path", "")},
+                            {"name": "peripherallink:artifact_bytes", "value": str(sb.get("bytes", 0))},
+                        ],
+                    })
+                seen_deps = set()
                 for dep in d.get("dependencies", []):
                     clean_dep = dep.split(" (")[0].strip()
+                    if not clean_dep or clean_dep in seen_deps:
+                        continue
+                    seen_deps.add(clean_dep)
                     components.append({
                         "type": "operating-system",
                         "name": clean_dep,
@@ -107,7 +123,7 @@ def main() -> int:
                 "type": "application",
                 "name": "PeripheralLink",
                 "version": ver,
-                "description": "Vendor-neutral hardware connectivity SDK, deterministic simulator, CLI (`pl-cli`), and public headers.",
+                "description": "Vendor-neutral hardware connectivity SDK, deterministic simulator, CLI (`pl-cli`), MCP server (`pl-mcp-server`), Java JNI bridge (`peripherallink_jni`), and public headers.",
                 "licenses": [{"license": {"id": "MIT"}}],
                 "properties": [
                     {"name": "peripherallink:commit", "value": args.commit},

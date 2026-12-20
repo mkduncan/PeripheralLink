@@ -28,6 +28,10 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(PL_BUILD_JAVA)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # Consume canonical PeripheralLink-Contract package by version (zero duplication)
 set(PL_CONTRACT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../PeripheralLink-Contract" CACHE PATH "Path to canonical PeripheralLink-Contract")
 find_package(PeripheralLinkContract 0.1 QUIET CONFIG)
@@ -290,13 +294,25 @@ if(PL_BUILD_JAVA)
         add_library(peripherallink_jni SHARED bindings/java/native/pl_jni.c)
         target_link_libraries(peripherallink_jni PRIVATE peripherallink)
         target_include_directories(peripherallink_jni PRIVATE ${JNI_INCLUDE_DIRS})
-        if(MSVC)
-            target_compile_options(peripherallink_jni PRIVATE /W4 /utf-8)
-        endif()
     elseif(DEFINED ENV{JAVA_HOME})
         add_library(peripherallink_jni SHARED bindings/java/native/pl_jni.c)
         target_link_libraries(peripherallink_jni PRIVATE peripherallink)
-        target_include_directories(peripherallink_jni PRIVATE "$ENV{JAVA_HOME}/include" "$ENV{JAVA_HOME}/include/win32" "$ENV{JAVA_HOME}/include/linux")
+        target_include_directories(peripherallink_jni PRIVATE
+            "$ENV{JAVA_HOME}/include"
+            "$ENV{JAVA_HOME}/include/win32"
+            "$ENV{JAVA_HOME}/include/linux"
+            "$ENV{JAVA_HOME}/include/darwin"
+        )
+    else()
+        message(FATAL_ERROR "PL_BUILD_JAVA=ON requires JNI headers (find_package(JNI) or JAVA_HOME)")
+    endif()
+    if(MSVC)
+        target_compile_options(peripherallink_jni PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(peripherallink_jni PRIVATE -Wall -Wextra -Wpedantic)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+            target_link_options(peripherallink_jni PRIVATE -fexperimental-library)
+        endif()
     endif()
 endif()
 
@@ -310,6 +326,17 @@ install(TARGETS peripherallink
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 if(PL_BUILD_CLI)
     install(TARGETS pl-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(PL_BUILD_MCP)
+    install(TARGETS pl-mcp-server RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(PL_BUILD_JAVA AND TARGET peripherallink_jni)
+    install(TARGETS peripherallink_jni
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+    install(DIRECTORY bindings/java/src/ DESTINATION bindings/java/src)
 endif()
 install(EXPORT PeripheralLinkTargets
     FILE PeripheralLinkTargets.cmake
