@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
     std::string lab_commit = "unset";
     std::string sdk_commit = "unset";
     std::string rig_name = "unset";
+    bool require_live_other = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--self-test-planted-v4") == 0) {
             auto bad = pl::winusb_check::run_injected_winusb_tree_check(true, false);
@@ -70,6 +71,9 @@ int main(int argc, char** argv) {
             }
             std::cerr << "ERROR: planted V4 was NOT rejected\n";
             return 0;
+        }
+        if (std::strcmp(argv[i], "--require-live-other") == 0) {
+            require_live_other = true;
         }
     }
     for (int i = 1; i + 1 < argc; ++i) {
@@ -99,6 +103,7 @@ int main(int argc, char** argv) {
     int other_native_live_checked = 0;
     int other_native_injected_checked = 0;
     bool planted_v4_rejected = false;
+    bool planted_v4_live_rejected = false;
     bool ctrl_ok = false;
     bool bulk_sizes_ok = true;
     bool zlp_ok = false;
@@ -137,7 +142,34 @@ int main(int argc, char** argv) {
         f["include_virtual"] = false;
         auto devs = reg.discover_kind("usb", f);
         CHECK(devs.has_value());
-        if (devs) verify_discovered_labels("discover_auto", *devs, discover_auto_ok);
+        if (devs) {
+            verify_discovered_labels("discover_auto", *devs, discover_auto_ok);
+            if (other_native_live_checked >= 1) {
+                auto mutated = *devs;
+                bool planted_one = false;
+                for (auto& d : mutated) {
+                    if (d.is_virtual) continue;
+                    const bool is_pl_vusb = (d.usb_vid == 0x1209u && d.usb_pid == 0x0004u &&
+                                             pl::winusb_check::has_winusb_binding(d));
+                    if (!is_pl_vusb) {
+                        d.fidelity = pl::FidelityLevel::V4;
+                        planted_one = true;
+                        break;
+                    }
+                }
+                if (planted_one) {
+                    std::ostringstream live_sink;
+                    auto live_bad = pl::winusb_check::validate_winusb_discovery_labels(
+                        "live_planted_v4", mutated, nullptr, live_sink);
+                    planted_v4_live_rejected = (!live_bad.ok && live_bad.failures >= 1);
+                }
+                if (!planted_v4_live_rejected) {
+                    std::cerr << "FAIL [live_planted_v4]: planted V4 on live non-pl_vusb device was not rejected\n";
+                    label_assert_ok = false;
+                    ++g_failures;
+                }
+            }
+        }
         CHECK(discover_auto_ok);
     }
     /* 2b. Injected non-pl_vusb device tree + planted V4 negative check (guarantees non-vacuous unverified coverage) */
@@ -157,6 +189,13 @@ int main(int argc, char** argv) {
             ++g_failures;
         }
     }
+    if (require_live_other && (other_native_live_checked < 1 || !planted_v4_live_rejected)) {
+        std::cerr << "FAIL [require_live_other]: expected other_native_live_checked>=1 and planted_v4_live_rejected=true"
+                  << " (got other_native_live_checked=" << other_native_live_checked
+                  << " planted_v4_live_rejected=" << (planted_v4_live_rejected ? "true" : "false") << ")\n";
+        label_assert_ok = false;
+        ++g_failures;
+    }
     if (!discover_guid_ok || !discover_auto_ok || pl_vusb_seen < 2) {
         label_assert_ok = false;
     }
@@ -164,9 +203,11 @@ int main(int argc, char** argv) {
     if (label_assert_ok) {
         std::cout << "WINUSB_LABEL_ASSERT_OK pl_vusb_fidelity=" << pl_vusb_fidelity
                   << " pl_vusb_seen=" << pl_vusb_seen
+                  << " other_native_checked=" << other_native_live_checked
                   << " other_native_live_checked=" << other_native_live_checked
                   << " other_native_injected_checked=" << other_native_injected_checked
                   << " planted_v4_rejected=" << (planted_v4_rejected ? "true" : "false")
+                  << " planted_v4_live_rejected=" << (planted_v4_live_rejected ? "true" : "false")
                   << "\n" << std::flush;
     }
 
@@ -324,9 +365,11 @@ int main(int argc, char** argv) {
            << "  \"label_assert_ok\": " << (label_assert_ok ? "true" : "false") << ",\n"
            << "  \"pl_vusb_fidelity\": \"" << json_escape(pl_vusb_fidelity) << "\",\n"
            << "  \"pl_vusb_seen\": " << pl_vusb_seen << ",\n"
+           << "  \"other_native_checked\": " << other_native_live_checked << ",\n"
            << "  \"other_native_live_checked\": " << other_native_live_checked << ",\n"
            << "  \"other_native_injected_checked\": " << other_native_injected_checked << ",\n"
            << "  \"planted_v4_rejected\": " << (planted_v4_rejected ? "true" : "false") << ",\n"
+           << "  \"planted_v4_live_rejected\": " << (planted_v4_live_rejected ? "true" : "false") << ",\n"
            << "  \"control_ok\": " << (ctrl_ok ? "true" : "false") << ",\n"
            << "  \"bulk_sizes_ok\": " << (bulk_sizes_ok ? "true" : "false") << ",\n"
            << "  \"sizes\": [1, 63, 64, 256, 512, 513, 4096],\n"

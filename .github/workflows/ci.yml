@@ -165,13 +165,7 @@ jobs:
           cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_v2.c "/Fe:$abiDir/stub_v2.dll" "/Fo:$abiDir/stub_v2.obj"
           cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_badver.c "/Fe:$abiDir/stub_badver.dll" "/Fo:$abiDir/stub_badver.obj"
           & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_plugin_abi_compat.exe" "$abiDir/stub_v012.dll" "$abiDir/stub_v2.dll" "$abiDir/stub_badver.dll"
-          $PSNativeCommandUseErrorActionPreference = $false
-          & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_windows_winusb_v4.exe" --self-test-planted-v4
-          $plantedRc = $LASTEXITCODE
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ($plantedRc -eq 0) { throw "Expected test_windows_winusb_v4.exe --self-test-planted-v4 to fail" }
-          Write-Host "WINUSB_PLANTED_V4_SELF_TEST_OK (rc=$plantedRc)"
-          $global:LASTEXITCODE = 0
+          python scripts/check_winusb_planted_v4.py --exe "build/${{ matrix.preset }}-${{ matrix.arch }}/test_windows_winusb_v4.exe" --self-test-crash-gate
       - name: Setup Temurin 17 for Java 8 Bytecode Compile & JNI Test
         if: ${{ matrix.run_java_jni == true }}
         uses: actions/setup-java@v4
