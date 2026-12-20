@@ -134,7 +134,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
-      - name: Run CTest (10/10 incl. Draft 2020-12 Schema, CLI Active Probe & Record/Replay)
+      - name: Run CTest (12/12 incl. Draft 2020-12 Schema, CLI Active Probe, Record/Replay & Error Paths)
         shell: pwsh
         working-directory: PeripheralLink
         run: |
