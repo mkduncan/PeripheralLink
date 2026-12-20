@@ -202,6 +202,9 @@ jobs:
               json.dump({"platform": plat, "tool": tool, "dependencies": deps}, f, indent=2)
           PY
           SAFE_TAG="${TAG//\//-}"
+          if [ "$PLAT" = "linux-x64" ]; then
+            rm -f "$STAGE/profiles/reference-label-printer.json"
+          fi
           tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
