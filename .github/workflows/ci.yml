@@ -140,6 +140,14 @@ jobs:
           python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
           python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+      - name: Self-Test Packaged Archive Verification Gate
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -324,6 +332,11 @@ jobs:
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
+      - name: Self-Test Packaged Archive Verification Gate
+        if: ${{ matrix.preset == 'linux-x64-modern' }}
+        working-directory: PeripheralLink
+        run: |
+          python3 scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}/pl-cli" --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.preset == 'linux-x64-modern' || matrix.preset == 'clang-san' }}
         working-directory: PeripheralLink
@@ -499,6 +512,11 @@ jobs:
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
+      - name: Self-Test Packaged Archive Verification Gate
+        if: ${{ matrix.preset == 'macos-arm64-modern' }}
+        working-directory: PeripheralLink
+        run: |
+          /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}/pl-cli" --repo-root . --contract-root ../PeripheralLink-Contract
 
   linux-installed-contract:
     name: Linux Installed Contract Package Consumer Check

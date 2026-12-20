@@ -174,7 +174,6 @@ jobs:
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
-          "$PYBIN" PeripheralLink/scripts/test_tcp_oracle.py build-sdk/pl-cli
           cmake --install build-sdk --prefix "$STAGE"
 
           cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
@@ -202,7 +201,8 @@ jobs:
           with open(f"meta/deps-{plat}.json", "w", encoding="utf-8") as f:
               json.dump({"platform": plat, "tool": tool, "dependencies": deps}, f, indent=2)
           PY
-          tar -czf "out/peripherallink-${TAG}-${PLAT}.tar.gz" -C "$STAGE" .
+          SAFE_TAG="${TAG//\//-}"
+          tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -225,7 +225,6 @@ jobs:
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
-          python PeripheralLink/scripts/test_tcp_oracle.py build-sdk/pl-cli.exe
           cmake --install build-sdk --prefix "$stage"
 
           Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
@@ -239,7 +238,8 @@ jobs:
           $depOut = dumpbin /DEPENDENTS "$stage/bin/pl-cli.exe" | Out-String
           $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
-          Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$($env:TAG)-$($env:PLAT).zip"
+          $safeTag = $env:TAG -replace '/', '-'
+          Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$safeTag-$($env:PLAT).zip"
       - uses: actions/upload-artifact@v4
         with:
           name: sdk-pkg-${{ matrix.platform }}
@@ -248,10 +248,52 @@ jobs:
             meta/
           retention-days: 14
 
+  verify-package:
+    name: Verify Packaged Archive ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    needs: [resolve-and-gate, build-package]
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-pkg-${{ matrix.platform }}
+          path: pkg-dl
+      - name: Verify Unpacked Release Archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ARCHIVES=(pkg-dl/out/*.tar.gz)
+          test "${#ARCHIVES[@]}" -eq 1
+          python3 repo-scripts/scripts/verify_packaged_sdk.py --archive "${ARCHIVES[0]}" --platform "${{ matrix.platform }}"
+      - name: Verify Unpacked Release Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "*.zip")
+          if ($archives.Count -ne 1) { throw "Expected exactly 1 .zip archive in pkg-dl/out, got $($archives.Count)" }
+          python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --platform "${{ matrix.platform }}"
+
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
-    needs: [resolve-and-gate, build-package]
+    needs: [resolve-and-gate, build-package, verify-package]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
