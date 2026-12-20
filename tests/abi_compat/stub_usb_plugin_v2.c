@@ -130,7 +130,7 @@ STUB_EXPORT int32_t pl_provider_v1_init(const PlHostApiV1* host_api, PlProviderD
     out_desc->provider_id = "io.github.mkduncan.peripherallink.test.stubusb_v2";
     out_desc->transport_kind = "stubusb2";
     out_desc->display_name = "Stub USB v2";
-    out_desc->version = "0.4.0";
+    out_desc->version = "0.5.0";
     out_desc->uri_schemes = kSchemes;
     out_desc->capabilities = kCaps;
     out_desc->config_schema_json = "{\"type\":\"object\"}";

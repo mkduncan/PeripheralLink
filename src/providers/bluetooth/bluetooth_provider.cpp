@@ -1043,7 +1043,7 @@ PlProviderDescriptorV1 make_bluetooth_provider_descriptor(std::shared_ptr<Simula
     d.provider_id = "io.github.mkduncan.peripherallink.bluetooth";
     d.transport_kind = "bluetooth";
     d.display_name = "Bluetooth (Classic RFCOMM/SPP, L2CAP, BLE GATT & Wi-Fi Provisioning)";
-    d.version = "0.4.0";
+    d.version = "0.5.0";
     d.uri_schemes = kBtSchemes;
     d.capabilities = kBtCaps;
     d.config_schema_json = kBluetoothConfigSchema;
