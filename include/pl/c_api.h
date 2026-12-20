@@ -46,7 +46,7 @@ PL_C_API int32_t pl_load_profile_json(pl_context_t ctx, const char* json_text, c
 PL_C_API int32_t pl_discover_json(pl_context_t ctx, const char* filter_json, char* out_json, size_t* inout_len);
 
 /* Device connection & I/O */
-PL_C_API int32_t pl_connect_uri(pl_context_t ctx, const char* uri, uint32_t deadline_ms, pl_device_t* out_dev);
+PL_C_API int32_t pl_connect_uri(pl_context_t ctx, const char* uri, uint64_t deadline_ms, pl_device_t* out_dev);
 PL_C_API int32_t pl_connect_with_policy(pl_context_t ctx, const char* uri, const char* profile_id,
                                         uint32_t deadline_ms, pl_device_t* out_dev,
                                         char* out_report_json, size_t* inout_report_len);

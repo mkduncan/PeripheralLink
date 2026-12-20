@@ -41,7 +41,7 @@ typedef enum PlStatus {
     PL_ERR_CANCELLED         =  -6,
     PL_ERR_BUSY              =  -7,
     PL_ERR_PERMISSION_DENIED =  -8,
-    PL_ERR_IO                =  -9,
+    PL_ERR_IO                = -90,
     PL_ERR_DISCONNECTED      = -10,
     PL_ERR_STALLED           = -11,
     PL_ERR_UNSUPPORTED       = -12,
