@@ -779,7 +779,15 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
                 return PL_ERR_INVALID_ARG;
             }
         }
-        auto rc = sock_send_nosigpipe(inst->sock, data, len);
+#if defined(_WIN32)
+        auto rc = sock_sendto_nosigpipe(inst->sock, data, len,
+                                        reinterpret_cast<const sockaddr*>(&inst->udp_peer),
+                                        static_cast<int>(inst->udp_peer_len));
+#else
+        auto rc = sock_sendto_nosigpipe(inst->sock, data, len,
+                                        reinterpret_cast<const sockaddr*>(&inst->udp_peer),
+                                        inst->udp_peer_len);
+#endif
         if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
         return PL_OK;
     }
