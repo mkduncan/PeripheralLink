@@ -2,6 +2,11 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Packaged release archive verification (`scripts/verify_packaged_sdk.py`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Added a 3-platform `verify-package` job in `release.yml` (required before `publish-release`) that unpacks each archive into a clean temporary directory and runs the packaged `pl-cli` binary directly from there against all 4 shipped JSON profiles (`doctor`), the simulator (`send sim-tcp:... @ID?`/`@STAT?`, `verify`), `record`/`replay` (byte-exact), and `simulate` with an independent Python loopback TCP oracle plus packaged `pl-cli` TCP client round trip. Removed the build-tree `test_tcp_oracle.py` calls from `build-package`, sanitized `/` in branch names for dry-run archive filenames, and added `scripts/verify_packaged_sdk.py --self-test` (clean pass, missing-profile fail, corrupt-profile fail) to Windows, Linux, and macOS CI jobs.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
