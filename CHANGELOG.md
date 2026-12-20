@@ -17,6 +17,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ### Changed
 - **Packaged release archive verification (`scripts/verify_packaged_sdk.py`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Added a 3-platform `verify-package` job in `release.yml` (required before `publish-release`) that unpacks each archive into a clean temporary directory and runs the packaged `pl-cli` binary directly from there against all 4 shipped JSON profiles (`doctor`), the simulator (`send sim-tcp:... @ID?`/`@STAT?`, `verify`), `record`/`replay` (byte-exact), and `simulate` with an independent Python loopback TCP oracle plus packaged `pl-cli` TCP client round trip. Removed the build-tree `test_tcp_oracle.py` calls from `build-package`, sanitized `/` in branch names for dry-run archive filenames, and added `scripts/verify_packaged_sdk.py --self-test` (clean pass, missing-profile fail, corrupt-profile fail) to Windows, Linux, and macOS CI jobs.
+- **Linux `6.12.123` debug kernel pin (`scripts/run_linux_usbfs_kvm.sh`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Updated pinned Linux `6.12` LTS debug kernel from `6.12.122` (`9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a`) to `6.12.123` (`392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5`) after a second early-boot upstream `6.12.122` KASAN occurrence in `PeripheralLink-Virtualization` `50599165064` job `156129949571`.
 
 ## [0.4.0] - 2026-12-19
 

@@ -47,11 +47,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check_release_notes.py --self-test
-          KERNEL_VERSION=6.12.122 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash scripts/run_linux_usbfs_kvm.sh --check-pin
-          if KERNEL_VERSION=6.12.121 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+          KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
+          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
           fi
-          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+          if KERNEL_VERSION=6.12.123 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
           fi
           echo "KERNEL_PIN_SELF_TEST_OK"
@@ -443,7 +443,7 @@ jobs:
           )
           {
             echo "# PeripheralLink SDK Merged LLVM Source-Based Coverage (llvm-cov-19)"
-            echo "# Sources: unit CTest + V2 TCP oracle + MCP server ($UNIT_CNT profraw) + linux-v4-usbfs-kvm Linux 6.12.122 guest native tests ($KVM_CNT profraw: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)"
+            echo "# Sources: unit CTest + V2 TCP oracle + MCP server ($UNIT_CNT profraw) + linux-v4-usbfs-kvm Linux 6.12.123 guest native tests ($KVM_CNT profraw: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)"
             echo ""
           } > build/coverage/coverage-report.txt
           llvm-cov-19 report "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' | tee -a build/coverage/coverage-report.txt
@@ -465,7 +465,7 @@ jobs:
               native_hits[w] = {"covered_lines": cov, "line_percent": round(pct, 2)}
           d["sources"] = [
               f"unit CTest + V2 TCP oracle + MCP server ({unit_cnt} profraw files)",
-              f"linux-v4-usbfs-kvm Linux 6.12.122 guest native tests ({kvm_cnt} profraw files: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)",
+              f"linux-v4-usbfs-kvm Linux 6.12.123 guest native tests ({kvm_cnt} profraw files: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)",
           ]
           d["unit_profraw_count"] = unit_cnt
           d["kvm_profraw_count"] = kvm_cnt
@@ -828,12 +828,12 @@ jobs:
           cmake --preset coverage -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
             -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
           cmake --build build/coverage --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4
-      - name: Verify Pinned Linux 6.12.122 LTS Version & SHA-256
+      - name: Verify Pinned Linux 6.12.123 LTS Version & SHA-256
         id: kver
         run: |
           set -euo pipefail
-          KVER="6.12.122"
-          KSHA="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+          KVER="6.12.123"
+          KSHA="392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
           KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh --check-pin
           echo "version=$KVER" >> "$GITHUB_OUTPUT"
           echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
@@ -841,7 +841,7 @@ jobs:
         with:
           path: /tmp/pl-debug-kernel-cache
           key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config', 'PeripheralLink/scripts/sdk-kvm-extra.config') }}
-      - name: Boot Linux 6.12.122 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
+      - name: Boot Linux 6.12.123 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
         run: |
           SDK_ROOT="$PWD/PeripheralLink" \
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \

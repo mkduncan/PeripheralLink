@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PINNED_KERNEL_VERSION="6.12.122"
-PINNED_KERNEL_SHA256="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+PINNED_KERNEL_VERSION="6.12.123"
+PINNED_KERNEL_SHA256="392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
 
 CHECK_PIN_ONLY=0
 if [ "${1:-}" = "--check-pin" ]; then
