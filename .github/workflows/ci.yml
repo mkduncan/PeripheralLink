@@ -22,6 +22,7 @@ jobs:
     outputs:
       contract_sha: ${{ steps.lock.outputs.contract_sha }}
       virt_sha: ${{ steps.lock.outputs.virt_sha }}
+      rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +37,7 @@ jobs:
               sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
           print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
           print(f"virt_sha={sibs['mkduncan/PeripheralLink-Virtualization']['sha']}")
+          print(f"rfc_sha={sibs['mkduncan/PeripheralLink-Provider-Rfc2217']['sha']}")
           PY
       - name: Run Hygiene Scanner (Working Tree + Full Git History)
         run: python3 scripts/hygiene_scan.py --allowed-vid 1209 .
@@ -142,6 +144,8 @@ jobs:
           python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
           python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+          & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_native_udp.exe"
+          if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
       - name: Self-Test Packaged Archive Verification Gate
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -326,6 +330,7 @@ jobs:
         working-directory: PeripheralLink
         run: |
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+          ./build/${{ matrix.preset }}/test_native_udp
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
       - name: Self-Test Packaged Archive Verification Gate
@@ -506,8 +511,11 @@ jobs:
           cmake --preset ${{ matrix.preset }} -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
           cmake --build build/${{ matrix.preset }} --parallel 4
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+          ./build/${{ matrix.preset }}/test_native_udp
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/${{ matrix.preset }}/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_real_record_replay.py build/${{ matrix.preset }}/pl-cli --pty
       - name: Self-Test Packaged Archive Verification Gate
         if: ${{ matrix.preset == 'macos-arm64-modern' }}
         working-directory: PeripheralLink
@@ -595,8 +603,20 @@ jobs:
           got="$(git -C PeripheralLink-Virtualization rev-parse HEAD)"
           echo "Pinned PeripheralLink-Virtualization: $got"
           test "$got" = "${{ needs.hygiene.outputs.virt_sha }}"
-      - name: Install Ninja, iproute2 & python3-jsonschema
-        run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2 python3-jsonschema
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned RFC 2217 Plugin SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $got"
+          test "$got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja, iproute2, ser2net, socat & python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2 ser2net socat python3-jsonschema
       - name: Build SDK & Linux PTY Bridge
         run: |
           set -euo pipefail
@@ -709,6 +729,17 @@ jobs:
             kill "$SPID" 2>/dev/null || true
             wait "$SPID" 2>/dev/null || true
           ' _ "$PL_CLI"
+      - name: Real Command-File Record & Replay (PTY & RFC 2217 Plugin over ser2net)
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          PLUGIN_SO="$(find PeripheralLink-Provider-Rfc2217/build -name 'libpl_provider_rfc2217.so' | head -n1)"
+          test -f "$PLUGIN_SO"
+          python3 PeripheralLink/scripts/test_pty_serial.py PeripheralLink/build/linux-x64-modern/pl-cli
+          python3 PeripheralLink/scripts/test_real_record_replay.py PeripheralLink/build/linux-x64-modern/pl-cli --pty --rfc2217-ser2net --plugin "$PLUGIN_SO"
 
   linux-v4-usbfs-kvm:
     name: "Linux V4 SDK usbfs, BT (RFCOMM/L2CAP) & Wi-Fi (nl80211) over KVM 6.12 Guest (KASAN/UBSAN/lockdep)"

@@ -140,7 +140,26 @@ def main() -> int:
         j4 = json.loads(r4.stdout)
         assert j4["ok"] is False and j4.get("byte_exact") is False, f"Expected byte_exact=false: {j4}"
 
-    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, tamper_cases=4)")
+        # 5. User-supplied --commands file (N=3 commands != default 6)
+        cmd3 = tmp / "user_cmds.txt"
+        cmd3.write_bytes(b"@ID?\n\n@SET media.darkness=27\r\n@GET media.darkness\n")
+        rec3 = tmp / "session_cmd3.jsonl"
+        r_c3 = run_cli(cli_exe, ["--json", "--commands", str(cmd3), "record", str(rec3), transports[0]])
+        assert r_c3.returncode == 0, f"--commands record failed: {r_c3.returncode} {r_c3.stdout} {r_c3.stderr}"
+        j_c3 = json.loads(r_c3.stdout)
+        assert j_c3["ok"] is True and j_c3["commands"] == 3 and j_c3["entries"] == 6, j_c3
+        r_c3_rep = run_cli(cli_exe, ["--json", "replay", str(rec3)])
+        assert r_c3_rep.returncode == 0, f"--commands replay failed: {r_c3_rep.returncode} {r_c3_rep.stdout}"
+        j_c3_rep = json.loads(r_c3_rep.stdout)
+        assert j_c3_rep["ok"] is True and j_c3_rep["byte_exact"] is True and j_c3_rep["exchanges_replayed"] == 3, j_c3_rep
+
+        # Empty and missing --commands files exit 2
+        empty_cmd = tmp / "empty_cmds.txt"
+        empty_cmd.write_bytes(b"\n\r\n")
+        assert run_cli(cli_exe, ["--json", "--commands", str(empty_cmd), "record", str(tmp / "e.jsonl"), transports[0]]).returncode == 2
+        assert run_cli(cli_exe, ["--json", "--commands", str(tmp / "missing_cmds.txt"), "record", str(tmp / "m.jsonl"), transports[0]]).returncode == 2
+
+    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4)")
     return 0
 
 
