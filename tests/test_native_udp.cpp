@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -81,6 +82,9 @@ int main() {
 
     std::atomic<bool> stop{false};
     std::atomic<int> echoed{0};
+    std::mutex cli_mu;
+    sockaddr_in last_cli{};
+    bool has_cli = false;
     std::thread responder([&]() {
         uint8_t buf[2048];
         while (!stop.load()) {
@@ -96,6 +100,11 @@ int main() {
             int got = ::recvfrom(srv, reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
                                  reinterpret_cast<sockaddr*>(&cli), &clen);
             if (got > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(cli_mu);
+                    last_cli = cli;
+                    has_cli = true;
+                }
                 (void)::sendto(srv, reinterpret_cast<const char*>(buf), got, 0,
                                reinterpret_cast<const sockaddr*>(&cli), clen);
                 echoed.fetch_add(1);
@@ -105,6 +114,11 @@ int main() {
             ssize_t got = ::recvfrom(srv, buf, sizeof(buf), 0,
                                      reinterpret_cast<sockaddr*>(&cli), &clen);
             if (got > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(cli_mu);
+                    last_cli = cli;
+                    has_cli = true;
+                }
                 (void)::sendto(srv, buf, static_cast<size_t>(got), 0,
                                reinterpret_cast<const sockaddr*>(&cli), clen);
                 echoed.fetch_add(1);
@@ -112,6 +126,59 @@ int main() {
 #endif
         }
     });
+
+    /* Third UDP socket simulating an unexpected/rogue sender. Kept open until
+     * both SDK UDP devices close so Windows never sends ICMP Port Unreachable. */
+    UdpSock rogue = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (rogue == kBadSock) {
+        stop.store(true);
+        responder.join();
+        close_udp_sock(srv);
+        std::cerr << "FAIL: unable to create rogue UDP socket\n";
+        return 1;
+    }
+    sockaddr_in raddr{};
+    raddr.sin_family = AF_INET;
+    raddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    raddr.sin_port = 0;
+    if (::bind(rogue, reinterpret_cast<const sockaddr*>(&raddr), sizeof(raddr)) != 0) {
+        close_udp_sock(rogue);
+        stop.store(true);
+        responder.join();
+        close_udp_sock(srv);
+        std::cerr << "FAIL: unable to bind rogue UDP socket\n";
+        return 1;
+    }
+#if defined(_WIN32)
+    int rlen = sizeof(raddr);
+#else
+    socklen_t rlen = sizeof(raddr);
+#endif
+    if (::getsockname(rogue, reinterpret_cast<sockaddr*>(&raddr), &rlen) != 0) {
+        close_udp_sock(rogue);
+        stop.store(true);
+        responder.join();
+        close_udp_sock(srv);
+        std::cerr << "FAIL: getsockname(rogue) failed\n";
+        return 1;
+    }
+    const uint16_t rogue_port = ntohs(raddr.sin_port);
+    const std::string rogue_peer = "127.0.0.1:" + std::to_string(rogue_port);
+    if (rogue_port == port) {
+        close_udp_sock(rogue);
+        stop.store(true);
+        responder.join();
+        close_udp_sock(srv);
+        std::cerr << "FAIL: rogue socket unexpectedly got responder port\n";
+        return 1;
+    }
+
+    auto cleanup_all = [&]() {
+        close_udp_sock(rogue);
+        stop.store(true);
+        responder.join();
+        close_udp_sock(srv);
+    };
 
     pl::DiagnosticsBus diag(256);
     auto hub = pl::SimulationHub::create_default(42);
@@ -168,9 +235,7 @@ int main() {
         auto sr = dg->send_to(tx, target_peer, pl::Deadline::from_ms(2000));
         if (!sr) {
             (void)(*dev)->close();
-            stop.store(true);
-            responder.join();
-            close_udp_sock(srv);
+            cleanup_all();
             std::cerr << "FAIL: send_to failed (len=" << p.size() << "): " << sr.error().message << "\n";
             return 1;
         }
@@ -179,30 +244,205 @@ int main() {
         auto rr = dg->recv_from(rx_span, pl::Deadline::from_ms(2000));
         if (!rr) {
             (void)(*dev)->close();
-            stop.store(true);
-            responder.join();
-            close_udp_sock(srv);
+            cleanup_all();
             std::cerr << "FAIL: recv_from failed (len=" << p.size() << "): " << rr.error().message << "\n";
             return 1;
         }
         if (rr->first != p.size() || std::memcmp(rxbuf.data(), p.data(), p.size()) != 0) {
             (void)(*dev)->close();
-            stop.store(true);
-            responder.join();
-            close_udp_sock(srv);
+            cleanup_all();
             std::cerr << "FAIL: loopback byte mismatch (exp=" << p.size() << " got=" << rr->first << ")\n";
             return 1;
         }
+        if (rr->second != peer_str) {
+            (void)(*dev)->close();
+            cleanup_all();
+            std::cerr << "FAIL: expected peer " << peer_str << ", got " << rr->second << "\n";
+            return 1;
+        }
         total_bytes += rr->first;
+
+        if (i == 0) {
+            sockaddr_in target_cli{};
+            bool got_cli = false;
+            {
+                std::lock_guard<std::mutex> lk(cli_mu);
+                target_cli = last_cli;
+                got_cli = has_cli;
+            }
+            if (!got_cli) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: responder did not capture default client address\n";
+                return 1;
+            }
+            const char drop_msg[] = "ROGUE-THIRD-PEER-DROP";
+            const size_t drop_len = sizeof(drop_msg) - 1;
+#if defined(_WIN32)
+            int sent_r = ::sendto(rogue, drop_msg, static_cast<int>(drop_len), 0,
+                                  reinterpret_cast<const sockaddr*>(&target_cli), sizeof(target_cli));
+#else
+            ssize_t sent_r = ::sendto(rogue, drop_msg, drop_len, 0,
+                                      reinterpret_cast<const sockaddr*>(&target_cli), sizeof(target_cli));
+#endif
+            if (sent_r != static_cast<decltype(sent_r)>(drop_len)) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: rogue sendto failed\n";
+                return 1;
+            }
+            std::vector<uint8_t> drop_buf(256);
+            auto dr = dg->recv_from(
+                std::span<std::byte>(reinterpret_cast<std::byte*>(drop_buf.data()), drop_buf.size()),
+                pl::Deadline::from_ms(250));
+            if (dr) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: default peer-filtered UDP accepted third-socket datagram len=" << dr->first
+                          << " from=" << dr->second << "\n";
+                return 1;
+            }
+            if (dr.error().code != pl::ErrorCode::Timeout) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: expected Timeout waiting for dropped datagram, got code="
+                          << static_cast<int>(dr.error().code) << " msg=" << dr.error().message << "\n";
+                return 1;
+            }
+            auto bad_send = dg->send_to(
+                std::span<const std::byte>(reinterpret_cast<const std::byte*>(drop_msg), drop_len),
+                rogue_peer, pl::Deadline::from_ms(500));
+            if (bad_send || bad_send.error().code != pl::ErrorCode::InvalidArg) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: expected InvalidArg sending to non-connected peer on default UDP\n";
+                return 1;
+            }
+            std::cout << "NATIVE_UDP_PEER_FILTER_DEFAULT_DROP_OK os=" << kOsName
+                      << " peer=" << peer_str << " rogue_port=" << rogue_port << "\n";
+        }
     }
 
     (void)(*dev)->close();
-    stop.store(true);
-    responder.join();
-    close_udp_sock(srv);
 
-    if (echoed.load() < static_cast<int>(payloads.size())) {
-        std::cerr << "FAIL: responder echoed " << echoed.load() << " packets, expected " << payloads.size() << "\n";
+    /* Explicit opt-in: ?accept_any_peer=1 allows datagrams from a third socket
+     * and sending to arbitrary peers. */
+    {
+        std::lock_guard<std::mutex> lk(cli_mu);
+        has_cli = false;
+    }
+    const std::string any_uri = "udp:" + peer_str + "?accept_any_peer=1";
+    auto dev2 = reg.create_from_uri(any_uri);
+    if (!dev2) {
+        cleanup_all();
+        std::cerr << "FAIL: create_from_uri(" << any_uri << "): " << dev2.error().message << "\n";
+        return 1;
+    }
+    auto op2 = (*dev2)->open(pl::Deadline::from_ms(2000));
+    if (!op2) {
+        cleanup_all();
+        std::cerr << "FAIL: open(" << any_uri << "): " << op2.error().message << "\n";
+        return 1;
+    }
+    auto* dg2 = (*dev2)->as_datagram();
+    if (!dg2) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: accept_any_peer device missing IDatagram interface\n";
+        return 1;
+    }
+    const char probe_msg[] = "PROBE-ANY-PEER";
+    const size_t probe_len = sizeof(probe_msg) - 1;
+    auto ps = dg2->send_to(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(probe_msg), probe_len),
+        "", pl::Deadline::from_ms(2000));
+    std::vector<uint8_t> rx2(256);
+    auto pr = dg2->recv_from(
+        std::span<std::byte>(reinterpret_cast<std::byte*>(rx2.data()), rx2.size()),
+        pl::Deadline::from_ms(2000));
+    if (!ps || !pr || pr->first != probe_len || std::memcmp(rx2.data(), probe_msg, probe_len) != 0) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: accept_any_peer probe round trip failed\n";
+        return 1;
+    }
+    sockaddr_in cli2{};
+    bool got_cli2 = false;
+    {
+        std::lock_guard<std::mutex> lk(cli_mu);
+        cli2 = last_cli;
+        got_cli2 = has_cli;
+    }
+    if (!got_cli2) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: responder did not capture accept_any_peer client address\n";
+        return 1;
+    }
+    const char deliv_msg[] = "ROGUE-THIRD-PEER-DELIVER";
+    const size_t deliv_len = sizeof(deliv_msg) - 1;
+#if defined(_WIN32)
+    int sent_d = ::sendto(rogue, deliv_msg, static_cast<int>(deliv_len), 0,
+                          reinterpret_cast<const sockaddr*>(&cli2), sizeof(cli2));
+#else
+    ssize_t sent_d = ::sendto(rogue, deliv_msg, deliv_len, 0,
+                              reinterpret_cast<const sockaddr*>(&cli2), sizeof(cli2));
+#endif
+    if (sent_d != static_cast<decltype(sent_d)>(deliv_len)) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: rogue deliver sendto failed\n";
+        return 1;
+    }
+    auto dr2 = dg2->recv_from(
+        std::span<std::byte>(reinterpret_cast<std::byte*>(rx2.data()), rx2.size()),
+        pl::Deadline::from_ms(2000));
+    if (!dr2 || dr2->first != deliv_len || std::memcmp(rx2.data(), deliv_msg, deliv_len) != 0 || dr2->second != rogue_peer) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: accept_any_peer did not deliver third-socket datagram as expected\n";
+        return 1;
+    }
+    const char to_rogue[] = "TO-ROGUE";
+    const size_t to_rogue_len = sizeof(to_rogue) - 1;
+    auto sr2 = dg2->send_to(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(to_rogue), to_rogue_len),
+        rogue_peer, pl::Deadline::from_ms(2000));
+    if (!sr2) {
+        (void)(*dev2)->close();
+        cleanup_all();
+        std::cerr << "FAIL: accept_any_peer send_to rogue failed: " << sr2.error().message << "\n";
+        return 1;
+    }
+    fd_set rrfds;
+    FD_ZERO(&rrfds);
+    FD_SET(rogue, &rrfds);
+    timeval rtv{2, 0};
+    int rsel = ::select(static_cast<int>(rogue + 1), &rrfds, nullptr, nullptr, &rtv);
+    char rbuf[64]{};
+    sockaddr_in from_cli{};
+#if defined(_WIN32)
+    int fclen = sizeof(from_cli);
+    int rgot = (rsel > 0) ? ::recvfrom(rogue, rbuf, static_cast<int>(sizeof(rbuf)), 0,
+                                       reinterpret_cast<sockaddr*>(&from_cli), &fclen) : -1;
+#else
+    socklen_t fclen = sizeof(from_cli);
+    ssize_t rgot = (rsel > 0) ? ::recvfrom(rogue, rbuf, sizeof(rbuf), 0,
+                                           reinterpret_cast<sockaddr*>(&from_cli), &fclen) : -1;
+#endif
+    (void)(*dev2)->close();
+    if (rgot != static_cast<decltype(rgot)>(to_rogue_len) || std::memcmp(rbuf, to_rogue, to_rogue_len) != 0) {
+        cleanup_all();
+        std::cerr << "FAIL: rogue socket did not receive TO-ROGUE from accept_any_peer socket\n";
+        return 1;
+    }
+    std::cout << "NATIVE_UDP_ACCEPT_ANY_PEER_DELIVER_OK os=" << kOsName
+              << " peer=" << peer_str << " rogue_peer=" << rogue_peer << "\n";
+
+    cleanup_all();
+
+    if (echoed.load() < static_cast<int>(payloads.size() + 1)) {
+        std::cerr << "FAIL: responder echoed " << echoed.load() << " packets, expected " << (payloads.size() + 1) << "\n";
         return 1;
     }
     std::cout << "NATIVE_UDP_LOOPBACK_ROUNDTRIP_OK os=" << kOsName

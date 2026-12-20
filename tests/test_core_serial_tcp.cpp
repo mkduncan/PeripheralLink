@@ -649,6 +649,13 @@ void test_capability_gating_and_fidelity_defaults() {
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?").has_value());
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?bind_interface=").has_value());
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?unknown_key=1").has_value());
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?accept_any_peer=1").has_value());
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?accept_any_peer=true").has_value());
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?accept_any_peer=0").has_value());
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?accept_any_peer=false").has_value());
+    CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?accept_any_peer=maybe").has_value());
+    auto bad_aap_type = pl::parse_json("{\"host\":\"192.0.2.1\",\"accept_any_peer\":\"yes\"}");
+    CHECK(bad_aap_type && !reg.create_device("ethernet", *bad_aap_type).has_value());
     auto bad_bi_empty = pl::parse_json("{\"host\":\"192.0.2.1\",\"bind_interface\":\"\"}");
     auto bad_bi_type  = pl::parse_json("{\"host\":\"192.0.2.1\",\"bind_interface\":123}");
     CHECK(bad_bi_empty && !reg.create_device("ethernet", *bad_bi_empty).has_value());

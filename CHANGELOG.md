@@ -4,6 +4,12 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Changed behaviour
+- **Default UDP peer filtering restored (`src/providers/ethernet/ethernet_provider.cpp`, `tests/test_native_udp.cpp`):** Native `udp:` sockets once again `connect()` to the URI peer by default (restoring `v0.4.0` OS-kernel peer filtering so datagrams from any other sender are dropped and `send_to()` rejects mismatched peers with `PL_ERR_INVALID_ARG`), while routing `send_to()` for the connected peer through `send()` so macOS BSD sockets do not hit `EISCONN`. Users who need to receive from any sender or send to arbitrary peers must explicitly opt in with `?accept_any_peer=1` (or `?accept_any_peer=true`) in the URI or `"accept_any_peer": true` in JSON configuration.
+
+### Fixed
+- **Real record/replay effect checks (`scripts/test_real_record_replay.py`):** Verifies the recorded JSONL file on disk (LF-only, header/footer, entry count, independently recomputed FIPS 180-4 SHA-256 digests, and every Tx/Rx byte sequence against the responder's expected output), records wire exchanges observed on the PTY / `ser2net` side during both `record` and `replay`, confirms an edited reply **with recomputed digests** exits `3` strictly through the live reply comparison (`tampered != true`, `byte_exact=false`, `mismatch_seq=2`, at least one wire exchange observed), and keeps the un-recomputed digest-tamper check exiting `3` before hitting the wire.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
