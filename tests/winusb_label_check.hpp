@@ -109,7 +109,7 @@ inline std::vector<InjectedWinUsbNode> injected_winusb_tree() {
         {
             "injected:other_parent_same_vid_pid",
             0x1209u, 0x0004u, "WINUSB",
-            {"PCI\\VEN_8086&DEV_1E31\\3&11583659&0&A0"},
+            {"PCI\\VEN_FFFF&DEV_FFFF\\0&00000000&0&00"},
             FidelityLevel::V0,
         },
         {

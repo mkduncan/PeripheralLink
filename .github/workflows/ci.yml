@@ -39,6 +39,8 @@ jobs:
           PY
       - name: Run Hygiene Scanner (Working Tree + Full Git History)
         run: python3 scripts/hygiene_scan.py --allowed-vid 1209 .
+      - name: Self-Test Hygiene Scanner (Planted Real Vendor IDs)
+        run: python3 scripts/hygiene_scan.py --self-test
       - name: Self-Test Release Notes & Kernel Pin Gates
         run: |
           set -euo pipefail

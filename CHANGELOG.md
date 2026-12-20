@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **PCI test identifier & hygiene scan (`tests/winusb_label_check.hpp`, `scripts/hygiene_scan.py`, `.github/workflows/ci.yml`):** Replaced the real PCI hardware ID in `tests/winusb_label_check.hpp` with the PCI-SIG reserved unassigned value `PCI\VEN_FFFF&DEV_FFFF\0&00000000&0&00`. Added a strict PCI Vendor ID allowlist (`0x0000`, `0xFFFF`, hex and JSON), per-commit/per-file git history diff scanning (single historical exemption for immutable `v0.3.1` commit `b8a750c:tests/winusb_label_check.hpp`), and `--self-test` (clean pass, planted real PCI vendor IDs fail, planted JSON PCI vendor ID fails, planted disallowed USB VID fails, temp-dir working-tree planted ID fails) to `scripts/hygiene_scan.py`, wired into the CI `hygiene` job.
+
 ### Changed
 - **Packaged release archive verification (`scripts/verify_packaged_sdk.py`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Added a 3-platform `verify-package` job in `release.yml` (required before `publish-release`) that unpacks each archive into a clean temporary directory and runs the packaged `pl-cli` binary directly from there against all 4 shipped JSON profiles (`doctor`), the simulator (`send sim-tcp:... @ID?`/`@STAT?`, `verify`), `record`/`replay` (byte-exact), and `simulate` with an independent Python loopback TCP oracle plus packaged `pl-cli` TCP client round trip. Removed the build-tree `test_tcp_oracle.py` calls from `build-package`, sanitized `/` in branch names for dry-run archive filenames, and added `scripts/verify_packaged_sdk.py --self-test` (clean pass, missing-profile fail, corrupt-profile fail) to Windows, Linux, and macOS CI jobs.
 
