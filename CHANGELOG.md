@@ -5,6 +5,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Release notes checker commit & changelog-date verification (`scripts/check_release_notes.py`, `.github/workflows/release.yml`, `CHANGELOG.md`):** Extended `scripts/check_release_notes.py` to compare each cited run's `head_sha` against the commit named in the text (inline, section-header inheritance for the primary repo, skipping `pinned ...` dependency SHAs) and to compare each `CHANGELOG.md` release heading date against its GitHub release UTC publication date (`--changelog` / `--release-repo`). Updated `--self-test` to prove planted wrong commits and wrong dates fail, wired the flags into `release.yml`, fixed stale Java JNI wording in `release.yml`, and corrected `[0.1.0]` date from `2026-12-07` to `2026-12-09` UTC.
 - **Strict WinUSB planted-V4 exit/marker gate & live non-`pl_vusb` check (`scripts/check_winusb_planted_v4.py`, `tests/test_windows_winusb_v4.cpp`, `.github/workflows/ci.yml`):** Added `scripts/check_winusb_planted_v4.py` requiring `--self-test-planted-v4` to exit with code **exactly `1`** AND emit `WINUSB_PLANTED_V4_REJECTED` (plus `--self-test-crash-gate` covering `0xC0000005`, exit `3` with marker, exit `1` without marker, and exit `0` with marker), replacing the prior loose `rc != 0` check in `ci.yml`. Extended `tests/test_windows_winusb_v4.cpp` with `--require-live-other`, `other_native_checked`, and a live planted-V4 check (`planted_v4_live_rejected`) when a live non-`pl_vusb` WinUSB device is discovered.
 - **PCI test identifier & hygiene scan (`tests/winusb_label_check.hpp`, `scripts/hygiene_scan.py`, `.github/workflows/ci.yml`):** Replaced the real PCI hardware ID in `tests/winusb_label_check.hpp` with the PCI-SIG reserved unassigned value `PCI\VEN_FFFF&DEV_FFFF\0&00000000&0&00`. Added a strict PCI Vendor ID allowlist (`0x0000`, `0xFFFF`, hex and JSON), per-commit/per-file git history diff scanning (single historical exemption for immutable `v0.3.1` commit `b8a750c:tests/winusb_label_check.hpp`), and `--self-test` (clean pass, planted real PCI vendor IDs fail, planted JSON PCI vendor ID fails, planted disallowed USB VID fails, temp-dir working-tree planted ID fails) to `scripts/hygiene_scan.py`, wired into the CI `hygiene` job.
 
@@ -100,7 +101,7 @@ Pre-1.0 hardening, CLI-only bounded active probe, CI Studio capture, Linux `llvm
 - Added report-only `linux-clang-coverage` (`llvm-cov-19`) CI job, extended push fuzzing to 60 seconds per target across all 3 libFuzzer targets, and added weekly 3x10m `.github/workflows/fuzz.yml`.
 - Committed `siblings.lock` pinning all three sibling repositories to their `v0.1.1` releases, replaced stale `0.1.0` snapshots with build-derived CycloneDX 1.5 SBOM generation (`scripts/generate_release_sbom.py`), and updated `.github/workflows/release.yml` to build and publish `windows-x64`, `linux-x64`, and `macos-arm64` archives (`pl-cli`, SDK & Contract libs, public headers, profiles/schemas), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.
 
-## [0.1.0] - 2026-12-07
+## [0.1.0] - 2026-12-09
 
 Initial pre-1.0 engineering preview (MIT License, copyright Michael Duncan).
 

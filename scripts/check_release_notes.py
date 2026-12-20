@@ -2,9 +2,14 @@
 """
 Validate release notes and PR bodies before publishing:
 - Rejects control characters (except \n, \r, \t) and non-ASCII bytes (including mojibake).
-- Rejects placeholder markers (TBD, TODO, PLACEHOLDER) and empty URL lines.
-- Optionally verifies every cited GitHub Actions run URL and bare 10-11 digit run ID
-  completed with conclusion == "success" (via `gh api`).
+- Rejects placeholder markers (TBD, TODO, PLACEHOLDER, FIXME) and empty URL lines.
+- Optionally (--online) verifies every cited GitHub Actions run URL and bare 10-11 digit
+  run ID completed with conclusion == "success" (via `gh api`).
+- Optionally (--online) compares each cited run's head_sha against the commit SHA named in
+  the text (inline on the same segment/line, inherited from a section heading for the
+  primary repo, or supplied via --expected-commit).
+- Optionally (--changelog / --release-repo) compares each CHANGELOG.md release heading
+  date (`## [X.Y.Z] - YYYY-MM-DD`) against that release's UTC publication date on GitHub.
 """
 from __future__ import annotations
 
@@ -14,11 +19,19 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
 
 RUN_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)")
 HEX_SHA_RE = re.compile(r"\b[0-9a-fA-F]{32,64}\b")
 BARE_ID_RE = re.compile(r"(?<![A-Za-z0-9_./:-])(\d{10,11})(?![A-Za-z0-9_.-])")
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|PLACEHOLDER|FIXME)\b")
+INLINE_COMMIT_RE = re.compile(
+    r"(?:commit|@|tag(?:ged)?\s+commit|exact(?:\s+`?[A-Za-z0-9._/-]+`?)?\s+commit)\s+`?([0-9a-fA-F]{7,40})`?",
+    re.IGNORECASE,
+)
+BACKTICK_SHA_RE = re.compile(r"`([0-9a-fA-F]{7,40})`")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+CHANGELOG_ENTRY_RE = re.compile(r"^## \[([^\]]+)\]\s*-\s*(\d{4}-\d{2}-\d{2})\b", re.MULTILINE)
 
 
 def check_text_encoding(text: str) -> list[str]:
@@ -48,20 +61,227 @@ def extract_run_refs(text: str) -> tuple[set[tuple[str, str]], set[str]]:
     return urls, bare
 
 
-def check_run_succeeded(repo: str, run_id: str) -> tuple[bool, str]:
+def _is_sha_like(tok: str) -> bool:
+    if len(tok) < 7 or len(tok) > 40:
+        return False
+    # Ignore pure decimal numbers (run IDs) mistaken for hex SHAs.
+    return bool(re.search(r"[0-9a-fA-F]", tok)) and not tok.isdigit()
+
+
+def extract_run_commit_checks(
+    text: str,
+    primary_repo: str | None = None,
+    expected_commit: str | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """
+    Return list of (repo, run_id, expected_sha_prefix, source_desc) pairs found in text.
+    """
+    checks: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    heading_commit: str | None = None
+    heading_level = 0
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        hm = HEADING_RE.match(line)
+        if hm:
+            lvl = len(hm.group(1))
+            htxt = hm.group(2)
+            cm = INLINE_COMMIT_RE.search(htxt)
+            if cm and _is_sha_like(cm.group(1)):
+                heading_commit = cm.group(1).lower()
+                heading_level = lvl
+            elif lvl <= heading_level:
+                heading_commit = None
+                heading_level = 0
+            continue
+
+        # Match URL run refs first.
+        line_matches = list(RUN_URL_RE.finditer(line))
+        url_ids_on_line: set[str] = set()
+        for idx, m in enumerate(line_matches):
+            repo, rid = m.group(1), m.group(2)
+            url_ids_on_line.add(rid)
+            # Scope inline lookup to text since previous URL or semicolon on this line.
+            prev_end = line_matches[idx - 1].end() if idx > 0 else 0
+            seg_start = line.rfind(";", prev_end, m.start())
+            if seg_start != -1:
+                prev_end = seg_start + 1
+            prefix_seg = line[prev_end:m.start()]
+            sha: str | None = None
+            source = ""
+            inline_hits = [c.group(1).lower() for c in INLINE_COMMIT_RE.finditer(prefix_seg) if _is_sha_like(c.group(1))]
+            if inline_hits:
+                sha = inline_hits[-1]
+                source = f"line {lineno} inline commit"
+            else:
+                # Otherwise accept a backticked SHA in the same comma/paren clause, skipping
+                # "pinned ... <sha>" sibling SHAs that describe a dependency rather than the run.
+                comma_pos = prefix_seg.rfind(",")
+                tail = prefix_seg[comma_pos + 1:] if comma_pos != -1 else prefix_seg
+                tail_no_pin = re.sub(r"\bpinned\b[^),;]*", " ", tail, flags=re.IGNORECASE)
+                bt_hits = [b.group(1).lower() for b in BACKTICK_SHA_RE.finditer(tail_no_pin) if _is_sha_like(b.group(1))]
+                if not bt_hits and len(prefix_seg.strip()) <= 180:
+                    prefix_no_pin = re.sub(r"\bpinned\b[^),;]*", " ", prefix_seg, flags=re.IGNORECASE)
+                    bt_hits = [b.group(1).lower() for b in BACKTICK_SHA_RE.finditer(prefix_no_pin) if _is_sha_like(b.group(1))]
+                if bt_hits and len(prefix_seg.strip()) <= 180:
+                    sha = bt_hits[-1]
+                    source = f"line {lineno} backtick commit"
+                elif primary_repo and repo.lower() == primary_repo.lower():
+                    if expected_commit:
+                        sha = expected_commit.lower()
+                        source = f"line {lineno} --expected-commit"
+                    elif heading_commit:
+                        sha = heading_commit
+                        source = f"line {lineno} section heading commit"
+
+            if sha:
+                key = (repo, rid, sha)
+                if key not in seen:
+                    seen.add(key)
+                    checks.append((repo, rid, sha, source))
+
+        # Also match bare 10-11 digit run IDs on the line paired with an inline commit.
+        scrub_line = RUN_URL_RE.sub(lambda mm: " " * (mm.end() - mm.start()), line)
+        scrub_line = HEX_SHA_RE.sub(lambda mm: " " * (mm.end() - mm.start()), scrub_line)
+        bare_matches = [bm for bm in BARE_ID_RE.finditer(scrub_line) if bm.group(1) not in url_ids_on_line]
+        for idx, bm in enumerate(bare_matches):
+            rid = bm.group(1)
+            prev_end = bare_matches[idx - 1].end() if idx > 0 else 0
+            seg_start = line.rfind(";", prev_end, bm.start())
+            if seg_start != -1:
+                prev_end = seg_start + 1
+            prefix_seg = line[prev_end:bm.start()]
+            sha: str | None = None
+            source = ""
+            inline_hits = [c.group(1).lower() for c in INLINE_COMMIT_RE.finditer(prefix_seg) if _is_sha_like(c.group(1))]
+            if inline_hits:
+                sha = inline_hits[-1]
+                source = f"line {lineno} bare-ID inline commit"
+            else:
+                comma_pos = prefix_seg.rfind(",")
+                tail = prefix_seg[comma_pos + 1:] if comma_pos != -1 else prefix_seg
+                tail_no_pin = re.sub(r"\bpinned\b[^),;]*", " ", tail, flags=re.IGNORECASE)
+                bt_hits = [b.group(1).lower() for b in BACKTICK_SHA_RE.finditer(tail_no_pin) if _is_sha_like(b.group(1))]
+                if bt_hits and len(prefix_seg.strip()) <= 180:
+                    sha = bt_hits[-1]
+                    source = f"line {lineno} bare-ID backtick commit"
+            if sha:
+                key = ("", rid, sha)
+                if key not in seen:
+                    seen.add(key)
+                    checks.append(("", rid, sha, source))
+
+    return checks
+
+
+def parse_changelog_dates(changelog_text: str) -> dict[str, str]:
+    dates: dict[str, str] = {}
+    for m in CHANGELOG_ENTRY_RE.finditer(changelog_text):
+        ver = m.group(1).strip()
+        if ver.lower() == "unreleased":
+            continue
+        dates[ver.lstrip("v")] = m.group(2)
+    return dates
+
+
+def check_changelog_dates(
+    changelog_dates: dict[str, str],
+    published_dates: dict[str, str],
+    changelog_name: str = "CHANGELOG.md",
+) -> list[str]:
+    errs: list[str] = []
+    for ver, cl_date in sorted(changelog_dates.items()):
+        pub_raw = published_dates.get(ver)
+        if not pub_raw:
+            continue
+        pub_date = pub_raw[:10]
+        if cl_date != pub_date:
+            errs.append(
+                f"{changelog_name} [{ver}] date {cl_date} != GitHub release v{ver} "
+                f"UTC publication date {pub_date}"
+            )
+    return errs
+
+
+def fetch_published_release_dates(release_repo: str) -> tuple[dict[str, str], str | None]:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{release_repo}/releases", "--paginate"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return {}, f"failed to list releases for {release_repo}: {p.stderr.strip()}"
+    try:
+        items = json.loads(p.stdout)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid JSON listing releases for {release_repo}: {exc}"
+    out: dict[str, str] = {}
+    for rel in items:
+        if rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        pub = str(rel.get("published_at") or "").strip()
+        if tag and pub:
+            out[tag.lstrip("v")] = pub[:10]
+    return out, None
+
+
+def fetch_run_info(repo: str, run_id: str) -> tuple[bool, str, str]:
     p = subprocess.run(
         ["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
         capture_output=True,
         text=True,
     )
     if p.returncode != 0:
-        return False, "not_found"
+        return False, "not_found", ""
     data = json.loads(p.stdout)
     conc = str(data.get("conclusion") or data.get("status") or "unknown")
-    return conc == "success", conc
+    head_sha = str(data.get("head_sha") or "")
+    return conc == "success", conc, head_sha
 
 
-def verify_file(path: Path, repos: list[str], online: bool) -> list[str]:
+def verify_run_commits(
+    checks: list[tuple[str, str, str, str]],
+    fetcher: Callable[[str, str], tuple[bool, str, str]],
+    repos: list[str] | None = None,
+) -> list[str]:
+    errs: list[str] = []
+    for repo, rid, expected_hex, source in checks:
+        resolved_repo = repo
+        conc = "not_found"
+        head_sha = ""
+        if resolved_repo:
+            _, conc, head_sha = fetcher(resolved_repo, rid)
+        else:
+            for cand in (repos or []):
+                _, c_conc, c_sha = fetcher(cand, rid)
+                if c_sha:
+                    resolved_repo = cand
+                    conc = c_conc
+                    head_sha = c_sha
+                    break
+        label = f"{resolved_repo}/actions/runs/{rid}" if resolved_repo else f"bare run {rid}"
+        if not head_sha:
+            errs.append(f"cited run {label} ({source}) has no head_sha (status={conc})")
+            continue
+        if not head_sha.lower().startswith(expected_hex.lower()):
+            errs.append(
+                f"cited run {label} ran on commit {head_sha}, "
+                f"not {expected_hex} ({source})"
+            )
+    return errs
+
+
+def verify_file(
+    path: Path,
+    repos: list[str],
+    online: bool,
+    primary_repo: str | None = None,
+    expected_commit: str | None = None,
+    changelog_path: Path | None = None,
+    release_repo: str | None = None,
+    changelog_dates_json: Path | None = None,
+) -> list[str]:
     raw = path.read_bytes()
     try:
         text = raw.decode("utf-8")
@@ -70,49 +290,148 @@ def verify_file(path: Path, repos: list[str], online: bool) -> list[str]:
     errs = check_text_encoding(text)
     if not text.strip():
         errs.append("file is empty")
+
     if online:
+        cache: dict[tuple[str, str], tuple[bool, str, str]] = {}
+
+        def cached_fetch(repo: str, rid: str) -> tuple[bool, str, str]:
+            key = (repo, rid)
+            if key not in cache:
+                cache[key] = fetch_run_info(repo, rid)
+            return cache[key]
+
         urls, bare = extract_run_refs(text)
         for repo, rid in sorted(urls):
-            ok, conc = check_run_succeeded(repo, rid)
+            ok, conc, _ = cached_fetch(repo, rid)
             if not ok:
                 errs.append(f"cited run URL {repo}/actions/runs/{rid} did not succeed (got {conc})")
         for rid in sorted(bare):
             found_ok = False
             found_bad = None
             for repo in repos:
-                ok, conc = check_run_succeeded(repo, rid)
+                ok, conc, _ = cached_fetch(repo, rid)
                 if ok:
                     found_ok = True
                     break
                 if conc != "not_found":
                     found_bad = f"{repo}:{conc}"
             if not found_ok:
-                errs.append(f"cited bare run ID {rid} did not succeed ({found_bad or 'not found in configured repos'})")
+                errs.append(
+                    f"cited bare run ID {rid} did not succeed ({found_bad or 'not found in configured repos'})"
+                )
+
+        commit_checks = extract_run_commit_checks(
+            text,
+            primary_repo=primary_repo or (repos[0] if repos else None),
+            expected_commit=expected_commit,
+        )
+        errs.extend(verify_run_commits(commit_checks, cached_fetch, repos=repos or ([primary_repo] if primary_repo else [])))
+
+    if changelog_path is not None:
+        cl_text = changelog_path.read_text(encoding="utf-8")
+        cl_dates = parse_changelog_dates(cl_text)
+        if changelog_dates_json is not None:
+            pub_dates = json.loads(changelog_dates_json.read_text(encoding="utf-8"))
+            errs.extend(check_changelog_dates(cl_dates, pub_dates, str(changelog_path)))
+        elif online and release_repo:
+            pub_dates, fetch_err = fetch_published_release_dates(release_repo)
+            if fetch_err:
+                errs.append(fetch_err)
+            else:
+                errs.extend(check_changelog_dates(cl_dates, pub_dates, str(changelog_path)))
+
     return errs
 
 
 def run_self_test() -> int:
-    # 1. Clean ASCII with valid run URL & bare ID passes offline checks
+    # 1. Clean ASCII with valid run URL & bare ID passes offline checks.
     good = "Release v0.2.1\n- CI: https://github.com/org/repo/actions/runs/50328192311 (see 50311844841)\n"
     assert not check_text_encoding(good), f"expected clean text, got {check_text_encoding(good)}"
     urls, bare = extract_run_refs(good)
     assert urls == {("org/repo", "50328192311")}, urls
     assert bare == {"50311844841"}, bare
 
-    # 2. Non-ASCII em-dash and mojibake fail
+    # 2. Non-ASCII em-dash and mojibake fail.
     assert check_text_encoding("complete \u2014 test"), "em-dash must fail"
     assert check_text_encoding("complete \u00e2\u0080\u0094 test"), "mojibake must fail"
 
-    # 3. Control char fails
+    # 3. Control char fails.
     assert check_text_encoding("bad\x07bell"), "control char must fail"
 
-    # 4. Placeholder fails
+    # 4. Placeholder fails.
     assert check_text_encoding("Coverage: TBD"), "TBD must fail"
 
-    # 5. SHA-256 hex digest with 10 consecutive digits is NOT misread as a bare run ID
+    # 5. SHA-256 hex digest with 10 consecutive digits is NOT misread as a bare run ID.
     sha_text = "sha256: 01234567890abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
     _, bare_sha = extract_run_refs(sha_text)
     assert not bare_sha, f"hex sha leaked bare id: {bare_sha}"
+
+    # 6. Commit mismatch check: planted wrong inline commit fails; matching commit passes.
+    fake_runs = {
+        ("org/sdk", "50500000001"): (True, "success", "1234567890abcdef1234567890abcdef12345678"),
+        ("org/lab", "50500000002"): (True, "success", "fedcba0987654321fedcba0987654321fedcba09"),
+    }
+    def fake_fetch(repo: str, rid: str) -> tuple[bool, str, str]:
+        return fake_runs.get((repo, rid), (False, "not_found", ""))
+
+    ok_notes = (
+        "### Verified Release Gate (`main` commit `1234567890abcdef1234567890abcdef12345678`)\n"
+        "- **CI:** https://github.com/org/sdk/actions/runs/50500000001\n"
+        "- **Companion lab (`fedcba0`):** https://github.com/org/lab/actions/runs/50500000002\n"
+    )
+    ok_checks = extract_run_commit_checks(ok_notes, primary_repo="org/sdk")
+    assert len(ok_checks) == 2, f"expected 2 commit checks, got {ok_checks}"
+    assert not verify_run_commits(ok_checks, fake_fetch), f"unexpected mismatch: {ok_checks}"
+
+    bad_inline = "- **CI (exact commit `deadbee`):** https://github.com/org/sdk/actions/runs/50500000001\n"
+    bad_inline_errs = verify_run_commits(extract_run_commit_checks(bad_inline, primary_repo="org/sdk"), fake_fetch)
+    assert len(bad_inline_errs) == 1 and "deadbee" in bad_inline_errs[0], bad_inline_errs
+
+    bad_heading = (
+        "### Verified Release Gate (`main` commit `aaaaaaa`)\n"
+        "- **CI:** https://github.com/org/sdk/actions/runs/50500000001\n"
+    )
+    bad_heading_errs = verify_run_commits(extract_run_commit_checks(bad_heading, primary_repo="org/sdk"), fake_fetch)
+    assert len(bad_heading_errs) == 1 and "aaaaaaa" in bad_heading_errs[0], bad_heading_errs
+
+    # Companion repo under primary heading must NOT falsely inherit primary repo's heading commit.
+    cross_repo = (
+        "### Verified Release Gate (`main` commit `1234567`)\n"
+        "- **CI:** https://github.com/org/sdk/actions/runs/50500000001\n"
+        "- **Lab:** https://github.com/org/lab/actions/runs/50500000002\n"
+    )
+    cross_checks = extract_run_commit_checks(cross_repo, primary_repo="org/sdk")
+    assert not verify_run_commits(cross_checks, fake_fetch), cross_checks
+
+    # Companion line with "(<sha>, pinned SDK <other_sha>):" must check <sha>, not <other_sha>.
+    pin_line = "- **Companion lab (`fedcba0`, pinned `SDK v0.3.1` `deadbee`):** CI https://github.com/org/lab/actions/runs/50500000002\n"
+    pin_checks = extract_run_commit_checks(pin_line, primary_repo="org/sdk")
+    assert pin_checks and pin_checks[0][2] == "fedcba0", f"pinned SHA leaked: {pin_checks}"
+    assert not verify_run_commits(pin_checks, fake_fetch), pin_checks
+
+    # Bare run ID with wrong inline commit fails; matching bare run ID passes.
+    bare_bad = "- **CI (commit `deadbee`):** run 50500000001\n"
+    bare_bad_errs = verify_run_commits(
+        extract_run_commit_checks(bare_bad, primary_repo="org/sdk"),
+        fake_fetch,
+        repos=["org/sdk", "org/lab"],
+    )
+    assert len(bare_bad_errs) == 1 and "deadbee" in bare_bad_errs[0], bare_bad_errs
+
+    bare_good = "- **CI (commit `1234567`):** run 50500000001\n"
+    assert not verify_run_commits(
+        extract_run_commit_checks(bare_good, primary_repo="org/sdk"),
+        fake_fetch,
+        repos=["org/sdk", "org/lab"],
+    )
+
+    # 7. Changelog date check: planted wrong date fails; matching UTC publication date passes.
+    cl_bad = "## [Unreleased]\n\n## [0.1.0] - 2026-12-07\n"
+    cl_good = "## [Unreleased]\n\n## [0.1.0] - 2026-12-09\n"
+    pub = {"0.1.0": "2026-12-09T00:21:12Z"}
+    assert not check_changelog_dates(parse_changelog_dates(cl_good), pub), "matching date must pass"
+    bad_date_errs = check_changelog_dates(parse_changelog_dates(cl_bad), pub)
+    assert len(bad_date_errs) == 1 and "2026-12-07" in bad_date_errs[0] and "2026-12-09" in bad_date_errs[0], bad_date_errs
 
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0
@@ -122,7 +441,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("file", nargs="?")
     ap.add_argument("--repo", action="append", default=[], help="owner/repo to check bare run IDs against")
-    ap.add_argument("--online", action="store_true", help="verify every cited run URL and bare run ID via gh api")
+    ap.add_argument("--primary-repo", default=None, help="owner/repo owning section-heading/expected commits")
+    ap.add_argument("--expected-commit", default=None, help="expected commit SHA for primary-repo run URLs")
+    ap.add_argument("--changelog", default=None, help="path to CHANGELOG.md to compare against release UTC dates")
+    ap.add_argument("--release-repo", default=None, help="owner/repo to fetch published release dates from")
+    ap.add_argument("--changelog-dates-json", default=None, help="offline JSON map of version->UTC date for testing")
+    ap.add_argument("--online", action="store_true", help="verify every cited run URL, bare ID, commit, and release date via gh api")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -130,7 +454,16 @@ def main() -> int:
         return run_self_test()
     if not args.file:
         ap.error("file is required unless --self-test is passed")
-    errs = verify_file(Path(args.file), args.repo, args.online)
+    errs = verify_file(
+        Path(args.file),
+        args.repo,
+        args.online,
+        primary_repo=args.primary_repo,
+        expected_commit=args.expected_commit,
+        changelog_path=Path(args.changelog) if args.changelog else None,
+        release_repo=args.release_repo,
+        changelog_dates_json=Path(args.changelog_dates_json) if args.changelog_dates_json else None,
+    )
     if errs:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)

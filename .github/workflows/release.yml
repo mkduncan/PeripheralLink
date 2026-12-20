@@ -431,13 +431,16 @@ jobs:
               "### Packages, Integrity & Notes\n"
               "- **Included Binaries & Packages:** `windows-x64`, `linux-x64`, and `macos-arm64` archives containing `pl-cli`, static SDK & Contract libraries, CMake packages, public headers (`include/pl/*`, `include/pl_contract/*`), profiles, and schemas.\n"
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json` from `siblings.lock`, archive hashes, and `dumpbin`/`ldd`/`otool` dependency capture), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
-              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode (`javac 17.0.21.1`) and is verified at runtime on Eclipse Temurin `17.0.21.1+2` (CI) & OpenJDK 21 (local) x64 only. `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
+              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode (`javac 17.0.21.1`) and is verified at runtime on Eclipse Temurin `17.0.21.1+2`, `11.0.33.1+1`, and `8` (`1.8.0_514-b01`) x64 (plus local OpenJDK 21 in `docs/VERIFICATION.md`). `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
           )
           with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
           PY
           python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
+            --primary-repo "${{ github.repository }}" \
+            --changelog CHANGELOG.md \
+            --release-repo "${{ github.repository }}" \
             --repo mkduncan/PeripheralLink \
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink-Provider-Rfc2217 \

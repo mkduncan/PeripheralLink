@@ -97,6 +97,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #28 (`07c3ac3`, packaged-CLI archive gate) & `main`** | `main` (`07c3ac3`, PR #28 FF Merge) | 15 jobs: PR #28 `50566852453` (`15/15`) and `main` `50567893328` (`15/15`); verified `PACKAGED_ARCHIVE_SELF_TEST_OK` on Win/Linux/macOS and merged `release.yml` `verify-package` gate | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-20 | **15 / 0 / 0 jobs** | **Packaged-CLI release gate merged** | https://github.com/mkduncan/PeripheralLink/actions/runs/50567893328 |
 | **PR #29 (`841ec49`, no real PCI ID & hygiene check) & `main`** | `main` (`841ec49`, PR #29 FF Merge) | 15 jobs: PR #29 `50569075870` (`15/15`) and `main` `50570817709` (`15/15`); `HYGIENE SCAN PASSED` and `HYGIENE_SCAN_SELF_TEST_OK` | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-20 | **15 / 0 / 0 jobs** | **PCI Vendor ID allowlist & self-test merged** | https://github.com/mkduncan/PeripheralLink/actions/runs/50570817709 |
 | **PR #30 (`b168776`, WinUSB planted-crash proof) - FAILED (Expected, Cancelled)** | `work/item3-planted-crash-proof` (`b168776`, PR #30 closed unmerged) | `Windows Modern x64 (MSVC)` (`156048028887`) failed at `scripts/check_winusb_planted_v4.py` after `std::abort()` in `--self-test-planted-v4`: `expected exit code 1, got 3 (planted_v4: rc=3 has_marker=False output='')` (`WINUSB_PLANTED_V4_CRASH_GATE_SELF_TEST_OK` passed); remaining jobs cancelled once failure captured | `windows-2025` | 2026-12-20 | **1 expected fail** (remaining cancelled) | **Planted-crash gate proof (`rc=3` rejected)** | https://github.com/mkduncan/PeripheralLink/actions/runs/50572677958 |
+| **PR #31 (`e6ab3ae`, strict WinUSB planted-V4 gate) & `main`** | `main` (`e6ab3ae`, PR #31 FF Merge) | 15 jobs: PR #31 `50573169574` (`15/15`) and `main` `50575088613` (`15/15`); `Windows Modern x64 (MSVC)` confirmed `WINUSB_PLANTED_V4_CRASH_GATE_SELF_TEST_OK` and `WINUSB_PLANTED_V4_SELF_TEST_OK (rc=1, marker=WINUSB_PLANTED_V4_REJECTED)` | `ubuntu-24.04`, `windows-2025`, `macos-15`, `macos-15-intel` | 2026-12-20 | **15 / 0 / 0 jobs** | **Strict WinUSB planted-V4 exit/marker gate merged** | https://github.com/mkduncan/PeripheralLink/actions/runs/50575088613 |
 
 ### Branch Disposition
 
@@ -124,6 +125,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/item1-packaged-cli` | `07c3ac3` | PR #28 (FF-merged into `main` at `07c3ac3`) | Fast-forward merged & remote/local branch deleted; PR head `50566852453` (`15/15`), `main` `50567893328` (`15/15`) |
 | `work/item2-no-real-ids` | `841ec49` | PR #29 (FF-merged into `main` at `841ec49`) | Fast-forward merged & remote/local branch deleted; PR head `50569075870` (`15/15`), `main` `50570817709` (`15/15`) |
 | `work/item3-planted-crash-proof` | `b168776` | PR #30 (closed unmerged; commits kept at `refs/pull/30/head`) | Closed unmerged after `Windows Modern x64 (MSVC)` (`156048028887`) failed `check_winusb_planted_v4.py` on planted `std::abort()` (`rc=3 has_marker=False`); remaining jobs in `50572677958` cancelled; remote & local branch deleted |
+| `work/item3-winusb-v4-gate` | `e6ab3ae` | PR #31 (FF-merged into `main` at `e6ab3ae`) | Fast-forward merged & remote/local branch deleted; PR head `50573169574` (`15/15`), `main` `50575088613` (`15/15`) |
 
 ### Verified Release Asset Digests (`v0.4.0`)
 
@@ -245,6 +247,50 @@ Each conformance fix was reproduced before patching and validated by reverting o
 | **Windows `ARM64` & Linux Cross-Arch (`i686`, `armhf`, `aarch64`)** | **Unrun / Not Configured** | Windows `ARM64` is not in `CMakePresets.json` or CI; Linux cross-presets are configured but not executed. |
 | **TSan, Static Analysis (`/analyze`, `clang-tidy`)** | **Open** | Linux Clang 19 fatal UBSan, 3x60s push `libFuzzer`, weekly scheduled 3x10m `fuzz.yml` (`schedule` run `49156620038` on 2026-12-13, plus manual `workflow_dispatch` runs `48492303576` and `50253557820`), and report-only `llvm-cov-19` run in CI; TSan, MSVC `/analyze` in SDK, and `clang-tidy` remain open (`PeripheralLink-Virtualization` drivers run MSVC `/analyze` + CodeQL with `0` findings). |
 
+
+### Upstream Linux `6.12.122` KVM Early-Boot KASAN Fault (Job `155951575391`)
+
+In `main` run `50541801187` (attempt 1, commit `8ab215a`, job `155951575391`, artifact `17330929254`, `guest-dmesg.txt:143-182`), the pinned Linux `6.12.122` debug kernel logged a KASAN report at `t=0.164961s` during `swapper/0` CPU initialization (`handle_edge_irq` interrupting `get_cpu_cap`), before userspace or any PeripheralLink code started. All SDK `usbfs`, Bluetooth, and Wi-Fi/UDP tests passed in that same boot. Attempt 2 passed `15/15`. Policy: if a second occurrence appears, pin another `6.12.x` point release.
+
+```text
+[    0.164957] ==================================================================
+[    0.164961] BUG: KASAN: wild-memory-access in do_raw_spin_lock+0x11d/0x270
+[    0.164967] Write of size 4 at addr ff110000010628a8 by task swapper/0/0
+[    0.164974] CPU: 0 UID: 0 PID: 0 Comm: swapper/0 Not tainted 6.12.122 #1
+[    0.164978] Hardware name: QEMU Ubuntu 24.04 PC v2 (i440FX + PIIX, arch_caps fix, 1996), BIOS 1.16.3-debian-1.16.3-2 04/01/2014
+[    0.164981] Call Trace:
+[    0.164983]  <IRQ>
+[    0.164984]  dump_stack_lvl+0x78/0xe0
+[    0.165004]  kasan_report+0xfe/0x130
+[    0.165010]  ? do_raw_spin_lock+0x11d/0x270
+[    0.165013]  kasan_check_range+0x105/0x1b0
+[    0.165016]  do_raw_spin_lock+0x11d/0x270
+[    0.165018]  ? __pfx_do_raw_spin_lock+0x10/0x10
+[    0.165020]  ? lock_acquire+0x31/0xc0
+[    0.165024]  ? handle_edge_irq+0x2c/0xba0
+[    0.165030]  handle_edge_irq+0x2c/0xba0
+[    0.165034]  ? __pfx_handle_softirqs+0x10/0x10
+[    0.165038]  __common_interrupt+0x79/0x1e0
+[    0.165042]  common_interrupt+0x7b/0x90
+[    0.165046]  </IRQ>
+[    0.165047]  <TASK>
+[    0.165048]  asm_common_interrupt+0x26/0x40
+[    0.165053] RIP: 0010:get_cpu_cap+0x50/0xbb0
+[    0.165072]  identify_cpu+0x2db/0x1b60
+[    0.165076]  arch_cpu_finalize_init+0x25/0x350
+[    0.165082]  start_kernel+0x301/0x410
+[    0.165086]  x86_64_start_reservations+0x18/0x30
+[    0.165090]  x86_64_start_kernel+0xca/0xe0
+[    0.165093]  common_startup_64+0x12c/0x138
+[    0.165097]  </TASK>
+[    0.165099] ==================================================================
+```
+
+### Published Release Note Corrections (2026-12-20 UTC)
+
+- **`v0.4.0` release notes:** Appended dated correction clarifying Java JNI runtime matrix (Temurin `17.0.21.1+2`, `11.0.33.1+1`, and `8` `1.8.0_514-b01` x64 in `50534364088` job `155927982642`) and archive size growth vs `v0.3.1` (`windows-x64` `+2.2%`, `linux-x64` `+3.5%`, `macos-arm64` `+4.5%`).
+- **`v0.3.0` release notes:** Appended dated correction clarifying that `tests/test_pl_vtty_sdk.cpp` lives in `mkduncan/PeripheralLink-Virtualization`, not `mkduncan/PeripheralLink`.
+- **No SDK `0.4.1` release:** Items 1-5 changed only tests, scripts, workflows, `docs/VERIFICATION.md`, and the `[0.1.0]` date in `CHANGELOG.md` (no shipped SDK binaries, libraries, public headers, profiles, or schemas). Those changes ship in `v0.5.0`.
 
 ### Identifier & Pin Decisions (2026-12-18)
 
