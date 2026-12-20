@@ -7,19 +7,30 @@ Verify `pl-cli record --commands <file>` and `pl-cli replay` over real transport
 
 On each transport:
   1. Records from a user-supplied command file with N != 6 commands.
-  2. Asserts JSON reports commands == N and entries == 2 * N.
-  3. Replays the recording byte-for-byte (byte_exact=true, exchanges_replayed=N).
-  4. Edits one nibble in the recording and asserts `pl-cli replay` exits with code 3.
+  2. Reads the JSONL file from disk and independently verifies LF-only framing,
+     header/footer, record count (2 * N entries), FIPS 180-4 SHA-256 digests,
+     and every Tx/Rx byte sequence against the responder's expected output (plus
+     wire-side observed exchanges for --pty and --rfc2217-ser2net).
+  3. Replays the recording and checks wire-side replies observed by the responder
+     match the recorded Rx bytes byte-for-byte.
+  4. Edits one byte of the first recorded reply WITH recomputed valid SHA-256
+     digests and asserts `pl-cli replay` exits 3 strictly through the live reply
+     comparison (tampered != true, byte_exact=false, mismatch_seq=2, at least
+     one wire exchange observed).
+  5. Edits one nibble WITHOUT updating digests and asserts `pl-cli replay` exits 3
+     with tampered=true before hitting the wire.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pty
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +38,18 @@ import termios
 import threading
 import time
 from pathlib import Path
+
+
+def _compute_hashes(raw_lines: list[str]) -> tuple[str, str]:
+    body = "".join(line + "\n" for line in raw_lines[:-1]).encode("utf-8")
+    entries_sha = hashlib.sha256(body).hexdigest()
+    h = hashlib.sha256()
+    for line in raw_lines[1:-1]:
+        e = json.loads(line)
+        payload = bytes.fromhex(e["payload_hex"])
+        h.update(struct.pack(">BI", int(e["direction"]), len(payload)))
+        h.update(payload)
+    return entries_sha, h.hexdigest()
 
 
 def _handle_command(raw_line: str, state: dict[str, str]) -> str:
@@ -46,7 +69,13 @@ def _handle_command(raw_line: str, state: dict[str, str]) -> str:
     return f"ECHO {raw_line}\r\n"
 
 
-def _serve_fd(fd: int, stop_ev: threading.Event, state: dict[str, str]) -> None:
+def _serve_fd(
+    fd: int,
+    stop_ev: threading.Event,
+    state: dict[str, str],
+    observed: list[tuple[str, bytes]] | None = None,
+    obs_lock: threading.Lock | None = None,
+) -> None:
     buf = bytearray()
     while not stop_ev.is_set():
         r, _, _ = select.select([fd], [], [], 0.05)
@@ -66,7 +95,41 @@ def _serve_fd(fd: int, stop_ev: threading.Event, state: dict[str, str]) -> None:
             idx = buf.index(b"\n")
             raw_line = bytes(buf[:idx]).rstrip(b"\r").decode("utf-8", errors="replace")
             del buf[: idx + 1]
-            os.write(fd, _handle_command(raw_line, state).encode("utf-8"))
+            reply_bytes = _handle_command(raw_line, state).encode("utf-8")
+            if observed is not None:
+                if obs_lock is not None:
+                    with obs_lock:
+                        observed.append((raw_line, reply_bytes))
+                else:
+                    observed.append((raw_line, reply_bytes))
+            os.write(fd, reply_bytes)
+
+
+def _reset_responder(
+    state: dict[str, str] | None,
+    observed: list[tuple[str, bytes]] | None,
+    obs_lock: threading.Lock | None,
+) -> None:
+    if state is not None:
+        state["darkness"] = "10"
+    if observed is not None:
+        if obs_lock is not None:
+            with obs_lock:
+                observed.clear()
+        else:
+            observed.clear()
+
+
+def _snapshot_observed(
+    observed: list[tuple[str, bytes]] | None,
+    obs_lock: threading.Lock | None,
+) -> list[tuple[str, bytes]] | None:
+    if observed is None:
+        return None
+    if obs_lock is not None:
+        with obs_lock:
+            return list(observed)
+    return list(observed)
 
 
 def start_pty_responder():
@@ -79,9 +142,13 @@ def start_pty_responder():
     termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
     stop_ev = threading.Event()
     state = {"darkness": "10"}
-    t = threading.Thread(target=_serve_fd, args=(master_fd, stop_ev, state), daemon=True)
+    observed: list[tuple[str, bytes]] = []
+    obs_lock = threading.Lock()
+    t = threading.Thread(
+        target=_serve_fd, args=(master_fd, stop_ev, state, observed, obs_lock), daemon=True
+    )
     t.start()
-    return slave_path, stop_ev, t, master_fd, slave_fd
+    return slave_path, stop_ev, t, master_fd, slave_fd, state, observed, obs_lock
 
 
 def _find_free_port() -> int:
@@ -120,46 +187,132 @@ def check_roundtrip(
     uri: str,
     commands: list[str],
     plugin: str | None = None,
+    state: dict[str, str] | None = None,
+    observed: list[tuple[str, bytes]] | None = None,
+    obs_lock: threading.Lock | None = None,
 ) -> None:
     plugin_args = ["--plugin", plugin] if plugin else []
     n = len(commands)
+    exp_state = {"darkness": "10"}
+    expected_pairs: list[tuple[bytes, bytes]] = [
+        ((cmd + "\r\n").encode("utf-8"), _handle_command(cmd, exp_state).encode("utf-8"))
+        for cmd in commands
+    ]
+
     with tempfile.TemporaryDirectory(prefix=f"pl_real_rec_{label}_") as td:
         tmp = Path(td)
         cmd_file = tmp / "commands.txt"
         cmd_file.write_text("\n".join(commands) + "\n", encoding="utf-8", newline="\n")
         rec_file = tmp / "session.jsonl"
 
+        _reset_responder(state, observed, obs_lock)
         r_rec = run_cli(cli, ["--json"] + plugin_args + ["--commands", str(cmd_file), "record", str(rec_file), uri])
         if r_rec.returncode != 0:
             raise AssertionError(f"[{label}] record failed rc={r_rec.returncode}: {r_rec.stdout} {r_rec.stderr}")
-        rec_j = json.loads(r_rec.stdout)
-        assert rec_j["ok"] is True, rec_j
-        assert rec_j["commands"] == n, f"[{label}] expected commands={n}, got {rec_j['commands']}"
-        assert rec_j["entries"] == 2 * n, f"[{label}] expected entries={2 * n}, got {rec_j['entries']}"
+        rec_obs = _snapshot_observed(observed, obs_lock)
 
-        # Replay byte-for-byte
+        # Verify actual recording file on disk (not pl-cli's own summary report)
+        raw_bytes = rec_file.read_bytes()
+        assert b"\r\n" not in raw_bytes and raw_bytes.endswith(b"\n"), f"[{label}] expected LF-only JSONL"
+        lines = raw_bytes.decode("utf-8")[:-1].split("\n")
+        assert len(lines) == 2 * n + 2, f"[{label}] expected {2 * n + 2} lines on disk, got {len(lines)}"
+        hdr = json.loads(lines[0])
+        entry_objs = [json.loads(line) for line in lines[1:-1]]
+        ftr = json.loads(lines[-1])
+        assert hdr["record_type"] == "pl_session_header", hdr
+        assert hdr["format_version"] == 1, hdr
+        assert ftr["record_type"] == "pl_session_footer", ftr
+        assert len(entry_objs) == 2 * n, f"[{label}] expected {2 * n} entries on disk, got {len(entry_objs)}"
+        assert ftr["entry_count"] == 2 * n, ftr
+
+        exp_esha, exp_psha = _compute_hashes(lines)
+        assert exp_esha == ftr["entries_sha256"], f"[{label}] entries_sha256 mismatch"
+        assert exp_psha == ftr["payload_sha256"], f"[{label}] payload_sha256 mismatch"
+
+        for i, (exp_tx, exp_rx) in enumerate(expected_pairs):
+            tx_e = entry_objs[2 * i]
+            rx_e = entry_objs[2 * i + 1]
+            assert tx_e["direction"] == 0, tx_e
+            assert rx_e["direction"] == 1, rx_e
+            got_tx = bytes.fromhex(tx_e["payload_hex"])
+            got_rx = bytes.fromhex(rx_e["payload_hex"])
+            assert got_tx == exp_tx, f"[{label}] disk tx[{i}] mismatch: {got_tx!r} != {exp_tx!r}"
+            assert got_rx == exp_rx, f"[{label}] disk rx[{i}] mismatch: {got_rx!r} != {exp_rx!r}"
+
+        if rec_obs is not None:
+            assert len(rec_obs) == n, f"[{label}] expected {n} wire exchanges during record, got {len(rec_obs)}"
+            for i, (obs_cmd, obs_rx) in enumerate(rec_obs):
+                assert (obs_cmd + "\r\n").encode("utf-8") == expected_pairs[i][0], f"[{label}] wire record cmd[{i}] mismatch"
+                assert obs_rx == expected_pairs[i][1], f"[{label}] wire record rx[{i}] mismatch"
+
+        # Clean replay: verify responder wire exchanges match recorded Rx bytes byte-for-byte
+        _reset_responder(state, observed, obs_lock)
         r_rep = run_cli(cli, ["--json"] + plugin_args + ["replay", str(rec_file), uri])
         if r_rep.returncode != 0:
             raise AssertionError(f"[{label}] replay failed rc={r_rep.returncode}: {r_rep.stdout} {r_rep.stderr}")
-        rep_j = json.loads(r_rep.stdout)
-        assert rep_j["ok"] is True, rep_j
-        assert rep_j["byte_exact"] is True, rep_j
-        assert rep_j["exchanges_replayed"] == n, rep_j
-        assert rep_j["entries_verified"] == 2 * n, rep_j
+        rep_obs = _snapshot_observed(observed, obs_lock)
+        if rep_obs is not None:
+            assert len(rep_obs) == n, f"[{label}] expected {n} wire exchanges during replay, got {len(rep_obs)}"
+            for i, (obs_cmd, obs_rx) in enumerate(rep_obs):
+                exp_tx = bytes.fromhex(entry_objs[2 * i]["payload_hex"])
+                exp_rx = bytes.fromhex(entry_objs[2 * i + 1]["payload_hex"])
+                assert (obs_cmd + "\r\n").encode("utf-8") == exp_tx, f"[{label}] wire replay cmd[{i}] mismatch"
+                assert obs_rx == exp_rx, f"[{label}] wire replay rx[{i}] mismatch"
 
-        # Tamper 1 nibble in first Rx payload_hex -> MUST exit 3
-        lines = rec_file.read_text(encoding="utf-8").splitlines()
-        rx = json.loads(lines[2])
-        ph = rx["payload_hex"]
-        rx["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
-        lines[2] = json.dumps(rx, separators=(",", ":"))
-        tampered = tmp / "tampered.jsonl"
-        tampered.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-        r_bad = run_cli(cli, ["--json"] + plugin_args + ["replay", str(tampered), uri])
-        assert r_bad.returncode == 3, f"[{label}] expected exit 3 on edited recording, got {r_bad.returncode}: {r_bad.stdout}"
-        assert json.loads(r_bad.stdout)["ok"] is False
+        # Edited reply WITH recomputed SHA-256 digests -> MUST exit 3 through live reply comparison
+        edited_lines = list(lines)
+        rx0 = json.loads(edited_lines[2])
+        orig = bytearray(bytes.fromhex(rx0["payload_hex"]))
+        assert len(orig) > 3, f"[{label}] rx0 payload too short: {orig!r}"
+        orig[3] ^= 0x01
+        edited_bytes = bytes(orig)
+        rx0["payload_hex"] = edited_bytes.hex()
+        edited_lines[2] = json.dumps(rx0, separators=(",", ":"))
+        new_esha, new_psha = _compute_hashes(edited_lines)
+        ftr_mm = json.loads(edited_lines[-1])
+        ftr_mm["entries_sha256"] = new_esha
+        ftr_mm["payload_sha256"] = new_psha
+        edited_lines[-1] = json.dumps(ftr_mm, separators=(",", ":"))
+        assert _compute_hashes(edited_lines) == (new_esha, new_psha)
+        edited_file = tmp / "edited_reply.jsonl"
+        edited_file.write_bytes(("\n".join(edited_lines) + "\n").encode("utf-8"))
 
-    print(f"REAL_RECORD_REPLAY_OK transport={label} commands={n} exchanges={n} byte_exact=true tamper_exit=3")
+        _reset_responder(state, observed, obs_lock)
+        r_mm = run_cli(cli, ["--json"] + plugin_args + ["replay", str(edited_file), uri])
+        assert r_mm.returncode == 3, f"[{label}] expected exit 3 on edited reply, got {r_mm.returncode}: {r_mm.stdout}"
+        j_mm = json.loads(r_mm.stdout)
+        assert j_mm["ok"] is False, j_mm
+        assert j_mm.get("tampered") is not True, f"[{label}] edited reply tripped digest check instead of reply comparison: {j_mm}"
+        assert j_mm.get("byte_exact") is False, j_mm
+        assert j_mm.get("mismatch_seq") == 2, j_mm
+        assert bytes.fromhex(j_mm["actual_hex"]) == expected_pairs[0][1], j_mm
+        assert bytes.fromhex(j_mm["expected_hex"]) == edited_bytes, j_mm
+        mm_obs = _snapshot_observed(observed, obs_lock)
+        if mm_obs is not None:
+            assert len(mm_obs) >= 1, f"[{label}] expected live wire exchange before reply-mismatch exit"
+
+        # Digest tamper WITHOUT recomputing digests -> MUST exit 3 with tampered=true before hitting wire
+        tampered_lines = list(lines)
+        rx_dt = json.loads(tampered_lines[2])
+        ph = rx_dt["payload_hex"]
+        rx_dt["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+        tampered_lines[2] = json.dumps(rx_dt, separators=(",", ":"))
+        tampered_file = tmp / "tampered_digest.jsonl"
+        tampered_file.write_bytes(("\n".join(tampered_lines) + "\n").encode("utf-8"))
+
+        _reset_responder(state, observed, obs_lock)
+        r_dt = run_cli(cli, ["--json"] + plugin_args + ["replay", str(tampered_file), uri])
+        assert r_dt.returncode == 3, f"[{label}] expected exit 3 on digest tamper, got {r_dt.returncode}: {r_dt.stdout}"
+        j_dt = json.loads(r_dt.stdout)
+        assert j_dt["ok"] is False and j_dt.get("tampered") is True, j_dt
+        dt_obs = _snapshot_observed(observed, obs_lock)
+        if dt_obs is not None:
+            assert len(dt_obs) == 0, f"[{label}] digest tamper unexpectedly hit wire: {dt_obs}"
+
+    print(
+        f"REAL_RECORD_REPLAY_OK transport={label} commands={n} disk_records={2 * n} "
+        f"wire_exchanges={n} byte_exact=true reply_mismatch_exit=3 digest_tamper_exit=3"
+    )
 
 
 def check_rfc2217_ser2net(cli: str, plugin: str) -> None:
@@ -184,7 +337,11 @@ def check_rfc2217_ser2net(cli: str, plugin: str) -> None:
                 raise RuntimeError("socat PTY links did not appear")
             fd = os.open(pty_dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             state = {"darkness": "10"}
-            thr = threading.Thread(target=_serve_fd, args=(fd, stop_ev, state), daemon=True)
+            observed: list[tuple[str, bytes]] = []
+            obs_lock = threading.Lock()
+            thr = threading.Thread(
+                target=_serve_fd, args=(fd, stop_ev, state, observed, obs_lock), daemon=True
+            )
             thr.start()
 
             yaml_cfg = (
@@ -205,7 +362,10 @@ def check_rfc2217_ser2net(cli: str, plugin: str) -> None:
             time.sleep(0.15)
             uri = f"rfc2217:127.0.0.1:{port}@115200,8N1,none"
             cmds = ["@ID?", "@SET media.darkness=19", "@GET media.darkness", "@STAT?", "@RESET"]
-            check_roundtrip(cli, "rfc2217", uri, cmds, plugin=plugin)
+            check_roundtrip(
+                cli, "rfc2217", uri, cmds, plugin=plugin,
+                state=state, observed=observed, obs_lock=obs_lock,
+            )
         finally:
             stop_ev.set()
             if thr is not None:
@@ -235,10 +395,13 @@ def main() -> int:
         ap.error("pass --pty, --rfc2217, and/or --rfc2217-ser2net")
 
     if args.pty:
-        slave_path, stop_ev, thr, master_fd, slave_fd = start_pty_responder()
+        slave_path, stop_ev, thr, master_fd, slave_fd, state, observed, obs_lock = start_pty_responder()
         try:
             cmds = ["@ID?", "@SET media.darkness=29", "@GET media.darkness", "@STAT?"]
-            check_roundtrip(args.cli, "pty", f"serial:{slave_path}@115200,8N1,none", cmds)
+            check_roundtrip(
+                args.cli, "pty", f"serial:{slave_path}@115200,8N1,none", cmds,
+                state=state, observed=observed, obs_lock=obs_lock,
+            )
         finally:
             stop_ev.set()
             thr.join(timeout=2.0)

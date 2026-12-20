@@ -83,6 +83,7 @@ constexpr const char* kEthernetConfigSchema = R"json({
     "protocol": { "type": "string", "enum": ["tcp", "udp"] },
     "local_bind": { "type": "string" },
     "bind_interface": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "accept_any_peer": { "type": "boolean" },
     "keepalive": { "type": "boolean" },
     "virtual": { "type": "boolean" },
     "sim_mode": { "type": "string", "enum": ["none", "reference_printer", "echo"] }
@@ -103,6 +104,7 @@ struct EthernetInstance {
     std::string protocol{"tcp"};
     std::string local_bind;
     std::string bind_interface;
+    bool accept_any_peer{false};
     bool keepalive{true};
     bool is_virtual{false};
     std::string sim_mode{"none"};
@@ -110,11 +112,47 @@ struct EthernetInstance {
     std::mutex mu;
     bool opened{false};
     bool holds_ref_slot{false};
+    bool udp_connected{false};
     PlSocket sock{kInvalidSocket};
     sockaddr_storage udp_peer{};
     socklen_t udp_peer_len{0};
     std::deque<uint8_t> sim_rx;
 };
+
+static bool sockaddr_equal(const sockaddr* a, const sockaddr* b) {
+    if (!a || !b || a->sa_family != b->sa_family) return false;
+    if (a->sa_family == AF_INET) {
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(a);
+        const auto* sb = reinterpret_cast<const sockaddr_in*>(b);
+        return sa->sin_port == sb->sin_port && sa->sin_addr.s_addr == sb->sin_addr.s_addr;
+    }
+    if (a->sa_family == AF_INET6) {
+        const auto* sa = reinterpret_cast<const sockaddr_in6*>(a);
+        const auto* sb = reinterpret_cast<const sockaddr_in6*>(b);
+        return sa->sin6_port == sb->sin6_port &&
+               sa->sin6_scope_id == sb->sin6_scope_id &&
+               std::memcmp(&sa->sin6_addr, &sb->sin6_addr, sizeof(sa->sin6_addr)) == 0;
+    }
+    return false;
+}
+
+static bool parse_peer_host_port(std::string_view p, std::string& host, std::string& port) {
+    if (p.empty()) return false;
+    if (p.front() == '[') {
+        auto close_b = p.find(']');
+        if (close_b == std::string_view::npos || close_b == 1) return false;
+        auto after = p.substr(close_b + 1);
+        if (!after.starts_with(":") || after.size() < 2) return false;
+        host = std::string(p.substr(1, close_b - 1));
+        port = std::string(after.substr(1));
+        return !host.empty() && !port.empty();
+    }
+    auto c = p.rfind(':');
+    if (c == std::string_view::npos || c == 0 || c + 1 >= p.size()) return false;
+    host = std::string(p.substr(0, c));
+    port = std::string(p.substr(c + 1));
+    return true;
+}
 
 int32_t eth_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_len) {
     if (!uri_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
@@ -158,6 +196,14 @@ int32_t eth_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
             } else if (key == "bind_interface") {
                 if (val.size() > 64) return PL_ERR_INVALID_ARG;
                 cfg["bind_interface"] = std::string(val);
+            } else if (key == "accept_any_peer") {
+                if (val == "1" || val == "true") {
+                    cfg["accept_any_peer"] = true;
+                } else if (val == "0" || val == "false") {
+                    cfg["accept_any_peer"] = false;
+                } else {
+                    return PL_ERR_INVALID_ARG;
+                }
             } else {
                 return PL_ERR_INVALID_ARG;
             }
@@ -227,6 +273,12 @@ int32_t eth_validate_config(void*, const char* json_cfg, char* err_buf, size_t e
         }
 #endif
     }
+    if (auto* aap = j->find("accept_any_peer")) {
+        if (!aap->is_bool()) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid accept_any_peer");
+            return PL_ERR_INVALID_ARG;
+        }
+    }
     return PL_OK;
 }
 
@@ -243,6 +295,7 @@ int32_t eth_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     if (auto* v = j->find("protocol"); v && v->is_string()) inst->protocol = v->as_string();
     if (auto* v = j->find("local_bind"); v && v->is_string()) inst->local_bind = v->as_string();
     if (auto* v = j->find("bind_interface"); v && v->is_string()) inst->bind_interface = v->as_string();
+    if (auto* v = j->find("accept_any_peer"); v && v->is_bool()) inst->accept_any_peer = v->as_bool();
     if (auto* v = j->find("keepalive"); v && v->is_bool()) inst->keepalive = v->as_bool();
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     if (auto* v = j->find("sim_mode"); v && v->is_string()) {
@@ -361,6 +414,19 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
                 s = kInvalidSocket;
                 continue;
             }
+            if (!inst->accept_any_peer) {
+                if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) != 0) {
+                    last_err = last_sock_err();
+                    close_sock(s);
+                    s = kInvalidSocket;
+                    continue;
+                }
+                std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
+                std::memcpy(&inst->udp_peer, rp->ai_addr, rp->ai_addrlen);
+                inst->udp_peer_len = static_cast<socklen_t>(rp->ai_addrlen);
+                inst->udp_connected = true;
+                break;
+            }
             if (inst->local_bind.empty()) {
                 int brc = 0;
                 if (rp->ai_family == AF_INET) {
@@ -386,6 +452,7 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
             std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
             std::memcpy(&inst->udp_peer, rp->ai_addr, rp->ai_addrlen);
             inst->udp_peer_len = static_cast<socklen_t>(rp->ai_addrlen);
+            inst->udp_connected = false;
             break;
         }
         freeaddrinfo(res);
@@ -502,6 +569,7 @@ int32_t eth_close(PlTransportHandle h) {
     }
     std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
     inst->udp_peer_len = 0;
+    inst->udp_connected = false;
     inst->opened = false;
     return PL_OK;
 }
@@ -686,12 +754,38 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
         inst->sim_rx.insert(inst->sim_rx.end(), data, data + len);
         return PL_OK;
     }
+    if (inst->udp_connected) {
+        if (peer && peer[0] != '\0') {
+            std::string hst, prt;
+            if (!parse_peer_host_port(peer, hst, prt)) {
+                return PL_ERR_INVALID_ARG;
+            }
+            struct addrinfo hints{}, *res = nullptr;
+            hints.ai_family = (inst->udp_peer_len > 0) ? inst->udp_peer.ss_family : AF_UNSPEC;
+            hints.ai_socktype = SOCK_DGRAM;
+            if (getaddrinfo(hst.c_str(), prt.c_str(), &hints, &res) != 0 || !res) {
+                if (out_os_err) *out_os_err = last_sock_err();
+                return PL_ERR_INVALID_ARG;
+            }
+            bool matched = false;
+            for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+                if (sockaddr_equal(rp->ai_addr, reinterpret_cast<const sockaddr*>(&inst->udp_peer))) {
+                    matched = true;
+                    break;
+                }
+            }
+            freeaddrinfo(res);
+            if (!matched) {
+                return PL_ERR_INVALID_ARG;
+            }
+        }
+        auto rc = sock_send_nosigpipe(inst->sock, data, len);
+        if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
+        return PL_OK;
+    }
     if (peer && peer[0] != '\0') {
-        std::string_view p(peer);
-        auto c = p.rfind(':');
-        if (c != std::string_view::npos) {
-            std::string hst(p.substr(0, c));
-            std::string prt(p.substr(c + 1));
+        std::string hst, prt;
+        if (parse_peer_host_port(peer, hst, prt)) {
             struct addrinfo hints{}, *res = nullptr;
             hints.ai_family = (inst->udp_peer_len > 0) ? inst->udp_peer.ss_family : AF_UNSPEC;
             hints.ai_socktype = SOCK_DGRAM;
@@ -754,10 +848,21 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
     if (got < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
     *out_len = static_cast<size_t>(got);
     if (out_peer && peer_cap) {
-        char hostbuf[128] = {}, servbuf[16] = {};
-        if (getnameinfo(reinterpret_cast<sockaddr*>(&ss), slen, hostbuf, sizeof(hostbuf), servbuf, sizeof(servbuf),
-                        NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
-            std::snprintf(out_peer, peer_cap, "%s:%s", hostbuf, servbuf);
+        const sockaddr* src = nullptr;
+        socklen_t src_len = 0;
+        if (slen > 0) {
+            src = reinterpret_cast<const sockaddr*>(&ss);
+            src_len = slen;
+        } else if (inst->udp_peer_len > 0) {
+            src = reinterpret_cast<const sockaddr*>(&inst->udp_peer);
+            src_len = inst->udp_peer_len;
+        }
+        if (src) {
+            char hostbuf[128] = {}, servbuf[16] = {};
+            if (getnameinfo(src, src_len, hostbuf, sizeof(hostbuf), servbuf, sizeof(servbuf),
+                            NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+                std::snprintf(out_peer, peer_cap, "%s:%s", hostbuf, servbuf);
+            }
         }
     }
     return PL_OK;
