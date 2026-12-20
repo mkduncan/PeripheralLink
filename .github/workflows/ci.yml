@@ -146,14 +146,6 @@ jobs:
           python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
           & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_native_udp.exe"
           if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
-      - name: Self-Test Packaged Archive Verification Gate
-        if: ${{ matrix.run_java_jni == true }}
-        shell: pwsh
-        working-directory: PeripheralLink
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -193,6 +185,18 @@ jobs:
           if ($out17 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out17 -notmatch 'java\.version=17\.') {
             throw "Temurin 17 JNI check failed or wrong JVM version: $out17"
           }
+      - name: Self-Test Packaged Archive Verification Gate
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/verify_packaged_sdk.py --self-test `
+            --cli "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" `
+            --mcp "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe" `
+            --jni "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll" `
+            --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Setup Temurin 11 for Java JNI Test
         if: ${{ matrix.run_java_jni == true }}
         uses: actions/setup-java@v4
@@ -320,10 +324,20 @@ jobs:
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja, Clang 19, GCC 14 libstdc++ & python3-jsonschema
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14 python3-jsonschema
+      - name: Setup Temurin 17 for Packaged Archive JNI Self-Test
+        if: ${{ matrix.preset == 'linux-x64-modern' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
       - name: Configure & Build via CMake Preset
         working-directory: PeripheralLink
         run: |
-          cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }}
+          EXTRA_JAVA_FLAGS=""
+          if [ "${{ matrix.preset }}" = "linux-x64-modern" ]; then
+            EXTRA_JAVA_FLAGS="-DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+          fi
+          cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }} $EXTRA_JAVA_FLAGS
           cmake --build build/${{ matrix.preset }} --parallel 4
       - name: Run CTest, V2 TCP Oracle & CLI Record/Replay
         if: ${{ matrix.run_fuzz == false }}
@@ -337,7 +351,11 @@ jobs:
         if: ${{ matrix.preset == 'linux-x64-modern' }}
         working-directory: PeripheralLink
         run: |
-          python3 scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}/pl-cli" --repo-root . --contract-root ../PeripheralLink-Contract
+          python3 scripts/verify_packaged_sdk.py --self-test \
+            --cli "build/${{ matrix.preset }}/pl-cli" \
+            --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
+            --jni "build/${{ matrix.preset }}/libperipherallink_jni.so" \
+            --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.preset == 'linux-x64-modern' || matrix.preset == 'clang-san' }}
         working-directory: PeripheralLink
@@ -505,10 +523,20 @@ jobs:
           brew install ninja
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet jsonschema
+      - name: Setup Temurin 17 for Packaged Archive JNI Self-Test
+        if: ${{ matrix.preset == 'macos-arm64-modern' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
       - name: Configure, Build & Test (Preset)
         working-directory: PeripheralLink
         run: |
-          cmake --preset ${{ matrix.preset }} -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
+          EXTRA_JAVA_FLAGS=""
+          if [ "${{ matrix.preset }}" = "macos-arm64-modern" ]; then
+            EXTRA_JAVA_FLAGS="-DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
+          fi
+          cmake --preset ${{ matrix.preset }} -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python $EXTRA_JAVA_FLAGS
           cmake --build build/${{ matrix.preset }} --parallel 4
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           ./build/${{ matrix.preset }}/test_native_udp
@@ -520,7 +548,11 @@ jobs:
         if: ${{ matrix.preset == 'macos-arm64-modern' }}
         working-directory: PeripheralLink
         run: |
-          /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test --cli "build/${{ matrix.preset }}/pl-cli" --repo-root . --contract-root ../PeripheralLink-Contract
+          /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test \
+            --cli "build/${{ matrix.preset }}/pl-cli" \
+            --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
+            --jni "build/${{ matrix.preset }}/libperipherallink_jni.dylib" \
+            --repo-root . --contract-root ../PeripheralLink-Contract
 
   linux-installed-contract:
     name: Linux Installed Contract Package Consumer Check

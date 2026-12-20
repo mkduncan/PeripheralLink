@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -53,6 +54,130 @@ REQUIRED_META = (
     "LICENSE",
     "CHANGELOG.md",
 )
+
+JAVA_SRC_DIR = "bindings/java/src/io/github/mkduncan/peripherallink"
+REQUIRED_JAVA_SOURCES = (
+    f"{JAVA_SRC_DIR}/NativeBridge.java",
+    f"{JAVA_SRC_DIR}/PeripheralLink.java",
+    f"{JAVA_SRC_DIR}/PeripheralLinkException.java",
+    f"{JAVA_SRC_DIR}/PeripheralLinkJavaTest.java",
+)
+
+
+def _jni_rel_for_platform(platform: str) -> str:
+    p = platform.lower()
+    if p.startswith("windows"):
+        return "bin/peripherallink_jni.dll"
+    if p.startswith("macos") or p.startswith("darwin"):
+        return "lib/libperipherallink_jni.dylib"
+    return "lib/libperipherallink_jni.so"
+
+
+def _find_java_tool(tool: str) -> str | None:
+    exe = f"{tool}.exe" if sys.platform == "win32" else tool
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        cand = Path(java_home) / "bin" / exe
+        if cand.is_file():
+            return str(cand)
+    return shutil.which(tool)
+
+
+def _verify_packaged_mcp(mcp_path: Path, cwd: Path) -> list[str]:
+    errs: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_mcp_") as td:
+        audit_path = Path(td) / "audit.jsonl"
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "pl_send_command",
+                "arguments": {"uri": "sim-tcp:192.0.2.10:9100", "command": "@ID?", "idempotent": True},
+            }},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "pl_send_command",
+                "arguments": {"uri": "tcp:127.0.0.1:631", "command": "@ID?", "idempotent": True},
+            }},
+        ]
+        stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+        try:
+            proc = subprocess.run(
+                [str(mcp_path), "--quota", "8", "--audit-log", str(audit_path)],
+                cwd=str(cwd),
+                input=stdin_payload,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [f"packaged pl-mcp-server failed to run: {exc}"]
+        if proc.returncode != 0:
+            return [f"packaged pl-mcp-server exited rc={proc.returncode} stderr={proc.stderr.strip()!r}"]
+        try:
+            lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        except json.JSONDecodeError as exc:
+            return [f"packaged pl-mcp-server emitted invalid JSON: {exc}"]
+        if len(lines) != 4:
+            return [f"packaged pl-mcp-server expected 4 responses, got {len(lines)}"]
+        server_name = lines[0].get("result", {}).get("serverInfo", {}).get("name")
+        if server_name != "peripherallink-mcp":
+            errs.append(f"unexpected MCP serverInfo.name: {server_name!r}")
+        tools = lines[1].get("result", {}).get("tools", [])
+        tool_names = {t.get("name", "") for t in tools if isinstance(t, dict)}
+        req_tools = {"pl_list_providers", "pl_discover_devices", "pl_send_command", "pl_run_scenario", "pl_inject_fault"}
+        if len(tools) < 5 or not req_tools.issubset(tool_names):
+            errs.append(f"packaged MCP tools/list missing required tools: got {sorted(tool_names)}")
+        for tn in tool_names:
+            if "probe" in tn.lower() or "scan" in tn.lower():
+                errs.append(f"packaged MCP tools/list exposed disallowed probe/scan tool: {tn}")
+        r3 = lines[2].get("result", {})
+        if r3.get("isError") is True:
+            errs.append(f"packaged MCP virtual send failed: {r3}")
+        else:
+            try:
+                body = json.loads(r3["content"][0]["text"])
+                if "PL-REF-LP1" not in body.get("untrusted_device_output", "") or "UNTRUSTED_DEVICE_DATA" not in body.get("trust_boundary", ""):
+                    errs.append(f"packaged MCP virtual send missing expected reply/boundary: {body}")
+            except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+                errs.append(f"packaged MCP virtual send malformed payload: {exc}")
+        r4 = lines[3].get("result", {})
+        if r4.get("isError") is not True:
+            errs.append(f"packaged MCP physical send was not blocked: {r4}")
+    return errs
+
+
+def _verify_packaged_jni(extract_dir: Path, jni_rel: str) -> list[str]:
+    javac = _find_java_tool("javac")
+    java = _find_java_tool("java")
+    if not javac or not java:
+        return ["javac/java not found (set JAVA_HOME or install JDK 8+ to verify packaged JNI library)"]
+    jni_path = extract_dir / jni_rel
+    java_files = [str(extract_dir / rel) for rel in REQUIRED_JAVA_SOURCES]
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_jni_") as td:
+        classes_dir = Path(td) / "classes"
+        classes_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            comp = subprocess.run(
+                [javac, "--release", "8", "-d", str(classes_dir)] + java_files,
+                cwd=str(extract_dir),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if comp.returncode != 0:
+                return [f"javac failed compiling packaged Java bindings rc={comp.returncode} stderr={comp.stderr.strip()!r}"]
+            runp = subprocess.run(
+                [java, "-cp", str(classes_dir), "io.github.mkduncan.peripherallink.PeripheralLinkJavaTest", str(jni_path)],
+                cwd=str(extract_dir),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if runp.returncode != 0 or "JAVA_JNI_8PLUS_TEST_PASSED" not in runp.stdout:
+                return [f"packaged JNI test failed rc={runp.returncode} stdout={runp.stdout.strip()!r} stderr={runp.stderr.strip()!r}"]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [f"packaged JNI verification exception: {exc}"]
+    return []
 
 
 def _is_safe_relpath(name: str) -> bool:
@@ -144,6 +269,8 @@ def verify_archive(archive_path: Path, platform: str) -> tuple[bool, list[str]]:
 
     is_windows = platform.lower().startswith("windows")
     cli_rel = "bin/pl-cli.exe" if is_windows else "bin/pl-cli"
+    mcp_rel = "bin/pl-mcp-server.exe" if is_windows else "bin/pl-mcp-server"
+    jni_rel = _jni_rel_for_platform(platform)
 
     with tempfile.TemporaryDirectory(prefix="pl_pkg_verify_") as tmp_str:
         extract_dir = Path(tmp_str)
@@ -157,6 +284,20 @@ def verify_archive(archive_path: Path, platform: str) -> tuple[bool, list[str]]:
             errs.append(f"missing packaged CLI binary: {cli_rel}")
         elif not is_windows and not os.access(cli_path, os.X_OK):
             errs.append(f"packaged CLI binary is not executable: {cli_rel}")
+
+        mcp_path = extract_dir / mcp_rel
+        if not mcp_path.is_file():
+            errs.append(f"missing packaged MCP server binary: {mcp_rel}")
+        elif not is_windows and not os.access(mcp_path, os.X_OK):
+            errs.append(f"packaged MCP server binary is not executable: {mcp_rel}")
+
+        jni_path = extract_dir / jni_rel
+        if not jni_path.is_file():
+            errs.append(f"missing packaged JNI library: {jni_rel}")
+
+        for rel in REQUIRED_JAVA_SOURCES:
+            if not (extract_dir / rel).is_file():
+                errs.append(f"missing required Java source: {rel}")
 
         for rel in REQUIRED_PROFILES:
             p = extract_dir / rel
@@ -360,6 +501,17 @@ def verify_archive(archive_path: Path, platform: str) -> tuple[bool, list[str]]:
         if oracle_ok and cli_tcp_ok and proc.returncode != 0:
             errs.append(f"packaged simulate exited with non-zero rc={proc.returncode}")
 
+        if errs:
+            return False, errs
+
+        # 6. Packaged pl-mcp-server initialize, tools/list, virtual fence & physical block
+        errs.extend(_verify_packaged_mcp(mcp_path, extract_dir))
+        if errs:
+            return False, errs
+
+        # 7. Compile packaged Java sources (--release 8) and load unpacked JNI library
+        errs.extend(_verify_packaged_jni(extract_dir, jni_rel))
+
     return len(errs) == 0, errs
 
 
@@ -378,14 +530,35 @@ def _write_archive_from_stage(stage_dir: Path, archive_path: Path, use_zip: bool
                     tf.add(item, arcname=arc)
 
 
-def _populate_stage(stage_dir: Path, cli_path: Path, repo_root: Path, contract_root: Path, is_windows: bool) -> None:
+def _populate_stage(
+    stage_dir: Path,
+    cli_path: Path,
+    mcp_path: Path,
+    jni_path: Path,
+    repo_root: Path,
+    contract_root: Path,
+    platform: str,
+) -> None:
+    is_windows = platform.lower().startswith("windows")
     cli_dst = stage_dir / ("bin/pl-cli.exe" if is_windows else "bin/pl-cli")
     cli_dst.parent.mkdir(parents=True, exist_ok=True)
     cli_dst.write_bytes(cli_path.read_bytes())
     if not is_windows:
         os.chmod(cli_dst, 0o755)
 
-    for rel in REQUIRED_PROFILES + (
+    mcp_dst = stage_dir / ("bin/pl-mcp-server.exe" if is_windows else "bin/pl-mcp-server")
+    mcp_dst.parent.mkdir(parents=True, exist_ok=True)
+    mcp_dst.write_bytes(mcp_path.read_bytes())
+    if not is_windows:
+        os.chmod(mcp_dst, 0o755)
+
+    jni_dst = stage_dir / _jni_rel_for_platform(platform)
+    jni_dst.parent.mkdir(parents=True, exist_ok=True)
+    jni_dst.write_bytes(jni_path.read_bytes())
+    if not is_windows:
+        os.chmod(jni_dst, 0o755)
+
+    for rel in REQUIRED_PROFILES + REQUIRED_JAVA_SOURCES + (
         "schemas/device-profile.schema.json",
         "schemas/device-definition.schema.json",
         "models/reference-label-printer.json",
@@ -415,7 +588,7 @@ def _populate_stage(stage_dir: Path, cli_path: Path, repo_root: Path, contract_r
         dst.write_bytes(src.read_bytes())
 
 
-def run_self_test(cli_path: Path, repo_root: Path, contract_root: Path) -> int:
+def run_self_test(cli_path: Path, mcp_path: Path, jni_path: Path, repo_root: Path, contract_root: Path) -> int:
     if sys.platform == "win32":
         platform = "windows-x64"
         use_zip = True
@@ -429,16 +602,17 @@ def run_self_test(cli_path: Path, repo_root: Path, contract_root: Path) -> int:
         use_zip = False
         ext = ".tar.gz"
 
-    if not cli_path.is_file():
-        print(f"ERROR: self-test CLI binary not found: {cli_path}", file=sys.stderr)
-        return 2
+    for label, p in (("CLI", cli_path), ("MCP", mcp_path), ("JNI", jni_path)):
+        if not p.is_file():
+            print(f"ERROR: self-test {label} binary not found: {p}", file=sys.stderr)
+            return 2
 
     with tempfile.TemporaryDirectory(prefix="pl_pkg_selftest_") as tmp_str:
         tmp = Path(tmp_str)
 
         # 1. Clean archive must PASS
         clean_stage = tmp / "clean"
-        _populate_stage(clean_stage, cli_path, repo_root, contract_root, is_windows=use_zip)
+        _populate_stage(clean_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform)
         clean_arc = tmp / f"clean{ext}"
         _write_archive_from_stage(clean_stage, clean_arc, use_zip=use_zip)
         ok_clean, errs_clean = verify_archive(clean_arc, platform)
@@ -448,7 +622,7 @@ def run_self_test(cli_path: Path, repo_root: Path, contract_root: Path) -> int:
 
         # 2. Missing profile must FAIL naming reference-label-printer.json
         miss_stage = tmp / "missing_profile"
-        _populate_stage(miss_stage, cli_path, repo_root, contract_root, is_windows=use_zip)
+        _populate_stage(miss_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform)
         (miss_stage / "profiles/reference-label-printer.json").unlink()
         miss_arc = tmp / f"missing_profile{ext}"
         _write_archive_from_stage(miss_stage, miss_arc, use_zip=use_zip)
@@ -462,7 +636,7 @@ def run_self_test(cli_path: Path, repo_root: Path, contract_root: Path) -> int:
 
         # 3. Corrupt profile must FAIL
         corrupt_stage = tmp / "corrupt_profile"
-        _populate_stage(corrupt_stage, cli_path, repo_root, contract_root, is_windows=use_zip)
+        _populate_stage(corrupt_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform)
         (corrupt_stage / "profiles/generic-serial.json").write_text("{corrupt", encoding="utf-8")
         corrupt_arc = tmp / f"corrupt_profile{ext}"
         _write_archive_from_stage(corrupt_stage, corrupt_arc, use_zip=use_zip)
@@ -471,7 +645,29 @@ def run_self_test(cli_path: Path, repo_root: Path, contract_root: Path) -> int:
             print("SELF-TEST FAIL: corrupt-profile archive unexpectedly passed", file=sys.stderr)
             return 1
 
-    print("PACKAGED_ARCHIVE_SELF_TEST_OK (clean=pass, missing_profile=fail, corrupt_profile=fail)")
+        # 4. Missing pl-mcp-server must FAIL naming pl-mcp-server
+        miss_mcp_stage = tmp / "missing_mcp"
+        _populate_stage(miss_mcp_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform)
+        (miss_mcp_stage / ("bin/pl-mcp-server.exe" if use_zip else "bin/pl-mcp-server")).unlink()
+        miss_mcp_arc = tmp / f"missing_mcp{ext}"
+        _write_archive_from_stage(miss_mcp_stage, miss_mcp_arc, use_zip=use_zip)
+        ok_mm, errs_mm = verify_archive(miss_mcp_arc, platform)
+        if ok_mm or not any("pl-mcp-server" in e for e in errs_mm):
+            print(f"SELF-TEST FAIL: missing-mcp check failed: ok={ok_mm} errs={errs_mm}", file=sys.stderr)
+            return 1
+
+        # 5. Missing peripherallink_jni must FAIL naming peripherallink_jni
+        miss_jni_stage = tmp / "missing_jni"
+        _populate_stage(miss_jni_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform)
+        (miss_jni_stage / _jni_rel_for_platform(platform)).unlink()
+        miss_jni_arc = tmp / f"missing_jni{ext}"
+        _write_archive_from_stage(miss_jni_stage, miss_jni_arc, use_zip=use_zip)
+        ok_mj, errs_mj = verify_archive(miss_jni_arc, platform)
+        if ok_mj or not any("peripherallink_jni" in e for e in errs_mj):
+            print(f"SELF-TEST FAIL: missing-jni check failed: ok={ok_mj} errs={errs_mj}", file=sys.stderr)
+            return 1
+
+    print("PACKAGED_ARCHIVE_SELF_TEST_OK (clean=pass, missing_profile=fail, corrupt_profile=fail, missing_mcp=fail, missing_jni=fail)")
     return 0
 
 
@@ -481,14 +677,16 @@ def main() -> int:
     parser.add_argument("--platform", help="Target platform (e.g., windows-x64, linux-x64, macos-arm64)")
     parser.add_argument("--self-test", action="store_true", help="Run clean + planted-fault archive self-test")
     parser.add_argument("--cli", help="Path to built pl-cli binary (required with --self-test)")
+    parser.add_argument("--mcp", help="Path to built pl-mcp-server binary (required with --self-test)")
+    parser.add_argument("--jni", help="Path to built peripherallink_jni shared library (required with --self-test)")
     parser.add_argument("--repo-root", help="Path to PeripheralLink repo root (required with --self-test)")
     parser.add_argument("--contract-root", help="Path to PeripheralLink-Contract repo root (required with --self-test)")
     args = parser.parse_args()
 
     if args.self_test:
-        if not args.cli or not args.repo_root or not args.contract_root:
-            parser.error("--self-test requires --cli, --repo-root, and --contract-root")
-        return run_self_test(Path(args.cli), Path(args.repo_root), Path(args.contract_root))
+        if not args.cli or not args.mcp or not args.jni or not args.repo_root or not args.contract_root:
+            parser.error("--self-test requires --cli, --mcp, --jni, --repo-root, and --contract-root")
+        return run_self_test(Path(args.cli), Path(args.mcp), Path(args.jni), Path(args.repo_root), Path(args.contract_root))
 
     if not args.archive or not args.platform:
         parser.error("--archive and --platform are required unless --self-test is passed")
@@ -501,7 +699,8 @@ def main() -> int:
 
     print(
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
-        "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true record_replay_ok=true"
+        "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
+        "record_replay_ok=true mcp_tools_list_ok=true jni_load_ok=true"
     )
     return 0
 

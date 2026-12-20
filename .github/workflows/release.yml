@@ -151,6 +151,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --quiet jsonschema
+      - name: Setup Temurin 17 for JNI Build
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
       - name: Build, Test, Install & Archive (Unix)
         if: runner.os != 'Windows'
         env:
@@ -162,16 +167,21 @@ jobs:
           PYBIN="python3"
           if [ -x /tmp/pl-venv/bin/python ]; then PYBIN="/tmp/pl-venv/bin/python"; fi
 
-          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib
           cmake --build build-contract --parallel 4
           ctest --test-dir build-contract --output-on-failure
           cmake --install build-contract --prefix "$STAGE"
 
           cmake -S PeripheralLink -B build-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_PREFIX_PATH="$STAGE" \
             -DPython3_EXECUTABLE="$PYBIN" \
-            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
           cmake --install build-sdk --prefix "$STAGE"
@@ -179,27 +189,58 @@ jobs:
           cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
           cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
 
+          JNI_REL="lib/libperipherallink_jni.so"
+          if [ "$(uname -s)" = "Darwin" ]; then JNI_REL="lib/libperipherallink_jni.dylib"; fi
           test -x "$STAGE/bin/pl-cli"
+          test -x "$STAGE/bin/pl-mcp-server"
+          test -f "$STAGE/$JNI_REL"
+          test -f "$STAGE/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java"
           test -f "$STAGE/include/pl/c_api.h"
           test -f "$STAGE/include/pl/extension_abi.h"
           test -f "$STAGE/include/pl_contract/pl_contract_wire.h"
           test -f "$STAGE/include/pl_contract/pl_contract_defs.h"
 
           mkdir -p out meta
-          python3 - <<'PY'
-          import json, os, subprocess, sys
+          JNI_REL="$JNI_REL" python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
           plat = os.environ["PLAT"]
-          cli = "stage/bin/pl-cli"
-          if sys.platform.startswith("linux"):
-              out = subprocess.check_output(["ldd", cli], text=True)
-              deps = sorted({line.strip().split(" => ")[0].split(" (")[0].strip() for line in out.splitlines() if " => " in line or ".so" in line})
-              tool = "ldd"
-          else:
-              out = subprocess.check_output(["otool", "-L", cli], text=True)
-              deps = sorted({line.strip().split(" (")[0] for line in out.splitlines()[1:] if line.strip()})
-              tool = "otool -L"
+          jni_rel = os.environ["JNI_REL"]
+          targets = [
+              ("pl-cli", "bin/pl-cli", "application"),
+              ("pl-mcp-server", "bin/pl-mcp-server", "application"),
+              ("peripherallink_jni", jni_rel, "library"),
+          ]
+          deps = set()
+          shipped = []
+          tool = "ldd" if sys.platform.startswith("linux") else "otool -L"
+          for name, rel, ctype in targets:
+              p = os.path.join("stage", rel)
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              shipped.append({
+                  "name": name,
+                  "archive_path": rel,
+                  "type": ctype,
+                  "sha256": h,
+                  "bytes": os.path.getsize(p),
+              })
+              if sys.platform.startswith("linux"):
+                  out = subprocess.check_output(["ldd", p], text=True)
+                  for line in out.splitlines():
+                      if " => " in line or ".so" in line:
+                          dname = line.strip().split(" => ")[0].split(" (")[0].strip()
+                          if dname:
+                              deps.add(dname)
+              else:
+                  out = subprocess.check_output(["otool", "-L", p], text=True)
+                  lines = out.splitlines()[1:]
+                  if ctype == "library" and lines:
+                      lines = lines[1:]
+                  for line in lines:
+                      dname = line.strip().split(" (")[0].strip()
+                      if dname:
+                          deps.add(dname)
           with open(f"meta/deps-{plat}.json", "w", encoding="utf-8") as f:
-              json.dump({"platform": plat, "tool": tool, "dependencies": deps}, f, indent=2)
+              json.dump({"platform": plat, "tool": tool, "dependencies": sorted(deps), "shipped_binaries": shipped}, f, indent=2)
           PY
           SAFE_TAG="${TAG//\//-}"
           tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
@@ -214,15 +255,20 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "stage"
 
-          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib
           cmake --build build-contract --parallel 4
           ctest --test-dir build-contract --output-on-failure
           cmake --install build-contract --prefix "$stage"
 
           cmake -S PeripheralLink -B build-sdk -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
             "-DCMAKE_PREFIX_PATH=$stage" `
-            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
           cmake --install build-sdk --prefix "$stage"
@@ -231,13 +277,38 @@ jobs:
           Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
 
           if (-not (Test-Path "$stage/bin/pl-cli.exe")) { throw "Missing pl-cli.exe in staged install" }
+          if (-not (Test-Path "$stage/bin/pl-mcp-server.exe")) { throw "Missing pl-mcp-server.exe in staged install" }
+          if (-not (Test-Path "$stage/bin/peripherallink_jni.dll")) { throw "Missing peripherallink_jni.dll in staged install" }
+          if (-not (Test-Path "$stage/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java")) { throw "Missing Java sources in staged install" }
           if (-not (Test-Path "$stage/include/pl/c_api.h")) { throw "Missing public SDK header pl/c_api.h" }
           if (-not (Test-Path "$stage/include/pl_contract/pl_contract_wire.h")) { throw "Missing public contract header" }
 
           New-Item -ItemType Directory -Force -Path out, meta | Out-Null
-          $depOut = dumpbin /DEPENDENTS "$stage/bin/pl-cli.exe" | Out-String
-          $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
-          @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
+          $allDlls = New-Object System.Collections.Generic.HashSet[string]
+          $shipped = @()
+          foreach ($item in @(
+            @{ name="pl-cli"; rel="bin/pl-cli.exe"; type="application" },
+            @{ name="pl-mcp-server"; rel="bin/pl-mcp-server.exe"; type="application" },
+            @{ name="peripherallink_jni"; rel="bin/peripherallink_jni.dll"; type="library" }
+          )) {
+            $full = Join-Path $stage $item.rel
+            $depOut = dumpbin /DEPENDENTS $full | Out-String
+            foreach ($line in ($depOut -split "`r?`n")) {
+              $t = $line.Trim()
+              if ($t -match '^[A-Za-z0-9_.\-]+\.dll$') { [void]$allDlls.Add($t) }
+            }
+            $fi = Get-Item $full
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shipped += @{
+              name = $item.name
+              archive_path = $item.rel
+              type = $item.type
+              sha256 = $hash
+              bytes = $fi.Length
+            }
+          }
+          $dlls = @($allDlls | Sort-Object)
+          @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls; shipped_binaries = $shipped } | ConvertTo-Json -Depth 5 | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
           $safeTag = $env:TAG -replace '/', '-'
           Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$safeTag-$($env:PLAT).zip"
       - uses: actions/upload-artifact@v4
@@ -271,6 +342,11 @@ jobs:
         with:
           name: sdk-pkg-${{ matrix.platform }}
           path: pkg-dl
+      - name: Setup Temurin 17 for Packaged JNI Verification
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
       - name: Verify Unpacked Release Archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -316,11 +392,22 @@ jobs:
             --commit "${{ github.sha }}" \
             --ci-run-url "${{ needs.resolve-and-gate.outputs.ci_url }}"
           python3 - <<'PY'
-          import json
+          import json, re
           sbom = json.load(open("dist/sbom-peripherallink.cdx.json", encoding="utf-8"))
           bad = [c["name"] for c in sbom.get("components", []) if "(0x" in c.get("name", "")]
           assert not bad, f"SBOM component names contain load address: {bad}"
           print("SBOM_NAMES_CLEAN_OK")
+          for plat in ("windows-x64", "linux-x64", "macos-arm64"):
+              for bin_name in ("pl-cli", "pl-mcp-server", "peripherallink_jni"):
+                  matches = [
+                      c for c in sbom.get("components", [])
+                      if c.get("name") == bin_name
+                      and any(p.get("name") == "peripherallink:platform" and p.get("value") == plat for p in c.get("properties", []))
+                  ]
+                  assert len(matches) == 1, f"Expected 1 SBOM entry for {bin_name} on {plat}, got {len(matches)}"
+                  sha_hits = [h.get("content", "") for h in matches[0].get("hashes", []) if h.get("alg") == "SHA-256"]
+                  assert len(sha_hits) == 1 and re.fullmatch(r"[0-9a-f]{64}", sha_hits[0]), f"Bad SHA-256 for {bin_name} on {plat}: {sha_hits}"
+          print("SBOM_COMPONENTS_COMPLETE_OK")
           PY
           (cd dist && sha256sum -c SHA256SUMS.txt)
       - name: Attest Build Provenance
