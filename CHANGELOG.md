@@ -4,11 +4,21 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
 ### Changed behaviour
 - **Default UDP peer filtering restored (`src/providers/ethernet/ethernet_provider.cpp`, `tests/test_native_udp.cpp`):** Native `udp:` sockets once again `connect()` to the URI peer by default (restoring `v0.4.0` OS-kernel peer filtering so datagrams from any other sender are dropped and `send_to()` rejects mismatched peers with `PL_ERR_INVALID_ARG`), while routing `send_to()` for the connected peer through `send()` so macOS BSD sockets do not hit `EISCONN`. Users who need to receive from any sender or send to arbitrary peers must explicitly opt in with `?accept_any_peer=1` (or `?accept_any_peer=true`) in the URI or `"accept_any_peer": true` in JSON configuration.
 
+### Added
+- **C API & Extension ABI compatibility gate (`scripts/check_abi_compat.py`, `.github/workflows/ci.yml`):** Compares `include/pl/c_api.h` and `include/pl/extension_abi.h` against the baseline release (`v0.5.0`) using Clang AST/enum checks plus a generated C consumer compile check, with `--self-test` in the CI `hygiene` job. Proven on never-merged PR #38 (`10ca8c8`, run `50671919513`, job `156357675781`), which failed with 3 ABI violations on a planted incompatible change.
+- **Error-path coverage tests (`scripts/test_cli_errors.py`, `tests/test_core_serial_tcp.cpp`):** Raised merged `llvm-cov-19` line coverage from `74.80%` (`9989/13355`, `v0.5.0` `50616470773`) to `85%+` with zero code exclusions (`12/12` CTest).
+
 ### Fixed
 - **Real record/replay effect checks (`scripts/test_real_record_replay.py`):** Verifies the recorded JSONL file on disk (LF-only, header/footer, entry count, independently recomputed FIPS 180-4 SHA-256 digests, and every Tx/Rx byte sequence against the responder's expected output), records wire exchanges observed on the PTY / `ser2net` side during both `record` and `replay`, confirms an edited reply **with recomputed digests** exits `3` strictly through the live reply comparison (`tampered != true`, `byte_exact=false`, `mismatch_seq=2`, at least one wire exchange observed), and keeps the un-recomputed digest-tamper check exiting `3` before hitting the wire.
+- **Records, ledger & `v0.5.0` digests (`README.md`, `docs/VERIFICATION.md`, `verification/traceability-matrix.md`):** Recorded SDK `v0.5.0` CI/dry-run/release runs (`50616470773`, `50618128210`, `50618927645`) and all 6 verified asset digests, archived `coverage-summary-50616470773.json` and `coverage-summary-50670290478.json`, updated macOS CTest count to `12/12` and post-`0.5.0` run citations, recorded the dated `v0.5.0` release-note correction about UDP filtering, and documented `PeripheralLink-Virtualization` `v0.5.0` (`fb398fb`) runs and guest-only scope of the live non-`pl_vusb` WinUSB check.
+
+### Changed
+- **Version bump & sibling pin:** Bumped version from `0.5.0` to `0.5.1` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md`, tests, and docs. Updated `siblings.lock` to pin `mkduncan/PeripheralLink-Virtualization` `v0.5.0` (`fb398fbcb5be2d1b13bc42cfad9b35736cbd6370`).
 
 ## [0.5.0] - 2026-12-20
 
