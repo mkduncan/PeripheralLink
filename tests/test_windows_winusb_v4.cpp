@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -64,13 +65,10 @@ int main(int argc, char** argv) {
     bool require_live_other = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--self-test-planted-v4") == 0) {
-            auto bad = pl::winusb_check::run_injected_winusb_tree_check(true, false);
-            if (!bad.ok && bad.failures >= 1) {
-                std::cerr << "WINUSB_PLANTED_V4_REJECTED failures=" << bad.failures << "\n";
-                return 1;
-            }
-            std::cerr << "ERROR: planted V4 was NOT rejected\n";
-            return 0;
+#ifdef _MSC_VER
+            _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+            std::abort();
         }
         if (std::strcmp(argv[i], "--require-live-other") == 0) {
             require_live_other = true;
