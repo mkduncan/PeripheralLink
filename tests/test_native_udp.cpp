@@ -161,9 +161,11 @@ int main() {
     payloads.push_back(std::move(large1024));
 
     size_t total_bytes = 0;
-    for (const auto& p : payloads) {
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        const auto& p = payloads[i];
         std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(p.data()), p.size());
-        auto sr = dg->send_to(tx, peer_str, pl::Deadline::from_ms(2000));
+        const std::string target_peer = (i == 0) ? std::string{} : peer_str;
+        auto sr = dg->send_to(tx, target_peer, pl::Deadline::from_ms(2000));
         if (!sr) {
             (void)(*dev)->close();
             stop.store(true);
