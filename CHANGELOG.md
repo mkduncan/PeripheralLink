@@ -5,6 +5,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Strict WinUSB planted-V4 exit/marker gate & live non-`pl_vusb` check (`scripts/check_winusb_planted_v4.py`, `tests/test_windows_winusb_v4.cpp`, `.github/workflows/ci.yml`):** Added `scripts/check_winusb_planted_v4.py` requiring `--self-test-planted-v4` to exit with code **exactly `1`** AND emit `WINUSB_PLANTED_V4_REJECTED` (plus `--self-test-crash-gate` covering `0xC0000005`, exit `3` with marker, exit `1` without marker, and exit `0` with marker), replacing the prior loose `rc != 0` check in `ci.yml`. Extended `tests/test_windows_winusb_v4.cpp` with `--require-live-other`, `other_native_checked`, and a live planted-V4 check (`planted_v4_live_rejected`) when a live non-`pl_vusb` WinUSB device is discovered.
 - **PCI test identifier & hygiene scan (`tests/winusb_label_check.hpp`, `scripts/hygiene_scan.py`, `.github/workflows/ci.yml`):** Replaced the real PCI hardware ID in `tests/winusb_label_check.hpp` with the PCI-SIG reserved unassigned value `PCI\VEN_FFFF&DEV_FFFF\0&00000000&0&00`. Added a strict PCI Vendor ID allowlist (`0x0000`, `0xFFFF`, hex and JSON), per-commit/per-file git history diff scanning (single historical exemption for immutable `v0.3.1` commit `b8a750c:tests/winusb_label_check.hpp`), and `--self-test` (clean pass, planted real PCI vendor IDs fail, planted JSON PCI vendor ID fails, planted disallowed USB VID fails, temp-dir working-tree planted ID fails) to `scripts/hygiene_scan.py`, wired into the CI `hygiene` job.
 
 ### Changed
