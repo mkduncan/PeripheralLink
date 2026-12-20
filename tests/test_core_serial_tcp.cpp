@@ -1,12 +1,15 @@
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -804,6 +807,860 @@ void test_security_matcher_and_script_memory_cap() {
     CHECK(reparsed.has_value() && *reparsed == arr_copy && reparsed->as_array().size() == 64u);
 }
 
+void test_error_capability_and_uri_error_paths() {
+    using pl::ErrorCode;
+    const ErrorCode all_codes[] = {
+        ErrorCode::Ok, ErrorCode::InvalidArg, ErrorCode::NotFound, ErrorCode::AlreadyOpen,
+        ErrorCode::NotOpen, ErrorCode::Timeout, ErrorCode::Cancelled, ErrorCode::Busy,
+        ErrorCode::PermissionDenied, ErrorCode::Io, ErrorCode::Disconnected, ErrorCode::Stalled,
+        ErrorCode::Unsupported, ErrorCode::BufferTooSmall, ErrorCode::SchemaInvalid,
+        ErrorCode::Protocol, ErrorCode::Security, ErrorCode::ResourceLimit,
+        ErrorCode::VersionMismatch, ErrorCode::FlowDeadlock, ErrorCode::DeviceRemoved,
+        ErrorCode::DeliveryIndeterminate, ErrorCode::Internal
+    };
+    for (ErrorCode c : all_codes) {
+        CHECK(!pl::error_code_name(c).empty());
+    }
+    CHECK(pl::error_code_name(static_cast<ErrorCode>(-999)) == "UNKNOWN");
+
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V0) == "unverified");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V1) == "V1");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V2) == "V2");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V3) == "V3");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V4) == "V4");
+    CHECK(pl::fidelity_name(pl::FidelityLevel::V5) == "V5");
+    CHECK(pl::fidelity_name(static_cast<pl::FidelityLevel>(99)) == "unverified");
+
+    const pl::ConnectionState all_states[] = {
+        pl::ConnectionState::Disconnected, pl::ConnectionState::Connecting,
+        pl::ConnectionState::Probing, pl::ConnectionState::Connected,
+        pl::ConnectionState::ConnectedUnverified, pl::ConnectionState::Reconnecting,
+        pl::ConnectionState::Closing, pl::ConnectionState::Faulted
+    };
+    for (auto s : all_states) {
+        CHECK(!pl::connection_state_name(s).empty());
+    }
+    CHECK(pl::connection_state_name(static_cast<pl::ConnectionState>(99)) == "UNKNOWN");
+
+    const pl::DiagLevel all_levels[] = {
+        pl::DiagLevel::Trace, pl::DiagLevel::Debug, pl::DiagLevel::Info,
+        pl::DiagLevel::Warn, pl::DiagLevel::Error, pl::DiagLevel::Critical
+    };
+    for (auto l : all_levels) {
+        CHECK(!pl::diag_level_name(l).empty());
+    }
+    CHECK(pl::diag_level_name(static_cast<pl::DiagLevel>(99)) == "INFO");
+
+    CHECK(pl::Deadline::after(std::chrono::milliseconds(0)).duration_ms == 1u);
+    CHECK(pl::Deadline::after(std::chrono::milliseconds(999999)).duration_ms == pl::Deadline::kMaxMs);
+    CHECK(pl::Deadline::from_ms(0).duration_ms == pl::Deadline::kDefaultMs);
+    CHECK(pl::Deadline::from_ms(999999).duration_ms == pl::Deadline::kMaxMs);
+
+    const std::string too_long(2049, 'a');
+    const std::string bad_uris[] = {
+        "", too_long, "a b", "a\x1f" "b", "a\x7f" "b",
+        "a%", "a%1", "a%ZZ", "a%1G",
+        "a%00", "a%0A", "a%7F",
+        "a\xC2\x80", "a\xC2\x9F",
+        "a\xE2\x80\xA8", "a\xE2\x80\xAE", "a\xE2\x81\xA6", "a\xE2\x81\xA9",
+        "serial:../etc", "serial:/a/../b", "serial:/a/..", "serial:/a/..?q=1", "serial:/a/..#f"
+    };
+    for (const auto& u : bad_uris) {
+        auto vr = pl::validate_uri_envelope(u);
+        CHECK(!vr.has_value() && vr.error().code == ErrorCode::InvalidArg);
+    }
+    CHECK(pl::validate_uri_envelope("sim-tcp:192.0.2.10:9100?tag=a%20b").has_value());
+
+    /* Verify capability_name() across every orthogonal capability interface */
+    struct CapStub final : pl::IDevice, pl::IStream, pl::IDatagram, pl::IMessage,
+                           pl::IWriteOnlySink, pl::IUsbEndpoint, pl::IGattAttribute,
+                           pl::IRawFrame, pl::IManagement {
+        pl::DeviceIdentity id;
+        const pl::DeviceIdentity& identity() const noexcept override { return id; }
+        pl::ConnectionState state() const noexcept override { return pl::ConnectionState::Disconnected; }
+        std::vector<std::string> capabilities() const override { return {}; }
+        pl::VoidResult open(pl::Deadline, std::stop_token) override { return {}; }
+        pl::VoidResult close() override { return {}; }
+        pl::VoidResult reset(pl::Deadline) override { return {}; }
+        pl::ICapability* query_capability(std::string_view) noexcept override { return nullptr; }
+        pl::Result<size_t> write(std::span<const std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::Result<size_t> read(std::span<std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::VoidResult drain(pl::Deadline, std::stop_token) override { return {}; }
+        pl::VoidResult flush() override { return {}; }
+        pl::Result<size_t> available_bytes() const override { return 0; }
+        pl::Result<size_t> send_to(std::span<const std::byte>, std::string_view, pl::Deadline, std::stop_token) override { return 0; }
+        pl::Result<std::pair<size_t, std::string>> recv_from(std::span<std::byte>, pl::Deadline, std::stop_token) override {
+            return std::pair<size_t, std::string>{0, ""};
+        }
+        size_t max_datagram_size() const noexcept override { return 0; }
+        pl::Result<pl::MessageResponse> transact(const pl::MessageRequest&, pl::Deadline, std::stop_token) override {
+            return pl::MessageResponse{};
+        }
+        pl::Result<size_t> write_sink(std::span<const std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::VoidResult drain_sink(pl::Deadline, std::stop_token) override { return {}; }
+        pl::Result<pl::JsonValue> descriptors() const override { return pl::JsonValue::object(); }
+        pl::VoidResult claim_interface(uint8_t, uint8_t) override { return {}; }
+        pl::VoidResult release_interface(uint8_t) override { return {}; }
+        pl::Result<size_t> control_transfer(const pl::UsbControlSetup&, std::span<std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::Result<size_t> bulk_transfer(uint8_t, std::span<std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::Result<size_t> interrupt_transfer(uint8_t, std::span<std::byte>, pl::Deadline, std::stop_token) override { return 0; }
+        pl::VoidResult clear_halt(uint8_t) override { return {}; }
+        pl::Result<pl::JsonValue> discover_services(pl::Deadline) override { return pl::JsonValue::array(); }
+        pl::Result<std::vector<std::byte>> read_char(std::string_view, std::string_view, pl::Deadline) override {
+            return std::vector<std::byte>{};
+        }
+        pl::VoidResult write_char(std::string_view, std::string_view, std::span<const std::byte>, bool, pl::Deadline) override { return {}; }
+        pl::Result<pl::GattNotification> poll_notification(pl::Deadline, std::stop_token) override { return pl::GattNotification{}; }
+        pl::Result<pl::GattSecurityState> security_state() const override { return pl::GattSecurityState{}; }
+        pl::VoidResult replace_bond(pl::Deadline) override { return {}; }
+        uint16_t gatt_mtu() const noexcept override { return 23; }
+        pl::VoidResult send_frame(std::span<const std::byte>, uint16_t, pl::Deadline) override { return {}; }
+        pl::Result<std::pair<std::vector<std::byte>, uint16_t>> recv_frame(pl::Deadline, std::stop_token) override {
+            return std::pair<std::vector<std::byte>, uint16_t>{{}, uint16_t{0}};
+        }
+        uint32_t frame_mtu() const noexcept override { return 1500; }
+        pl::Result<pl::JsonValue> query(std::string_view, const pl::JsonValue&, pl::Deadline) override { return pl::JsonValue::object(); }
+    } stub;
+    CHECK(static_cast<pl::IDevice&>(stub).capability_name() == pl::cap::kDevice);
+    CHECK(static_cast<pl::IStream&>(stub).capability_name() == pl::cap::kStream);
+    CHECK(static_cast<pl::IDatagram&>(stub).capability_name() == pl::cap::kDatagram);
+    CHECK(static_cast<pl::IMessage&>(stub).capability_name() == pl::cap::kMessage);
+    CHECK(static_cast<pl::IWriteOnlySink&>(stub).capability_name() == pl::cap::kWriteOnlySink);
+    CHECK(static_cast<pl::IUsbEndpoint&>(stub).capability_name() == pl::cap::kUsbEndpoint);
+    CHECK(static_cast<pl::IGattAttribute&>(stub).capability_name() == pl::cap::kGattAttribute);
+    CHECK(static_cast<pl::IRawFrame&>(stub).capability_name() == pl::cap::kRawFrame);
+    CHECK(static_cast<pl::IManagement&>(stub).capability_name() == pl::cap::kManagement);
+}
+
+void test_diagnostics_bus_edge_and_redaction_paths() {
+    pl::DiagnosticsBus def_bus(0);
+    CHECK(!def_bus.payload_logging());
+    def_bus.set_payload_logging(true);
+    CHECK(def_bus.payload_logging());
+
+    pl::DiagnosticsBus bus(3);
+    bus.set_min_level(pl::DiagLevel::Warn);
+    CHECK(bus.min_level() == pl::DiagLevel::Warn);
+
+    std::vector<pl::DiagnosticEvent> seen;
+    uint64_t sink_id = bus.add_sink([&](const pl::DiagnosticEvent& ev) { seen.push_back(ev); });
+
+    bus.emit(pl::DiagLevel::Trace, "t", "op", "drop");
+    bus.emit(pl::DiagLevel::Debug, "t", "op", "drop");
+    bus.emit(pl::DiagLevel::Info, "t", "op", "drop");
+    CHECK(seen.empty());
+
+    bus.emit(pl::DiagLevel::Warn, "s1", "op1", "password=secret123 psk=pskval");
+    bus.emit(pl::DiagLevel::Error, "s2", "op2", "token=tok123");
+    bus.emit(pl::DiagLevel::Critical, "s3", "op3", "community=priv");
+    bus.emit(pl::DiagLevel::Warn, "s4", "op4", "Authorization: Bearer abcdef\r\n");
+    bus.emit(pl::DiagLevel::Error, "s5", "op5", "PASS myftppass");
+
+    CHECK(seen.size() == 5);
+    CHECK(bus.dropped_count() >= 2);
+    auto snap = bus.snapshot(2);
+    CHECK(snap.size() == 2);
+    auto j = snap[0].to_json();
+    CHECK(j.contains("seq") && j.contains("message"));
+
+    bus.remove_sink(sink_id);
+    bus.emit(pl::DiagLevel::Error, "s6", "op6", "after remove");
+    CHECK(seen.size() == 5);
+
+    auto polled = bus.poll(2);
+    CHECK(polled.size() == 2);
+    CHECK(polled[0].message.find("[REDACTED]") != std::string::npos);
+    bus.clear();
+    CHECK(bus.poll(10).empty());
+
+    std::string kv = pl::DiagnosticsBus::redact_sensitive(
+        "passphrase=abc password=def psk=ghi PASS jkl secret=mno token=pqr community=stu Authorization: Basic xyz\r\nnext");
+    CHECK(kv.find("abc") == std::string::npos && kv.find("def") == std::string::npos &&
+          kv.find("ghi") == std::string::npos && kv.find("jkl") == std::string::npos &&
+          kv.find("mno") == std::string::npos && kv.find("pqr") == std::string::npos &&
+          kv.find("stu") == std::string::npos && kv.find("xyz") == std::string::npos);
+
+    std::string js = pl::DiagnosticsBus::redact_sensitive(
+        R"({"passphrase":"a\"b","password":"pw","psk":"pk","secret":"sc","token":"tk","authorization":"au","community":"cm","token" x,"token":123})");
+    CHECK(js.find("a\\\"b") == std::string::npos && js.find("\"pw\"") == std::string::npos &&
+          js.find("\"pk\"") == std::string::npos && js.find("\"sc\"") == std::string::npos &&
+          js.find("\"tk\"") == std::string::npos && js.find("\"au\"") == std::string::npos &&
+          js.find("\"cm\"") == std::string::npos);
+}
+
+void test_c_api_comprehensive_and_error_paths() {
+    CHECK(pl_abi_version() == PL_C_ABI_VERSION);
+    CHECK(std::strcmp(pl_sdk_version(), "0.5.0") == 0);
+    CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
+    CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
+    CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);
+
+    CHECK(pl_context_create(nullptr) == PL_ERR_INVALID_ARG);
+    pl_context_destroy(nullptr);
+    pl_device_close(nullptr);
+    pl_session_destroy(nullptr);
+
+    pl_context_t ctx = nullptr;
+    CHECK(pl_context_create(&ctx) == PL_OK && ctx != nullptr);
+
+    /* pl_register_provider & pl_last_error_json */
+    CHECK(pl_register_provider(nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    CHECK(pl_register_provider(ctx, nullptr) == PL_ERR_INVALID_ARG);
+    PlProviderDescriptorV1 bad_desc{};
+    bad_desc.abi_version = 999u;
+    CHECK(pl_register_provider(ctx, &bad_desc) != PL_OK);
+    pl_last_error_json(nullptr, nullptr, nullptr);
+    size_t elen = 0;
+    pl_last_error_json(ctx, nullptr, &elen);
+    CHECK(elen > 10);
+    std::string ebuf(elen, '\0');
+    pl_last_error_json(ctx, ebuf.data(), &elen);
+    CHECK(ebuf.find("code_name") != std::string::npos);
+
+    /* pl_load_plugin */
+    CHECK(pl_load_plugin(nullptr, "x") == PL_ERR_INVALID_ARG);
+    CHECK(pl_load_plugin(ctx, nullptr) == PL_ERR_INVALID_ARG);
+    CHECK(pl_load_plugin(ctx, "/nonexistent/pl_missing_plugin.so") != PL_OK);
+
+    /* pl_list_providers_json */
+    CHECK(pl_list_providers_json(nullptr, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    size_t len = 0;
+    CHECK(pl_list_providers_json(ctx, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL && len > 2);
+    std::string jbuf(len, '\0');
+    CHECK(pl_list_providers_json(ctx, jbuf.data(), &len) == PL_OK);
+
+    /* pl_load_profile_file & pl_load_profile_json */
+    CHECK(pl_load_profile_file(nullptr, "x", nullptr, 0) == PL_ERR_INVALID_ARG);
+    CHECK(pl_load_profile_file(ctx, "/nonexistent/profile.json", nullptr, 0) == PL_ERR_NOT_FOUND);
+    char pid[64]{};
+    std::string ref_prof = std::string(PL_SOURCE_DIR) + "/profiles/reference-label-printer.json";
+    CHECK(pl_load_profile_file(ctx, ref_prof.c_str(), pid, sizeof(pid)) == PL_OK);
+    CHECK(std::strcmp(pid, "pl-ref-lp1") == 0);
+
+    CHECK(pl_load_profile_json(nullptr, "{}", nullptr, 0) == PL_ERR_INVALID_ARG);
+    CHECK(pl_load_profile_json(ctx, "{bad", nullptr, 0) != PL_OK);
+    CHECK(pl_load_profile_json(ctx, "{}", nullptr, 0) == PL_ERR_SCHEMA_INVALID);
+    pid[0] = '\0';
+    CHECK(pl_load_profile_json(ctx, R"({"profile_id":"capi-min","name":"CAPI Min"})", pid, sizeof(pid)) == PL_OK);
+    CHECK(std::strcmp(pid, "capi-min") == 0);
+
+    /* pl_discover_json */
+    CHECK(pl_discover_json(nullptr, nullptr, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    len = 0;
+    CHECK(pl_discover_json(ctx, nullptr, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL && len > 2);
+    jbuf.assign(len, '\0');
+    CHECK(pl_discover_json(ctx, "", jbuf.data(), &len) == PL_OK);
+    len = 0;
+    CHECK(pl_discover_json(ctx, R"({"transport_kind":"ethernet"})", nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+    jbuf.assign(len, '\0');
+    CHECK(pl_discover_json(ctx, R"({"transport_kind":"ethernet"})", jbuf.data(), &len) == PL_OK);
+    len = 0;
+    CHECK(pl_discover_json(ctx, "{not-json", nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+
+    /* pl_connect_uri, device info/caps, stream/sink */
+    pl_device_t dev = nullptr;
+    CHECK(pl_connect_uri(nullptr, "sim-tcp:192.0.2.10:9100", 500, &dev) == PL_ERR_INVALID_ARG);
+    CHECK(pl_connect_uri(ctx, "unknown-scheme://foo", 500, &dev) != PL_OK);
+    CHECK(pl_connect_uri(ctx, "sim-tcp:192.0.2.10:9100", 500, &dev) == PL_OK && dev != nullptr);
+
+    CHECK(pl_device_info_json(nullptr, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    len = 0;
+    CHECK(pl_device_info_json(dev, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+    jbuf.assign(len, '\0');
+    CHECK(pl_device_info_json(dev, jbuf.data(), &len) == PL_OK);
+
+    CHECK(pl_device_capabilities_json(nullptr, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    len = 0;
+    CHECK(pl_device_capabilities_json(dev, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+    jbuf.assign(len, '\0');
+    CHECK(pl_device_capabilities_json(dev, jbuf.data(), &len) == PL_OK);
+
+    size_t n = 0;
+    const uint8_t cmd[] = "@ID?\r\n";
+    uint8_t rx[128]{};
+    CHECK(pl_stream_write(nullptr, cmd, sizeof(cmd) - 1, &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_stream_write(dev, nullptr, 4, &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_stream_write(dev, cmd, sizeof(cmd) - 1, &n, 500) == PL_OK && n == sizeof(cmd) - 1);
+    CHECK(pl_stream_read(nullptr, rx, sizeof(rx), &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_stream_read(dev, nullptr, 4, &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_stream_read(dev, rx, sizeof(rx), &n, 500) == PL_OK && n > 0);
+    CHECK(pl_sink_write(dev, cmd, sizeof(cmd) - 1, &n, 500) == PL_ERR_UNSUPPORTED);
+
+    /* BLE provisioning unsupported on TCP */
+    CHECK(pl_ble_prov_get_status_json(nullptr, nullptr, nullptr, 200) == PL_ERR_INVALID_ARG);
+    CHECK(pl_ble_prov_get_status_json(dev, nullptr, &len, 200) == PL_ERR_UNSUPPORTED);
+    CHECK(pl_ble_prov_scan_json(nullptr, nullptr, nullptr, 200) == PL_ERR_INVALID_ARG);
+    CHECK(pl_ble_prov_scan_json(dev, nullptr, &len, 200) == PL_ERR_UNSUPPORTED);
+    CHECK(pl_ble_prov_set_config(nullptr, "s", "p", 3, 200) == PL_ERR_INVALID_ARG);
+    CHECK(pl_ble_prov_set_config(dev, "s", "p", 3, 200) == PL_ERR_UNSUPPORTED);
+    CHECK(pl_ble_prov_forget_config(nullptr, 200) == PL_ERR_INVALID_ARG);
+    CHECK(pl_ble_prov_forget_config(dev, 200) == PL_ERR_UNSUPPORTED);
+
+    /* Session API */
+    pl_session_t sess = nullptr;
+    CHECK(pl_session_create(nullptr, dev, "pl-ref-lp1", &sess) == PL_ERR_INVALID_ARG);
+    CHECK(pl_session_create(ctx, dev, "no-such-profile", &sess) == PL_ERR_NOT_FOUND);
+    CHECK(pl_session_create(ctx, dev, nullptr, &sess) == PL_OK && sess != nullptr);
+    pl_session_destroy(sess);
+    CHECK(pl_session_create(ctx, dev, "pl-ref-lp1", &sess) == PL_OK && sess != nullptr);
+
+    size_t rlen = 16;
+    CHECK(pl_session_command(nullptr, "@ID?", true, nullptr, &rlen, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_session_command(sess, "@ID?", true, nullptr, &rlen, 500) == PL_ERR_INVALID_ARG);
+    char rbuf[256]{};
+    rlen = sizeof(rbuf);
+    CHECK(pl_session_command(sess, "@ID?\r\n", true, rbuf, &rlen, 500) == PL_ERR_SECURITY);
+    rlen = 2;
+    CHECK(pl_session_command(sess, "@ID?", true, rbuf, &rlen, 500) == PL_ERR_BUFFER_TOO_SMALL && rlen > 2);
+    rlen = sizeof(rbuf);
+    CHECK(pl_session_command(sess, "@ID?", true, rbuf, &rlen, 500) == PL_OK && rlen > 0);
+
+    uint8_t dl[64]{};
+    CHECK(pl_session_download(nullptr, dl, sizeof(dl), 0, 0, 250) == PL_ERR_INVALID_ARG);
+    CHECK(pl_session_download(sess, nullptr, 16, 0, 0, 250) == PL_ERR_INVALID_ARG);
+    CHECK(pl_session_download(sess, dl, sizeof(dl), 0, 0, 200) == PL_OK);
+
+    CHECK(pl_session_poll_unsolicited(nullptr, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    len = 0;
+    CHECK(pl_session_poll_unsolicited(sess, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+    jbuf.assign(len, '\0');
+    CHECK(pl_session_poll_unsolicited(sess, jbuf.data(), &len) == PL_OK);
+
+    CHECK(pl_session_check_liveness(nullptr, 200) == PL_ERR_INVALID_ARG);
+    CHECK(pl_session_check_liveness(sess, 500) == PL_OK);
+    pl_session_destroy(sess);
+    pl_device_close(dev);
+
+    /* Parallel write-only sink */
+    pl_device_t pdev = nullptr;
+    CHECK(pl_connect_uri(ctx, "sim-parallel:LPT1", 500, &pdev) == PL_OK && pdev != nullptr);
+    CHECK(pl_sink_write(nullptr, cmd, 2, &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_sink_write(pdev, nullptr, 2, &n, 500) == PL_ERR_INVALID_ARG);
+    CHECK(pl_sink_write(pdev, cmd, sizeof(cmd) - 1, &n, 500) == PL_OK && n == sizeof(cmd) - 1);
+    CHECK(pl_stream_write(pdev, cmd, 2, &n, 500) == PL_ERR_UNSUPPORTED);
+    CHECK(pl_stream_read(pdev, rx, 2, &n, 500) == PL_ERR_UNSUPPORTED);
+    pl_device_close(pdev);
+
+    /* pl_connect_with_policy */
+    CHECK(pl_connect_with_policy(nullptr, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 500, &dev, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    CHECK(pl_connect_with_policy(ctx, "bad://", "pl-ref-lp1", 500, &dev, nullptr, nullptr) != PL_OK);
+    CHECK(pl_connect_with_policy(ctx, "sim-tcp:192.0.2.10:9100", "missing-prof", 500, &dev, nullptr, nullptr) == PL_ERR_NOT_FOUND);
+    size_t rep_len = 0;
+    CHECK(pl_connect_with_policy(ctx, "sim-serial:ref-lp1@115200,8N1,none", "pl-ref-lp1", 1000, &dev, nullptr, &rep_len) == PL_OK && dev != nullptr);
+    pl_device_close(dev);
+    CHECK(rep_len > 10);
+    std::string rep_buf(rep_len, '\0');
+    CHECK(pl_connect_with_policy(ctx, "sim-parallel:LPT1", "pl-ref-lp1", 1000, &dev, rep_buf.data(), &rep_len) == PL_OK && dev != nullptr);
+    pl_device_close(dev);
+    rep_len = 0;
+    CHECK(pl_connect_with_policy(ctx, "tcp:127.0.0.1:1", "pl-ref-lp1", 100, &dev, nullptr, &rep_len) == PL_ERR_IO);
+
+    /* BLE provisioning over simulated BLE device */
+    pl_device_t bdev = nullptr;
+    CHECK(pl_connect_uri(ctx, "ble:02:50:4C:00:00:01", 500, &bdev) == PL_OK && bdev != nullptr);
+    len = 0;
+    CHECK(pl_ble_prov_get_status_json(bdev, nullptr, &len, 500) == PL_ERR_BUFFER_TOO_SMALL && len > 2);
+    jbuf.assign(len, '\0');
+    CHECK(pl_ble_prov_get_status_json(bdev, jbuf.data(), &len, 500) == PL_OK);
+    len = 0;
+    CHECK(pl_ble_prov_scan_json(bdev, nullptr, &len, 500) == PL_ERR_BUFFER_TOO_SMALL && len > 2);
+    jbuf.assign(len, '\0');
+    CHECK(pl_ble_prov_scan_json(bdev, jbuf.data(), &len, 500) == PL_OK);
+    CHECK(pl_ble_prov_set_config(bdev, "LabNet", "LabPass123", 3, 500) == PL_OK);
+    CHECK(pl_ble_prov_forget_config(bdev, 500) == PL_OK);
+    pl_device_close(bdev);
+
+    /* pl_diag_poll_json */
+    CHECK(pl_diag_poll_json(nullptr, 10, nullptr, nullptr) == PL_ERR_INVALID_ARG);
+    len = 0;
+    CHECK(pl_diag_poll_json(ctx, 16, nullptr, &len) == PL_ERR_BUFFER_TOO_SMALL);
+    jbuf.assign(len, '\0');
+    CHECK(pl_diag_poll_json(ctx, 16, jbuf.data(), &len) == PL_OK);
+
+    pl_context_destroy(ctx);
+}
+
+void test_json_parser_and_schema_error_paths() {
+    /* dump() formatting for all types including non-finite double & control escapes */
+    pl::JsonValue root = pl::JsonValue::object();
+    root["n"] = nullptr;
+    root["b"] = false;
+    root["t"] = true;
+    root["i"] = static_cast<int64_t>(-42);
+    root["d"] = 1.25;
+    root["nan"] = std::numeric_limits<double>::quiet_NaN();
+    root["inf"] = std::numeric_limits<double>::infinity();
+    root["s"] = std::string("\"\\\b\f\n\r\t\x01");
+    pl::JsonValue a = pl::JsonValue::array();
+    a.push_back(1);
+    root["a"] = a;
+    std::string pretty = root.dump(2);
+    CHECK(pretty.find("\"nan\": null") != std::string::npos);
+    CHECK(pretty.find("\\u0001") != std::string::npos);
+    std::string compact = root.dump(-1);
+    CHECK(compact.find('\n') == std::string::npos);
+
+    /* ObjectBox copy/assign/self-assign/non-object accessors */
+    pl::JsonValue o1 = pl::JsonValue::object();
+    o1["k"] = "v";
+    pl::JsonValue o2 = pl::JsonValue::object();
+    o2 = o1;
+    CHECK(o1 == o2);
+    pl::JsonValue non_obj(42);
+    CHECK(!non_obj.contains("k"));
+    CHECK(non_obj.find("k") == nullptr);
+    CHECK(non_obj.as_object().empty());
+    non_obj["x"] = 7;
+    CHECK(non_obj.is_object() && non_obj["x"].as_int() == 7);
+
+    /* Valid escapes, UTF-8 BMP + surrogate pair, float/exponent, int64 overflow fallback */
+    auto u = pl::parse_json(R"(["\"\\\/\b\f\n\r\t","\u0041\u00E9\u20AC\uD83D\uDE00",0,-42,1.5e-2,1E+2,99999999999999999999999,{},[]])");
+    CHECK(u.has_value() && u->as_array().size() == 9);
+
+    /* Parse limits & malformed inputs */
+    CHECK(pl::parse_json("123456", pl::JsonLimits{8, 4, 16}).error().code == pl::ErrorCode::ResourceLimit);
+    CHECK(pl::parse_json("[1,2,3,4,5]", pl::JsonLimits{8, 64, 3}).error().code == pl::ErrorCode::ResourceLimit);
+    const char* bad_json[] = {
+        "", "   ", "123 x", "@", "tru", "fal", "nul",
+        "\"a\x01" "b\"", "\"\\", "\"\\q\"", "\"\\u12\"", "\"\\u12GG\"",
+        "\"\\uD83D\"", "\"\\uD83D\\u0041\"", "\"\\uDC00\"", "\"unterminated",
+        "-", "-a", "0.a", "1e", "1e+a", "1e500",
+        "[", "[1", "[1 2]",
+        "{1:2}", "{\"a\" 1}", "{\"a\":1", "{\"a\":1 \"b\":2}"
+    };
+    for (const char* bj : bad_json) {
+        auto r = pl::parse_json(bj);
+        CHECK(!r.has_value());
+    }
+
+    /* Schema validation keywords & error paths */
+    CHECK(pl::validate_json_schema(pl::JsonValue(true), pl::JsonValue(1)).valid);
+    CHECK(!pl::validate_json_schema(pl::JsonValue(false), pl::JsonValue(1)).valid);
+    CHECK(!pl::validate_json_schema(pl::JsonValue::object(), pl::JsonValue(1), 0).valid ||
+          pl::validate_json_schema(pl::JsonValue::object(), pl::JsonValue(1), 0).summary() == "OK");
+
+    auto depth_schema = pl::parse_json(R"({"properties":{"a":{"properties":{"b":{"type":"string"}}}}})");
+    auto depth_inst = pl::parse_json(R"({"a":{"b":"hi"}})");
+    CHECK(depth_schema && depth_inst);
+    CHECK(!pl::validate_json_schema(*depth_schema, *depth_inst, 1).valid);
+
+    auto ref_ok = pl::parse_json(R"({"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s"})");
+    CHECK(ref_ok && pl::validate_json_schema(*ref_ok, pl::JsonValue("ok")).valid);
+    auto ref_bad1 = pl::parse_json(R"({"$ref":"#/missing"})");
+    auto ref_bad2 = pl::parse_json(R"({"$ref":"http://example.invalid/s"})");
+    auto ref_bad3 = pl::parse_json(R"({"x":1,"$ref":"#/x/y"})");
+    CHECK(ref_bad1 && !pl::validate_json_schema(*ref_bad1, pl::JsonValue(1)).valid);
+    CHECK(ref_bad2 && !pl::validate_json_schema(*ref_bad2, pl::JsonValue(1)).valid);
+    CHECK(ref_bad3 && !pl::validate_json_schema(*ref_bad3, pl::JsonValue(1)).valid);
+
+    auto types_schema = pl::parse_json(R"({"type":["null","boolean","integer","number","string","array","object"]})");
+    CHECK(types_schema && pl::validate_json_schema(*types_schema, pl::JsonValue(nullptr)).valid);
+    CHECK(types_schema && pl::validate_json_schema(*types_schema, pl::JsonValue(3.0)).valid);
+    auto int_schema = pl::parse_json(R"({"type":"integer"})");
+    CHECK(int_schema && !pl::validate_json_schema(*int_schema, pl::JsonValue(3.5)).valid);
+    CHECK(int_schema && !pl::validate_json_schema(*int_schema, pl::JsonValue("nope")).valid);
+
+    auto full_schema = pl::parse_json(R"({
+        "type":"object",
+        "required":["c"],
+        "additionalProperties":false,
+        "properties":{
+            "c":{"const":"yes"},
+            "e":{"enum":["a","b"]},
+            "n":{"type":"number","minimum":1,"maximum":10},
+            "s":{"type":"string","minLength":2,"maxLength":4,"pattern":"^[a-z]+$"},
+            "p":{"type":"string","pattern":"[invalid"},
+            "arr":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"integer"}},
+            "ao":{"allOf":[{"type":"integer"},{"minimum":5}]},
+            "any":{"anyOf":[{"type":"string"},{"type":"boolean"}]},
+            "one":{"oneOf":[{"minimum":1},{"minimum":2}]}
+        }
+    })");
+    auto bad_inst = pl::parse_json(R"({
+        "extra":1,
+        "e":"z",
+        "n":0,
+        "s":"1",
+        "p":"abc",
+        "arr":[],
+        "ao":2,
+        "any":5,
+        "one":5
+    })");
+    CHECK(full_schema && bad_inst);
+    auto vr = pl::validate_json_schema(*full_schema, *bad_inst);
+    CHECK(!vr.valid && vr.errors.size() >= 6);
+    CHECK(!vr.summary().empty());
+    auto vr_s = pl::validate_json_schema(*pl::parse_json(R"({"maxLength":2,"pattern":"^[a-z]+$"})"), pl::JsonValue("abcd"));
+    CHECK(!vr_s.valid);
+    auto vr_a = pl::validate_json_schema(*pl::parse_json(R"({"maxItems":1})"), *pl::parse_json("[1,2]"));
+    CHECK(!vr_a.valid);
+    auto vr_n = pl::validate_json_schema(*pl::parse_json(R"({"maximum":2})"), pl::JsonValue(9));
+    CHECK(!vr_n.valid);
+    auto vr_c = pl::validate_json_schema(*pl::parse_json(R"({"const":"x"})"), pl::JsonValue("y"));
+    CHECK(!vr_c.valid);
+    auto vr_one0 = pl::validate_json_schema(*pl::parse_json(R"({"oneOf":[{"const":1},{"const":2}]})"), pl::JsonValue(3));
+    CHECK(!vr_one0.valid);
+}
+
+void test_simulator_fault_and_script_error_paths() {
+    pl::DeterministicRng rng(42);
+    CHECK(rng.next_u32_bound(0) == 0u);
+    CHECK(rng.next_u32_bound(1) == 0u);
+    CHECK(rng.next_u32_bound(10) < 10u);
+    CHECK(!rng.chance_ppm(0u));
+    CHECK(rng.chance_ppm(1000000u));
+    (void)rng.chance_ppm(500000u);
+    auto rsnap = rng.snapshot();
+    rng.restore(pl::JsonValue(7)); /* non-object ignored */
+    rng.restore(rsnap);
+
+    CHECK(!pl::FaultRule::from_json(pl::JsonValue(1)).has_value());
+    pl::FaultRule fr;
+    fr.target_device = "dev1";
+    fr.target_transport = "serial";
+    fr.kind = pl::FaultKind::Timeout;
+    fr.probability_ppm = 1000000u;
+    fr.delay_ms = 5;
+    fr.limit_bytes = 64;
+    fr.max_activations = 1;
+    fr.start_time_ns = 10;
+    fr.end_time_ns = 100;
+    fr.enabled = true;
+    auto fr_j = fr.to_json();
+    auto fr_rt = pl::FaultRule::from_json(fr_j);
+    CHECK(fr_rt.has_value() && fr_rt->target_device == "dev1" && fr_rt->max_activations == 1);
+    auto fr_def = pl::FaultRule::from_json(pl::JsonValue::object());
+    CHECK(fr_def.has_value() && fr_def->target_device == "*" && fr_def->target_transport == "*");
+
+    pl::FaultInjector inj(7);
+    inj.reseed(8);
+    pl::FaultRule dis = fr;
+    dis.rule_id = "disabled";
+    dis.enabled = false;
+    inj.add_rule(dis);
+    inj.add_rule(fr); /* auto rule_id */
+    CHECK(inj.rules().size() == 2);
+
+    pl::FaultRule matched;
+    CHECK(!inj.check_and_fire(pl::FaultKind::UsbStall, "dev1", "serial", 50));
+    CHECK(!inj.check_and_fire(pl::FaultKind::Timeout, "dev2", "serial", 50));
+    CHECK(!inj.check_and_fire(pl::FaultKind::Timeout, "dev1", "tcp", 50));
+    CHECK(!inj.check_and_fire(pl::FaultKind::Timeout, "dev1", "serial", 5));
+    CHECK(!inj.check_and_fire(pl::FaultKind::Timeout, "dev1", "serial", 200));
+    CHECK(inj.check_and_fire(pl::FaultKind::Timeout, "dev1", "serial", 50, &matched, "hit"));
+    CHECK(!inj.check_and_fire(pl::FaultKind::Timeout, "dev1", "serial", 50)); /* max_activations hit */
+    auto acts = inj.activations();
+    CHECK(acts.size() == 1 && !acts[0].to_json().dump().empty());
+    inj.clear_activations();
+    CHECK(inj.activations().empty());
+
+    auto fsnap = inj.snapshot();
+    inj.restore(pl::JsonValue(0));
+    inj.restore(fsnap);
+    CHECK(inj.remove_rule("disabled"));
+    CHECK(!inj.remove_rule("nonexistent"));
+    inj.clear_rules();
+    CHECK(inj.rules().empty());
+
+    /* SimulationEngine modes & snapshot/restore */
+    pl::SimulationEngine eng(123);
+    int ran = 0;
+    eng.schedule_at(-5, 1, "past", [&]() { ++ran; });
+    eng.schedule_after(-10, 2, "neg", [&]() { ++ran; });
+    eng.schedule_after(1000, 3, "later", [&]() { ++ran; });
+    CHECK(eng.pending_events() == 3);
+    eng.set_time_mode(pl::SimTimeMode::Real, 0.0);
+    CHECK(eng.advance_by_ns(-1) == 2);
+    eng.set_time_mode(pl::SimTimeMode::Accelerated, 10000.0);
+    CHECK(eng.advance_by_ns(2000) == 1);
+    eng.schedule_after(50, 1, "idle1", [&]() { ++ran; });
+    CHECK(eng.run_until_idle(1) == 1 && ran == 4);
+    auto esnap = eng.snapshot();
+    CHECK(!eng.restore(pl::JsonValue(3)).has_value());
+    CHECK(eng.restore(esnap).has_value());
+    eng.reset(456);
+    CHECK(eng.pending_events() == 0);
+
+    /* Sandbox script error & control paths */
+    const char* forbidden[] = {"os.", "io.", "system(", "popen(", "exec(", "socket(", "http://", "file://", "require("};
+    for (const char* bad : forbidden) {
+        auto r = eng.eval_sandbox_script(std::string("return ") + bad, {});
+        CHECK(!r.has_value() && r.error().code == pl::ErrorCode::Security);
+    }
+    std::string huge_script(256u * 1024u + 16u, '#');
+    CHECK(eng.eval_sandbox_script(huge_script, {}).error().code == pl::ErrorCode::ResourceLimit);
+    std::map<std::string, std::string> huge_env{{"k", std::string(256u * 1024u + 16u, 'x')}};
+    CHECK(eng.eval_sandbox_script("return ok", huge_env).error().code == pl::ErrorCode::ResourceLimit);
+    CHECK(eng.eval_sandbox_script("# c1\n# c2\n# c3\nreturn ok\n", {}, 2).error().code == pl::ErrorCode::ResourceLimit);
+    auto ok_sc = eng.eval_sandbox_script("# comment\r\n\r\nset a=1\r\nset a=2\r\nif a==9 return nope\r\nif a==2 return val=${a}:${missing}\r\n", {});
+    CHECK(ok_sc.has_value() && *ok_sc == "val=2:");
+    auto empty_sc = eng.eval_sandbox_script("# only comments\n", {});
+    CHECK(empty_sc.has_value() && empty_sc->empty());
+}
+
+void test_connection_policy_session_and_profile_error_paths() {
+    struct MockConnOps final : pl::IConnectionOps {
+        bool serial{true};
+        bool bt{false};
+        bool sink{false};
+        int open_calls{0};
+        int open_fail_before_ok{0};
+        pl::ErrorCode open_err{pl::ErrorCode::Busy};
+        bool probe_ok{false};
+        std::string probe_reply{"PL-REF-LP1"};
+        int probe_calls{0};
+        int match_on_probe{999};
+        int fail_reopen_at{-1};
+        bool is_serial() const noexcept override { return serial; }
+        bool is_bluetooth_serial() const noexcept override { return bt; }
+        bool is_write_only_sink() const noexcept override { return sink; }
+        pl::VoidResult try_open(const std::optional<pl::SerialSettings>&, pl::Deadline) override {
+            ++open_calls;
+            if (open_calls == fail_reopen_at) {
+                return std::unexpected(pl::Error::make(pl::ErrorCode::Io, "reopen fail"));
+            }
+            if (open_calls <= open_fail_before_ok) {
+                return std::unexpected(pl::Error::make(open_err, "open fail"));
+            }
+            return {};
+        }
+        void close_handle() override {}
+        pl::Result<std::string> run_readonly_probe(std::string_view, uint32_t) override {
+            ++probe_calls;
+            if (!probe_ok && probe_calls != match_on_probe) {
+                return std::unexpected(pl::Error::make(pl::ErrorCode::Timeout, "probe timeout"));
+            }
+            return probe_reply;
+        }
+        void sleep_ms(uint32_t) override {}
+    };
+
+    pl::ConnectionPolicy pol;
+    pl::DeviceProfile prof;
+    prof.profile_id = "p";
+    prof.name = "P";
+    prof.default_serial = pl::SerialSettings{9600, 8, 1, 'N', "none", false, false};
+    prof.serial_sweep_candidates = {
+        pl::SerialSettings{9600, 8, 1, 'N', "none", false, false},
+        pl::SerialSettings{19200, 8, 1, 'N', "none", false, false},
+        pl::SerialSettings{38400, 8, 1, 'N', "none", false, false}
+    };
+    pl::ConnectionPolicyConfig pcfg;
+    pcfg.max_open_retries = 1;
+    pcfg.initial_backoff_ms = 1;
+    pcfg.max_backoff_ms = 2;
+
+    /* Write-only sink retry, non-transient fail, cancelled */
+    {
+        MockConnOps ops;
+        ops.sink = true;
+        ops.open_fail_before_ok = 1;
+        auto o = pol.execute(ops, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500));
+        CHECK(o.connected && o.write_only && !o.to_json().dump().empty());
+        MockConnOps ops2;
+        ops2.sink = true;
+        ops2.open_fail_before_ok = 5;
+        ops2.open_err = pl::ErrorCode::PermissionDenied;
+        CHECK(!pol.execute(ops2, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500)).connected);
+        std::stop_source ss;
+        ss.request_stop();
+        CHECK(!pol.execute(ops2, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500), ss.get_token()).connected);
+    }
+    /* Primary retry, no-probe unverified, pattern variants, sweep match, fallback success/fail */
+    {
+        MockConnOps ops;
+        ops.open_fail_before_ok = 1;
+        ops.open_err = pl::ErrorCode::Timeout;
+        auto o1 = pol.execute(ops, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500));
+        CHECK(o1.connected && !o1.verified && o1.final_state == pl::ConnectionState::ConnectedUnverified);
+
+        prof.session.probe_command = "@ID?";
+        prof.session.probe_reply_pattern = "^PL.*LP1$|EXACT\\.OK|^PREFIX|SUFFIX$";
+        MockConnOps ops2;
+        ops2.match_on_probe = 2;
+        ops2.probe_reply = "PL-REF-LP1";
+        auto o2 = pol.execute(ops2, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500));
+        CHECK(o2.connected && o2.verified);
+
+        /* Sweep all fail + send-only fallback reopen success & failure */
+        prof.session.probe_reply_pattern = std::string(260, 'a');
+        MockConnOps ops3;
+        ops3.probe_ok = true;
+        auto o3 = pol.execute(ops3, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500));
+        CHECK(o3.connected && !o3.verified);
+
+        MockConnOps ops4;
+        ops4.probe_ok = false;
+        ops4.fail_reopen_at = 4;
+        auto o4 = pol.execute(ops4, prof, std::nullopt, pcfg, pl::Deadline::from_ms(500));
+        CHECK(!o4.connected && o4.final_state == pl::ConnectionState::Disconnected);
+    }
+
+    /* DeviceSession mock device error paths */
+    struct MockDev final : pl::IDevice, pl::IStream, pl::IWriteOnlySink {
+        bool has_stream{true};
+        bool has_sink{false};
+        int write_calls{0};
+        int fail_write_at{-1};
+        int zero_write_at{-1};
+        int read_calls{0};
+        pl::ErrorCode read_err{pl::ErrorCode::Timeout};
+        bool read_replies{false};
+        std::string reply_text{"ECHO\r\n!UNSOL\r\nREPLY\r\n"};
+        pl::DeviceIdentity id;
+        const pl::DeviceIdentity& identity() const noexcept override { return id; }
+        pl::ConnectionState state() const noexcept override { return pl::ConnectionState::Connected; }
+        std::vector<std::string> capabilities() const override { return {}; }
+        pl::VoidResult open(pl::Deadline, std::stop_token) override { return {}; }
+        pl::VoidResult close() override { return {}; }
+        pl::VoidResult reset(pl::Deadline) override { return {}; }
+        pl::ICapability* query_capability(std::string_view n) noexcept override {
+            if (n == pl::cap::kStream && has_stream) return static_cast<pl::IStream*>(this);
+            if (n == pl::cap::kWriteOnlySink && has_sink) return static_cast<pl::IWriteOnlySink*>(this);
+            return nullptr;
+        }
+        pl::Result<size_t> write(std::span<const std::byte> d, pl::Deadline, std::stop_token) override {
+            ++write_calls;
+            if (write_calls == fail_write_at) return std::unexpected(pl::Error::make(pl::ErrorCode::Io, "io"));
+            if (write_calls == zero_write_at) return 0;
+            return write_calls == 1 && d.size() > 2 ? 2 : d.size();
+        }
+        pl::Result<size_t> read(std::span<std::byte> b, pl::Deadline, std::stop_token) override {
+            ++read_calls;
+            if (!read_replies) return std::unexpected(pl::Error::make(read_err, "read fail"));
+            if (read_calls == 1) {
+                size_t n = std::min(b.size(), reply_text.size());
+                std::memcpy(b.data(), reply_text.data(), n);
+                return n;
+            }
+            return std::unexpected(pl::Error::make(pl::ErrorCode::Timeout, "idle"));
+        }
+        pl::VoidResult drain(pl::Deadline, std::stop_token) override { return {}; }
+        pl::VoidResult flush() override { return {}; }
+        pl::Result<size_t> available_bytes() const override { return 0; }
+        pl::Result<size_t> write_sink(std::span<const std::byte> d, pl::Deadline, std::stop_token) override {
+            ++write_calls;
+            if (write_calls == fail_write_at) return std::unexpected(pl::Error::make(pl::ErrorCode::Io, "sink io"));
+            if (write_calls == zero_write_at) return 0;
+            return write_calls == 1 && d.size() > 2 ? 2 : d.size();
+        }
+        pl::VoidResult drain_sink(pl::Deadline, std::stop_token) override { return {}; }
+    };
+
+    pl::DiagnosticsBus diag(64);
+    pl::ProfileSessionConfig scfg;
+    scfg.echo_enabled = true;
+    scfg.unsolicited_prefix = "!";
+    scfg.idle_gap_ms = 5;
+    scfg.first_byte_timeout_ms = 20;
+    scfg.reply_hard_cap_ms = 50;
+
+    {
+        MockDev d;
+        d.has_stream = false;
+        d.has_sink = false;
+        pl::DeviceSession s(d, scfg, &diag);
+        CHECK(s.send_command("BAD\n", true, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Security);
+        CHECK(s.send_command("OK", true, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Unsupported);
+        CHECK(s.send_command_with_binary("H", {}, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Unsupported);
+        CHECK(s.bulk_download("B", {}, {}, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Unsupported);
+        CHECK(s.poll_monitor(10).error().code == pl::ErrorCode::Unsupported);
+    }
+    {
+        MockDev d;
+        d.has_stream = false;
+        d.has_sink = true;
+        d.fail_write_at = 2;
+        pl::DeviceSession s(d, scfg, &diag);
+        CHECK(s.send_command("HELLO", false, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::DeliveryIndeterminate);
+        d.write_calls = 0;
+        d.fail_write_at = -1;
+        d.zero_write_at = 2;
+        CHECK(s.send_command("HELLO", false, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::DeliveryIndeterminate);
+        d.write_calls = 0;
+        d.zero_write_at = -1;
+        pl::BulkDownloadOptions bo;
+        bo.chunk_bytes = 64;
+        bo.pace_ms = 1;
+        std::vector<std::byte> payload(128, std::byte{0x41});
+        CHECK(s.bulk_download("BEGIN", payload, bo, pl::Deadline::from_ms(500)).has_value());
+    }
+    {
+        MockDev d;
+        d.id.serial_number = "OLD";
+        d.id.topology_key = "topo";
+        d.fail_write_at = 2;
+        pl::DeviceSession s(d, scfg, &diag);
+        CHECK(s.send_command("ECHO", false, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::DeliveryIndeterminate);
+        d.write_calls = 0;
+        d.fail_write_at = -1;
+        d.read_err = pl::ErrorCode::Disconnected;
+        CHECK(s.send_command("ECHO", false, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::DeliveryIndeterminate);
+        d.write_calls = 0;
+        d.read_err = pl::ErrorCode::Cancelled;
+        CHECK(s.send_command("ECHO", true, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Cancelled);
+        d.write_calls = 0;
+        d.read_calls = 0;
+        d.read_replies = true;
+        int cb_hits = 0;
+        s.set_unsolicited_callback([&](std::string_view) { ++cb_hits; });
+        auto ok = s.send_command("ECHO", true, pl::Deadline::from_ms(200));
+        CHECK(ok.has_value() && ok->echo_stripped && ok->reply == "REPLY" && cb_hits == 1);
+        d.read_replies = false;
+        d.read_err = pl::ErrorCode::Timeout;
+        CHECK(s.check_liveness(pl::Deadline::from_ms(50)).error().code == pl::ErrorCode::Timeout);
+        std::vector<std::byte> bin(4, std::byte{0x01});
+        CHECK(s.send_command_with_binary("BIN\n", bin, pl::Deadline::from_ms(100)).error().code == pl::ErrorCode::Security);
+        d.read_calls = 0;
+        d.read_replies = true;
+        CHECK(s.send_command_with_binary("BIN", bin, pl::Deadline::from_ms(200)).has_value());
+        CHECK(s.poll_monitor(10).has_value());
+
+        MockDev d2;
+        s.rebind_device(d2);
+        pl::BulkDownloadOptions bo;
+        bo.chunk_bytes = 64;
+        bo.expect_reboot = true;
+        bo.reboot_wait_ms = 1;
+        bo.on_reconnect = [](std::string_view, pl::Deadline) -> pl::Result<pl::DevicePtr> {
+            auto nd = std::make_unique<MockDev>();
+            nd->id.serial_number = "NEW";
+            return pl::DevicePtr(std::move(nd));
+        };
+        auto dl = s.bulk_download("FW", bin, bo, pl::Deadline::from_ms(200));
+        CHECK(dl.has_value() && dl->reconnected_after_reboot && dl->current_serial == "NEW");
+    }
+
+    /* ProfileStore & DeviceProfile error paths */
+    CHECK(!pl::SerialSettings::from_json(pl::JsonValue(1)).has_value());
+    CHECK(!pl::SerialSettings::from_json(*pl::parse_json(R"({"baud_rate":0})")).has_value());
+    CHECK(!pl::SerialSettings::from_json(*pl::parse_json(R"({"data_bits":9})")).has_value());
+    auto ss15 = pl::SerialSettings::from_json(*pl::parse_json(R"({"stop_bits":1.5,"rs485":true})"));
+    CHECK(ss15.has_value() && ss15->stop_bits == 15 && ss15->format().find("1.5") != std::string::npos);
+
+    CHECK(!pl::DeviceProfile::from_json(pl::JsonValue(1)).has_value());
+    CHECK(!pl::DeviceProfile::from_json(*pl::parse_json(R"({"profile_id":"x"})")).has_value());
+    auto dp = pl::DeviceProfile::from_json(*pl::parse_json(R"({
+        "profile_id":"ext1","name":"Ext1","category":"generic",
+        "identification":{"usb_vid_pids":[{"vid":"0x1209","pid":"0x0001"}],"usb_classes":[7]},
+        "http_mapping":{"enabled":true,"chunked_header":{"name":"X-C","value":"1"},"fixed_buffer_workaround":{"request_chunked_encoding":true}}
+    })"));
+    CHECK(dp.has_value() && dp->is_generic && dp->http_mapping.request_chunked && !dp->to_json().dump().empty());
+    pl::DeviceIdentity mid;
+    mid.usb_vid = 0x1209;
+    mid.usb_pid = 0x0001;
+    CHECK(dp->matches(mid));
+
+    pl::ProfileStore ps;
+    CHECK(!ps.load_schema_file("/nonexistent/schema.json").has_value());
+    CHECK(ps.load_schema_file(std::string(PL_SOURCE_DIR) + "/schemas/device-profile.schema.json").has_value());
+    CHECK(!ps.load_profile_file("/nonexistent/profile.json").has_value());
+    CHECK(!ps.get("nope").has_value());
+    ps.register_builtin_profiles();
+    CHECK(ps.match_best(mid).has_value());
+}
+
 } // namespace
 
 int main() {
@@ -819,6 +1676,12 @@ int main() {
     test_capability_gating_and_fidelity_defaults();
     test_c_abi_close_device_before_session_no_uaf();
     test_security_matcher_and_script_memory_cap();
+    test_error_capability_and_uri_error_paths();
+    test_diagnostics_bus_edge_and_redaction_paths();
+    test_c_api_comprehensive_and_error_paths();
+    test_json_parser_and_schema_error_paths();
+    test_simulator_fault_and_script_error_paths();
+    test_connection_policy_session_and_profile_error_paths();
 
     if (g_fail > 0) {
         std::cerr << "Core serial/TCP test suite FAILED with " << g_fail << " error(s).\n";
