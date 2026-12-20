@@ -214,6 +214,16 @@ int32_t eth_validate_config(void*, const char* json_cfg, char* err_buf, size_t e
             if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid bind_interface");
             return PL_ERR_INVALID_ARG;
         }
+#if !defined(__linux__)
+        auto* virt = j->find("virtual");
+        const bool is_virt = (virt && virt->is_bool() && virt->as_bool());
+        if (!is_virt) {
+            if (err_buf && err_cap) {
+                std::snprintf(err_buf, err_cap, "bind_interface is only supported on Linux (SO_BINDTODEVICE)");
+            }
+            return PL_ERR_UNSUPPORTED;
+        }
+#endif
     }
     return PL_OK;
 }

@@ -44,6 +44,7 @@ struct CliOptions {
     std::string profile_id{"pl-ref-lp1"};
     std::string profile_file;
     std::string plugin_path;
+    std::string commands_file;
     uint32_t timeout_ms{2000};
     bool has_probe{false};
     std::string probe_cidr;
@@ -78,6 +79,9 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--plugin") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --plugin"; break; }
             opt.plugin_path = argv[++i];
+        } else if (a == "--commands") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --commands"; break; }
+            opt.commands_file = argv[++i];
         } else if (a == "--timeout") {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.timeout_ms)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --timeout"; break;
@@ -131,7 +135,7 @@ void print_usage() {
               << "  virtual <list|create|remove> Manage virtual devices\n"
               << "  fault <inject|list>          Inject or list deterministic simulator faults\n"
               << "  scenario run                 Execute multi-interface reference scenario\n"
-              << "  record <file> [uri]          Record a deterministic reference session with SHA-256 integrity footer\n"
+              << "  record <file> [uri]          Record a session (--commands <file> for user commands) with SHA-256 footer\n"
               << "  replay <file> [uri]          Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify                       Run Provider Conformance Kit across registered providers\n"
@@ -554,6 +558,49 @@ int main(int argc, char** argv) {
         auto rec_hub = pl::SimulationHub::create_default(sim_seed);
         pl::ProviderRegistry rec_reg(rec_diag);
         register_all_builtin_providers(rec_reg, rec_hub);
+        if (!opt.plugin_path.empty()) {
+            auto plg = rec_reg.load_plugin(opt.plugin_path);
+            if (!plg) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "record"; err["error"] = "Failed to load plugin: " + plg.error().message;
+                print_result(err, opt.json_output, "ERROR: failed to load plugin: " + plg.error().message);
+                return 1;
+            }
+        }
+
+        std::vector<std::string> cmds;
+        if (!opt.commands_file.empty()) {
+            std::ifstream cf(opt.commands_file, std::ios::binary);
+            if (!cf) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "record";
+                err["error"] = "Cannot open commands file: " + opt.commands_file;
+                print_result(err, opt.json_output, "ERROR: cannot open commands file: " + opt.commands_file);
+                return 2;
+            }
+            std::string line;
+            while (std::getline(cf, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+                cmds.push_back(line + "\r\n");
+            }
+            if (cmds.empty()) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "record";
+                err["error"] = "Commands file contains no commands: " + opt.commands_file;
+                print_result(err, opt.json_output, "ERROR: commands file is empty: " + opt.commands_file);
+                return 2;
+            }
+        } else {
+            cmds = {
+                "@ID?\r\n",
+                "@STAT?\r\n",
+                "@SET media.darkness=22\r\n",
+                "@GET media.darkness\r\n",
+                "@PRINT 2\r\n",
+                "@STAT?\r\n"
+            };
+        }
 
         auto dev = rec_reg.create_from_uri(uri);
         if (!dev) {
@@ -578,14 +625,6 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        const std::vector<std::string> cmds = {
-            "@ID?\r\n",
-            "@STAT?\r\n",
-            "@SET media.darkness=22\r\n",
-            "@GET media.darkness\r\n",
-            "@PRINT 2\r\n",
-            "@STAT?\r\n"
-        };
         pl::TrafficRecorder recorder(1024);
         recorder.set_redact_credentials(true);
         size_t tx_bytes = 0;
@@ -696,6 +735,15 @@ int main(int argc, char** argv) {
         auto rep_hub = pl::SimulationHub::create_default(loaded->meta.sim_seed);
         pl::ProviderRegistry rep_reg(rep_diag);
         register_all_builtin_providers(rep_reg, rep_hub);
+        if (!opt.plugin_path.empty()) {
+            auto plg = rep_reg.load_plugin(opt.plugin_path);
+            if (!plg) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "replay"; err["error"] = "Failed to load plugin: " + plg.error().message;
+                print_result(err, opt.json_output, "ERROR: failed to load plugin: " + plg.error().message);
+                return 1;
+            }
+        }
 
         auto dev = rep_reg.create_from_uri(uri);
         if (!dev || !(*dev)->open(pl::Deadline::from_ms(opt.timeout_ms))) {
