@@ -636,7 +636,13 @@ void test_capability_gating_and_fidelity_defaults() {
     CHECK((*udp_dev)->as_stream() == nullptr);
 
     /* Ethernet URI query parameters (local_bind & bind_interface) + strict rejection */
+#if defined(__linux__)
     CHECK(reg.create_from_uri("udp://192.0.2.1:19202?local_bind=192.0.2.2&bind_interface=wlan1").has_value());
+#else
+    CHECK(reg.create_from_uri("udp://192.0.2.1:19202?local_bind=192.0.2.2").has_value());
+    auto bi_res = reg.create_from_uri("udp://192.0.2.1:19202?local_bind=192.0.2.2&bind_interface=wlan1");
+    CHECK(!bi_res.has_value() && bi_res.error().code == pl::ErrorCode::Unsupported);
+#endif
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?").has_value());
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?bind_interface=").has_value());
     CHECK(!reg.create_from_uri("udp://192.0.2.1:19202?unknown_key=1").has_value());

@@ -736,7 +736,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
           cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
-          PLUGIN_SO="$(find PeripheralLink-Provider-Rfc2217/build -name 'libpl_provider_rfc2217.so' | head -n1)"
+          PLUGIN_SO="$(find PeripheralLink-Provider-Rfc2217/build -name '*pl_provider_rfc2217.so' | head -n1)"
           test -f "$PLUGIN_SO"
           python3 PeripheralLink/scripts/test_pty_serial.py PeripheralLink/build/linux-x64-modern/pl-cli
           python3 PeripheralLink/scripts/test_real_record_replay.py PeripheralLink/build/linux-x64-modern/pl-cli --pty --rfc2217-ser2net --plugin "$PLUGIN_SO"

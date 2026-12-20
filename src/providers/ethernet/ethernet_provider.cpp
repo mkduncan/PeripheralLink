@@ -111,6 +111,8 @@ struct EthernetInstance {
     bool opened{false};
     bool holds_ref_slot{false};
     PlSocket sock{kInvalidSocket};
+    sockaddr_storage udp_peer{};
+    socklen_t udp_peer_len{0};
     std::deque<uint8_t> sim_rx;
 };
 
@@ -359,10 +361,32 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
                 s = kInvalidSocket;
                 continue;
             }
-            if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
-            last_err = last_sock_err();
-            close_sock(s);
-            s = kInvalidSocket;
+            if (inst->local_bind.empty()) {
+                int brc = 0;
+                if (rp->ai_family == AF_INET) {
+                    sockaddr_in any{};
+                    any.sin_family = AF_INET;
+                    any.sin_addr.s_addr = htonl(INADDR_ANY);
+                    any.sin_port = 0;
+                    brc = ::bind(s, reinterpret_cast<const sockaddr*>(&any), static_cast<socklen_t>(sizeof(any)));
+                } else if (rp->ai_family == AF_INET6) {
+                    sockaddr_in6 any6{};
+                    any6.sin6_family = AF_INET6;
+                    any6.sin6_addr = in6addr_any;
+                    any6.sin6_port = 0;
+                    brc = ::bind(s, reinterpret_cast<const sockaddr*>(&any6), static_cast<socklen_t>(sizeof(any6)));
+                }
+                if (brc != 0) {
+                    last_err = last_sock_err();
+                    close_sock(s);
+                    s = kInvalidSocket;
+                    continue;
+                }
+            }
+            std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
+            std::memcpy(&inst->udp_peer, rp->ai_addr, rp->ai_addrlen);
+            inst->udp_peer_len = static_cast<socklen_t>(rp->ai_addrlen);
+            break;
         }
         freeaddrinfo(res);
         if (s == kInvalidSocket) {
@@ -476,6 +500,8 @@ int32_t eth_close(PlTransportHandle h) {
         close_sock(inst->sock);
         inst->sock = kInvalidSocket;
     }
+    std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
+    inst->udp_peer_len = 0;
     inst->opened = false;
     return PL_OK;
 }
@@ -667,15 +693,32 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
             std::string hst(p.substr(0, c));
             std::string prt(p.substr(c + 1));
             struct addrinfo hints{}, *res = nullptr;
-            hints.ai_family = AF_UNSPEC;
+            hints.ai_family = (inst->udp_peer_len > 0) ? inst->udp_peer.ss_family : AF_UNSPEC;
             hints.ai_socktype = SOCK_DGRAM;
             if (getaddrinfo(hst.c_str(), prt.c_str(), &hints, &res) == 0 && res) {
+#if defined(_WIN32)
                 auto rc = sock_sendto_nosigpipe(inst->sock, data, len, res->ai_addr, static_cast<int>(res->ai_addrlen));
+#else
+                auto rc = sock_sendto_nosigpipe(inst->sock, data, len, res->ai_addr, static_cast<socklen_t>(res->ai_addrlen));
+#endif
                 freeaddrinfo(res);
                 if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
                 return PL_OK;
             }
         }
+    }
+    if (inst->udp_peer_len > 0) {
+#if defined(_WIN32)
+        auto rc = sock_sendto_nosigpipe(inst->sock, data, len,
+                                        reinterpret_cast<const sockaddr*>(&inst->udp_peer),
+                                        static_cast<int>(inst->udp_peer_len));
+#else
+        auto rc = sock_sendto_nosigpipe(inst->sock, data, len,
+                                        reinterpret_cast<const sockaddr*>(&inst->udp_peer),
+                                        inst->udp_peer_len);
+#endif
+        if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
+        return PL_OK;
     }
     auto rc = sock_send_nosigpipe(inst->sock, data, len);
     if (rc < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
