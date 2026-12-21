@@ -366,8 +366,6 @@ jobs:
             runner: ubuntu-22.04
           - platform: macos-arm64
             runner: macos-15
-          - platform: macos-arm64
-            runner: macos-14
     steps:
       - uses: actions/checkout@v4
         with:
@@ -528,12 +526,12 @@ jobs:
               f"`wifi_provider.cpp` `{np_cov['wifi_provider.cpp']['line_percent']:.2f}%`, "
               f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
           )
-          delta_lines = tot['lines']['percent'] - 85.14
+          delta_lines = tot['lines']['percent'] - 84.56
           import glob
           baseline_sizes = {
-              "windows-x64.zip": 4350351,
-              "linux-x64.tar.gz": 3420621,
-              "macos-arm64.tar.gz": 2237064,
+              "windows-x64.zip": 4425539,
+              "linux-x64.tar.gz": 3484884,
+              "macos-arm64.tar.gz": 2297178,
           }
           size_parts = []
           for suffix, old_sz in baseline_sizes.items():
@@ -545,45 +543,39 @@ jobs:
               plat_label = suffix.split(".")[0]
               size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
           size_line = (
-              "- **Archive sizes vs `v0.5.1`:** "
+              "- **Archive sizes vs `v0.6.0`:** "
               + "; ".join(size_parts)
               + ".\n"
           )
           reg_line = (
-              f"- **Regressions:** None in tests or ABI compatibility; line coverage delta vs `v0.5.1` is `{delta_lines:+.2f}` percentage points (`{tot['lines']['covered']}` vs `11456` covered lines across `{tot['lines']['count']}` vs `13455` instrumented lines after adding `pl-cli fault`/`virtual` code), and archive size deltas vs `v0.5.1` are listed above.\n\n"
-              if delta_lines < 0
-              else "- **Regressions:** None in coverage, tests, or ABI compatibility; archive size deltas vs `v0.5.1` are listed above.\n\n"
+              f"- **Regressions:** `linux-x64` and `windows-x64` archive sizes grow vs `v0.6.0` due to static C/C++ runtime linking (`-static-libgcc -static-libstdc++` on `ubuntu-22.04` and static `/MT` on Windows) for `ubuntu-22.04` and `windows-2022` portability; line coverage delta vs `v0.6.0` is `{delta_lines:+.2f}` percentage points (`{tot['lines']['covered']}` vs `12223` covered lines across `{tot['lines']['count']}` vs `14454` instrumented lines). No test or ABI regressions.\n\n"
           )
           cmp_line = (
-              "### Comparison vs `v0.5.1`\n"
-              f"- **Merged line coverage delta vs `v0.5.1` (`5b63ba7`, `85.14%`, `11456/13455`, `50681283144`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
+              "### Comparison vs `v0.6.0`\n"
+              f"- **Merged line coverage delta vs `v0.6.0` (`be0a019`, `84.56%`, `12223/14454`, `50752855254`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
               + size_line
-              + "- **Working fault injection & virtual CRUD:** `pl-cli virtual` (`list`/`create`/`remove`) and `pl-cli fault` (`list`/`schema`/`inject`/`clear` across all 23 scenarios in `schemas/fault-scenario.schema.json`) replace the prior `not_implemented` stubs (`CLI_FAULT_INJECTION_ALL_23_SCENARIOS_OK` in all 9 CI platform jobs); MCP `pl_inject_fault` `kind` maximum raised from `35` to `602` with a `kind=206` truncation test.\n"
-              "- **Readable replay mismatches & Win/macOS RFC 2217 record/replay:** `pl-cli replay` reports the 1-based exchange number and first differing byte offset on exit `3` (plus JSON fields); `test_real_record_replay.py --rfc2217-loopback` runs in Windows Modern x64 and both macOS CI jobs alongside Linux `ser2net`.\n"
-              "- **Java JNI in CI everywhere:** `PeripheralLinkJavaTest` (`JAVA_JNI_8PLUS_TEST_PASSED`) runs in Linux and both macOS CI jobs (Temurin 17) as well as Windows (Temurin 17, 11, and 8).\n"
-              "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.5.1` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
-              f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `verify-package` unpacks each archive on its own platform and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (`SBOM_COMPONENTS_COMPLETE_OK`).\n"
+              + "- **Oldest-supported-runner archive verification:** `verify-package` unpacks and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15` (`PACKAGED_ARCHIVE_VERIFY_OK` on all five in `50777348139`). `macos-14` (`156696344094`) was rejected at `0s` by GitHub Actions (`The configuration 'macos-14-arm64-us-default' is not supported`) and removed from the matrix; `macos-15` (`-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3`) is the oldest supported macOS arm64 runner.\n"
+              "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.6.0` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
+              f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `SBOM_COMPONENTS_COMPLETE_OK`.\n"
               + reg_line
           )
           notes = (
               f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
               "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, and device profiles/schemas.\n\n"
               "### Changed behaviour\n"
-              "- **`pl-cli virtual` and `pl-cli fault` implemented:** Neither command is a `\"not_implemented\"` stub returning exit `3` anymore. `pl-cli virtual` implements `list`, `create`, and `remove` (refusing non-virtual URIs with exit `2`). `pl-cli fault` implements `list`, `schema`, `inject` (two-step `--fault-state` and one-shot `--uri`), and `clear`. Missing or unknown subcommands now exit `2` instead of `3`.\n"
-              "- **Readable replay byte-mismatch output:** On a replay byte mismatch (exit `3`), `pl-cli replay` now prints the 1-based exchange number and first differing byte offset (`Replay byte mismatch at exchange <E>, byte offset <O> (seq <S>)`) and includes `mismatch_exchange` and `mismatch_byte_offset` in `--json` output.\n"
-              "- **Descriptive UDP non-peer `send_to()` refusal & `pl-cli send --peer`:** Refusing `send_to()` to a non-peer address on a default connected `udp:` socket now returns a message naming the rejected address, connected peer, and `?accept_any_peer=1` / `\"accept_any_peer\": true` opt-in. `pl-cli send` supports `--peer <host:port>` and exits `2` on non-peer refusal (and `--peer` on non-datagram transports).\n\n"
+              "- **Static C/C++ runtime linking in release archives:** `linux-x64` release archives are built on `ubuntu-22.04` (glibc 2.35 base) with `-static-libgcc -static-libstdc++` across `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (eliminating `libstdc++.so.6` and `libgcc_s.so.1` runtime dependencies), and `windows-x64` release archives are built with static `/MT` (eliminating `MSVCP140.dll` and `VCRUNTIME140.dll` dependencies). Archive sizes increase vs `v0.6.0` as listed below. No CLI flags, exit codes, wire formats, or C/C++ API defaults changed since `v0.6.0`.\n\n"
               "### Verified Release Gate & Sibling Pins\n"
               f"- **CI Run (exact `main` commit `{sha}`):** {ci_url}\n"
               "### Pinned Sibling Repositories (`siblings.lock`)\n"
               f"  - `mkduncan/PeripheralLink-Contract`: `{os.environ['CT_TAG']}` (`{os.environ['CT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Virtualization`: `{os.environ['VT_TAG']}` (`{os.environ['VT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Provider-Rfc2217`: `{os.environ['RF_TAG']}` (`{os.environ['RF_SHA']}`)\n"
-              "- **Companion `PeripheralLink-Virtualization` `v0.5.1` Rig Runs (`e16fa4b`, pinned `SDK v0.5.1` `5b63ba7`):** "
-              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209093`, "
-              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209083`, "
-              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209097`, "
-              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209134`, "
-              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50720304646`.\n"
+              "- **Companion `PeripheralLink-Virtualization` `v0.5.2` Rig Runs (`6f063ab`, pinned `SDK v0.6.0` `be0a019`):** "
+              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771663890`, "
+              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771664019`, "
+              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771664022`, "
+              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771663989`, "
+              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50780850508`.\n"
               "- **Companion `PeripheralLink-Virtualization` `main` `pl_vnet` SDK UDP V3 Runs (`cd7db87`):** "
               "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113908`, "
               "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113889`, "
