@@ -112,7 +112,7 @@ jobs:
           - platform: windows-x64
             runner: windows-2025
           - platform: linux-x64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - platform: macos-arm64
             runner: macos-15
     steps:
@@ -133,7 +133,15 @@ jobs:
           test "$got" = "${{ needs.resolve-and-gate.outputs.contract_sha }}"
       - name: Install Ninja & jsonschema (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build python3-jsonschema
+        run: |
+          sudo apt-get update
+          if command -v g++-13 >/dev/null 2>&1; then
+            sudo apt-get install -y ninja-build python3-venv
+          else
+            sudo apt-get install -y ninja-build python3-venv g++-12 gcc-12
+          fi
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
       - name: Install Ninja & jsonschema (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -167,10 +175,26 @@ jobs:
           PYBIN="python3"
           if [ -x /tmp/pl-venv/bin/python ]; then PYBIN="/tmp/pl-venv/bin/python"; fi
 
+          CMAKE_EXTRA=()
+          if [ "$(uname -s)" = "Linux" ]; then
+            if command -v g++-13 >/dev/null 2>&1; then
+              CC_BIN=gcc-13; CXX_BIN=g++-13
+            else
+              CC_BIN=gcc-12; CXX_BIN=g++-12
+            fi
+            "$CXX_BIN" --version
+            CMAKE_EXTRA=(-DCMAKE_C_COMPILER="$CC_BIN" -DCMAKE_CXX_COMPILER="$CXX_BIN")
+            SDK_EXTRA=(-DPL_STATIC_RUNTIME=ON)
+          else
+            CMAKE_EXTRA=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3)
+            SDK_EXTRA=()
+          fi
+
           cmake -S PeripheralLink-Contract -B build-contract -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            "${CMAKE_EXTRA[@]}"
           cmake --build build-contract --parallel 4
           ctest --test-dir build-contract --output-on-failure
           cmake --install build-contract --prefix "$STAGE"
@@ -181,6 +205,8 @@ jobs:
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_PREFIX_PATH="$STAGE" \
             -DPython3_EXECUTABLE="$PYBIN" \
+            "${CMAKE_EXTRA[@]}" \
+            "${SDK_EXTRA[@]}" \
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
@@ -258,7 +284,8 @@ jobs:
           cmake -S PeripheralLink-Contract -B build-contract -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
-            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>"
           cmake --build build-contract --parallel 4
           ctest --test-dir build-contract --output-on-failure
           cmake --install build-contract --prefix "$stage"
@@ -268,6 +295,7 @@ jobs:
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
             -DCMAKE_INSTALL_LIBDIR=lib `
             "-DCMAKE_PREFIX_PATH=$stage" `
+            -DPL_STATIC_RUNTIME=ON `
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
@@ -320,7 +348,7 @@ jobs:
           retention-days: 14
 
   verify-package:
-    name: Verify Packaged Archive ${{ matrix.platform }}
+    name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [resolve-and-gate, build-package]
     timeout-minutes: 15
@@ -330,10 +358,16 @@ jobs:
         include:
           - platform: windows-x64
             runner: windows-2025
+          - platform: windows-x64
+            runner: windows-2022
           - platform: linux-x64
             runner: ubuntu-24.04
+          - platform: linux-x64
+            runner: ubuntu-22.04
           - platform: macos-arm64
             runner: macos-15
+          - platform: macos-arm64
+            runner: macos-14
     steps:
       - uses: actions/checkout@v4
         with:
