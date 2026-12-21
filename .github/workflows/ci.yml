@@ -443,7 +443,7 @@ jobs:
             -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
           cmake --build build/coverage --parallel 4
           export LLVM_PROFILE_FILE="$PWD/build/coverage/prof-%p-%m.profraw"
-          ctest --test-dir build/coverage --output-on-failure --output-junit build/coverage/ctest-junit.xml
+          ctest --test-dir build/coverage --output-on-failure --output-junit "$PWD/build/coverage/ctest-junit.xml"
           python3 scripts/test_tcp_oracle.py build/coverage/pl-cli
           python3 scripts/test_cli_record_replay.py build/coverage/pl-cli
           python3 scripts/test_mcp_server.py build/coverage/pl-mcp-server
