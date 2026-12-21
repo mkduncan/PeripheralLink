@@ -32,7 +32,7 @@
  * Exit codes:
  *   0 = OK
  *   1 = General / runtime / I/O error
- *   2 = Usage / argument / schema error
+ *   2 = Usage / argument / schema error (including UDP send_to non-peer refusal without accept_any_peer)
  *   3 = Verification / conformance failure
  *   4 = Unsupported / blocked on host
  */
@@ -45,6 +45,7 @@ struct CliOptions {
     std::string profile_file;
     std::string plugin_path;
     std::string commands_file;
+    std::string peer;
     uint32_t timeout_ms{2000};
     bool has_probe{false};
     std::string probe_cidr;
@@ -82,6 +83,9 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--commands") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --commands"; break; }
             opt.commands_file = argv[++i];
+        } else if (a == "--peer") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --peer"; break; }
+            opt.peer = argv[++i];
         } else if (a == "--timeout") {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.timeout_ms)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --timeout"; break;
@@ -126,7 +130,7 @@ void print_usage() {
               << "    [--probe-port <p>] [--probe-max-hosts <n>] [--probe-timeout <ms>]\n"
               << "  inspect <uri|provider_kind>  Inspect provider schema or device descriptor\n"
               << "  connect <uri>                Connect to target URI and report capabilities\n"
-              << "  send <uri> <command>         Send a PLDL/line command and print reply\n"
+              << "  send <uri> <command>         Send a PLDL/line command or UDP datagram ([--peer <host:port>]; exit 2 on non-peer refusal)\n"
               << "  receive <uri>                Read pending bytes from target stream\n"
               << "  monitor <uri> [ms]           Monitor unsolicited status lines\n"
               << "  download <uri> <file>        Paced 1 KB chunked binary download\n"
@@ -139,7 +143,13 @@ void print_usage() {
               << "  replay <file> [uri]          Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify                       Run Provider Conformance Kit across registered providers\n"
-              << "  doctor                       Check host capabilities, profiles, and diagnostics\n";
+              << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
+              << "Exit codes:\n"
+              << "  0  OK\n"
+              << "  1  General / runtime / I/O error\n"
+              << "  2  Usage / argument / schema error (including UDP send_to non-peer refusal without accept_any_peer)\n"
+              << "  3  Verification / conformance failure\n"
+              << "  4  Unsupported / blocked on host\n";
 }
 
 void register_all_builtin_providers(pl::ProviderRegistry& reg,
@@ -360,9 +370,49 @@ int main(int argc, char** argv) {
         }
         if (cmd == "send") {
             if (opt.positional.size() < 3) { print_usage(); return 2; }
+            const std::string& payload_str = opt.positional[2];
+            if (auto* dg = (*dev)->as_datagram(); dg && !(*dev)->as_stream()) {
+                std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(payload_str.data()), payload_str.size());
+                auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
+                if (!sr) {
+                    const auto code = sr.error().code;
+                    const std::string msg = sr.error().message;
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false;
+                    err["error"] = msg;
+                    err["error_code"] = std::string(pl::error_code_name(code));
+                    print_result(err, opt.json_output, "ERROR: " + msg);
+                    if (code == pl::ErrorCode::InvalidArg || code == pl::ErrorCode::SchemaInvalid) return 2;
+                    if (code == pl::ErrorCode::Unsupported) return 4;
+                    return 1;
+                }
+                std::string reply_str;
+                std::vector<std::byte> rxbuf(4096);
+                auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(std::min<uint32_t>(opt.timeout_ms, 250u)));
+                if (rr) {
+                    reply_str.assign(reinterpret_cast<const char*>(rxbuf.data()), rr->first);
+                }
+                (void)(*dev)->close();
+                pl::JsonValue out = pl::JsonValue::object();
+                out["ok"] = true;
+                out["bytes_sent"] = static_cast<int64_t>(*sr);
+                out["reply"] = reply_str;
+                print_result(out, opt.json_output, reply_str.empty() ? ("Sent " + std::to_string(*sr) + " bytes") : reply_str);
+                return 0;
+            }
+            if (!opt.peer.empty()) {
+                (void)(*dev)->close();
+                const std::string msg = "--peer is only supported for datagram (udp:) transports";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["error"] = msg;
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 2;
+            }
             /* Default idempotent=false so non-idempotent commands are never assumed safe to retry */
             bool is_idemp = (opt.positional.size() >= 4 && opt.positional[3] == "--idempotent");
-            auto res = session.send_command(opt.positional[2], is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
+            auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
             (void)(*dev)->close();
             if (!res) {
                 pl::JsonValue err = pl::JsonValue::object();

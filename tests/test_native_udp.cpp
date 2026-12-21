@@ -318,6 +318,17 @@ int main() {
                 std::cerr << "FAIL: expected InvalidArg sending to non-connected peer on default UDP\n";
                 return 1;
             }
+            const std::string& bmsg = bad_send.error().message;
+            if (bmsg.find(rogue_peer) == std::string::npos ||
+                bmsg.find(peer_str) == std::string::npos ||
+                bmsg.find("accept_any_peer") == std::string::npos) {
+                (void)(*dev)->close();
+                cleanup_all();
+                std::cerr << "FAIL: non-peer UDP refusal message missing address/peer/option: " << bmsg << "\n";
+                return 1;
+            }
+            std::cout << "NATIVE_UDP_NON_PEER_REFUSAL_MSG_OK os=" << kOsName
+                      << " msg=\"" << bmsg << "\"\n";
             std::cout << "NATIVE_UDP_PEER_FILTER_DEFAULT_DROP_OK os=" << kOsName
                       << " peer=" << peer_str << " rogue_port=" << rogue_port << "\n";
         }

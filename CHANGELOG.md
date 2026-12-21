@@ -4,7 +4,16 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Changed behaviour
+- **Descriptive UDP non-peer `send_to()` refusal & `pl-cli send --peer` (`src/providers/ethernet/ethernet_provider.cpp`, `src/core/registry.cpp`, `src/cli/main.cpp`, `tests/test_native_udp.cpp`, `scripts/test_cli_errors.py`):** Refusing `send_to()` to a non-peer address on a default connected `udp:` socket now returns a message naming the rejected address, the connected peer, and the `?accept_any_peer=1` / `"accept_any_peer": true` opt-in option. Added `--peer <host:port>` and datagram handling to `pl-cli send`, exiting with documented code `2` on non-peer refusal (and `--peer` on non-datagram transports).
+
+### Fixed
+- **Release workflow dynamic counts, UTC date gate & published notes CI check (`scripts/check_release_notes.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Added `--expected-version` / `--expected-publish-date` checks on `CHANGELOG.md` (with self-tests), recorded dynamic `ctest_passed`/`ctest_total` in `coverage-summary.json` (removing the typed `12/12 ... up from 11/11` count in `release.yml`), and added online CI checks on published `v0.5.0` and `v0.5.1` release notes (`PUBLISHED_NOTES_CHECK_OK`).
+- **UDP non-peer refusal error-path check across all CI jobs (`.github/workflows/ci.yml`):** Executed `scripts/test_cli_errors.py` explicitly across all 9 CI platform jobs to verify `CLI_UDP_REFUSAL_ERROR_PATH_OK` (exit `2`, message text, zero leaked datagrams, and `accept_any_peer=1` delivery).
+
 ## [0.5.1] - 2026-12-20
+
+**Correction (2026-12-21 UTC):** Refusing `send_to()` to a non-peer address with `PL_ERR_INVALID_ARG` on default connected `udp:` sockets is a **new behaviour change in `v0.5.1`**, not part of restoring `v0.4.0`'s behaviour (`v0.4.0` `357eb23` `ethernet_provider.cpp:653-667` still sent to caller-supplied peers). Callers needing arbitrary-peer sends or any-sender receives must explicitly opt in with `?accept_any_peer=1` (or `"accept_any_peer": true`).
 
 ### Changed behaviour
 - **Default UDP peer filtering restored (`src/providers/ethernet/ethernet_provider.cpp`, `tests/test_native_udp.cpp`):** Native `udp:` sockets once again `connect()` to the URI peer by default (restoring `v0.4.0` OS-kernel peer filtering so datagrams from any other sender are dropped and `send_to()` rejects mismatched peers with `PL_ERR_INVALID_ARG`), while routing `send_to()` for the connected peer through `send()` so macOS BSD sockets do not hit `EISCONN`. Users who need to receive from any sender or send to arbitrary peers must explicitly opt in with `?accept_any_peer=1` (or `?accept_any_peer=true`) in the URI or `"accept_any_peer": true` in JSON configuration.

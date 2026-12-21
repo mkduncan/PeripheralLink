@@ -116,6 +116,7 @@ struct EthernetInstance {
     PlSocket sock{kInvalidSocket};
     sockaddr_storage udp_peer{};
     socklen_t udp_peer_len{0};
+    std::string last_error;
     std::deque<uint8_t> sim_rx;
 };
 
@@ -596,6 +597,9 @@ int32_t eth_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     if (inst->is_virtual && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         j["serial_number"] = inst->pctx->hub->reference_printer->serial_number();
     }
+    if (!inst->last_error.empty()) {
+        j["last_error"] = inst->last_error;
+    }
     std::string s = j.dump();
     if (s.size() + 1 > *inout_len) { *inout_len = s.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
     std::memcpy(out_json, s.data(), s.size() + 1);
@@ -618,6 +622,7 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
     *out_written = 0;
 
     std::lock_guard lk(inst->mu);
+    inst->last_error.clear();
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
@@ -683,6 +688,7 @@ int32_t eth_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read
     *out_read = 0;
 
     std::lock_guard lk(inst->mu);
+    inst->last_error.clear();
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
@@ -749,6 +755,7 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || (len > 0 && !data)) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+    inst->last_error.clear();
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_virtual) {
         inst->sim_rx.insert(inst->sim_rx.end(), data, data + len);
@@ -776,6 +783,13 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
             }
             freeaddrinfo(res);
             if (!matched) {
+                const std::string connected_peer =
+                    (inst->host.find(':') != std::string::npos ? ("[" + inst->host + "]") : inst->host) +
+                    ":" + std::to_string(inst->port);
+                inst->last_error =
+                    "Refused UDP send_to non-peer address '" + std::string(peer) +
+                    "' on connected UDP socket (connected peer is '" + connected_peer +
+                    "'; set ?accept_any_peer=1 or \"accept_any_peer\": true to allow sending to other addresses)";
                 return PL_ERR_INVALID_ARG;
             }
         }
@@ -824,6 +838,7 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || !out_len || (cap > 0 && !buf)) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
+    inst->last_error.clear();
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_virtual) {
         if (inst->sim_rx.empty()) return PL_ERR_TIMEOUT;
