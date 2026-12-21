@@ -494,12 +494,12 @@ jobs:
               f"`wifi_provider.cpp` `{np_cov['wifi_provider.cpp']['line_percent']:.2f}%`, "
               f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
           )
-          delta_lines = tot['lines']['percent'] - 74.80
+          delta_lines = tot['lines']['percent'] - 85.14
           import glob
           baseline_sizes = {
-              "windows-x64.zip": 4344585,
-              "linux-x64.tar.gz": 3415676,
-              "macos-arm64.tar.gz": 2231688,
+              "windows-x64.zip": 4350351,
+              "linux-x64.tar.gz": 3420621,
+              "macos-arm64.tar.gz": 2237064,
           }
           size_parts = []
           for suffix, old_sz in baseline_sizes.items():
@@ -511,37 +511,50 @@ jobs:
               plat_label = suffix.split(".")[0]
               size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
           size_line = (
-              "- **Archive sizes vs `v0.5.0`:** "
+              "- **Archive sizes vs `v0.5.1`:** "
               + "; ".join(size_parts)
               + ".\n"
           )
+          reg_line = (
+              f"- **Regressions:** None in tests or ABI compatibility; line coverage delta vs `v0.5.1` is `{delta_lines:+.2f}` percentage points (`{tot['lines']['covered']}` vs `11456` covered lines across `{tot['lines']['count']}` vs `13455` instrumented lines after adding `pl-cli fault`/`virtual` code), and archive size deltas vs `v0.5.1` are listed above.\n\n"
+              if delta_lines < 0
+              else "- **Regressions:** None in coverage, tests, or ABI compatibility; archive size deltas vs `v0.5.1` are listed above.\n\n"
+          )
           cmp_line = (
-              "### Comparison vs `v0.5.0`\n"
-              f"- **Merged line coverage delta vs `v0.5.0` (`6cd891a`, `74.80%`, `9989/13355`, `50616470773`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions; error-path tests added).\n"
+              "### Comparison vs `v0.5.1`\n"
+              f"- **Merged line coverage delta vs `v0.5.1` (`5b63ba7`, `85.14%`, `11456/13455`, `50681283144`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
               + size_line
-              "- **UDP peer filtering (default restored):** All 9 CI platform jobs verify a datagram from a third socket is dropped by default (`NATIVE_UDP_PEER_FILTER_DEFAULT_DROP_OK`), non-peer `send_to()` is refused with a message naming the address, peer, and option (`NATIVE_UDP_NON_PEER_REFUSAL_MSG_OK`, `CLI_UDP_REFUSAL_ERROR_PATH_OK`, `pl-cli` exit `2`), and opt-in `?accept_any_peer=1` / `\"accept_any_peer\": true` allows arbitrary senders/peers (`NATIVE_UDP_ACCEPT_ANY_PEER_DELIVER_OK`), without triggering macOS `EISCONN`.\n"
-              "- **Real record/replay effect checks:** `test_real_record_replay.py` reads the JSONL file from disk, verifies independent SHA-256 digests and responder-observed wire exchanges, and confirms an edited reply with recomputed digests exits `3` through live reply comparison on both POSIX PTY and RFC 2217 (`ser2net`).\n"
-              "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.5.0` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
+              + "- **Working fault injection & virtual CRUD:** `pl-cli virtual` (`list`/`create`/`remove`) and `pl-cli fault` (`list`/`schema`/`inject`/`clear` across all 23 scenarios in `schemas/fault-scenario.schema.json`) replace the prior `not_implemented` stubs (`CLI_FAULT_INJECTION_ALL_23_SCENARIOS_OK` in all 9 CI platform jobs); MCP `pl_inject_fault` `kind` maximum raised from `35` to `602` with a `kind=206` truncation test.\n"
+              "- **Readable replay mismatches & Win/macOS RFC 2217 record/replay:** `pl-cli replay` reports the 1-based exchange number and first differing byte offset on exit `3` (plus JSON fields); `test_real_record_replay.py --rfc2217-loopback` runs in Windows Modern x64 and both macOS CI jobs alongside Linux `ser2net`.\n"
+              "- **Java JNI in CI everywhere:** `PeripheralLinkJavaTest` (`JAVA_JNI_8PLUS_TEST_PASSED`) runs in Linux and both macOS CI jobs (Temurin 17) as well as Windows (Temurin 17, 11, and 8).\n"
+              "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.5.1` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
               f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `verify-package` unpacks each archive on its own platform and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (`SBOM_COMPONENTS_COMPLETE_OK`).\n"
-              "- **Regressions:** None in coverage, tests, or ABI compatibility; archive size deltas vs `v0.5.0` are listed above.\n\n"
+              + reg_line
           )
           notes = (
               f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
               "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, and device profiles/schemas.\n\n"
               "### Changed behaviour\n"
-              "- **Default UDP peer filtering restored:** Native `udp:` sockets once again `connect()` to their URI peer by default (restoring `v0.4.0` OS-kernel peer filtering so datagrams from any other sender are dropped and `send_to()` rejects mismatched peers with `PL_ERR_INVALID_ARG`), while sending via `send()` so macOS BSD sockets do not hit `EISCONN`. Users who need to receive from any sender or send to arbitrary peers must explicitly opt in with `?accept_any_peer=1` (or `?accept_any_peer=true`) in the URI or `\"accept_any_peer\": true` in JSON configuration.\n\n"
+              "- **`pl-cli virtual` and `pl-cli fault` implemented:** Neither command is a `\"not_implemented\"` stub returning exit `3` anymore. `pl-cli virtual` implements `list`, `create`, and `remove` (refusing non-virtual URIs with exit `2`). `pl-cli fault` implements `list`, `schema`, `inject` (two-step `--fault-state` and one-shot `--uri`), and `clear`. Missing or unknown subcommands now exit `2` instead of `3`.\n"
+              "- **Readable replay byte-mismatch output:** On a replay byte mismatch (exit `3`), `pl-cli replay` now prints the 1-based exchange number and first differing byte offset (`Replay byte mismatch at exchange <E>, byte offset <O> (seq <S>)`) and includes `mismatch_exchange` and `mismatch_byte_offset` in `--json` output.\n"
+              "- **Descriptive UDP non-peer `send_to()` refusal & `pl-cli send --peer`:** Refusing `send_to()` to a non-peer address on a default connected `udp:` socket now returns a message naming the rejected address, connected peer, and `?accept_any_peer=1` / `\"accept_any_peer\": true` opt-in. `pl-cli send` supports `--peer <host:port>` and exits `2` on non-peer refusal (and `--peer` on non-datagram transports).\n\n"
               "### Verified Release Gate & Sibling Pins\n"
               f"- **CI Run (exact `main` commit `{sha}`):** {ci_url}\n"
               "### Pinned Sibling Repositories (`siblings.lock`)\n"
               f"  - `mkduncan/PeripheralLink-Contract`: `{os.environ['CT_TAG']}` (`{os.environ['CT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Virtualization`: `{os.environ['VT_TAG']}` (`{os.environ['VT_SHA']}`)\n"
               f"  - `mkduncan/PeripheralLink-Provider-Rfc2217`: `{os.environ['RF_TAG']}` (`{os.environ['RF_SHA']}`)\n"
-              "- **Companion `PeripheralLink-Virtualization` `v0.5.0` Rig Runs (`fb398fb`, pinned `SDK v0.5.0` `6cd891a`):** "
-              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50655039611`, "
-              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50655039612`, "
-              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50655039593`, "
-              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50655039591`, "
-              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50661239322`.\n\n"
+              "- **Companion `PeripheralLink-Virtualization` `v0.5.1` Rig Runs (`e16fa4b`, pinned `SDK v0.5.1` `5b63ba7`):** "
+              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209093`, "
+              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209083`, "
+              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209097`, "
+              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50710209134`, "
+              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50720304646`.\n"
+              "- **Companion `PeripheralLink-Virtualization` `main` `pl_vnet` SDK UDP V3 Runs (`cd7db87`):** "
+              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113908`, "
+              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113889`, "
+              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113915`, "
+              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113756`.\n\n"
               + cov_line
               + cmp_line
               + "### Extension ABI v1/v2 Compatibility\n"
@@ -554,14 +567,14 @@ jobs:
               "- **Linux native Bluetooth (`AF_BLUETOOTH` RFCOMM/L2CAP):** **V3** on `hci_vhci` (unified across both repositories to match `PeripheralLink-Virtualization`); `unverified` otherwise.\n"
               "- **Linux native Wi-Fi (`nl80211` + SDK UDP):** **V4** on `mac80211_hwsim` (discovery, status, scan; association refused by default with `PermissionDenied`; opt-in `allow_explicit_associate` associates via ephemeral `wpa_supplicant` without touching host profiles; UDP payload exchange runs through the SDK UDP provider bound to `wlan1` via `SO_BINDTODEVICE`, with invalid-interface negative check and rising `wlan1` RX/TX counters); `unverified` otherwise (verified on `wifi:lo`).\n"
               "- **Serial:** **V3** over Linux PTY (`/dev/pts/*`), macOS PTY (`/dev/ttys*`, `PTY_SERIAL_OK`, `OK media.darkness=29`, and `REAL_RECORD_REPLAY_OK transport=pty`), Linux `pl_vtty` on `6.6.165` LTS and `6.12.123` LTS (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY; clean unload logged; Ubuntu `6.8` ran module C runtime test only, not the SDK test), and Windows `pl_vserial` (single `COM3` plus null-modem pair DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data with `--single` failing on an unpaired COM port in both KVM `50655039591` and hosted `windows-2025` `50655039593`, using pinned `SDK v0.5.0` `6cd891a` in `PeripheralLink-Virtualization` `v0.5.0` `fb398fb`; note `pl_vserial` is UMDF user-mode so kernel Driver Verifier does not apply to it); `unverified` on physical hardware.\n"
-              "- **Ethernet / IP:** **V3** over Linux two-namespace `veth`; **V2** loopback TCP and **V2** loopback UDP across Windows/Linux/macOS (default peer filtering verified in all 9 CI platform jobs; opt-in `?accept_any_peer=1`; `bind_interface` refused outside Linux with `PL_ERR_UNSUPPORTED`).\n"
-              "- **Out-of-tree RFC 2217 plugin (`v0.2.2`):** **V3** against `ser2net` PTY in `PeripheralLink-Provider-Rfc2217` `v0.2.2` (`15f0ec9`) CI (run `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50579266530`, release `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50580254225`, `27/27` plus `sdk_loader_rejects_missing_plugin` through `ProviderRegistry::load_plugin()` for both `v0.1.2` ABI v1 headers and pinned `SDK v0.4.0` `357eb23` headers), plus real `pl-cli record`/`replay` effect checks over RFC 2217 in SDK CI.\n"
+              "- **Ethernet / IP:** **V3** over Linux two-namespace `veth` and Windows `pl_vnet` NetAdapterCx (`PeripheralLink-Virtualization` `cd7db87`: hosted `50743113915` & KVM `50743113756`, `SDK_PL_VNET_UDP_V3_OK packets=4 bytes=1816`, `VNET_ADAPTER_STATS_OK`, DV `0x001209bb`, `0` bugchecks); **V2** loopback TCP and **V2** loopback UDP across Windows/Linux/macOS (default peer filtering verified in all 9 CI platform jobs; opt-in `?accept_any_peer=1`; `bind_interface` refused outside Linux with `PL_ERR_UNSUPPORTED`).\n"
+              "- **Out-of-tree RFC 2217 plugin (`v0.2.3`):** **V3** against `ser2net` PTY in `PeripheralLink-Provider-Rfc2217` `v0.2.3` (`c9e54bc`) CI (run `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50684850774`, release `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50691785800`, `27/27` plus `sdk_loader_rejects_missing_plugin` through `ProviderRegistry::load_plugin()` for both `v0.1.2` ABI v1 headers and pinned `SDK v0.5.1` `5b63ba7` headers), plus real `pl-cli record`/`replay` effect checks over RFC 2217 on Linux, Windows, and macOS in SDK CI.\n"
               "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
               "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
               "### Packages, Integrity & Notes\n"
               "- **Included Binaries & Packages:** `windows-x64`, `linux-x64`, and `macos-arm64` archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni` (`.dll`/`.so`/`.dylib`), `bindings/java/src/`, static SDK & Contract libraries, CMake packages, public headers (`include/pl/*`, `include/pl_contract/*`), profiles, and schemas.\n"
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json` from `siblings.lock`, archive hashes, and `dumpbin`/`ldd`/`otool` dependency capture), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
-              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode (`javac 17.0.21.1`) and is verified at runtime on Eclipse Temurin `17.0.21.1+2`, `11.0.33.1+1`, and `8` (`1.8.0_514-b01`) x64 (plus local OpenJDK 21 in `docs/VERIFICATION.md`). `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
+              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode (`javac 17.0.21.1`) and is verified at runtime on Windows (Eclipse Temurin `17`, `11`, and `8` x64) as well as Linux and macOS (Temurin `17`, plus local OpenJDK 21 in `docs/VERIFICATION.md`). `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
           )
           with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:

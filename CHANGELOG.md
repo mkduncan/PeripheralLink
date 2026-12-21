@@ -4,6 +4,8 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 ### Changed behaviour
 - **`pl-cli virtual` and `pl-cli fault` implemented (`src/cli/main.cpp`, `scripts/test_cli_errors.py`, `scripts/test_cli_fault.py`):** Neither command is a `"not_implemented"` stub returning exit `3` anymore. `pl-cli virtual` now implements `list`, `create`, and `remove` (with `--virtual-state`, refusing non-virtual URIs with exit `2`). `pl-cli fault` now implements `list`, `schema`, `inject` (both two-step `--fault-state` and one-shot `--uri`), and `clear`. Missing or unknown subcommands now exit `2` instead of `3`.
 - **Readable replay byte-mismatch output (`src/cli/main.cpp`, `scripts/test_cli_record_replay.py`, `scripts/test_real_record_replay.py`):** On a replay byte mismatch (exit `3`), `pl-cli replay` now prints the 1-based exchange number and first differing byte offset (`Replay byte mismatch at exchange <E>, byte offset <O> (seq <S>)`) and includes `mismatch_exchange` and `mismatch_byte_offset` in `--json` output.
@@ -18,6 +20,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **MCP `pl_inject_fault` schema bound (`src/mcp/main.cpp`, `scripts/test_mcp_server.py`):** Raised `kFaultSchema` `kind` maximum from `35` to `602` (plus optional `rule_id`, `target_device`, `limit_bytes`, `max_activations`) and added a subprocess test verifying `kind=206` (`TruncatedReply`) truncates the next `pl_send_command` reply.
 - **Release workflow dynamic counts, UTC date gate & published notes CI check (`scripts/check_release_notes.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Added `--expected-version` / `--expected-publish-date` checks on `CHANGELOG.md` (with self-tests), recorded dynamic `ctest_passed`/`ctest_total` in `coverage-summary.json` (removing the typed `12/12 ... up from 11/11` count in `release.yml`), and added online CI checks on published `v0.5.0` and `v0.5.1` release notes (`PUBLISHED_NOTES_CHECK_OK`).
 - **UDP non-peer refusal error-path check across all CI jobs (`.github/workflows/ci.yml`):** Executed `scripts/test_cli_errors.py` explicitly across all 9 CI platform jobs to verify `CLI_UDP_REFUSAL_ERROR_PATH_OK` (exit `2`, message text, zero leaked datagrams, and `accept_any_peer=1` delivery).
+
+### Changed
+- **Version bump & Windows UDP `pl_vnet` V3 label:** Bumped version from `0.5.1` to `0.6.0` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.6.x`), tests, and docs. Updated Windows Ethernet/IP UDP fidelity documentation to **V3** over `PeripheralLink-Virtualization`'s `pl_vnet` NetAdapterCx driver (`cd7db87`).
 
 ## [0.5.1] - 2026-12-20
 

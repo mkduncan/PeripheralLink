@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "release": "0.5.1",
+  "release": "0.6.0",
   "generated_at": "2026-12-19",
   "status_vocabulary": {
     "canonical": [
@@ -1968,10 +1968,10 @@
         "V4": "blocked",
         "V5": "blocked"
       },
-      "stage_note": "In-process V1 codec/simulator tests passing (see docs/VERIFICATION.md); out-of-process V2/V3 network verification pending.",
+      "stage_note": "V1 (sim), V2 (Win/Linux/macOS loopback with default peer filtering, non-peer refusal exit 2, and opt-in accept_any_peer), and V3 (Windows SDK UDP across pl_vnet NetAdapterCx driver in PeripheralLink-Virtualization cd7db87 hosted 50743113915 and KVM 50743113756 under DV 0x001209bb, 4 pkts/1816 B + rising GetIfEntry2/Get-NetAdapterStatistics counters; Linux Wi-Fi UDP V4 over wlan1 in SDK CI).",
       "evidence": [
-        "test_core_serial_tcp / test_protocols / test_tier2_extensions (V1",
-        "see docs/VERIFICATION.md)"
+        "test_native_udp (V2 in all 9 CI jobs)",
+        "PeripheralLink-Virtualization cd7db87 50743113915 & 50743113756 (V3 Windows pl_vnet)"
       ],
       "limitations": "Broadcast/multicast tests confined strictly to loopback and isolated virtual namespaces.",
       "blockers": [
@@ -1980,8 +1980,8 @@
       ],
       "status": {
         "V1": "verified",
-        "V2": "implemented but unverified",
-        "V3": "implemented but unverified",
+        "V2": "verified",
+        "V3": "verified",
         "V4": "blocked",
         "V5": "blocked"
       }
