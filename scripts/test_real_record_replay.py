@@ -278,13 +278,24 @@ def check_roundtrip(
         edited_file.write_bytes(("\n".join(edited_lines) + "\n").encode("utf-8"))
 
         _reset_responder(state, observed, obs_lock)
+        r_mm_txt = run_cli(cli, plugin_args + ["replay", str(edited_file), uri])
+        assert r_mm_txt.returncode == 3, f"[{label}] expected exit 3 on human edited reply, got {r_mm_txt.returncode}: {r_mm_txt.stdout} {r_mm_txt.stderr}"
+        assert "exchange 1, byte offset 3" in r_mm_txt.stdout, f"[{label}] missing human mismatch location: {r_mm_txt.stdout!r}"
+        mm_txt_obs = _snapshot_observed(observed, obs_lock)
+        if mm_txt_obs is not None:
+            assert len(mm_txt_obs) >= 1, f"[{label}] expected live wire exchange before human reply-mismatch exit"
+
+        _reset_responder(state, observed, obs_lock)
         r_mm = run_cli(cli, ["--json"] + plugin_args + ["replay", str(edited_file), uri])
         assert r_mm.returncode == 3, f"[{label}] expected exit 3 on edited reply, got {r_mm.returncode}: {r_mm.stdout}"
         j_mm = json.loads(r_mm.stdout)
         assert j_mm["ok"] is False, j_mm
         assert j_mm.get("tampered") is not True, f"[{label}] edited reply tripped digest check instead of reply comparison: {j_mm}"
         assert j_mm.get("byte_exact") is False, j_mm
+        assert j_mm.get("mismatch_exchange") == 1, j_mm
+        assert j_mm.get("mismatch_byte_offset") == 3, j_mm
         assert j_mm.get("mismatch_seq") == 2, j_mm
+        assert "exchange 1, byte offset 3" in j_mm.get("error", ""), j_mm
         assert bytes.fromhex(j_mm["actual_hex"]) == expected_pairs[0][1], j_mm
         assert bytes.fromhex(j_mm["expected_hex"]) == edited_bytes, j_mm
         mm_obs = _snapshot_observed(observed, obs_lock)
@@ -311,7 +322,7 @@ def check_roundtrip(
 
     print(
         f"REAL_RECORD_REPLAY_OK transport={label} commands={n} disk_records={2 * n} "
-        f"wire_exchanges={n} byte_exact=true reply_mismatch_exit=3 digest_tamper_exit=3"
+        f"wire_exchanges={n} byte_exact=true reply_mismatch_exit=3 mismatch_line_ok=true digest_tamper_exit=3"
     )
 
 

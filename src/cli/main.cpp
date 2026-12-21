@@ -814,7 +814,9 @@ int main(int argc, char** argv) {
 
         size_t tx_bytes = 0;
         size_t rx_bytes = 0;
+        size_t exchange_idx = 0;
         for (const auto& [tx_e, rx_e] : pairs) {
+            ++exchange_idx;
             std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(tx_e->payload.data()), tx_e->payload.size());
             auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
             if (!wr || *wr != tx_e->payload.size()) {
@@ -830,17 +832,27 @@ int main(int argc, char** argv) {
             rx_bytes += live_rx.size();
             if (live_rx != rx_e->payload) {
                 (void)(*dev)->close();
+                size_t first_diff_offset = 0;
+                const size_t min_len = std::min(live_rx.size(), rx_e->payload.size());
+                while (first_diff_offset < min_len && live_rx[first_diff_offset] == rx_e->payload[first_diff_offset]) {
+                    ++first_diff_offset;
+                }
+                const std::string detail = "exchange " + std::to_string(exchange_idx) +
+                                           ", byte offset " + std::to_string(first_diff_offset) +
+                                           " (seq " + std::to_string(rx_e->seq) + ")";
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 err["command"] = "replay";
                 err["file"] = in_path;
                 err["uri"] = uri;
                 err["byte_exact"] = false;
+                err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff_offset);
                 err["mismatch_seq"] = static_cast<int64_t>(rx_e->seq);
                 err["expected_hex"] = bytes_to_hex_cli(rx_e->payload);
                 err["actual_hex"] = bytes_to_hex_cli(live_rx);
-                err["error"] = "Replay byte mismatch at seq " + std::to_string(rx_e->seq);
-                print_result(err, opt.json_output, "ERROR: replay byte mismatch at seq " + std::to_string(rx_e->seq));
+                err["error"] = "Replay byte mismatch at " + detail;
+                print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
                 return 3;
             }
         }

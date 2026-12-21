@@ -4,7 +4,7 @@ Compiler-verified ABI compatibility checker for PeripheralLink public C headers:
   - include/pl/c_api.h
   - include/pl/extension_abi.h
 
-Compares candidate headers against a baseline git ref (default: v0.5.0) using
+Compares candidate headers against a baseline git ref (default: v0.5.1) using
 two independent compiler-verified layers:
   Layer A (Clang JSON AST, when clang is available / required via --require-clang):
     Verifies every baseline function signature, typedef, enum/constant, and
@@ -629,7 +629,7 @@ def run_self_test(baseline_dir: Path, compiler: str, is_msvc: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check PeripheralLink C API and Extension ABI compatibility.")
     parser.add_argument("--repo-root", default=".")
-    parser.add_argument("--baseline-ref", default="v0.5.0")
+    parser.add_argument("--baseline-ref", default="v0.5.1")
     parser.add_argument("--baseline-dir", default=None)
     parser.add_argument("--candidate-dir", default=None)
     parser.add_argument("--compiler", default=None)
