@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Oldest-supported-runner release packaging & verification, `v0.6.0` records & ABI baseline (`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `CMakeLists.txt`, `scripts/check_abi_compat.py`, `docs/VERIFICATION.md`):** Built `linux-x64` release archives on `ubuntu-22.04` (glibc 2.35 base, static `libgcc`/`libstdc++` for `pl-cli`, `pl-mcp-server`, and `peripherallink_jni`), built `windows-x64` with static `/MT`, pinned `macos-arm64` deployment target `13.3`, and expanded `verify-package` to cover `windows-2022`, `ubuntu-22.04`, and `macos-14` alongside `windows-2025`, `ubuntu-24.04`, and `macos-15`. Updated the ABI compatibility baseline and CI published-notes verification loop to include `v0.6.0`, and recorded `v0.6.0` runs and verified asset digests.
+
 ## [0.6.0] - 2026-12-21
 
 ### Changed behaviour

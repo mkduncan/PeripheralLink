@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check_release_notes.py --self-test
-          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1; do
+          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
               --primary-repo "${{ github.repository }}" \
@@ -61,7 +61,7 @@ jobs:
               --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
               --repo mkduncan/PeripheralLink-Contract
           done
-          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1"
+          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0"
           KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
           if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
@@ -70,12 +70,12 @@ jobs:
             echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
           fi
           echo "KERNEL_PIN_SELF_TEST_OK"
-      - name: Check C API & Extension ABI Compatibility vs v0.5.1
+      - name: Check C API & Extension ABI Compatibility vs v0.6.0
         run: |
           set -euo pipefail
           command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.1 --require-clang
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.1 --require-clang --self-test
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.6.0 --require-clang
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.6.0 --require-clang --self-test
 
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
