@@ -199,7 +199,7 @@ void print_result(const pl::JsonValue& j, bool json_mode, std::string_view human
 }
 
 void print_usage() {
-    std::cout << "PeripheralLink CLI v0.6.0\n"
+    std::cout << "PeripheralLink CLI v0.6.1\n"
               << "Usage: pl-cli [--json] [--profile <id>] [--profile-file <path>] [--plugin <lib>] [--timeout <ms>] <command> [args...]\n\n"
               << "Commands:\n"
               << "  list                         List registered transport providers & schemas\n"

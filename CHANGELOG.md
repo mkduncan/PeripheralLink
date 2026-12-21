@@ -4,8 +4,14 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-21
+
+### Changed behaviour
+- **Static C/C++ runtime linking in release archives (`CMakeLists.txt`, `.github/workflows/release.yml`):** `linux-x64` release archives are now built on `ubuntu-22.04` (glibc 2.35 base) with `-static-libgcc -static-libstdc++` across `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (eliminating dynamic `libstdc++.so.6`/`libgcc_s.so.1` dependencies), and `windows-x64` release archives are built with static `/MT` (eliminating `MSVCP140.dll`/`VCRUNTIME140.dll` dependencies). This increases archive sizes vs `v0.6.0` (exact deltas reported in the release notes). No CLI flags, exit codes, wire formats, or C/C++ API defaults changed since `v0.6.0`.
+
 ### Changed
-- **Oldest-supported-runner release packaging & verification, `v0.6.0` records & ABI baseline (`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `CMakeLists.txt`, `scripts/check_abi_compat.py`, `docs/VERIFICATION.md`):** Built `linux-x64` release archives on `ubuntu-22.04` (glibc 2.35 base, static `libgcc`/`libstdc++` for `pl-cli`, `pl-mcp-server`, and `peripherallink_jni`), built `windows-x64` with static `/MT`, pinned `macos-arm64` deployment target `13.3`, and expanded `verify-package` to cover `windows-2022`, `ubuntu-22.04`, and `macos-14` alongside `windows-2025`, `ubuntu-24.04`, and `macos-15`. Updated the ABI compatibility baseline and CI published-notes verification loop to include `v0.6.0`, and recorded `v0.6.0` runs and verified asset digests.
+- **Oldest-supported-runner release packaging & verification, `v0.6.0` records, Bash 3.2 guards & Lab `v0.5.2` pin (`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `scripts/check_abi_compat.py`, `siblings.lock`, `docs/VERIFICATION.md`):** Expanded `verify-package` to cover `windows-2022` and `ubuntu-22.04` alongside `windows-2025`, `ubuntu-24.04`, and `macos-15` (`-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3`); all five logged `PACKAGED_ARCHIVE_VERIFY_OK` in dry run `50777348139`. `macos-14` (`156696344094`) was cancelled at `0s` by GitHub Actions with `The configuration 'macos-14-arm64-us-default' is not supported` and removed from the matrix so `macos-15` is the oldest supported macOS arm64 runner. Guarded empty Bash arrays (`CMAKE_EXTRA`, `SDK_EXTRA`, `EXTRA_DATE_ARGS`) for macOS Bash 3.2 `set -u`, updated `siblings.lock` `PeripheralLink-Virtualization` pin to `v0.5.2` (`6f063abc3bc5afed2591bf1b49937ef238cd06e2`), recorded `v0.6.0` runs and verified digests, and updated the ABI compatibility baseline and CI published-notes check to `v0.6.0`.
+- **Version bump:** Bumped version from `0.6.0` to `0.6.1` across `CMakeLists.txt`, `pl_sdk_version()`, CLI, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md`, tests, and docs.
 
 ## [0.6.0] - 2026-12-21
 
