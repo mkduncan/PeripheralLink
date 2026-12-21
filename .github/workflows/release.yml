@@ -194,7 +194,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_LIBDIR=lib \
-            "${CMAKE_EXTRA[@]}"
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
           cmake --build build-contract --parallel 4
           ctest --test-dir build-contract --output-on-failure
           cmake --install build-contract --prefix "$STAGE"
@@ -205,8 +205,8 @@ jobs:
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_PREFIX_PATH="$STAGE" \
             -DPython3_EXECUTABLE="$PYBIN" \
-            "${CMAKE_EXTRA[@]}" \
-            "${SDK_EXTRA[@]}" \
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
+            ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"} \
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
           ctest --test-dir build-sdk --output-on-failure
@@ -622,7 +622,7 @@ jobs:
             --primary-repo "${{ github.repository }}" \
             --changelog CHANGELOG.md \
             --release-repo "${{ github.repository }}" \
-            "${EXTRA_DATE_ARGS[@]}" \
+            ${EXTRA_DATE_ARGS[@]+"${EXTRA_DATE_ARGS[@]}"} \
             --repo mkduncan/PeripheralLink \
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
