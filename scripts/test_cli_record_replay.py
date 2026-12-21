@@ -135,10 +135,40 @@ def main() -> int:
         t4_lines[-1] = json.dumps(ftr4, separators=(",", ":"))
         t4 = tmp / "tamper_forged_hash.jsonl"
         t4.write_bytes(("\n".join(t4_lines) + "\n").encode("utf-8"))
+        r4_txt = run_cli(cli_exe, ["replay", str(t4)])
+        assert r4_txt.returncode == 3, f"Expected exit 3 on human forged-hash mismatch, got {r4_txt.returncode}: {r4_txt.stdout}"
+        assert "exchange 1, byte offset 0" in r4_txt.stdout, f"Missing human mismatch detail: {r4_txt.stdout!r}"
         r4 = run_cli(cli_exe, ["--json", "replay", str(t4)])
         assert r4.returncode == 3, f"Expected exit 3 on forged-hash live mismatch, got {r4.returncode}: {r4.stdout}"
         j4 = json.loads(r4.stdout)
         assert j4["ok"] is False and j4.get("byte_exact") is False, f"Expected byte_exact=false: {j4}"
+        assert j4.get("mismatch_exchange") == 1 and j4.get("mismatch_byte_offset") == 0, j4
+        assert "exchange 1, byte offset 0" in j4.get("error", ""), j4
+
+        # 4b. Second-exchange non-zero byte offset mismatch (exchange 2, byte offset 4)
+        t4b_lines = list(base_lines)
+        rx4b = json.loads(t4b_lines[4])
+        orig4b = bytearray(bytes.fromhex(rx4b["payload_hex"]))
+        assert len(orig4b) > 4, f"Expected second reply > 4 bytes, got {orig4b!r}"
+        orig4b[4] ^= 0x01
+        rx4b["payload_hex"] = bytes(orig4b).hex()
+        t4b_lines[4] = json.dumps(rx4b, separators=(",", ":"))
+        esha4b, psha4b = compute_hashes(t4b_lines)
+        ftr4b = json.loads(t4b_lines[-1])
+        ftr4b["entries_sha256"] = esha4b
+        ftr4b["payload_sha256"] = psha4b
+        t4b_lines[-1] = json.dumps(ftr4b, separators=(",", ":"))
+        t4b = tmp / "tamper_forged_ex2_off4.jsonl"
+        t4b.write_bytes(("\n".join(t4b_lines) + "\n").encode("utf-8"))
+        r4b_txt = run_cli(cli_exe, ["replay", str(t4b)])
+        assert r4b_txt.returncode == 3, f"Expected exit 3 on ex2/off4 human mismatch, got {r4b_txt.returncode}: {r4b_txt.stdout}"
+        assert "exchange 2, byte offset 4" in r4b_txt.stdout, f"Missing human mismatch detail: {r4b_txt.stdout!r}"
+        r4b = run_cli(cli_exe, ["--json", "replay", str(t4b)])
+        assert r4b.returncode == 3, f"Expected exit 3 on ex2/off4 json mismatch, got {r4b.returncode}: {r4b.stdout}"
+        j4b = json.loads(r4b.stdout)
+        assert j4b["ok"] is False and j4b.get("byte_exact") is False, j4b
+        assert j4b.get("mismatch_exchange") == 2 and j4b.get("mismatch_byte_offset") == 4, j4b
+        assert "exchange 2, byte offset 4" in j4b.get("error", ""), j4b
 
         # 5. User-supplied --commands file (N=3 commands != default 6)
         cmd3 = tmp / "user_cmds.txt"

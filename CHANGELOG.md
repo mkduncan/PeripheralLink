@@ -5,7 +5,11 @@ All notable changes to `PeripheralLink` are documented in this file.
 ## [Unreleased]
 
 ### Changed behaviour
+- **Readable replay byte-mismatch output (`src/cli/main.cpp`, `scripts/test_cli_record_replay.py`, `scripts/test_real_record_replay.py`):** On a replay byte mismatch (exit `3`), `pl-cli replay` now prints the 1-based exchange number and first differing byte offset (`Replay byte mismatch at exchange <E>, byte offset <O> (seq <S>)`) and includes `mismatch_exchange` and `mismatch_byte_offset` in `--json` output.
 - **Descriptive UDP non-peer `send_to()` refusal & `pl-cli send --peer` (`src/providers/ethernet/ethernet_provider.cpp`, `src/core/registry.cpp`, `src/cli/main.cpp`, `tests/test_native_udp.cpp`, `scripts/test_cli_errors.py`):** Refusing `send_to()` to a non-peer address on a default connected `udp:` socket now returns a message naming the rejected address, the connected peer, and the `?accept_any_peer=1` / `"accept_any_peer": true` opt-in option. Added `--peer <host:port>` and datagram handling to `pl-cli send`, exiting with documented code `2` on non-peer refusal (and `--peer` on non-datagram transports).
+
+### Added
+- **Java JNI test in Linux & macOS CI & ABI baseline `v0.5.1` (`.github/workflows/ci.yml`, `scripts/check_abi_compat.py`):** Built with `-DPL_BUILD_JAVA=ON` and ran `PeripheralLinkJavaTest` (`JAVA_JNI_8PLUS_TEST_PASSED`, Temurin 17) on Linux `linux-x64-modern` and macOS `macos-arm64-modern` / `macos-x86_64-legacy` in addition to Windows. Updated the ABI compatibility gate baseline from `v0.5.0` to `v0.5.1`.
 
 ### Fixed
 - **Release workflow dynamic counts, UTC date gate & published notes CI check (`scripts/check_release_notes.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Added `--expected-version` / `--expected-publish-date` checks on `CHANGELOG.md` (with self-tests), recorded dynamic `ctest_passed`/`ctest_total` in `coverage-summary.json` (removing the typed `12/12 ... up from 11/11` count in `release.yml`), and added online CI checks on published `v0.5.0` and `v0.5.1` release notes (`PUBLISHED_NOTES_CHECK_OK`).

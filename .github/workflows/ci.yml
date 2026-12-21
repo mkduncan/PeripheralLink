@@ -70,12 +70,12 @@ jobs:
             echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
           fi
           echo "KERNEL_PIN_SELF_TEST_OK"
-      - name: Check C API & Extension ABI Compatibility vs v0.5.0
+      - name: Check C API & Extension ABI Compatibility vs v0.5.1
         run: |
           set -euo pipefail
           command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.0 --require-clang
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.0 --require-clang --self-test
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.1 --require-clang
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.5.1 --require-clang --self-test
 
   windows-modern-and-legacy:
     name: Windows ${{ matrix.label }}
@@ -380,6 +380,20 @@ jobs:
             --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
             --jni "build/${{ matrix.preset }}/libperipherallink_jni.so" \
             --repo-root . --contract-root ../PeripheralLink-Contract
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (Linux x64)
+        if: ${{ matrix.preset == 'linux-x64-modern' }}
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          "$JAVA_HOME/bin/javac" -version
+          "$JAVA_HOME/bin/java" -version
+          mkdir -p build/java-classes
+          "$JAVA_HOME/bin/javac" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          JNI_LIB="$(cd "build/${{ matrix.preset }}" && pwd)/libperipherallink_jni.so"
+          OUT="$("$JAVA_HOME/bin/java" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$JNI_LIB")"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
+          echo "$OUT" | grep -q 'java\.version=17\.'
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.preset == 'linux-x64-modern' || matrix.preset == 'clang-san' }}
         working-directory: PeripheralLink
@@ -555,8 +569,7 @@ jobs:
           brew install ninja
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet jsonschema
-      - name: Setup Temurin 17 for Packaged Archive JNI Self-Test
-        if: ${{ matrix.preset == 'macos-arm64-modern' }}
+      - name: Setup Temurin 17 for Java 8 Bytecode Compile & JNI Test
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -564,7 +577,7 @@ jobs:
       - name: Configure, Build & Test (Preset)
         working-directory: PeripheralLink
         run: |
-          EXTRA_JAVA_FLAGS=""
+          EXTRA_JAVA_FLAGS="-DPL_BUILD_JAVA=ON"
           if [ "${{ matrix.preset }}" = "macos-arm64-modern" ]; then
             EXTRA_JAVA_FLAGS="-DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON"
           fi
@@ -577,6 +590,19 @@ jobs:
           /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_real_record_replay.py build/${{ matrix.preset }}/pl-cli --pty
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (macOS)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          "$JAVA_HOME/bin/javac" -version
+          "$JAVA_HOME/bin/java" -version
+          mkdir -p build/java-classes
+          "$JAVA_HOME/bin/javac" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          JNI_LIB="$(cd "build/${{ matrix.preset }}" && pwd)/libperipherallink_jni.dylib"
+          OUT="$("$JAVA_HOME/bin/java" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$JNI_LIB")"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
+          echo "$OUT" | grep -q 'java\.version=17\.'
       - name: Self-Test Packaged Archive Verification Gate
         if: ${{ matrix.preset == 'macos-arm64-modern' }}
         working-directory: PeripheralLink
