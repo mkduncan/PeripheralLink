@@ -175,9 +175,15 @@ def main() -> int:
         if "scan" in p_args:
             assert "unauthenticated_pairing_warning" in r.stderr, f"missing warning in stderr: {r.stderr}"
 
-    # virtual / fault stubs (exit 3)
+    # virtual / fault no-args usage error (exit 2) and list subcommands (exit 0)
     for args in (["virtual"], ["--json", "virtual"], ["fault"], ["--json", "fault"]):
-        assert run_cli(cli_exe, args).returncode == 3
+        r = run_cli(cli_exe, args)
+        assert r.returncode == 2, f"expected exit 2 for {args}, got {r.returncode}: {r.stdout}"
+        assert "not_implemented" not in r.stdout.lower() and "not yet implemented" not in r.stdout.lower()
+    for args in (["--json", "virtual", "list"], ["--json", "fault", "list"]):
+        r = run_cli(cli_exe, args)
+        assert r.returncode == 0, f"expected exit 0 for {args}, got {r.returncode}: {r.stdout}"
+        assert "not_implemented" not in r.stdout.lower() and "not yet implemented" not in r.stdout.lower()
 
     with tempfile.TemporaryDirectory(prefix="pl_cli_err_") as tmpdir:
         tmp = Path(tmpdir)

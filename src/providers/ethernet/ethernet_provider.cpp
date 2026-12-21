@@ -364,6 +364,12 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
             auto& fi = inst->pctx->hub->engine->faults();
             int64_t now = inst->pctx->hub->engine->now_ns();
+            if (fi.check_and_fire(FaultKind::DeviceAbsent, inst->host, "tcp", now, nullptr, "absent")) {
+                return PL_ERR_NOT_FOUND;
+            }
+            if (fi.check_and_fire(FaultKind::PermissionDenied, inst->host, "tcp", now, nullptr, "access denied")) {
+                return PL_ERR_PERMISSION_DENIED;
+            }
             if (fi.check_and_fire(FaultKind::ConnectionRefused, inst->host, "tcp", now, nullptr, "ECONNREFUSED")) {
                 return PL_ERR_DISCONNECTED;
             }
@@ -647,11 +653,65 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
                 inst->opened = false;
                 return PL_ERR_DISCONNECTED;
             }
+            if (fi.check_and_fire(FaultKind::SurpriseRemoval, inst->host, "tcp", now, nullptr, "removed")) {
+                if (inst->holds_ref_slot && inst->pctx) {
+                    std::lock_guard slk(inst->pctx->single_conn_mu);
+                    if (inst->pctx->active_ref_connections > 0) --inst->pctx->active_ref_connections;
+                    inst->holds_ref_slot = false;
+                }
+                inst->opened = false;
+                return PL_ERR_DEVICE_REMOVED;
+            }
+            if (fi.check_and_fire(FaultKind::Timeout, inst->host, "tcp", now, nullptr, "write timeout")) {
+                return PL_ERR_TIMEOUT;
+            }
+            if (fi.check_and_fire(FaultKind::DelayedCompletion, inst->host, "tcp", now, &matched, "delayed completion")) {
+                uint32_t d = matched.delay_ms > 0 ? matched.delay_ms : 60u;
+                if (d > deadline_ms) return PL_ERR_TIMEOUT;
+                std::this_thread::sleep_for(std::chrono::milliseconds(d));
+            }
+            if (fi.check_and_fire(FaultKind::PartialWrite, inst->host, "tcp", now, &matched, "partial write")) {
+                size_t cap = matched.limit_bytes > 0 ? std::min<size_t>(len, matched.limit_bytes) : std::max<size_t>(1u, len / 2u);
+                len = cap;
+            }
         }
         if (inst->sim_mode == "echo") {
             inst->sim_rx.insert(inst->sim_rx.end(), data, data + len);
         } else if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
             auto resp = inst->pctx->hub->reference_printer->feed_bytes("tcp", std::span<const uint8_t>(data, len));
+            if (!resp.bytes.empty() && inst->pctx->hub->engine) {
+                auto& fi = inst->pctx->hub->engine->faults();
+                int64_t now = inst->pctx->hub->engine->now_ns();
+                if (fi.check_and_fire(FaultKind::AcceptNeverReply, inst->host, "tcp", now, nullptr, "silent")) {
+                    *out_written = len;
+                    return PL_OK;
+                }
+                if (fi.check_and_fire(FaultKind::MalformedFrame, inst->host, "tcp", now, nullptr, "malformed frame")) {
+                    const std::string bad = "MALFORMED_FRAME:BAD_CRC\r\n";
+                    resp.bytes.assign(bad.begin(), bad.end());
+                } else {
+                    FaultRule matched_rx;
+                    if (fi.check_and_fire(FaultKind::TruncatedReply, inst->host, "tcp", now, &matched_rx, "truncated reply")) {
+                        size_t body_len = resp.bytes.size();
+                        while (body_len > 0 && (resp.bytes[body_len - 1] == '\r' || resp.bytes[body_len - 1] == '\n')) {
+                            --body_len;
+                        }
+                        size_t lim = matched_rx.limit_bytes > 0
+                                         ? std::min<size_t>(matched_rx.limit_bytes, body_len)
+                                         : std::max<size_t>(1u, body_len / 2u);
+                        if (body_len > 1 && lim >= body_len) lim = body_len - 1;
+                        resp.bytes.resize(lim);
+                    }
+                    if (fi.check_and_fire(FaultKind::ByteCorruption, inst->host, "tcp", now, nullptr, "bit flip")) {
+                        for (auto& b : resp.bytes) {
+                            if (b != '\r' && b != '\n') {
+                                b ^= 0x01u;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             inst->sim_rx.insert(inst->sim_rx.end(), resp.bytes.begin(), resp.bytes.end());
         }
         *out_written = len;
@@ -698,6 +758,14 @@ int32_t eth_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read
             return PL_ERR_TIMEOUT;
         }
         size_t n = std::min(cap, inst->sim_rx.size());
+        if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
+            FaultRule matched;
+            if (inst->pctx->hub->engine->faults().check_and_fire(FaultKind::PartialRead, inst->host, "tcp",
+                                                                 inst->pctx->hub->engine->now_ns(), &matched, "partial read")) {
+                size_t lim = matched.limit_bytes > 0 ? matched.limit_bytes : 1u;
+                n = std::min(n, lim);
+            }
+        }
         for (size_t i = 0; i < n; ++i) { buf[i] = inst->sim_rx.front(); inst->sim_rx.pop_front(); }
         *out_read = n;
         return PL_OK;

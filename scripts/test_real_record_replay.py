@@ -26,7 +26,10 @@ import argparse
 import hashlib
 import json
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import select
 import shutil
 import socket
@@ -34,7 +37,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 import threading
 import time
 from pathlib import Path
@@ -392,20 +398,180 @@ def check_rfc2217_ser2net(cli: str, plugin: str) -> None:
                         p.kill()
 
 
+def _start_rfc2217_loopback_server() -> tuple[int, threading.Event, threading.Thread, dict[str, str], list[tuple[str, bytes]], threading.Lock, dict[str, int]]:
+    IAC = 255
+    DONT = 254
+    DO = 253
+    WONT = 252
+    WILL = 251
+    SB = 250
+    SE = 240
+    OPT_BINARY = 0
+    OPT_SGA = 3
+    OPT_COM_PORT = 44
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+
+    stop_ev = threading.Event()
+    state: dict[str, str] = {"darkness": "10"}
+    observed: list[tuple[str, bytes]] = []
+    obs_lock = threading.Lock()
+    stats: dict[str, int] = {"com_port_subnegs": 0}
+
+    def _escape_iac(data: bytes) -> bytes:
+        return data.replace(b"\xff", b"\xff\xff")
+
+    def _handle_client(conn: socket.socket) -> None:
+        conn.settimeout(0.1)
+        try:
+            greeting = bytes([
+                IAC, WILL, OPT_COM_PORT,
+                IAC, DO, OPT_COM_PORT,
+                IAC, WILL, OPT_BINARY,
+                IAC, DO, OPT_BINARY,
+                IAC, WILL, OPT_SGA,
+            ])
+            conn.sendall(greeting)
+            sent_will: set[int] = {OPT_COM_PORT, OPT_BINARY, OPT_SGA}
+            sent_do: set[int] = {OPT_COM_PORT, OPT_BINARY}
+            pstate = 0  # 0=data, 1=IAC, 2=cmd(opt), 3=SB, 4=SB_IAC
+            pending_cmd = 0
+            sb_buf = bytearray()
+            line_buf = bytearray()
+
+            while not stop_ev.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                for b in chunk:
+                    if pstate == 0:
+                        if b == IAC:
+                            pstate = 1
+                        else:
+                            line_buf.append(b)
+                    elif pstate == 1:
+                        if b == IAC:
+                            line_buf.append(IAC)
+                            pstate = 0
+                        elif b in (DO, DONT, WILL, WONT):
+                            pending_cmd = b
+                            pstate = 2
+                        elif b == SB:
+                            sb_buf.clear()
+                            pstate = 3
+                        else:
+                            pstate = 0
+                    elif pstate == 2:
+                        if pending_cmd == DO and b in (OPT_COM_PORT, OPT_BINARY, OPT_SGA) and b not in sent_will:
+                            conn.sendall(bytes([IAC, WILL, b]))
+                            sent_will.add(b)
+                        elif pending_cmd == WILL and b in (OPT_COM_PORT, OPT_BINARY, OPT_SGA) and b not in sent_do:
+                            conn.sendall(bytes([IAC, DO, b]))
+                            sent_do.add(b)
+                        pstate = 0
+                    elif pstate == 3:
+                        if b == IAC:
+                            pstate = 4
+                        else:
+                            sb_buf.append(b)
+                    elif pstate == 4:
+                        if b == IAC:
+                            sb_buf.append(IAC)
+                            pstate = 3
+                        elif b == SE:
+                            if len(sb_buf) >= 2 and sb_buf[0] == OPT_COM_PORT:
+                                subcmd = sb_buf[1]
+                                payload = bytes(sb_buf[2:])
+                                if subcmd in (1, 2, 3, 4, 5):
+                                    with obs_lock:
+                                        stats["com_port_subnegs"] += 1
+                                    reply_sb = bytes([IAC, SB, OPT_COM_PORT, subcmd + 100]) + _escape_iac(payload) + bytes([IAC, SE])
+                                    conn.sendall(reply_sb)
+                            pstate = 0
+                        else:
+                            pstate = 0
+
+                while b"\n" in line_buf:
+                    idx = line_buf.index(b"\n")
+                    raw_line = bytes(line_buf[:idx]).rstrip(b"\r").decode("utf-8", errors="replace")
+                    del line_buf[: idx + 1]
+                    reply_bytes = _handle_command(raw_line, state).encode("utf-8")
+                    with obs_lock:
+                        observed.append((raw_line, reply_bytes))
+                    conn.sendall(_escape_iac(reply_bytes))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop() -> None:
+        try:
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                _handle_client(conn)
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    thr = threading.Thread(target=_accept_loop, daemon=True)
+    thr.start()
+    return port, stop_ev, thr, state, observed, obs_lock, stats
+
+
+def check_rfc2217_loopback(cli: str, plugin: str) -> None:
+    port, stop_ev, thr, state, observed, obs_lock, stats = _start_rfc2217_loopback_server()
+    try:
+        uri = f"rfc2217:127.0.0.1:{port}@115200,8N1,none"
+        cmds = ["@ID?", "@SET media.darkness=19", "@GET media.darkness", "@STAT?", "@RESET"]
+        check_roundtrip(
+            cli, "rfc2217", uri, cmds, plugin=plugin,
+            state=state, observed=observed, obs_lock=obs_lock,
+        )
+        with obs_lock:
+            subnegs = stats["com_port_subnegs"]
+        assert subnegs >= 4, f"Expected >= 4 RFC 2217 COM-PORT subnegotiations, got {subnegs}"
+    finally:
+        stop_ev.set()
+        thr.join(timeout=3.0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("cli")
     ap.add_argument("--pty", action="store_true")
     ap.add_argument("--rfc2217", action="store_true")
     ap.add_argument("--rfc2217-ser2net", action="store_true")
+    ap.add_argument("--rfc2217-loopback", action="store_true")
     ap.add_argument("--plugin", default=None)
     ap.add_argument("--uri", default=None)
     args = ap.parse_args()
 
-    if not args.pty and not args.rfc2217 and not args.rfc2217_ser2net:
-        ap.error("pass --pty, --rfc2217, and/or --rfc2217-ser2net")
+    if not args.pty and not args.rfc2217 and not args.rfc2217_ser2net and not args.rfc2217_loopback:
+        ap.error("pass --pty, --rfc2217, --rfc2217-ser2net, and/or --rfc2217-loopback")
 
     if args.pty:
+        if pty is None or termios is None:
+            raise RuntimeError("--pty requires POSIX pty and termios modules")
         slave_path, stop_ev, thr, master_fd, slave_fd, state, observed, obs_lock = start_pty_responder()
         try:
             cmds = ["@ID?", "@SET media.darkness=29", "@GET media.darkness", "@STAT?"]
@@ -423,6 +589,11 @@ def main() -> int:
         if not args.plugin:
             ap.error("--rfc2217-ser2net requires --plugin")
         check_rfc2217_ser2net(args.cli, os.path.abspath(args.plugin))
+
+    if args.rfc2217_loopback:
+        if not args.plugin:
+            ap.error("--rfc2217-loopback requires --plugin")
+        check_rfc2217_loopback(args.cli, os.path.abspath(args.plugin))
 
     if args.rfc2217:
         if not args.plugin or not args.uri:

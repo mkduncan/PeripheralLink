@@ -1850,6 +1850,12 @@ int32_t usb_get_state(PlTransportHandle h) {
 }
 
 int32_t usb_feed_out_locked(UsbInstance* inst, const uint8_t* data, size_t len) {
+    if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine &&
+        inst->pctx->hub->engine->faults().check_and_fire(FaultKind::UsbStall, inst->selector, "usb",
+                                                         inst->pctx->hub->engine->now_ns(), nullptr, "EP OUT stall")) {
+        inst->ep_out_stalled = true;
+        return PL_ERR_STALLED;
+    }
     if (inst->ep_out_stalled) return PL_ERR_STALLED;
     /* Full-speed 64-byte bulk packet segmentation semantics preserved */
     if (inst->usb_class == "printer" || inst->usb_class == "cdc_acm" || inst->usb_class == "composite") {

@@ -312,7 +312,7 @@ int main(int argc, char** argv) {
                 audit_ok = write_audit(tname, "ALLOW", "scenario run");
             } else if (tname == "pl_inject_fault") {
                 static const pl::JsonValue kFaultSchema = *pl::parse_json(
-                    R"({"type":"object","required":["kind"],"properties":{"kind":{"type":"integer","minimum":0,"maximum":35},"target_transport":{"type":"string","maxLength":64},"probability_ppm":{"type":"integer","minimum":0,"maximum":1000000},"delay_ms":{"type":"integer","minimum":0,"maximum":30000}}})");
+                    R"({"type":"object","required":["kind"],"properties":{"kind":{"type":"integer","minimum":0,"maximum":602},"rule_id":{"type":"string","maxLength":64},"target_device":{"type":"string","maxLength":128},"target_transport":{"type":"string","maxLength":64},"probability_ppm":{"type":"integer","minimum":0,"maximum":1000000},"delay_ms":{"type":"integer","minimum":0,"maximum":30000},"limit_bytes":{"type":"integer","minimum":0,"maximum":65536},"max_activations":{"type":"integer","minimum":0,"maximum":1000000}}})");
                 auto sres = pl::validate_json_schema(kFaultSchema, args);
                 if (!sres.valid) {
                     is_err = true;

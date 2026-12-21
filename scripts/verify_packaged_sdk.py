@@ -38,6 +38,7 @@ REQUIRED_PROFILES = (
 REQUIRED_JSON_FILES = (
     "schemas/device-profile.schema.json",
     "schemas/device-definition.schema.json",
+    "schemas/fault-scenario.schema.json",
     "models/reference-label-printer.json",
     "models/device-model-library.json",
     "siblings.lock",
@@ -561,6 +562,7 @@ def _populate_stage(
     for rel in REQUIRED_PROFILES + REQUIRED_JAVA_SOURCES + (
         "schemas/device-profile.schema.json",
         "schemas/device-definition.schema.json",
+        "schemas/fault-scenario.schema.json",
         "models/reference-label-printer.json",
         "models/device-model-library.json",
         "LICENSE",

@@ -274,6 +274,9 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_error_paths
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_errors.py"
                              "$<TARGET_FILE:pl-cli>" "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_test(NAME cli_fault_injection
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_fault.py"
+                             "$<TARGET_FILE:pl-cli>" "${CMAKE_CURRENT_SOURCE_DIR}")
         endif()
     endif()
 endif()

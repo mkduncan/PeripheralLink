@@ -129,6 +129,18 @@ JsonValue FaultActivation::to_json() const {
     return j;
 }
 
+static bool fault_activation_from_json(const JsonValue& j, FaultActivation& out) {
+    if (!j.is_object()) return false;
+    if (auto* v = j.find("seq"); v && v->is_int()) out.seq = static_cast<uint64_t>(std::max<int64_t>(0, v->as_int()));
+    if (auto* v = j.find("sim_time_ns"); v && v->is_int()) out.sim_time_ns = v->as_int();
+    if (auto* v = j.find("rule_id"); v && v->is_string()) out.rule_id = v->as_string();
+    if (auto* v = j.find("kind"); v && v->is_int()) out.kind = static_cast<FaultKind>(v->as_int());
+    if (auto* v = j.find("target_device"); v && v->is_string()) out.target_device = v->as_string();
+    if (auto* v = j.find("target_transport"); v && v->is_string()) out.target_transport = v->as_string();
+    if (auto* v = j.find("effect_detail"); v && v->is_string()) out.effect_detail = v->as_string();
+    return true;
+}
+
 FaultInjector::FaultInjector(uint64_t seed) : rng_(seed) {}
 
 void FaultInjector::reseed(uint64_t seed) {
@@ -206,6 +218,13 @@ JsonValue FaultInjector::snapshot() const {
     JsonValue arr = JsonValue::array();
     for (const auto& r : rules_) arr.push_back(r.to_json());
     j["rules"] = std::move(arr);
+    JsonValue counts_obj = JsonValue::object();
+    for (const auto& [k, v] : counts_) counts_obj[k] = static_cast<int64_t>(v);
+    j["counts"] = std::move(counts_obj);
+    j["next_seq"] = static_cast<int64_t>(next_seq_);
+    JsonValue acts = JsonValue::array();
+    for (const auto& a : log_) acts.push_back(a.to_json());
+    j["activations"] = std::move(acts);
     return j;
 }
 
@@ -215,9 +234,27 @@ void FaultInjector::restore(const JsonValue& j) {
     if (auto* r = j.find("rng")) rng_.restore(*r);
     rules_.clear();
     counts_.clear();
+    log_.clear();
+    next_seq_ = 1;
     if (auto* arr = j.find("rules"); arr && arr->is_array()) {
         for (const auto& it : arr->as_array()) {
             if (auto parsed = FaultRule::from_json(it); parsed) rules_.push_back(std::move(*parsed));
+        }
+    }
+    if (auto* counts_obj = j.find("counts"); counts_obj && counts_obj->is_object()) {
+        for (const auto& [k, v] : counts_obj->as_object()) {
+            if (v.is_int() && v.as_int() >= 0) counts_[k] = static_cast<uint64_t>(v.as_int());
+        }
+    }
+    if (auto* ns = j.find("next_seq"); ns && ns->is_int() && ns->as_int() >= 1) {
+        next_seq_ = static_cast<uint64_t>(ns->as_int());
+    }
+    if (auto* acts = j.find("activations"); acts && acts->is_array()) {
+        for (const auto& it : acts->as_array()) {
+            FaultActivation a;
+            if (fault_activation_from_json(it, a) && log_.size() < 16384) {
+                log_.push_back(std::move(a));
+            }
         }
     }
 }

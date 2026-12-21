@@ -119,6 +119,12 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ needs.hygiene.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        if: ${{ matrix.run_java_jni == true }}
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
       - name: Verify Pinned Contract SHA
         shell: bash
         run: |
@@ -126,6 +132,11 @@ jobs:
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          if [ "${{ matrix.run_java_jni }}" = "true" ]; then
+            rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+            echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+            test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+          fi
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
@@ -169,6 +180,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
           python scripts/test_cli_errors.py "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" .
           if ($LASTEXITCODE -ne 0) { throw "test_cli_errors.py failed with exit $LASTEXITCODE" }
+          python scripts/test_cli_fault.py "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" .
+          if ($LASTEXITCODE -ne 0) { throw "test_cli_fault.py failed with exit $LASTEXITCODE" }
+      - name: Real Command-File Record & Replay (RFC 2217 Plugin over Loopback Server, Windows x64)
+        if: ${{ matrix.run_java_jni == true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sdkInc = (Resolve-Path "PeripheralLink/include").Path
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            "-DPL_SDK_INCLUDE_DIR=$sdkInc"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          if (-not $pluginDll) { throw "pl_provider_rfc2217.dll not found" }
+          python PeripheralLink/scripts/test_real_record_replay.py `
+            "PeripheralLink/build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" `
+            --rfc2217-loopback --plugin "$pluginDll"
+          if ($LASTEXITCODE -ne 0) { throw "RFC 2217 loopback record/replay failed with exit $LASTEXITCODE" }
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -369,6 +400,7 @@ jobs:
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           ./build/${{ matrix.preset }}/test_native_udp
           python3 scripts/test_cli_errors.py build/${{ matrix.preset }}/pl-cli .
+          python3 scripts/test_cli_fault.py build/${{ matrix.preset }}/pl-cli .
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
       - name: Self-Test Packaged Archive Verification Gate
@@ -557,13 +589,21 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ needs.hygiene.outputs.contract_sha }}
           path: PeripheralLink-Contract
-      - name: Verify Pinned Contract SHA
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs (macOS)
         shell: bash
         run: |
           set -euo pipefail
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
       - name: Install Ninja & Isolated Python jsonschema venv
         run: |
           brew install ninja
@@ -586,10 +626,25 @@ jobs:
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           ./build/${{ matrix.preset }}/test_native_udp
           /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/${{ matrix.preset }}/pl-cli .
+          /tmp/pl-venv/bin/python scripts/test_cli_fault.py build/${{ matrix.preset }}/pl-cli .
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_real_record_replay.py build/${{ matrix.preset }}/pl-cli --pty
+      - name: Real Command-File Record & Replay (RFC 2217 Plugin over Loopback Server, macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          PLUGIN_DYLIB="$(find PeripheralLink-Provider-Rfc2217/build -name '*pl_provider_rfc2217.dylib' | head -n1)"
+          test -f "$PLUGIN_DYLIB"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_real_record_replay.py \
+            "PeripheralLink/build/${{ matrix.preset }}/pl-cli" \
+            --rfc2217-loopback --plugin "$PLUGIN_DYLIB"
       - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (macOS)
         working-directory: PeripheralLink
         run: |
