@@ -432,17 +432,35 @@ jobs:
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          TODAY_UTC="$(date -u +%Y-%m-%d)"
+          if [ "$IS_TAG" = "true" ]; then
+            TARGET_VER="${GITHUB_REF_NAME#v}"
+            ENFORCE_PUBLISH_DATE="true"
+          else
+            TARGET_VER="$(python3 -c 'import re; txt=open("CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
+            if gh api "repos/${{ github.repository }}/releases/tags/v${TARGET_VER}" --jq '.draft' 2>/dev/null | grep -qx 'false'; then
+              ENFORCE_PUBLISH_DATE="false"
+            else
+              ENFORCE_PUBLISH_DATE="true"
+            fi
+          fi
+          export TODAY_UTC TARGET_VER ENFORCE_PUBLISH_DATE
           python3 - <<'PY'
           import os, re
           tag = os.environ["GITHUB_REF_NAME"]
           ver = tag.lstrip("v")
           sha = os.environ["GITHUB_SHA"]
           ci_url = os.environ["CI_URL"]
-          is_tag = os.environ["IS_TAG"] == "true"
+          today_utc = os.environ["TODAY_UTC"]
+          target_ver = os.environ["TARGET_VER"]
           assert ci_url and ci_url.strip(), "Release gate failed: missing ci_url"
-          if is_tag:
+          if os.environ["ENFORCE_PUBLISH_DATE"] == "true":
               changelog = open("CHANGELOG.md", encoding="utf-8").read()
-              assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
+              m_cl = re.search(rf"^## \[{re.escape(target_ver)}\] - (\d{{4}}-\d{{2}}-\d{{2}})", changelog, re.MULTILINE)
+              assert m_cl, f"CHANGELOG.md missing dated section for {target_ver}"
+              assert m_cl.group(1) == today_utc, (
+                  f"CHANGELOG.md [{target_ver}] date {m_cl.group(1)} != UTC publication date {today_utc}"
+              )
           ci_match = re.search(r"/actions/runs/(\d+)", ci_url)
           assert ci_match, f"Could not parse run ID from ci_url={ci_url!r}"
           ci_run_id = ci_match.group(1)
@@ -459,6 +477,8 @@ jobs:
           tot = cov["data"][0]["totals"]
           unit_cnt = cov["unit_profraw_count"]
           kvm_cnt = cov["kvm_profraw_count"]
+          ctest_passed = cov["ctest_passed"]
+          ctest_total = cov["ctest_total"]
           np_cov = cov["native_providers"]
           for req_p in ("usb_provider.cpp", "bluetooth_provider.cpp", "wifi_provider.cpp", "serial_provider.cpp"):
               assert req_p in np_cov and np_cov[req_p]["covered_lines"] > 0, f"Missing coverage for {req_p}"
@@ -499,10 +519,10 @@ jobs:
               "### Comparison vs `v0.5.0`\n"
               f"- **Merged line coverage delta vs `v0.5.0` (`6cd891a`, `74.80%`, `9989/13355`, `50616470773`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions; error-path tests added).\n"
               + size_line
-              + "- **UDP peer filtering (default restored):** All 9 CI platform jobs verify a datagram from a third socket is dropped by default (`NATIVE_UDP_PEER_FILTER_DEFAULT_DROP_OK`) and delivered only with `?accept_any_peer=1` / `\"accept_any_peer\": true` (`NATIVE_UDP_ACCEPT_ANY_PEER_DELIVER_OK`), without triggering macOS `EISCONN`.\n"
+              "- **UDP peer filtering (default restored):** All 9 CI platform jobs verify a datagram from a third socket is dropped by default (`NATIVE_UDP_PEER_FILTER_DEFAULT_DROP_OK`), non-peer `send_to()` is refused with a message naming the address, peer, and option (`NATIVE_UDP_NON_PEER_REFUSAL_MSG_OK`, `CLI_UDP_REFUSAL_ERROR_PATH_OK`, `pl-cli` exit `2`), and opt-in `?accept_any_peer=1` / `\"accept_any_peer\": true` allows arbitrary senders/peers (`NATIVE_UDP_ACCEPT_ANY_PEER_DELIVER_OK`), without triggering macOS `EISCONN`.\n"
               "- **Real record/replay effect checks:** `test_real_record_replay.py` reads the JSONL file from disk, verifies independent SHA-256 digests and responder-observed wire exchanges, and confirms an edited reply with recomputed digests exits `3` through live reply comparison on both POSIX PTY and RFC 2217 (`ser2net`).\n"
               "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.5.0` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
-              "- **CTest & packaged archives:** `12/12` CTest (up from `11/11` in `v0.5.0`); `verify-package` unpacks each archive on its own platform and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (`SBOM_COMPONENTS_COMPLETE_OK`).\n"
+              f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `verify-package` unpacks each archive on its own platform and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (`SBOM_COMPONENTS_COMPLETE_OK`).\n"
               "- **Regressions:** None in coverage, tests, or ABI compatibility; archive size deltas vs `v0.5.0` are listed above.\n\n"
           )
           notes = (
@@ -547,10 +567,15 @@ jobs:
           with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
           PY
+          EXTRA_DATE_ARGS=()
+          if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
+            EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TODAY_UTC}")
+          fi
           python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
             --primary-repo "${{ github.repository }}" \
             --changelog CHANGELOG.md \
             --release-repo "${{ github.repository }}" \
+            "${EXTRA_DATE_ARGS[@]}" \
             --repo mkduncan/PeripheralLink \
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink-Provider-Rfc2217 \

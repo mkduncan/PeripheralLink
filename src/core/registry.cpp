@@ -261,7 +261,21 @@ public:
         int64_t os_err = 0;
         int32_t rc = desc_.datagram_vtable->send_to(handle_, reinterpret_cast<const uint8_t*>(data.data()), data.size(),
                                                     p.c_str(), clamp_deadline_ms(deadline), &os_err);
-        if (rc != PL_OK) return std::unexpected(Error::from_status(rc, "Datagram send failed", desc_.provider_id, "send_to", os_err));
+        if (rc != PL_OK) {
+            std::string msg = "Datagram send failed";
+            if (desc_.device_vtable && desc_.device_vtable->get_info_json) {
+                char info_buf[1024] = {};
+                size_t info_len = sizeof(info_buf);
+                if (desc_.device_vtable->get_info_json(handle_, info_buf, &info_len) == PL_OK) {
+                    if (auto parsed = parse_json(std::string_view(info_buf, info_len)); parsed && parsed->is_object()) {
+                        if (auto* le = parsed->find("last_error"); le && le->is_string() && !le->as_string().empty()) {
+                            msg = le->as_string();
+                        }
+                    }
+                }
+            }
+            return std::unexpected(Error::from_status(rc, msg, desc_.provider_id, "send_to", os_err));
+        }
         return data.size();
     }
 

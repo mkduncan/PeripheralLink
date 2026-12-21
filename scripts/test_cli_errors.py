@@ -5,6 +5,7 @@ startup failures, device commands, provisioning, and record/replay validation.
 """
 import hashlib
 import json
+import socket
 import struct
 import subprocess
 import sys
@@ -58,6 +59,7 @@ def main() -> int:
         ["--profile-file"],
         ["--plugin"],
         ["--commands"],
+        ["--peer"],
         ["--timeout"],
         ["--timeout", "abc"],
         ["--probe"],
@@ -103,6 +105,49 @@ def main() -> int:
     assert run_cli(cli_exe, ["send", "sim-tcp:192.0.2.10:9100", "@ID?", "--idempotent"]).returncode == 0
     assert run_cli(cli_exe, ["--json", "send", "sim-tcp:192.0.2.10:9100", "@ID?", "--idempotent"]).returncode == 0
     assert run_cli(cli_exe, ["--json", "send", "sim-tcp:192.0.2.10:9100", "@ID?\n"]).returncode == 1
+    assert run_cli(cli_exe, ["--json", "--peer", "127.0.0.1:9999", "send", "sim-tcp:192.0.2.10:9100", "@ID?"]).returncode == 2
+
+    # UDP non-peer send_to refusal: exit 2 with descriptive message, no datagram sent;
+    # explicit ?accept_any_peer=1 sends the datagram and the other socket receives it.
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    other_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        srv_sock.bind(("127.0.0.1", 0))
+        other_sock.bind(("127.0.0.1", 0))
+        srv_peer = f"127.0.0.1:{srv_sock.getsockname()[1]}"
+        other_peer = f"127.0.0.1:{other_sock.getsockname()[1]}"
+        other_sock.settimeout(0.25)
+
+        r_h = run_cli(cli_exe, ["--peer", other_peer, "send", f"udp:{srv_peer}", "PING"])
+        assert r_h.returncode == 2, f"expected exit 2 (human) on UDP non-peer send_to, got {r_h.returncode}: {r_h.stdout} {r_h.stderr}"
+        assert other_peer in r_h.stdout and srv_peer in r_h.stdout and "accept_any_peer" in r_h.stdout, (
+            f"human UDP refusal missing details: {r_h.stdout!r}"
+        )
+
+        r_j = run_cli(cli_exe, ["--json", "--peer", other_peer, "send", f"udp:{srv_peer}", "PING"])
+        assert r_j.returncode == 2, f"expected exit 2 (json) on UDP non-peer send_to, got {r_j.returncode}: {r_j.stdout} {r_j.stderr}"
+        j_err = json.loads(r_j.stdout)
+        err_txt = j_err.get("error", "")
+        assert j_err.get("ok") is False, j_err
+        assert other_peer in err_txt and srv_peer in err_txt and "accept_any_peer" in err_txt, (
+            f"json UDP refusal missing details: {j_err}"
+        )
+
+        try:
+            leaked, _ = other_sock.recvfrom(256)
+            raise AssertionError(f"Refused UDP send_to leaked datagram to other socket: {leaked!r}")
+        except socket.timeout:
+            pass
+
+        r_ok = run_cli(cli_exe, ["--json", "--timeout", "100", "--peer", other_peer, "send", f"udp:{srv_peer}?accept_any_peer=1", "PING"])
+        assert r_ok.returncode == 0, f"expected exit 0 with accept_any_peer=1, got {r_ok.returncode}: {r_ok.stdout} {r_ok.stderr}"
+        other_sock.settimeout(2.0)
+        got, _ = other_sock.recvfrom(256)
+        assert got == b"PING", f"expected b'PING' on other socket, got {got!r}"
+        print(f"CLI_UDP_REFUSAL_ERROR_PATH_OK srv={srv_peer} other={other_peer}")
+    finally:
+        srv_sock.close()
+        other_sock.close()
 
     # receive / monitor
     assert run_cli(cli_exe, ["receive", "sim-parallel:LPT1"]).returncode == 4

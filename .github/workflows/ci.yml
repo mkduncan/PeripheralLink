@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   hygiene:
@@ -44,9 +45,23 @@ jobs:
       - name: Self-Test Hygiene Scanner (Planted Real Vendor IDs)
         run: python3 scripts/hygiene_scan.py --self-test
       - name: Self-Test Release Notes & Kernel Pin Gates
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 scripts/check_release_notes.py --self-test
+          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1; do
+            gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
+            python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
+              --primary-repo "${{ github.repository }}" \
+              --changelog CHANGELOG.md \
+              --release-repo "${{ github.repository }}" \
+              --repo mkduncan/PeripheralLink \
+              --repo mkduncan/PeripheralLink-Virtualization \
+              --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
+              --repo mkduncan/PeripheralLink-Contract
+          done
+          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1"
           KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
           if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
@@ -134,7 +149,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
-      - name: Run CTest (12/12 incl. Draft 2020-12 Schema, CLI Active Probe, Record/Replay & Error Paths)
+      - name: Run CTest (Draft 2020-12 Schema, CLI Active Probe, Record/Replay & Error Paths)
         shell: pwsh
         working-directory: PeripheralLink
         run: |
@@ -152,6 +167,8 @@ jobs:
           python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
           & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_native_udp.exe"
           if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
+          python scripts/test_cli_errors.py "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" .
+          if ($LASTEXITCODE -ne 0) { throw "test_cli_errors.py failed with exit $LASTEXITCODE" }
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         if: ${{ matrix.run_java_jni == true }}
         shell: pwsh
@@ -351,6 +368,7 @@ jobs:
         run: |
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           ./build/${{ matrix.preset }}/test_native_udp
+          python3 scripts/test_cli_errors.py build/${{ matrix.preset }}/pl-cli .
           python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
       - name: Self-Test Packaged Archive Verification Gate
@@ -425,7 +443,7 @@ jobs:
             -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
           cmake --build build/coverage --parallel 4
           export LLVM_PROFILE_FILE="$PWD/build/coverage/prof-%p-%m.profraw"
-          ctest --test-dir build/coverage --output-on-failure
+          ctest --test-dir build/coverage --output-on-failure --output-junit build/coverage/ctest-junit.xml
           python3 scripts/test_tcp_oracle.py build/coverage/pl-cli
           python3 scripts/test_cli_record_replay.py build/coverage/pl-cli
           python3 scripts/test_mcp_server.py build/coverage/pl-mcp-server
@@ -455,8 +473,14 @@ jobs:
           llvm-cov-19 report "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' | tee -a build/coverage/coverage-report.txt
           llvm-cov-19 export "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' --summary-only > build/coverage/coverage-summary.json
           python3 - "$UNIT_CNT" "$KVM_CNT" <<'PY'
-          import json, sys
+          import json, sys, xml.etree.ElementTree as ET
           unit_cnt, kvm_cnt = int(sys.argv[1]), int(sys.argv[2])
+          jroot = ET.parse("build/coverage/ctest-junit.xml").getroot()
+          ctest_total = int(jroot.attrib.get("tests", 0))
+          ctest_fail = int(jroot.attrib.get("failures", 0)) + int(jroot.attrib.get("errors", 0))
+          ctest_skip = int(jroot.attrib.get("skipped", 0))
+          ctest_passed = ctest_total - ctest_fail - ctest_skip
+          assert ctest_total > 0 and ctest_fail == 0, f"Unexpected CTest JUnit counts: total={ctest_total} fail={ctest_fail}"
           p = "build/coverage/coverage-summary.json"
           d = json.load(open(p, encoding="utf-8"))
           files = {f["filename"].replace("\\", "/"): f["summary"] for f in d["data"][0].get("files", [])}
@@ -475,6 +499,8 @@ jobs:
           ]
           d["unit_profraw_count"] = unit_cnt
           d["kvm_profraw_count"] = kvm_cnt
+          d["ctest_passed"] = ctest_passed
+          d["ctest_total"] = ctest_total
           d["native_providers"] = native_hits
           json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
           print("MERGED_COVERAGE_NATIVE_PROVIDERS_OK:", json.dumps(native_hits))
@@ -546,6 +572,7 @@ jobs:
           cmake --build build/${{ matrix.preset }} --parallel 4
           ctest --test-dir build/${{ matrix.preset }} --output-on-failure
           ./build/${{ matrix.preset }}/test_native_udp
+          /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/${{ matrix.preset }}/pl-cli .
           /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
           /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/${{ matrix.preset }}/pl-cli

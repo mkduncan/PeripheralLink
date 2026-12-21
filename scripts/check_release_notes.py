@@ -14,6 +14,7 @@ Validate release notes and PR bodies before publishing:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import subprocess
@@ -188,6 +189,8 @@ def check_changelog_dates(
     changelog_dates: dict[str, str],
     published_dates: dict[str, str],
     changelog_name: str = "CHANGELOG.md",
+    expected_version: str | None = None,
+    expected_publish_date: str | None = None,
 ) -> list[str]:
     errs: list[str] = []
     for ver, cl_date in sorted(changelog_dates.items()):
@@ -199,6 +202,20 @@ def check_changelog_dates(
             errs.append(
                 f"{changelog_name} [{ver}] date {cl_date} != GitHub release v{ver} "
                 f"UTC publication date {pub_date}"
+            )
+    if expected_version is not None:
+        exp_ver = expected_version.strip().lstrip("v")
+        exp_date = (
+            expected_publish_date.strip()[:10]
+            if expected_publish_date
+            else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        )
+        if exp_ver not in changelog_dates:
+            errs.append(f"{changelog_name} missing dated section for [{exp_ver}]")
+        elif changelog_dates[exp_ver] != exp_date:
+            errs.append(
+                f"{changelog_name} [{exp_ver}] date {changelog_dates[exp_ver]} != "
+                f"UTC publication date {exp_date}"
             )
     return errs
 
@@ -281,6 +298,8 @@ def verify_file(
     changelog_path: Path | None = None,
     release_repo: str | None = None,
     changelog_dates_json: Path | None = None,
+    expected_version: str | None = None,
+    expected_publish_date: str | None = None,
 ) -> list[str]:
     raw = path.read_bytes()
     try:
@@ -332,13 +351,39 @@ def verify_file(
         cl_dates = parse_changelog_dates(cl_text)
         if changelog_dates_json is not None:
             pub_dates = json.loads(changelog_dates_json.read_text(encoding="utf-8"))
-            errs.extend(check_changelog_dates(cl_dates, pub_dates, str(changelog_path)))
+            errs.extend(
+                check_changelog_dates(
+                    cl_dates,
+                    pub_dates,
+                    str(changelog_path),
+                    expected_version=expected_version,
+                    expected_publish_date=expected_publish_date,
+                )
+            )
         elif online and release_repo:
             pub_dates, fetch_err = fetch_published_release_dates(release_repo)
             if fetch_err:
                 errs.append(fetch_err)
             else:
-                errs.extend(check_changelog_dates(cl_dates, pub_dates, str(changelog_path)))
+                errs.extend(
+                    check_changelog_dates(
+                        cl_dates,
+                        pub_dates,
+                        str(changelog_path),
+                        expected_version=expected_version,
+                        expected_publish_date=expected_publish_date,
+                    )
+                )
+        elif expected_version is not None:
+            errs.extend(
+                check_changelog_dates(
+                    cl_dates,
+                    {},
+                    str(changelog_path),
+                    expected_version=expected_version,
+                    expected_publish_date=expected_publish_date,
+                )
+            )
 
     return errs
 
@@ -433,6 +478,30 @@ def run_self_test() -> int:
     bad_date_errs = check_changelog_dates(parse_changelog_dates(cl_bad), pub)
     assert len(bad_date_errs) == 1 and "2026-12-07" in bad_date_errs[0] and "2026-12-09" in bad_date_errs[0], bad_date_errs
 
+    # 8. Expected publication date check for an upcoming/tag version.
+    cl_upcoming_bad = "## [Unreleased]\n\n## [0.5.1] - 2026-12-20\n"
+    cl_upcoming_good = "## [Unreleased]\n\n## [0.5.1] - 2026-12-21\n"
+    exp_bad = check_changelog_dates(
+        parse_changelog_dates(cl_upcoming_bad),
+        {},
+        expected_version="0.5.1",
+        expected_publish_date="2026-12-21",
+    )
+    assert len(exp_bad) == 1 and "2026-12-20" in exp_bad[0] and "2026-12-21" in exp_bad[0], exp_bad
+    exp_missing = check_changelog_dates(
+        parse_changelog_dates(cl_upcoming_good),
+        {},
+        expected_version="0.5.2",
+        expected_publish_date="2026-12-21",
+    )
+    assert len(exp_missing) == 1 and "missing dated section for [0.5.2]" in exp_missing[0], exp_missing
+    assert not check_changelog_dates(
+        parse_changelog_dates(cl_upcoming_good),
+        {},
+        expected_version="v0.5.1",
+        expected_publish_date="2026-12-21",
+    ), "matching expected publication date must pass"
+
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0
 
@@ -446,6 +515,8 @@ def main() -> int:
     ap.add_argument("--changelog", default=None, help="path to CHANGELOG.md to compare against release UTC dates")
     ap.add_argument("--release-repo", default=None, help="owner/repo to fetch published release dates from")
     ap.add_argument("--changelog-dates-json", default=None, help="offline JSON map of version->UTC date for testing")
+    ap.add_argument("--expected-version", default=None, help="version whose CHANGELOG.md date must match --expected-publish-date")
+    ap.add_argument("--expected-publish-date", default=None, help="expected UTC YYYY-MM-DD publication date (defaults to today UTC when --expected-version is set)")
     ap.add_argument("--online", action="store_true", help="verify every cited run URL, bare ID, commit, and release date via gh api")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -463,6 +534,8 @@ def main() -> int:
         changelog_path=Path(args.changelog) if args.changelog else None,
         release_repo=args.release_repo,
         changelog_dates_json=Path(args.changelog_dates_json) if args.changelog_dates_json else None,
+        expected_version=args.expected_version,
+        expected_publish_date=args.expected_publish_date,
     )
     if errs:
         for e in errs:
