@@ -414,19 +414,6 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
                 s = kInvalidSocket;
                 continue;
             }
-            if (!inst->accept_any_peer) {
-                if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) != 0) {
-                    last_err = last_sock_err();
-                    close_sock(s);
-                    s = kInvalidSocket;
-                    continue;
-                }
-                std::memset(&inst->udp_peer, 0, sizeof(inst->udp_peer));
-                std::memcpy(&inst->udp_peer, rp->ai_addr, rp->ai_addrlen);
-                inst->udp_peer_len = static_cast<socklen_t>(rp->ai_addrlen);
-                inst->udp_connected = true;
-                break;
-            }
             if (inst->local_bind.empty()) {
                 int brc = 0;
                 if (rp->ai_family == AF_INET) {
