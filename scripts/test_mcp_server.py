@@ -123,7 +123,42 @@ def main():
     bad_q = subprocess.run([mcp_exe, "--quota", "abc"], input="", text=True, capture_output=True, timeout=5)
     assert bad_q.returncode != 0, "Expected non-zero exit for invalid --quota"
 
-    print("MCP_SERVER_VERIFICATION_PASSED (initialize, notification silence, tools/list, virtual send + discovery/scenario fences, MAC-prefix & physical block, fault schema check, 64 KiB line cap, quota, audit log)")
+    # Second session: verify pl_inject_fault accepts kind > 35 (206 TruncatedReply) and mutates next reply
+    audit_path_2 = os.path.join(tempfile.gettempdir(), "pl_mcp_audit_fault_test.jsonl")
+    if os.path.exists(audit_path_2):
+        os.remove(audit_path_2)
+    fault_reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "pl_send_command",
+            "arguments": {"uri": "sim-tcp:192.0.2.10:9100", "command": "@ID?", "idempotent": True}
+        }},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "pl_inject_fault",
+            "arguments": {"kind": 206, "target_transport": "tcp", "limit_bytes": 8}
+        }},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "pl_send_command",
+            "arguments": {"uri": "sim-tcp:192.0.2.10:9100", "command": "@ID?", "idempotent": True}
+        }},
+    ]
+    proc2 = subprocess.run(
+        [mcp_exe, "--quota", "8", "--audit-log", audit_path_2],
+        input="\n".join(json.dumps(r) for r in fault_reqs) + "\n",
+        text=True, capture_output=True, timeout=15,
+    )
+    assert proc2.returncode == 0, f"MCP fault session exit={proc2.returncode} stderr={proc2.stderr}"
+    flines = [json.loads(l) for l in proc2.stdout.strip().splitlines() if l.strip()]
+    assert len(flines) == 4, f"Expected 4 responses, got {len(flines)}"
+    base_out = json.loads(flines[1]["result"]["content"][0]["text"])["untrusted_device_output"]
+    assert not flines[2]["result"]["isError"], f"pl_inject_fault 206 failed: {flines[2]}"
+    trunc_out = json.loads(flines[3]["result"]["content"][0]["text"])["untrusted_device_output"]
+    assert len(trunc_out) == 8 and base_out.startswith(trunc_out) and trunc_out != base_out, (
+        f"Expected 8-byte truncated prefix of {base_out!r}, got {trunc_out!r}"
+    )
+    os.remove(audit_path_2)
+
+    print("MCP_SERVER_VERIFICATION_PASSED (initialize, notification silence, tools/list, virtual send + discovery/scenario fences, MAC-prefix & physical block, fault schema check, kind=206 truncated reply, 64 KiB line cap, quota, audit log)")
     return 0
 
 if __name__ == "__main__":

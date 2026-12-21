@@ -1,0 +1,309 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://peripherallink.example/schemas/v1.0.0/fault-scenario.schema.json",
+  "title": "PeripheralLink Fault Injection Scenario",
+  "description": "Draft 2020-12 JSON Schema for deterministic fault-injection rules accepted by pl-cli fault inject and the simulator FaultInjector.",
+  "type": "object",
+  "anyOf": [
+    { "required": ["scenario"] },
+    { "required": ["kind"] }
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "rule_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "device_absent",
+        "surprise_removal",
+        "port_held_by_other_process",
+        "permission_denied",
+        "partial_read",
+        "partial_write",
+        "timeout",
+        "delayed_completion",
+        "usb_stall",
+        "byte_corruption",
+        "truncated_reply",
+        "accept_never_reply",
+        "malformed_frame",
+        "floating_cts_deadlock",
+        "parallel_stuck_busy",
+        "packet_loss",
+        "connection_refused",
+        "single_connection_busy",
+        "address_changed",
+        "pairing_rejected",
+        "stale_bond",
+        "wifi_assoc_failed",
+        "provisioning_timeout"
+      ]
+    },
+    "kind": {
+      "type": "integer",
+      "enum": [
+        100, 101, 103, 104,
+        200, 201, 202, 203, 204, 205, 206, 207, 208,
+        301, 304,
+        400, 403, 404, 405,
+        500, 501, 503, 504
+      ]
+    },
+    "target_device": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "default": "*"
+    },
+    "target_transport": {
+      "type": "string",
+      "enum": ["*", "tcp", "serial", "usb", "parallel", "bluetooth", "wifi"],
+      "default": "*"
+    },
+    "probability_ppm": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000,
+      "default": 1000000
+    },
+    "delay_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 30000,
+      "default": 0
+    },
+    "limit_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65536,
+      "default": 0
+    },
+    "max_activations": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000,
+      "default": 0
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "x-scenarios": {
+    "device_absent": {
+      "kind": 100,
+      "category": "lifecycle",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "NOT_FOUND",
+      "description": "Device fails open with NOT_FOUND as if unplugged or absent."
+    },
+    "surprise_removal": {
+      "kind": 101,
+      "category": "lifecycle",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "DEVICE_REMOVED",
+      "description": "Device disconnects mid-write with DEVICE_REMOVED and closes the handle."
+    },
+    "port_held_by_other_process": {
+      "kind": 103,
+      "category": "lifecycle",
+      "default_transport": "serial",
+      "default_uri": "sim-serial:COM1",
+      "effect_type": "error",
+      "expected_error_code": "BUSY",
+      "description": "Serial port open fails with BUSY as if exclusively locked by another process."
+    },
+    "permission_denied": {
+      "kind": 104,
+      "category": "lifecycle",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "PERMISSION_DENIED",
+      "description": "Device open fails with PERMISSION_DENIED."
+    },
+    "partial_read": {
+      "kind": 200,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "chunked_io",
+      "expected_error_code": "",
+      "description": "Caps each virtual stream read to limit_bytes (default 1), forcing multi-chunk reassembly of the intact reply."
+    },
+    "partial_write": {
+      "kind": 201,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "chunked_io",
+      "expected_error_code": "",
+      "description": "Caps each virtual stream write to limit_bytes (default half), forcing looped writes until the command completes."
+    },
+    "timeout": {
+      "kind": 202,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "TIMEOUT",
+      "description": "Write operation fails immediately with TIMEOUT."
+    },
+    "delayed_completion": {
+      "kind": 203,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "delayed_reply",
+      "expected_error_code": "",
+      "description": "Delays virtual write completion by delay_ms (default 60 ms), returning TIMEOUT if it exceeds the deadline."
+    },
+    "usb_stall": {
+      "kind": 204,
+      "category": "transfer",
+      "default_transport": "usb",
+      "default_uri": "sim-usb:usbprint:ref-lp1",
+      "effect_type": "error",
+      "expected_error_code": "STALLED",
+      "description": "Stalls the virtual USB bulk OUT endpoint and fails the write with STALLED."
+    },
+    "byte_corruption": {
+      "kind": 205,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "modified_reply",
+      "expected_error_code": "",
+      "description": "Flips bit 0 of the first non-EOL byte in the reply payload."
+    },
+    "truncated_reply": {
+      "kind": 206,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "modified_reply",
+      "expected_error_code": "",
+      "description": "Truncates the reply body to limit_bytes (default half of body length, at least 1 byte)."
+    },
+    "accept_never_reply": {
+      "kind": 207,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "no_reply",
+      "expected_error_code": "",
+      "description": "Accepts the command write cleanly but suppresses the reply so session terminates with no_reply."
+    },
+    "malformed_frame": {
+      "kind": 208,
+      "category": "transfer",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "modified_reply",
+      "expected_error_code": "",
+      "description": "Replaces the reply frame with MALFORMED_FRAME:BAD_CRC."
+    },
+    "floating_cts_deadlock": {
+      "kind": 301,
+      "category": "serial_parallel",
+      "default_transport": "serial",
+      "default_uri": "sim-serial:COM1",
+      "effect_type": "error",
+      "expected_error_code": "FLOW_DEADLOCK",
+      "description": "Deasserts CTS on virtual serial write and fails with bounded FLOW_DEADLOCK."
+    },
+    "parallel_stuck_busy": {
+      "kind": 304,
+      "category": "serial_parallel",
+      "default_transport": "parallel",
+      "default_uri": "sim-parallel:LPT1",
+      "effect_type": "error",
+      "expected_error_code": "BUSY",
+      "description": "Simulates BUSY stuck high on forward-only parallel sink and fails with BUSY."
+    },
+    "packet_loss": {
+      "kind": 400,
+      "category": "network",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "delayed_reply",
+      "expected_error_code": "",
+      "description": "Simulates TCP packet-loss retransmit delay (delay_ms, default 20 ms) without losing application bytes."
+    },
+    "connection_refused": {
+      "kind": 403,
+      "category": "network",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "DISCONNECTED",
+      "description": "Virtual TCP open fails with DISCONNECTED (ECONNREFUSED)."
+    },
+    "single_connection_busy": {
+      "kind": 404,
+      "category": "network",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "BUSY",
+      "description": "Virtual TCP open fails with BUSY as if single-connection slot is occupied."
+    },
+    "address_changed": {
+      "kind": 405,
+      "category": "network",
+      "default_transport": "tcp",
+      "default_uri": "sim-tcp:192.0.2.10:9100",
+      "effect_type": "error",
+      "expected_error_code": "DISCONNECTED",
+      "description": "Closes active virtual TCP connection with DISCONNECTED as if peer IP changed."
+    },
+    "pairing_rejected": {
+      "kind": 500,
+      "category": "bluetooth_wifi",
+      "default_transport": "bluetooth",
+      "default_uri": "sim-ble:02:50:4C:00:00:01",
+      "effect_type": "error",
+      "expected_error_code": "SECURITY",
+      "description": "Virtual Bluetooth open fails with SECURITY due to pairing rejection."
+    },
+    "stale_bond": {
+      "kind": 501,
+      "category": "bluetooth_wifi",
+      "default_transport": "bluetooth",
+      "default_uri": "sim-ble:02:50:4C:00:00:01",
+      "effect_type": "error",
+      "expected_error_code": "SECURITY",
+      "description": "Marks virtual Bluetooth session with a stale bond so management/GATT operations fail with SECURITY."
+    },
+    "wifi_assoc_failed": {
+      "kind": 503,
+      "category": "bluetooth_wifi",
+      "default_transport": "wifi",
+      "default_uri": "sim-wifi:wlan0",
+      "effect_type": "error",
+      "expected_error_code": "SECURITY",
+      "description": "Virtual Wi-Fi associate management action fails with SECURITY (auth rejected)."
+    },
+    "provisioning_timeout": {
+      "kind": 504,
+      "category": "bluetooth_wifi",
+      "default_transport": "bluetooth",
+      "default_uri": "sim-ble:02:50:4C:00:00:01",
+      "effect_type": "error",
+      "expected_error_code": "TIMEOUT",
+      "description": "Virtual BLE Wi-Fi provisioning control-point/management query fails with TIMEOUT."
+    }
+  }
+}

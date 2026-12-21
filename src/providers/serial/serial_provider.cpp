@@ -487,6 +487,15 @@ int32_t serial_write(PlTransportHandle h, const uint8_t* data, size_t len, size_
                 inst->faulted = true;
                 return PL_ERR_DEVICE_REMOVED;
             }
+            if (fi.check_and_fire(FaultKind::Timeout, inst->port, "serial", now, nullptr, "write timeout")) {
+                return PL_ERR_TIMEOUT;
+            }
+            FaultRule matched_delay;
+            if (fi.check_and_fire(FaultKind::DelayedCompletion, inst->port, "serial", now, &matched_delay, "delayed completion")) {
+                uint32_t d = matched_delay.delay_ms > 0 ? matched_delay.delay_ms : 60u;
+                if (d > deadline_ms) return PL_ERR_TIMEOUT;
+                std::this_thread::sleep_for(std::chrono::milliseconds(d));
+            }
             FaultRule matched;
             if (fi.check_and_fire(FaultKind::PartialWrite, inst->port, "serial", now, &matched, "partial write")) {
                 size_t cap = matched.limit_bytes > 0 ? std::min<size_t>(len, matched.limit_bytes) : std::max<size_t>(1, len / 2);
@@ -528,11 +537,38 @@ int32_t serial_write(PlTransportHandle h, const uint8_t* data, size_t len, size_
                 return PL_OK; /* Garbled on wire -> no valid reply */
             }
             auto resp = inst->pctx->hub->reference_printer->feed_bytes("serial", std::span<const uint8_t>(data, len));
-            if (inst->pctx->hub->engine &&
-                inst->pctx->hub->engine->faults().check_and_fire(FaultKind::AcceptNeverReply, inst->port, "serial",
-                                                                 inst->pctx->hub->engine->now_ns(), nullptr, "silent")) {
-                *out_written = len;
-                return PL_OK;
+            if (!resp.bytes.empty() && inst->pctx->hub->engine) {
+                auto& fi = inst->pctx->hub->engine->faults();
+                int64_t now = inst->pctx->hub->engine->now_ns();
+                if (fi.check_and_fire(FaultKind::AcceptNeverReply, inst->port, "serial", now, nullptr, "silent")) {
+                    *out_written = len;
+                    return PL_OK;
+                }
+                if (fi.check_and_fire(FaultKind::MalformedFrame, inst->port, "serial", now, nullptr, "malformed frame")) {
+                    const std::string bad = "MALFORMED_FRAME:BAD_CRC\r\n";
+                    resp.bytes.assign(bad.begin(), bad.end());
+                } else {
+                    FaultRule matched_rx;
+                    if (fi.check_and_fire(FaultKind::TruncatedReply, inst->port, "serial", now, &matched_rx, "truncated reply")) {
+                        size_t body_len = resp.bytes.size();
+                        while (body_len > 0 && (resp.bytes[body_len - 1] == '\r' || resp.bytes[body_len - 1] == '\n')) {
+                            --body_len;
+                        }
+                        size_t lim = matched_rx.limit_bytes > 0
+                                         ? std::min<size_t>(matched_rx.limit_bytes, body_len)
+                                         : std::max<size_t>(1u, body_len / 2u);
+                        if (body_len > 1 && lim >= body_len) lim = body_len - 1;
+                        resp.bytes.resize(lim);
+                    }
+                    if (fi.check_and_fire(FaultKind::ByteCorruption, inst->port, "serial", now, nullptr, "bit flip")) {
+                        for (auto& b : resp.bytes) {
+                            if (b != '\r' && b != '\n') {
+                                b ^= 0x01u;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             inst->sim_rx_buf.insert(inst->sim_rx_buf.end(), resp.bytes.begin(), resp.bytes.end());
         }

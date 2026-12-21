@@ -915,6 +915,11 @@ int32_t bt_mgmt_query(PlTransportHandle h, const char* action_c, const char* arg
         inst->authenticated = false;
         inst->security_level = 2;
     }
+    if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine &&
+        inst->pctx->hub->engine->faults().check_and_fire(FaultKind::ProvisioningTimeout, inst->address, "bluetooth",
+                                                         inst->pctx->hub->engine->now_ns(), nullptr, "prov timeout")) {
+        return PL_ERR_TIMEOUT;
+    }
 
     auto& pr = *inst->pctx->hub->reference_printer;
     proto::WifiProvRequest req;
