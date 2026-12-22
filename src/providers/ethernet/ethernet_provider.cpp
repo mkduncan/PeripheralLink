@@ -82,6 +82,7 @@ constexpr const char* kEthernetConfigSchema = R"json({
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "protocol": { "type": "string", "enum": ["tcp", "udp"] },
     "local_bind": { "type": "string" },
+    "local_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "bind_interface": { "type": "string", "minLength": 1, "maxLength": 64 },
     "accept_any_peer": { "type": "boolean" },
     "keepalive": { "type": "boolean" },
@@ -103,6 +104,7 @@ struct EthernetInstance {
     uint16_t port{9100};
     std::string protocol{"tcp"};
     std::string local_bind;
+    uint16_t local_port{0};
     std::string bind_interface;
     bool accept_any_peer{false};
     bool keepalive{true};
@@ -194,6 +196,14 @@ int32_t eth_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout_le
             if (contains_control_chars(val)) return PL_ERR_INVALID_ARG;
             if (key == "local_bind") {
                 cfg["local_bind"] = std::string(val);
+            } else if (key == "local_port") {
+                if (val.empty()) return PL_ERR_INVALID_ARG;
+                for (char c : val) {
+                    if (c < '0' || c > '9') return PL_ERR_INVALID_ARG;
+                }
+                long lp = std::strtol(std::string(val).c_str(), nullptr, 10);
+                if (lp < 1 || lp > 65535) return PL_ERR_INVALID_ARG;
+                cfg["local_port"] = static_cast<int64_t>(lp);
             } else if (key == "bind_interface") {
                 if (val.size() > 64) return PL_ERR_INVALID_ARG;
                 cfg["bind_interface"] = std::string(val);
@@ -280,6 +290,12 @@ int32_t eth_validate_config(void*, const char* json_cfg, char* err_buf, size_t e
             return PL_ERR_INVALID_ARG;
         }
     }
+    if (auto* lp = j->find("local_port")) {
+        if (!lp->is_int() || lp->as_int() < 1 || lp->as_int() > 65535) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Invalid local_port");
+            return PL_ERR_INVALID_ARG;
+        }
+    }
     return PL_OK;
 }
 
@@ -295,6 +311,7 @@ int32_t eth_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handl
     if (auto* v = j->find("port"); v && v->is_int()) inst->port = static_cast<uint16_t>(v->as_int());
     if (auto* v = j->find("protocol"); v && v->is_string()) inst->protocol = v->as_string();
     if (auto* v = j->find("local_bind"); v && v->is_string()) inst->local_bind = v->as_string();
+    if (auto* v = j->find("local_port"); v && v->is_int()) inst->local_port = static_cast<uint16_t>(v->as_int());
     if (auto* v = j->find("bind_interface"); v && v->is_string()) inst->bind_interface = v->as_string();
     if (auto* v = j->find("accept_any_peer"); v && v->is_bool()) inst->accept_any_peer = v->as_bool();
     if (auto* v = j->find("keepalive"); v && v->is_bool()) inst->keepalive = v->as_bool();
@@ -314,6 +331,7 @@ void eth_destroy(void*, PlTransportHandle h) {
 static bool apply_socket_binds(PlSocket s, int family, int socktype,
                                const std::string& bind_interface,
                                const std::string& local_bind,
+                               uint16_t local_port,
                                int64_t& out_err) {
     if (!bind_interface.empty()) {
 #if defined(__linux__)
@@ -327,7 +345,7 @@ static bool apply_socket_binds(PlSocket s, int family, int socktype,
             return false;
         }
 #else
-        (void)s; (void)family; (void)socktype; (void)local_bind;
+        (void)s; (void)family; (void)socktype; (void)local_bind; (void)local_port;
         out_err = 0;
         return false;
 #endif
@@ -337,7 +355,8 @@ static bool apply_socket_binds(PlSocket s, int family, int socktype,
         bhints.ai_family = family;
         bhints.ai_socktype = socktype;
         struct addrinfo* bres = nullptr;
-        int grc = getaddrinfo(local_bind.c_str(), "0", &bhints, &bres);
+        std::string lport_str = std::to_string(local_port);
+        int grc = getaddrinfo(local_bind.c_str(), lport_str.c_str(), &bhints, &bres);
         if (grc != 0 || !bres) {
             out_err = last_sock_err();
             return false;
@@ -347,6 +366,25 @@ static bool apply_socket_binds(PlSocket s, int family, int socktype,
         freeaddrinfo(bres);
         if (brc != 0) {
             out_err = berr;
+            return false;
+        }
+    } else if (local_port != 0) {
+        int brc = 0;
+        if (family == AF_INET) {
+            sockaddr_in any{};
+            any.sin_family = AF_INET;
+            any.sin_addr.s_addr = htonl(INADDR_ANY);
+            any.sin_port = htons(local_port);
+            brc = ::bind(s, reinterpret_cast<const sockaddr*>(&any), static_cast<socklen_t>(sizeof(any)));
+        } else if (family == AF_INET6) {
+            sockaddr_in6 any6{};
+            any6.sin6_family = AF_INET6;
+            any6.sin6_addr = in6addr_any;
+            any6.sin6_port = htons(local_port);
+            brc = ::bind(s, reinterpret_cast<const sockaddr*>(&any6), static_cast<socklen_t>(sizeof(any6)));
+        }
+        if (brc != 0) {
+            out_err = last_sock_err();
             return false;
         }
     }
@@ -416,7 +454,9 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
             s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
             if (s == kInvalidSocket) { last_err = last_sock_err(); continue; }
-            if (!apply_socket_binds(s, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, last_err)) {
+            int rcvbuf = 2 * 1024 * 1024;
+            (void)::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+            if (!apply_socket_binds(s, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, inst->local_port, last_err)) {
                 close_sock(s);
                 s = kInvalidSocket;
                 continue;
@@ -434,7 +474,7 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
                 inst->udp_connected = true;
                 break;
             }
-            if (inst->local_bind.empty()) {
+            if (inst->local_bind.empty() && inst->local_port == 0) {
                 int brc = 0;
                 if (rp->ai_family == AF_INET) {
                     sockaddr_in any{};
@@ -484,7 +524,7 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
         if (cand == kInvalidSocket) { if (out_os_err) *out_os_err = last_sock_err(); last_rc = PL_ERR_IO; continue; }
 
         int64_t bind_err = 0;
-        if (!apply_socket_binds(cand, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, bind_err)) {
+        if (!apply_socket_binds(cand, rp->ai_family, rp->ai_socktype, inst->bind_interface, inst->local_bind, inst->local_port, bind_err)) {
             if (out_os_err) *out_os_err = bind_err;
             close_sock(cand);
             last_rc = PL_ERR_IO;
