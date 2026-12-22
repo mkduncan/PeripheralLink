@@ -10,6 +10,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 
@@ -139,12 +141,84 @@ def main() -> int:
         except socket.timeout:
             pass
 
-        r_ok = run_cli(cli_exe, ["--json", "--timeout", "100", "--peer", other_peer, "send", f"udp:{srv_peer}?accept_any_peer=1", "PING"])
+        received = []
+
+        def _respond_once():
+            other_sock.settimeout(2.0)
+            try:
+                data, addr = other_sock.recvfrom(256)
+                received.append(data)
+                other_sock.sendto(b"PONG", addr)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_respond_once, daemon=True)
+        t.start()
+        r_ok = run_cli(cli_exe, ["--json", "--timeout", "1000", "--peer", other_peer, "send", f"udp:{srv_peer}?accept_any_peer=1", "PING"])
+        t.join(timeout=3.0)
         assert r_ok.returncode == 0, f"expected exit 0 with accept_any_peer=1, got {r_ok.returncode}: {r_ok.stdout} {r_ok.stderr}"
-        other_sock.settimeout(2.0)
-        got, _ = other_sock.recvfrom(256)
-        assert got == b"PING", f"expected b'PING' on other socket, got {got!r}"
+        j_ok = json.loads(r_ok.stdout)
+        assert j_ok.get("ok") is True and j_ok.get("reply") == "PONG", f"expected reply PONG, got {j_ok}"
+        assert received == [b"PING"], f"expected [b'PING'] on other socket, got {received!r}"
         print(f"CLI_UDP_REFUSAL_ERROR_PATH_OK srv={srv_peer} other={other_peer}")
+
+        # Honest UDP timeout: 600 ms delayed reply arrives with --timeout 2000 (exit 0),
+        # and times out with exit 1 naming the timeout when --timeout 300.
+        def _run_delayed_udp_once(sock, delay_s: float, reply_bytes: bytes):
+            got_box = []
+
+            def _worker():
+                sock.settimeout(2.5)
+                try:
+                    data, addr = sock.recvfrom(256)
+                    got_box.append(data)
+                    time.sleep(delay_s)
+                    sock.sendto(reply_bytes, addr)
+                except OSError:
+                    pass
+
+            th = threading.Thread(target=_worker, daemon=True)
+            th.start()
+            return th, got_box
+
+        th1, box1 = _run_delayed_udp_once(srv_sock, 0.60, b"DELAYED_UDP_OK_600MS")
+        r_d2k_j = run_cli(cli_exe, ["--json", "--timeout", "2000", "send", f"udp:{srv_peer}", "PING600"])
+        th1.join(timeout=3.0)
+        assert r_d2k_j.returncode == 0, f"expected exit 0 for 600ms reply with --timeout 2000 (json), got {r_d2k_j.returncode}: {r_d2k_j.stdout} {r_d2k_j.stderr}"
+        j_d2k = json.loads(r_d2k_j.stdout)
+        assert j_d2k.get("ok") is True, j_d2k
+        assert j_d2k.get("reply") == "DELAYED_UDP_OK_600MS", j_d2k
+        assert j_d2k.get("bytes_sent") == 7, j_d2k
+        assert int(j_d2k.get("elapsed_ms", 0)) >= 450, j_d2k
+        assert box1 == [b"PING600"], f"unexpected datagram received: {box1!r}"
+
+        th2, box2 = _run_delayed_udp_once(srv_sock, 0.60, b"DELAYED_UDP_OK_600MS")
+        r_d2k_h = run_cli(cli_exe, ["--timeout", "2000", "send", f"udp:{srv_peer}", "PING600"])
+        th2.join(timeout=3.0)
+        assert r_d2k_h.returncode == 0, f"expected exit 0 for 600ms reply with --timeout 2000 (human), got {r_d2k_h.returncode}: {r_d2k_h.stdout} {r_d2k_h.stderr}"
+        assert r_d2k_h.stdout.strip() == "DELAYED_UDP_OK_600MS", r_d2k_h.stdout
+        assert box2 == [b"PING600"], f"unexpected datagram received: {box2!r}"
+
+        # Delayed reply arrives after --timeout 300: must fail with exit 1 naming timeout and no reply
+        th3, box3 = _run_delayed_udp_once(srv_sock, 0.60, b"TOO_LATE_REPLY")
+        r_d300 = run_cli(cli_exe, ["--json", "--timeout", "300", "send", f"udp:{srv_peer}", "PING300"])
+        th3.join(timeout=3.0)
+        assert r_d300.returncode == 1, f"expected exit 1 for 600ms reply with --timeout 300, got {r_d300.returncode}: {r_d300.stdout} {r_d300.stderr}"
+        j_d300 = json.loads(r_d300.stdout)
+        err_d300 = j_d300.get("error", "")
+        assert j_d300.get("ok") is False, j_d300
+        assert j_d300.get("error_code") == "TIMEOUT", j_d300
+        assert "timed out" in err_d300.lower() and "no reply" in err_d300.lower(), j_d300
+        assert j_d300.get("timeout_ms") == 300 and j_d300.get("bytes_sent") == 7, j_d300
+        assert box3 == [b"PING300"], f"unexpected datagram received: {box3!r}"
+
+        # Silent peer with --timeout 300 (human mode)
+        r_sil = run_cli(cli_exe, ["--timeout", "300", "send", f"udp:{other_peer}", "PING_SILENT"])
+        assert r_sil.returncode == 1, f"expected exit 1 for silent UDP peer with --timeout 300, got {r_sil.returncode}: {r_sil.stdout} {r_sil.stderr}"
+        assert "timed out" in r_sil.stdout.lower() and "no reply" in r_sil.stdout.lower() and "300" in r_sil.stdout, (
+            f"silent UDP timeout human output missing details: {r_sil.stdout!r}"
+        )
+        print("CLI_UDP_HONEST_TIMEOUT_OK delayed_600ms_timeout_2000=0 delayed_600ms_timeout_300=1 silent_timeout_300=1")
     finally:
         srv_sock.close()
         other_sock.close()
