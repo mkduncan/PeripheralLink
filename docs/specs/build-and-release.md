@@ -1,7 +1,7 @@
 # Build System, Compiler Matrix, CI Gates & Release Specification
 
 **Document ID:** `PL-SPEC-BUILD-001`  
-**Version:** `0.7.0`  
+**Version:** `0.7.1`  
 **Status:** Normative (aligned to pre-1.0 CI & release workflows)  
 **Traces To:** `REQ-VIRT-001`, `REQ-SEC-001`, `REQ-TOOL-004`
 
@@ -12,7 +12,7 @@
 Four repositories consume one canonical freestanding contract and Extension ABI without duplication (`REQ-VIRT-001`):
 
 1. **`PeripheralLink-Contract`** (`v0.1.1`, CMake package `PeripheralLinkContract`): freestanding C11 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only), zero dependencies.
-2. **`PeripheralLink`** (`v0.7.0`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI (`pl-cli`), Studio GUI (`pl-studio`), Java 8 bytecode JNI binding (`peripherallink_jni`), and optional MCP server (`pl-mcp-server`). Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds -- never copied), and ships `PeripheralLinkConfig.cmake` with Windows default `/MD` and static `/MT` libraries.
+2. **`PeripheralLink`** (`v0.7.1`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI (`pl-cli`), Studio GUI (`pl-studio`), Java 8 bytecode JNI binding (`peripherallink_jni`), and optional MCP server (`pl-mcp-server`). Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds -- never copied), and ships `PeripheralLinkConfig.cmake` with Windows Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libraries.
 3. **`PeripheralLink-Virtualization`** (`v0.5.2`, Project B): Windows drivers (MSBuild `/W4 /WX`, `/analyze`, `InfVerif /v /u`, `Inf2Cat`, CodeQL, hosted `windows-2025` & Server 2025 Eval KVM rig loads; unsigned release archives), Linux adapters (`PTY`/`veth`/`netem` + `pl_vtty` + KVM guest scripts), QEMU QMP orchestration. Consumes the same `PeripheralLinkContract` package.
 4. **`PeripheralLink-Provider-Rfc2217`** (`v0.2.3`, Out-of-Tree Extension Proof): Compiles exclusively against public header `pl/extension_abi.h` (Extension ABI v1/v2; `PlUsbEndpointVTableV1` unchanged from `v0.1.2`).
 

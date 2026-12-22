@@ -455,7 +455,62 @@ jobs:
           cmake --build build-sdk-md --parallel 4
           cmake --install build-sdk-md --prefix "$stage"
 
-          # Verify CRT directives on both /MD (lib/) and /MT (lib/mt/) static libraries
+          # 3. Build Windows Debug /MDd (lib/debug/) and /MTd (lib/mt-debug/) static libs (no /Zi PDB bloat)
+          $stageContractMdd = Join-Path $PWD "stage-contract-mdd"
+          cmake -S PeripheralLink-Contract -B build-contract-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mdd --parallel 4
+          cmake --install build-contract-mdd --prefix "$stageContractMdd"
+
+          cmake -S PeripheralLink -B build-sdk-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMdd" `
+            -DPL_STATIC_RUNTIME=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mdd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/debug" | Out-Null
+          Copy-Item "$stageContractMdd/lib/peripherallink_contract.lib" "$stage/lib/debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mdd/peripherallink.lib" "$stage/lib/debug/peripherallink.lib" -Force
+
+          $stageContractMtd = Join-Path $PWD "stage-contract-mtd"
+          cmake -S PeripheralLink-Contract -B build-contract-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mtd --parallel 4
+          cmake --install build-contract-mtd --prefix "$stageContractMtd"
+
+          cmake -S PeripheralLink -B build-sdk-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMtd" `
+            -DPL_STATIC_RUNTIME=ON `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mtd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/mt-debug" | Out-Null
+          Copy-Item "$stageContractMtd/lib/peripherallink_contract.lib" "$stage/lib/mt-debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mtd/peripherallink.lib" "$stage/lib/mt-debug/peripherallink.lib" -Force
+
+          # Verify CRT directives on all 4 static library sets (/MD, /MT, /MDd, /MTd)
           foreach ($libPath in @("$stage/lib/peripherallink.lib", "$stage/lib/peripherallink_contract.lib")) {
             $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
             if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMT"?\b') {
@@ -468,7 +523,19 @@ jobs:
               throw "Expected /MT (LIBCMT, no MSVCRT) directives in $libPath"
             }
           }
-          Write-Host "WINDOWS_DUAL_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/)"
+          foreach ($libPath in @("$stage/lib/debug/peripherallink.lib", "$stage/lib/debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMTD"?\b') {
+              throw "Expected /MDd (MSVCRTD, no LIBCMTD) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/mt-debug/peripherallink.lib", "$stage/lib/mt-debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?LIBCMTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?MSVCRTD"?\b') {
+              throw "Expected /MTd (LIBCMTD, no MSVCRTD) directives in $libPath"
+            }
+          }
+          Write-Host "WINDOWS_QUAD_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/, /MDd in lib/debug/, /MTd in lib/mt-debug/)"
 
           Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
           Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"

@@ -4,6 +4,19 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-22
+
+### Added
+- **Windows Debug static libraries (`/MDd` and `/MTd`) (`cmake/PeripheralLinkConfig.cmake.in`, `.github/workflows/release.yml`, `scripts/verify_packaged_sdk.py`):** Windows release archives now ship Debug static libraries alongside Release static libraries: `lib/debug/*.lib` (`/MDd`) and `lib/mt-debug/*.lib` (`/MTd`), built with `/Od /Ob0 /RTC1` (no PDB bloat), and `dumpbin /DIRECTIVES` verified on all four library sets (`WINDOWS_QUAD_CRT_LIBS_OK`). `PeripheralLinkConfig.cmake` now selects all four combinations automatically (`Release`+`/MD`, `Release`+`/MT`, `Debug`+`/MDd`, `Debug`+`/MTd`), and emits an actionable `FATAL_ERROR` if a single-config Debug consumer points at an install tree without Debug libraries. `verify-package` builds and runs both the C++ and C consumers in Debug (`--config Debug`, `/MDd` and `/MTd` genex) on `windows-2022` and `windows-2025`.
+
+### Changed behaviour
+- **Verbatim README build commands & Ubuntu 22.04 `g++-12` note (`README.md`, `scripts/verify_readme_commands.py`):** Added marked `cpp-build-*` / `c-build-*` blocks (`--config Release` on Windows) and an Ubuntu 22.04 `g++-12` note. `scripts/verify_readme_commands.py` executes the extracted README build/run blocks verbatim with zero injected flags and adds mutation #4 (`bad_build_cmd=fail`).
+- **Annotated-tag UTC date comparison & honest regression reporting (`.github/workflows/release.yml`, `scripts/generate_release_notes.py`, `scripts/check_release_notes.py`):** Release date checks compare `CHANGELOG.md` against the UTC day of the annotated tag (not wall-clock publish time), with self-tests covering a run finishing the next UTC day and wrong dates failing. `generate_release_notes.py` replaces fixed `"Regressions: None detected"` text with actual coverage drops, archive size growth, and failing CTest counts (`--self-test` run in CI `hygiene`).
+
+### Fixed
+- **Single macOS job per workflow (`.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Consolidated `macos-arm64` packaged-archive verification and README verification inside the single `macos-15` build job so each workflow acquires only one macOS runner. Added `timeout 600` and HTTP retry flags to `apt-get` calls.
+- **Dated `v0.7.0` release notes correction:** Appended a `2026-12-22 UTC` correction to published `v0.7.0` release notes covering the Windows `--config Release` command, UDP `--no-reply`, line coverage delta (`84.55% -> 83.92%`, `-0.63` pp), and `windows-x64` archive growth (`5201258 -> 8540419` B, `+64.20%`).
+
 ## [0.7.0] - 2026-12-22
 
 ### Changed behaviour

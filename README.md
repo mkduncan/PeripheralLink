@@ -1,8 +1,8 @@
-# PeripheralLink (`v0.7.0`)
+# PeripheralLink (`v0.7.1`)
 
 **Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
 
-> **Status:** Pre-1.0 engineering preview (`v0.7.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
+> **Status:** Pre-1.0 engineering preview (`v0.7.1`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
 > **USB Test Identifiers:** Virtual USB profiles and models use [pid.codes](https://pid.codes/1209/0001/) private test IDs (`VID 0x1209`, `PID 0x0001`-`0x000F`). These are **for private testing only, are not unique, and must not be redistributed on physical hardware**.
 
 ---
@@ -15,7 +15,7 @@ Download a prebuilt release archive, verify its SHA-256 checksum, unpack it, and
 
 <!-- pl-quickstart:bash -->
 ```bash
-PL_VERSION="${PL_VERSION:-0.7.0}"
+PL_VERSION="${PL_VERSION:-0.7.1}"
 if [ "$(uname -s)" = "Darwin" ]; then
   PL_PLATFORM="macos-arm64"
 else
@@ -43,7 +43,7 @@ tar -xzf "${PL_ARCHIVE}" -C pl-sdk
 
 <!-- pl-quickstart:powershell -->
 ```powershell
-$ver = "0.7.0"
+$ver = "0.7.1"
 $baseUrl = if ($env:PL_RELEASE_URL) { $env:PL_RELEASE_URL } else { "https://github.com/mkduncan/PeripheralLink/releases/download/v$ver" }
 $archive = if ($env:PL_ARCHIVE_NAME) { $env:PL_ARCHIVE_NAME } else { "peripherallink-v$ver-windows-x64.zip" }
 
@@ -68,7 +68,7 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
-On Windows, the archive ships both default `/MD` (`lib/*.lib`) and static `/MT` (`lib/mt/*.lib`) libraries, selected automatically by your project's `CMAKE_MSVC_RUNTIME_LIBRARY` setting. On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring).
+On Windows, the archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting. On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring).
 
 `CMakeLists.txt`:
 <!-- pl-example:cpp-cmake -->

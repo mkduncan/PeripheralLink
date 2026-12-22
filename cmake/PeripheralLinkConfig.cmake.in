@@ -21,48 +21,77 @@ if(NOT TARGET PeripheralLink::peripherallink)
 
     set(_pl_mt_sdk "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt/peripherallink.lib")
     set(_pl_mt_contract "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt/peripherallink_contract.lib")
+    set(_pl_mdd_sdk "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/debug/peripherallink.lib")
+    set(_pl_mdd_contract "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/debug/peripherallink_contract.lib")
+    set(_pl_mtd_sdk "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt-debug/peripherallink.lib")
+    set(_pl_mtd_contract "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt-debug/peripherallink_contract.lib")
 
     if(MSVC AND EXISTS "${_pl_mt_sdk}" AND EXISTS "${_pl_mt_contract}" AND TARGET PeripheralLink::peripherallink_contract)
-        if(NOT TARGET PeripheralLink::_peripherallink_contract_mt)
-            add_library(PeripheralLink::_peripherallink_contract_mt STATIC IMPORTED)
-            set_target_properties(PeripheralLink::_peripherallink_contract_mt PROPERTIES
-                IMPORTED_LOCATION "${_pl_mt_contract}"
-                IMPORTED_LINK_INTERFACE_LANGUAGES "C"
+        set(_pl_has_mdd OFF)
+        if(EXISTS "${_pl_mdd_sdk}" AND EXISTS "${_pl_mdd_contract}")
+            set(_pl_has_mdd ON)
+        endif()
+        set(_pl_has_mtd OFF)
+        if(EXISTS "${_pl_mtd_sdk}" AND EXISTS "${_pl_mtd_contract}")
+            set(_pl_has_mtd ON)
+        endif()
+        if(NOT _pl_has_mdd AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+            message(FATAL_ERROR
+                "PeripheralLink at '${PACKAGE_PREFIX_DIR}' does not include Windows Debug libraries "
+                "(lib/debug/peripherallink.lib). Configure with -DCMAKE_BUILD_TYPE=Release, build with "
+                "--config Release, or unpack an official Windows release archive that ships Debug libraries."
             )
-            foreach(_pl_prop IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_COMPILE_FEATURES)
-                get_target_property(_pl_val PeripheralLink::peripherallink_contract ${_pl_prop})
-                if(_pl_val)
-                    set_target_properties(PeripheralLink::_peripherallink_contract_mt PROPERTIES ${_pl_prop} "${_pl_val}")
-                endif()
-            endforeach()
         endif()
 
-        if(NOT TARGET PeripheralLink::_peripherallink_mt)
-            add_library(PeripheralLink::_peripherallink_mt STATIC IMPORTED)
-            set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES
-                IMPORTED_LOCATION "${_pl_mt_sdk}"
-                IMPORTED_LINK_INTERFACE_LANGUAGES "CXX"
-            )
-            foreach(_pl_prop IN ITEMS
-                INTERFACE_INCLUDE_DIRECTORIES
-                INTERFACE_COMPILE_DEFINITIONS
-                INTERFACE_COMPILE_FEATURES
-                INTERFACE_COMPILE_OPTIONS
-                INTERFACE_LINK_OPTIONS)
-                get_target_property(_pl_val PeripheralLink::_peripherallink_lib ${_pl_prop})
-                if(_pl_val)
-                    set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES ${_pl_prop} "${_pl_val}")
-                endif()
-            endforeach()
-            get_target_property(_pl_link_libs PeripheralLink::_peripherallink_lib INTERFACE_LINK_LIBRARIES)
-            if(_pl_link_libs)
-                string(REPLACE "PeripheralLink::peripherallink_contract"
-                               "PeripheralLink::_peripherallink_contract_mt"
-                               _pl_mt_link_libs "${_pl_link_libs}")
-                set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES
-                    INTERFACE_LINK_LIBRARIES "${_pl_mt_link_libs}"
+        macro(_pl_define_win_variant _sdk_tgt _ct_tgt _sdk_lib _ct_lib)
+            if(NOT TARGET ${_ct_tgt})
+                add_library(${_ct_tgt} STATIC IMPORTED)
+                set_target_properties(${_ct_tgt} PROPERTIES
+                    IMPORTED_LOCATION "${_ct_lib}"
+                    IMPORTED_LINK_INTERFACE_LANGUAGES "C"
                 )
+                foreach(_pl_prop IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_COMPILE_FEATURES)
+                    get_target_property(_pl_val PeripheralLink::peripherallink_contract ${_pl_prop})
+                    if(_pl_val)
+                        set_target_properties(${_ct_tgt} PROPERTIES ${_pl_prop} "${_pl_val}")
+                    endif()
+                endforeach()
             endif()
+            if(NOT TARGET ${_sdk_tgt})
+                add_library(${_sdk_tgt} STATIC IMPORTED)
+                set_target_properties(${_sdk_tgt} PROPERTIES
+                    IMPORTED_LOCATION "${_sdk_lib}"
+                    IMPORTED_LINK_INTERFACE_LANGUAGES "CXX"
+                )
+                foreach(_pl_prop IN ITEMS
+                    INTERFACE_INCLUDE_DIRECTORIES
+                    INTERFACE_COMPILE_DEFINITIONS
+                    INTERFACE_COMPILE_FEATURES
+                    INTERFACE_COMPILE_OPTIONS
+                    INTERFACE_LINK_OPTIONS)
+                    get_target_property(_pl_val PeripheralLink::_peripherallink_lib ${_pl_prop})
+                    if(_pl_val)
+                        set_target_properties(${_sdk_tgt} PROPERTIES ${_pl_prop} "${_pl_val}")
+                    endif()
+                endforeach()
+                get_target_property(_pl_link_libs PeripheralLink::_peripherallink_lib INTERFACE_LINK_LIBRARIES)
+                if(_pl_link_libs)
+                    string(REPLACE "PeripheralLink::peripherallink_contract"
+                                   "${_ct_tgt}"
+                                   _pl_var_link_libs "${_pl_link_libs}")
+                    set_target_properties(${_sdk_tgt} PROPERTIES
+                        INTERFACE_LINK_LIBRARIES "${_pl_var_link_libs}"
+                    )
+                endif()
+            endif()
+        endmacro()
+
+        _pl_define_win_variant(PeripheralLink::_peripherallink_mt PeripheralLink::_peripherallink_contract_mt "${_pl_mt_sdk}" "${_pl_mt_contract}")
+        if(_pl_has_mdd)
+            _pl_define_win_variant(PeripheralLink::_peripherallink_mdd PeripheralLink::_peripherallink_contract_mdd "${_pl_mdd_sdk}" "${_pl_mdd_contract}")
+        endif()
+        if(_pl_has_mtd)
+            _pl_define_win_variant(PeripheralLink::_peripherallink_mtd PeripheralLink::_peripherallink_contract_mtd "${_pl_mtd_sdk}" "${_pl_mtd_contract}")
         endif()
 
         set(_pl_mt_base OFF)
@@ -89,10 +118,27 @@ if(NOT TARGET PeripheralLink::peripherallink)
 
         set(_pl_rt_prop "$<GENEX_EVAL:$<TARGET_PROPERTY:MSVC_RUNTIME_LIBRARY>>")
         set(_pl_use_mt "$<OR:$<STREQUAL:${_pl_rt_prop},MultiThreaded>,$<STREQUAL:${_pl_rt_prop},MultiThreadedDebug>,$<AND:$<STREQUAL:${_pl_rt_prop},>,${_pl_legacy_mt_expr}>>")
-        set_target_properties(PeripheralLink::peripherallink PROPERTIES
-            INTERFACE_LINK_LIBRARIES "$<IF:${_pl_use_mt},PeripheralLink::_peripherallink_mt,PeripheralLink::_peripherallink_lib>"
-        )
+        set(_pl_use_dbg_rt "$<OR:$<STREQUAL:${_pl_rt_prop},MultiThreadedDebug>,$<STREQUAL:${_pl_rt_prop},MultiThreadedDebugDLL>,$<AND:$<STREQUAL:${_pl_rt_prop},>,$<CONFIG:Debug>>>")
+
+        set(_pl_rel_choice "$<IF:${_pl_use_mt},PeripheralLink::_peripherallink_mt,PeripheralLink::_peripherallink_lib>")
+        if(_pl_has_mdd AND _pl_has_mtd)
+            set(_pl_dbg_choice "$<IF:${_pl_use_mt},PeripheralLink::_peripherallink_mtd,PeripheralLink::_peripherallink_mdd>")
+            set_target_properties(PeripheralLink::peripherallink PROPERTIES
+                INTERFACE_LINK_LIBRARIES "$<IF:${_pl_use_dbg_rt},${_pl_dbg_choice},${_pl_rel_choice}>"
+            )
+        else()
+            set_target_properties(PeripheralLink::peripherallink PROPERTIES
+                INTERFACE_LINK_LIBRARIES "${_pl_rel_choice}"
+            )
+        endif()
     else()
+        if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+            message(FATAL_ERROR
+                "PeripheralLink at '${PACKAGE_PREFIX_DIR}' does not include Windows Debug libraries "
+                "(lib/debug/peripherallink.lib). Configure with -DCMAKE_BUILD_TYPE=Release, build with "
+                "--config Release, or unpack an official Windows release archive that ships Debug libraries."
+            )
+        endif()
         set_target_properties(PeripheralLink::peripherallink PROPERTIES
             INTERFACE_LINK_LIBRARIES "PeripheralLink::_peripherallink_lib"
         )
@@ -100,10 +146,16 @@ if(NOT TARGET PeripheralLink::peripherallink)
 
     unset(_pl_mt_sdk)
     unset(_pl_mt_contract)
+    unset(_pl_mdd_sdk)
+    unset(_pl_mdd_contract)
+    unset(_pl_mtd_sdk)
+    unset(_pl_mtd_contract)
+    unset(_pl_has_mdd)
+    unset(_pl_has_mtd)
     unset(_pl_prop)
     unset(_pl_val)
     unset(_pl_link_libs)
-    unset(_pl_mt_link_libs)
+    unset(_pl_var_link_libs)
     unset(_pl_mt_base)
     unset(_pl_mt_rel)
     unset(_pl_mt_dbg)
@@ -112,6 +164,9 @@ if(NOT TARGET PeripheralLink::peripherallink)
     unset(_pl_legacy_mt_expr)
     unset(_pl_rt_prop)
     unset(_pl_use_mt)
+    unset(_pl_use_dbg_rt)
+    unset(_pl_rel_choice)
+    unset(_pl_dbg_choice)
 endif()
 
 if(NOT TARGET PeripheralLink::SDK)
