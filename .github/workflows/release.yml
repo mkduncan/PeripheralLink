@@ -2,6 +2,12 @@ name: PeripheralLink Release Packaging (Binaries, SBOM, Checksums, Attestations)
 
 on:
   workflow_dispatch:
+    inputs:
+      plant_fault_disable:
+        description: "Dry-run gate test: disable FaultInjector::check_and_fire in built SDK to confirm verify-package fails and publishes nothing"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -131,13 +137,21 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ needs.resolve-siblings.outputs.contract_sha }}
           path: PeripheralLink-Contract
-      - name: Verify Pinned Contract Checkout
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.resolve-siblings.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling Checkouts
         shell: bash
         run: |
           set -euo pipefail
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.resolve-siblings.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.resolve-siblings.outputs.rfc_sha }}"
       - name: Install Ninja & jsonschema (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -176,8 +190,33 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           PLAT: ${{ matrix.platform }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          if [ "$IS_TAG" = "true" ] && [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            echo "::error::plant_fault_disable must never be enabled on a tag release"
+            exit 1
+          fi
+          if [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            python3 - <<'PY'
+          p = "PeripheralLink/src/sim/simulator.cpp"
+          txt = open(p, "r", encoding="utf-8").read()
+          target = (
+              "bool FaultInjector::check_and_fire(FaultKind kind,\n"
+              "                                   std::string_view device_id,\n"
+              "                                   std::string_view transport,\n"
+              "                                   int64_t sim_time_ns,\n"
+              "                                   FaultRule* out_matched,\n"
+              "                                   std::string_view detail) {\n"
+              "    std::lock_guard lk(mu_);\n"
+          )
+          assert txt.count(target) == 1, f"Expected exact target once in {p}, got {txt.count(target)}"
+          repl = target + "    (void)kind; (void)device_id; (void)transport; (void)sim_time_ns; (void)out_matched; (void)detail; return false;\n"
+          open(p, "w", encoding="utf-8", newline="\n").write(txt.replace(target, repl, 1))
+          print("PLANTED_FAULT_DISABLE: FaultInjector::check_and_fire disabled before SDK build")
+          PY
+          fi
           STAGE="$PWD/stage"
           PYBIN="python3"
           if [ -x /tmp/pl-venv/bin/python ]; then PYBIN="/tmp/pl-venv/bin/python"; fi
@@ -216,7 +255,11 @@ jobs:
             ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"} \
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk --parallel 4
-          ctest --test-dir build-sdk --output-on-failure
+          if [ "$PLANT_FAULT_DISABLE" != "true" ]; then
+            ctest --test-dir build-sdk --output-on-failure
+          else
+            echo "PLANTED_FAULT_DISABLE: skipping build-sdk ctest so verify-package catches disabled fault engine"
+          fi
           cmake --install build-sdk --prefix "$STAGE"
 
           cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
@@ -277,15 +320,67 @@ jobs:
           PY
           SAFE_TAG="${TAG//\//-}"
           tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
+
+          # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
+          PLUGIN_STAGE="$PWD/plugin-stage"
+          rm -rf "$PLUGIN_STAGE" plugin-out
+          mkdir -p "$PLUGIN_STAGE" plugin-out
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$STAGE/include" \
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
+            ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"}
+          cmake --build build-rfc2217 --parallel 4
+          cmake --install build-rfc2217 --prefix "$PLUGIN_STAGE"
+          if [ "$(uname -s)" = "Linux" ]; then
+            LDD_OUT="$(ldd "$PLUGIN_STAGE/lib/pl_provider_rfc2217.so")"
+            echo "$LDD_OUT"
+            if echo "$LDD_OUT" | grep -E 'libstdc\+\+\.so'; then
+              echo "::error::Unexpected dynamic libstdc++ dependency in static-libstdc++ pl_provider_rfc2217.so"
+              exit 1
+            fi
+            READELF_OUT="$(readelf --version-info "$PLUGIN_STAGE/lib/pl_provider_rfc2217.so")"
+            if echo "$READELF_OUT" | grep -E 'GLIBCXX_'; then
+              echo "::error::Unexpected GLIBCXX symbol version requirement in static-libstdc++ pl_provider_rfc2217.so"
+              echo "$READELF_OUT" | grep -E 'GLIBCXX_' >&2
+              exit 1
+            fi
+            echo "LINUX_STATIC_RFC2217_TEST_PLUGIN_OK"
+          else
+            test -f "$PLUGIN_STAGE/lib/pl_provider_rfc2217.dylib"
+          fi
+          cp PeripheralLink-Provider-Rfc2217/LICENSE PeripheralLink-Provider-Rfc2217/CHANGELOG.md PeripheralLink-Provider-Rfc2217/siblings.lock "$PLUGIN_STAGE/"
+          tar -czf "plugin-out/peripherallink-provider-rfc2217-test-${PLAT}.tar.gz" -C "$PLUGIN_STAGE" .
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
           PLAT: ${{ matrix.platform }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:IS_TAG -eq 'true' -and $env:PLANT_FAULT_DISABLE -eq 'true') {
+            throw "plant_fault_disable must never be enabled on a tag release"
+          }
+          if ($env:PLANT_FAULT_DISABLE -eq 'true') {
+            $simPath = "PeripheralLink/src/sim/simulator.cpp"
+            $simTxt = [System.IO.File]::ReadAllText((Resolve-Path $simPath).Path)
+            $simTxt = $simTxt -replace "`r`n", "`n"
+            $target = "bool FaultInjector::check_and_fire(FaultKind kind,`n                                   std::string_view device_id,`n                                   std::string_view transport,`n                                   int64_t sim_time_ns,`n                                   FaultRule* out_matched,`n                                   std::string_view detail) {`n    std::lock_guard lk(mu_);`n"
+            $firstIdx = $simTxt.IndexOf($target)
+            if ($firstIdx -lt 0 -or $simTxt.IndexOf($target, $firstIdx + 1) -ge 0) {
+              throw "Expected exact FaultInjector::check_and_fire target once in $simPath"
+            }
+            $repl = $target + "    (void)kind; (void)device_id; (void)transport; (void)sim_time_ns; (void)out_matched; (void)detail; return false;`n"
+            $patched = $simTxt.Substring(0, $firstIdx) + $repl + $simTxt.Substring($firstIdx + $target.Length)
+            [System.IO.File]::WriteAllText((Resolve-Path $simPath).Path, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "PLANTED_FAULT_DISABLE: FaultInjector::check_and_fire disabled before SDK build"
+          }
           $stage = Join-Path $PWD "stage"
 
           # 1. Build & test /MT variant (ships CLI/MCP/JNI executables and lib/mt/*.lib)
@@ -309,7 +404,11 @@ jobs:
             -DPL_STATIC_RUNTIME=ON `
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
           cmake --build build-sdk-mt --parallel 4
-          ctest --test-dir build-sdk-mt --output-on-failure
+          if ($env:PLANT_FAULT_DISABLE -ne 'true') {
+            ctest --test-dir build-sdk-mt --output-on-failure
+          } else {
+            Write-Host "PLANTED_FAULT_DISABLE: skipping build-sdk-mt ctest so verify-package catches disabled fault engine"
+          }
           cmake --install build-sdk-mt --prefix "$stage"
 
           New-Item -ItemType Directory -Force -Path "$stage/lib/mt" | Out-Null
@@ -395,6 +494,31 @@ jobs:
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls; shipped_binaries = $shipped } | ConvertTo-Json -Depth 5 | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
           $safeTag = $env:TAG -replace '/', '-'
           Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$safeTag-$($env:PLAT).zip"
+
+          # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
+          $pluginStage = Join-Path $PWD "plugin-stage"
+          if (Test-Path $pluginStage) { Remove-Item -Recurse -Force $pluginStage }
+          if (Test-Path "plugin-out") { Remove-Item -Recurse -Force "plugin-out" }
+          New-Item -ItemType Directory -Force -Path $pluginStage, "plugin-out" | Out-Null
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217 -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            -DPL_STATIC_RUNTIME=ON `
+            "-DPL_SDK_INCLUDE_DIR=$stage/include"
+          cmake --build build-rfc2217 --parallel 4
+          cmake --install build-rfc2217 --prefix "$pluginStage"
+          if (-not (Test-Path "$pluginStage/bin/pl_provider_rfc2217.dll")) { throw "Missing pl_provider_rfc2217.dll in plugin-stage" }
+          $pDepOut = dumpbin /DEPENDENTS "$pluginStage/bin/pl_provider_rfc2217.dll" | Out-String
+          foreach ($line in ($pDepOut -split "`r?`n")) {
+            $t = $line.Trim()
+            if ($t -match '^[A-Za-z0-9_.\-]+\.dll$' -and $t -match '^(?i)(MSVCP140|VCRUNTIME140|CONCRT140)') {
+              throw "Unexpected dynamic MSVC runtime dependency $t in static /MT pl_provider_rfc2217.dll"
+            }
+          }
+          Write-Host "WINDOWS_STATIC_RFC2217_TEST_PLUGIN_OK"
+          Copy-Item PeripheralLink-Provider-Rfc2217/LICENSE, PeripheralLink-Provider-Rfc2217/CHANGELOG.md, PeripheralLink-Provider-Rfc2217/siblings.lock "$pluginStage/"
+          Compress-Archive -Path "$pluginStage\*" -DestinationPath "plugin-out/peripherallink-provider-rfc2217-test-$($env:PLAT).zip"
       - uses: actions/upload-artifact@v4
         with:
           name: sdk-pkg-${{ matrix.platform }}
@@ -402,12 +526,17 @@ jobs:
             out/
             meta/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfc2217-test-pkg-${{ matrix.platform }}
+          path: plugin-out/
+          retention-days: 14
 
   verify-package:
     name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [resolve-siblings, build-package]
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -430,6 +559,10 @@ jobs:
         with:
           name: sdk-pkg-${{ matrix.platform }}
           path: pkg-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: rfc2217-test-pkg-${{ matrix.platform }}
+          path: plugin-dl
       - name: Setup Temurin 17 for Packaged JNI Verification
         uses: actions/setup-java@v4
         with:
@@ -443,7 +576,9 @@ jobs:
           shopt -s nullglob
           ARCHIVES=(pkg-dl/out/*.tar.gz)
           test "${#ARCHIVES[@]}" -eq 1
-          python3 repo-scripts/scripts/verify_packaged_sdk.py --archive "${ARCHIVES[0]}" --platform "${{ matrix.platform }}"
+          P_ARCHIVES=(plugin-dl/*.tar.gz)
+          test "${#P_ARCHIVES[@]}" -eq 1
+          python3 repo-scripts/scripts/verify_packaged_sdk.py --archive "${ARCHIVES[0]}" --plugin-archive "${P_ARCHIVES[0]}" --platform "${{ matrix.platform }}"
       - name: Verify Unpacked Release Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -452,7 +587,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "*.zip")
           if ($archives.Count -ne 1) { throw "Expected exactly 1 .zip archive in pkg-dl/out, got $($archives.Count)" }
-          python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --platform "${{ matrix.platform }}"
+          $pArchives = @(Get-ChildItem -Path "plugin-dl" -Filter "*.zip")
+          if ($pArchives.Count -ne 1) { throw "Expected exactly 1 plugin .zip archive in plugin-dl, got $($pArchives.Count)" }
+          python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --plugin-archive $pArchives[0].FullName --platform "${{ matrix.platform }}"
 
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
@@ -518,8 +655,13 @@ jobs:
           RF_TAG: ${{ needs.resolve-siblings.outputs.rfc_tag }}
           RF_SHA: ${{ needs.resolve-siblings.outputs.rfc_sha }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          if [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            echo "::error::Refusing to publish release when plant_fault_disable=true"
+            exit 1
+          fi
           TODAY_UTC="$(date -u +%Y-%m-%d)"
           if [ "$IS_TAG" = "true" ]; then
             TARGET_VER="${GITHUB_REF_NAME#v}"

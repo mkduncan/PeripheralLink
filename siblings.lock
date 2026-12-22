@@ -13,8 +13,8 @@
     },
     {
       "repo": "mkduncan/PeripheralLink-Provider-Rfc2217",
-      "tag": "v0.2.3",
-      "sha": "c9e54bc796ddb90ba5f29384615881797e4797c1"
+      "tag": "main",
+      "sha": "0d9584352e7244038968f890d586976217814d7e"
     }
   ]
 }

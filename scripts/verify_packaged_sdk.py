@@ -8,22 +8,31 @@ Verify an unpacked PeripheralLink SDK release archive by running the packaged
   4. Loopback TCP server (`simulate`), independent Python socket oracle, and
      packaged `pl-cli` TCP client round trip
 
+  5. All 23 fault scenarios (`fault schema`/`list`/`inject`/`clear`, two-step + one-shot)
+  6. Replay byte mismatch (`exchange 2, byte offset 4`, exit 3) + digest tamper (exit 3)
+  7. UDP `--peer` non-peer refusal (exit 2, 0 bytes leaked) + `?accept_any_peer=1` opt-in
+  8. RFC 2217 record & replay using unpacked plugin archive (`--plugin-archive`)
+  9. Packaged `pl-mcp-server`, Java JNI, and standalone C++/C `find_package` consumers
+
 Also provides `--self-test` to confirm clean archives pass while missing or
-corrupt profile archives fail.
+corrupt archives fail.
 
 Stdlib-only and Python 3.9+ compatible.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -72,6 +81,720 @@ def _jni_rel_for_platform(platform: str) -> str:
     if p.startswith("macos") or p.startswith("darwin"):
         return "lib/libperipherallink_jni.dylib"
     return "lib/libperipherallink_jni.so"
+
+
+def _plugin_rel_for_platform(platform: str) -> str:
+    p = platform.lower()
+    if p.startswith("windows"):
+        return "bin/pl_provider_rfc2217.dll"
+    if p.startswith("macos") or p.startswith("darwin"):
+        return "lib/pl_provider_rfc2217.dylib"
+    return "lib/pl_provider_rfc2217.so"
+
+
+def _compute_session_hashes(raw_lines: list[str]) -> tuple[str, str]:
+    body = "".join(line + "\n" for line in raw_lines[:-1]).encode("utf-8")
+    entries_sha = hashlib.sha256(body).hexdigest()
+    h = hashlib.sha256()
+    for line in raw_lines[1:-1]:
+        e = json.loads(line)
+        payload = bytes.fromhex(e["payload_hex"])
+        h.update(struct.pack(">BI", int(e["direction"]), len(payload)))
+        h.update(payload)
+    return entries_sha, h.hexdigest()
+
+
+def _run_cli_proc(cli_path: Path, cwd: Path, args: list[str], timeout_s: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(cli_path)] + args,
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        timeout=timeout_s,
+    )
+
+
+def _has_not_implemented(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = (proc.stdout + "\n" + proc.stderr).lower()
+    return "not_implemented" in combined or "not yet implemented" in combined
+
+
+def _verify_packaged_faults_23(cli_path: Path, extract_dir: Path) -> list[str]:
+    schema_path = extract_dir / "schemas" / "fault-scenario.schema.json"
+    if not schema_path.is_file():
+        return ["missing schemas/fault-scenario.schema.json"]
+    try:
+        schema_disk = json.loads(schema_path.read_text(encoding="utf-8"))
+        expected_scenarios = schema_disk["x-scenarios"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        return [f"invalid fault-scenario.schema.json: {exc}"]
+    if not isinstance(expected_scenarios, dict) or len(expected_scenarios) != 23:
+        return [f"expected 23 scenarios in fault-scenario.schema.json, got {len(expected_scenarios) if isinstance(expected_scenarios, dict) else type(expected_scenarios).__name__}"]
+
+    def _check_json_ok(args: list[str], label: str) -> tuple[subprocess.CompletedProcess[str] | None, dict | None, str | None]:
+        try:
+            proc = _run_cli_proc(cli_path, extract_dir, args)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, None, f"[{label}] exception: {exc}"
+        if _has_not_implemented(proc):
+            return proc, None, f"[{label}] unexpectedly answered not implemented: stdout={proc.stdout.strip()!r} stderr={proc.stderr.strip()!r}"
+        obj: dict | None = None
+        if proc.stdout.strip():
+            try:
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except json.JSONDecodeError as exc:
+                return proc, None, f"[{label}] invalid JSON output: {exc} stdout={proc.stdout.strip()!r}"
+        return proc, obj, None
+
+    r_sch, schema_cli, err = _check_json_ok(["--json", "fault", "schema"], "fault schema")
+    if err or r_sch is None or r_sch.returncode != 0 or schema_cli != schema_disk:
+        return [err or f"fault schema mismatch or nonzero rc={r_sch.returncode if r_sch else 'none'} stderr={r_sch.stderr.strip() if r_sch else ''!r}"]
+
+    r_lst, j_lst, err = _check_json_ok(["--json", "fault", "list"], "fault list")
+    if err or r_lst is None or r_lst.returncode != 0 or j_lst is None:
+        return [err or f"fault list failed rc={r_lst.returncode if r_lst else 'none'} stderr={r_lst.stderr.strip() if r_lst else ''!r}"]
+    listed_names = {s["scenario"] for s in j_lst.get("scenarios", []) if isinstance(s, dict) and "scenario" in s}
+    if listed_names != set(expected_scenarios.keys()):
+        return [f"fault list scenario mismatch: {sorted(listed_names ^ set(expected_scenarios.keys()))}"]
+
+    tcp_uri = "sim-tcp:192.0.2.10:9100"
+    serial_uri = "sim-serial:COM1"
+    usb_uri = "sim-usb:usbprint:ref-lp1"
+    par_uri = "sim-parallel:LPT1"
+    ble_uri = "sim-ble:02:50:4C:00:00:01"
+    wifi_uri = "sim-wifi:wlan0"
+
+    r_bt, j_bt, err = _check_json_ok(["--json", "send", tcp_uri, "@ID?"], "baseline tcp")
+    if err or r_bt is None or r_bt.returncode != 0 or j_bt is None or "PL-REF-LP1" not in str(j_bt.get("reply", "")):
+        return [err or f"unexpected tcp baseline: rc={r_bt.returncode if r_bt else 'none'} out={j_bt!r}"]
+    base_tcp = str(j_bt["reply"])
+    if len(base_tcp) <= 12:
+        return [f"unexpectedly short tcp baseline: {base_tcp!r}"]
+
+    for label, args, needle in (
+        ("baseline serial", ["--json", "send", serial_uri, "@ID?"], "PL-REF-LP1"),
+        ("baseline usb", ["--json", "send", usb_uri, "@ID?"], "PL-REF-LP1"),
+        ("baseline parallel", ["--json", "send", par_uri, "@ID?"], None),
+        ("baseline ble", ["--json", "provision", ble_uri, "status"], None),
+        ("baseline wifi", ["--json", "provision", wifi_uri, "associate", "LabTestNet-5G"], None),
+    ):
+        rp, jp, e = _check_json_ok(args, label)
+        if e or rp is None or rp.returncode != 0 or jp is None:
+            return [e or f"[{label}] failed rc={rp.returncode if rp else 'none'} out={jp!r}"]
+        if needle and needle not in str(jp.get("reply", "")):
+            return [f"[{label}] missing {needle!r} in reply: {jp!r}"]
+
+    verified: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_fault_") as td:
+        state_file = Path(td) / "fault_state.json"
+
+        error_cases = [
+            ("device_absent", tcp_uri, "NOT_FOUND", False, "@ID?", None, "tcp"),
+            ("surprise_removal", tcp_uri, "DEVICE_REMOVED", False, "@ID?", None, "tcp"),
+            ("port_held_by_other_process", serial_uri, "BUSY", False, "@ID?", None, "serial"),
+            ("permission_denied", tcp_uri, "PERMISSION_DENIED", False, "@ID?", None, "tcp"),
+            ("timeout", tcp_uri, "TIMEOUT", False, "@ID?", None, "tcp"),
+            ("usb_stall", usb_uri, "STALLED", False, "@ID?", None, "usb"),
+            ("floating_cts_deadlock", serial_uri, "FLOW_DEADLOCK", False, "@ID?", None, "serial"),
+            ("parallel_stuck_busy", par_uri, "BUSY", False, "@ID?", None, "parallel"),
+            ("connection_refused", tcp_uri, "DISCONNECTED", False, "@ID?", None, "tcp"),
+            ("single_connection_busy", tcp_uri, "BUSY", False, "@ID?", None, "tcp"),
+            ("address_changed", tcp_uri, "DISCONNECTED", False, "@ID?", None, "tcp"),
+            ("pairing_rejected", ble_uri, "SECURITY", True, "status", None, "bluetooth"),
+            ("stale_bond", ble_uri, "SECURITY", True, "status", None, "bluetooth"),
+            ("wifi_assoc_failed", wifi_uri, "SECURITY", True, "associate", "LabTestNet-5G", "wifi"),
+            ("provisioning_timeout", ble_uri, "TIMEOUT", True, "status", None, "bluetooth"),
+        ]
+        for sc, uri, code, is_mgmt, cmd, aarg, tr in error_cases:
+            state_file.unlink(missing_ok=True)
+            inj_args = ["--json", "--fault-state", str(state_file), "fault", "inject", sc]
+            if tr:
+                inj_args += ["--target-transport", tr]
+            ri, ji, e = _check_json_ok(inj_args, f"{sc} 2-step inject")
+            if e or ri is None or ri.returncode != 0 or ji is None or ji.get("ok") is not True or ji.get("scenario") != sc:
+                return [e or f"[{sc} 2-step inject] failed rc={ri.returncode if ri else 'none'} out={ji!r}"]
+
+            if is_mgmt:
+                op_args = ["--json", "--fault-state", str(state_file), "provision", uri, cmd]
+                if aarg:
+                    op_args.append(aarg)
+            else:
+                op_args = ["--json", "--fault-state", str(state_file), "send", uri, cmd]
+            ro, jo, e = _check_json_ok(op_args, f"{sc} 2-step op")
+            if e or ro is None or ro.returncode != 1 or jo is None:
+                return [e or f"[{sc} 2-step op] expected rc=1, got {ro.returncode if ro else 'none'} out={jo!r}"]
+            if jo.get("ok") is not False or jo.get("error_code") != code or len(jo.get("fault_activations", [])) < 1:
+                return [f"[{sc} 2-step op] unexpected payload (expected error_code={code}): {jo!r}"]
+
+            rc_, jc, e = _check_json_ok(["--json", "--fault-state", str(state_file), "fault", "clear"], f"{sc} clear")
+            if e or rc_ is None or rc_.returncode != 0 or jc is None or jc.get("active_rules") != 0:
+                return [e or f"[{sc} clear] failed: rc={rc_.returncode if rc_ else 'none'} out={jc!r}"]
+
+            os_args = ["--json", "fault", "inject", sc, "--uri", uri]
+            if tr:
+                os_args += ["--target-transport", tr]
+            if is_mgmt:
+                os_args += ["--action", cmd]
+                if aarg:
+                    os_args += ["--action-arg", aarg]
+            else:
+                os_args += ["--command", cmd]
+            rs, js, e = _check_json_ok(os_args, f"{sc} one-shot")
+            if e or rs is None or rs.returncode != 0 or js is None:
+                return [e or f"[{sc} one-shot] failed rc={rs.returncode if rs else 'none'} out={js!r}"]
+            if (
+                js.get("ok") is not True
+                or js.get("operation_ok") is not False
+                or js.get("error_code") != code
+                or len(js.get("fault_activations", [])) < 1
+            ):
+                return [f"[{sc} one-shot] unexpected payload (expected error_code={code}): {js!r}"]
+            verified.add(sc)
+
+        def _run_modify_case(sc: str, extra_args: list[str], check_fn, timeout_ms: str | None = None) -> str | None:
+            state_file.unlink(missing_ok=True)
+            ri, ji, e = _check_json_ok(
+                ["--json", "--fault-state", str(state_file), "fault", "inject", sc] + extra_args,
+                f"{sc} 2-step inject",
+            )
+            if e or ri is None or ri.returncode != 0 or ji is None or ji.get("ok") is not True:
+                return e or f"[{sc} 2-step inject] failed rc={ri.returncode if ri else 'none'} out={ji!r}"
+
+            op_args = ["--json", "--fault-state", str(state_file)]
+            if timeout_ms:
+                op_args += ["--timeout", timeout_ms]
+            op_args += ["send", tcp_uri, "@ID?"]
+            ro, jo, e = _check_json_ok(op_args, f"{sc} 2-step op")
+            if e or ro is None or ro.returncode != 0 or jo is None or jo.get("ok") is not True:
+                return e or f"[{sc} 2-step op] failed rc={ro.returncode if ro else 'none'} out={jo!r}"
+            ce = check_fn(jo, f"{sc} 2-step")
+            if ce:
+                return ce
+
+            rc_, jc, e = _check_json_ok(["--json", "--fault-state", str(state_file), "fault", "clear"], f"{sc} clear")
+            if e or rc_ is None or rc_.returncode != 0 or jc is None or jc.get("active_rules") != 0:
+                return e or f"[{sc} clear] failed rc={rc_.returncode if rc_ else 'none'} out={jc!r}"
+
+            os_args = ["--json"]
+            if timeout_ms:
+                os_args += ["--timeout", timeout_ms]
+            os_args += ["fault", "inject", sc, "--uri", tcp_uri, "--command", "@ID?"] + extra_args
+            rs, js, e = _check_json_ok(os_args, f"{sc} one-shot")
+            if e or rs is None or rs.returncode != 0 or js is None or js.get("ok") is not True or js.get("operation_ok") is not True:
+                return e or f"[{sc} one-shot] failed rc={rs.returncode if rs else 'none'} out={js!r}"
+            return check_fn(js, f"{sc} one-shot")
+
+        def _chk_byte_corruption(j: dict, label: str) -> str | None:
+            rep = str(j.get("reply", ""))
+            if rep == base_tcp or len(rep) != len(base_tcp) or rep[0] != chr(ord(base_tcp[0]) ^ 1):
+                return f"[{label}] expected bit-0 flip on byte 0: got {rep!r} vs {base_tcp!r}"
+            if len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] missing fault_activations"
+            return None
+
+        def _chk_truncated(j: dict, label: str) -> str | None:
+            rep = str(j.get("reply", ""))
+            if len(rep) != 8 or len(rep) >= len(base_tcp) or not base_tcp.startswith(rep):
+                return f"[{label}] expected 8-byte prefix of baseline, got {rep!r}"
+            if len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] missing fault_activations"
+            return None
+
+        def _chk_no_reply(j: dict, label: str) -> str | None:
+            if j.get("reply") != "" or j.get("termination") != "no_reply" or len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] expected empty no_reply with activation, got {j!r}"
+            return None
+
+        def _chk_malformed(j: dict, label: str) -> str | None:
+            if j.get("reply") != "MALFORMED_FRAME:BAD_CRC" or len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] expected MALFORMED_FRAME:BAD_CRC with activation, got {j!r}"
+            return None
+
+        def _chk_delayed(j: dict, label: str) -> str | None:
+            if j.get("reply") != base_tcp or int(j.get("elapsed_ms", 0)) < 80 or len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] expected intact reply with >=80ms delay & activation, got {j!r}"
+            return None
+
+        def _chk_packet_loss(j: dict, label: str) -> str | None:
+            if j.get("reply") != base_tcp or int(j.get("elapsed_ms", 0)) < 80 or len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] expected intact reply with >=80ms retransmit delay & activation, got {j!r}"
+            return None
+
+        def _chk_partial_read(j: dict, label: str) -> str | None:
+            if j.get("reply") != base_tcp or len(j.get("fault_activations", [])) < 2:
+                return f"[{label}] expected intact reply with >=2 partial_read activations, got {j!r}"
+            return None
+
+        def _chk_partial_write(j: dict, label: str) -> str | None:
+            if j.get("reply") != base_tcp or len(j.get("fault_activations", [])) < 1:
+                return f"[{label}] expected intact reply with >=1 partial_write activation, got {j!r}"
+            return None
+
+        for sc, extra, fn, to_ms in (
+            ("byte_corruption", ["--target-transport", "tcp"], _chk_byte_corruption, None),
+            ("truncated_reply", ["--target-transport", "tcp", "--limit-bytes", "8"], _chk_truncated, None),
+            ("accept_never_reply", ["--target-transport", "tcp"], _chk_no_reply, "400"),
+            ("malformed_frame", ["--target-transport", "tcp"], _chk_malformed, None),
+            ("delayed_completion", ["--target-transport", "tcp", "--delay-ms", "120"], _chk_delayed, None),
+            ("packet_loss", ["--target-transport", "tcp", "--delay-ms", "120"], _chk_packet_loss, None),
+            ("partial_read", ["--target-transport", "tcp", "--limit-bytes", "4"], _chk_partial_read, None),
+            ("partial_write", ["--target-transport", "tcp", "--limit-bytes", "2"], _chk_partial_write, None),
+        ):
+            ce = _run_modify_case(sc, extra, fn, timeout_ms=to_ms)
+            if ce:
+                return [ce]
+            if sc == "delayed_completion":
+                state_file.unlink(missing_ok=True)
+                ri, ji, e = _check_json_ok(
+                    ["--json", "--fault-state", str(state_file), "fault", "inject", "delayed_completion", "--target-transport", "tcp", "--delay-ms", "300"],
+                    "delayed_completion deadline inject",
+                )
+                if e or ri is None or ri.returncode != 0:
+                    return [e or f"delayed_completion deadline inject failed: {ji!r}"]
+                rt, jt, e = _check_json_ok(
+                    ["--json", "--fault-state", str(state_file), "--timeout", "80", "send", tcp_uri, "@ID?"],
+                    "delayed_completion deadline op",
+                )
+                if e or rt is None or rt.returncode != 1 or jt is None or jt.get("error_code") != "TIMEOUT":
+                    return [e or f"delayed_completion exceeding deadline expected TIMEOUT/rc=1, got rc={rt.returncode if rt else 'none'} out={jt!r}"]
+            verified.add(sc)
+
+        if len(verified) != 23 or verified != set(expected_scenarios.keys()):
+            return [f"unverified fault scenarios: {sorted(set(expected_scenarios.keys()) - verified)}"]
+
+        # Physical URI refusal check
+        rp_ref, _, e = _check_json_ok(
+            ["--json", "fault", "inject", "byte_corruption", "--uri", "tcp:127.0.0.1:9100", "--command", "@ID?"],
+            "fault physical URI refusal",
+        )
+        if e or rp_ref is None or rp_ref.returncode != 2:
+            return [e or f"expected exit 2 refusing physical URI in fault inject, got rc={rp_ref.returncode if rp_ref else 'none'}"]
+
+    return []
+
+
+def _verify_packaged_replay_mismatch(cli_path: Path, extract_dir: Path) -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_mismatch_") as td:
+        tmp = Path(td)
+        rec_file = tmp / "session.jsonl"
+        try:
+            rc, obj, detail = _run_cli_json(cli_path, extract_dir, ["--json", "record", str(rec_file), "sim-tcp:192.0.2.10:9100"])
+            if rc != 0 or obj is None or obj.get("ok") is not True:
+                return [f"replay-mismatch record failed: {detail}"]
+            raw = rec_file.read_bytes().decode("utf-8")
+            if "\r\n" in raw or not raw.endswith("\n"):
+                return ["replay-mismatch recording is not LF-only JSONL"]
+            lines = raw[:-1].split("\n")
+            if len(lines) < 6:
+                return [f"replay-mismatch recording unexpectedly short: {len(lines)} lines"]
+
+            # Live reply mismatch at exchange 2, byte offset 4 with valid recomputed SHA-256 digests
+            edited_lines = list(lines)
+            rx2 = json.loads(edited_lines[4])
+            orig = bytearray(bytes.fromhex(rx2["payload_hex"]))
+            if len(orig) <= 4:
+                return [f"exchange 2 reply too short for offset 4 test: {orig!r}"]
+            orig[4] ^= 0x01
+            rx2["payload_hex"] = bytes(orig).hex()
+            edited_lines[4] = json.dumps(rx2, separators=(",", ":"))
+            new_esha, new_psha = _compute_session_hashes(edited_lines)
+            ftr = json.loads(edited_lines[-1])
+            ftr["entries_sha256"] = new_esha
+            ftr["payload_sha256"] = new_psha
+            edited_lines[-1] = json.dumps(ftr, separators=(",", ":"))
+            edited_file = tmp / "edited_ex2_off4.jsonl"
+            edited_file.write_bytes(("\n".join(edited_lines) + "\n").encode("utf-8"))
+
+            r_h = _run_cli_proc(cli_path, extract_dir, ["replay", str(edited_file)])
+            if r_h.returncode != 3 or "exchange 2, byte offset 4" not in r_h.stdout:
+                return [f"human replay mismatch failed: rc={r_h.returncode} stdout={r_h.stdout!r} stderr={r_h.stderr!r}"]
+
+            rc_j, j_mm, detail_j = _run_cli_json(cli_path, extract_dir, ["--json", "replay", str(edited_file)])
+            if (
+                rc_j != 3
+                or j_mm is None
+                or j_mm.get("ok") is not False
+                or j_mm.get("tampered") is True
+                or j_mm.get("byte_exact") is not False
+                or j_mm.get("mismatch_exchange") != 2
+                or j_mm.get("mismatch_byte_offset") != 4
+                or "exchange 2, byte offset 4" not in str(j_mm.get("error", ""))
+            ):
+                return [f"json replay mismatch failed: {detail_j}"]
+
+            # Digest tamper without recomputing digests -> exit 3, tampered=true
+            tamper_lines = list(lines)
+            rx1 = json.loads(tamper_lines[2])
+            ph = rx1["payload_hex"]
+            rx1["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+            tamper_lines[2] = json.dumps(rx1, separators=(",", ":"))
+            tamper_file = tmp / "tampered_digest.jsonl"
+            tamper_file.write_bytes(("\n".join(tamper_lines) + "\n").encode("utf-8"))
+            rc_t, j_t, detail_t = _run_cli_json(cli_path, extract_dir, ["--json", "replay", str(tamper_file)])
+            if rc_t != 3 or j_t is None or j_t.get("ok") is not False or j_t.get("tampered") is not True:
+                return [f"digest tamper check failed: {detail_t}"]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, json.JSONDecodeError) as exc:
+            return [f"replay mismatch check exception: {exc}"]
+    return []
+
+
+def _verify_packaged_udp_peer_refusal(cli_path: Path, extract_dir: Path) -> list[str]:
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    other_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        srv_sock.bind(("127.0.0.1", 0))
+        other_sock.bind(("127.0.0.1", 0))
+        srv_peer = f"127.0.0.1:{srv_sock.getsockname()[1]}"
+        other_peer = f"127.0.0.1:{other_sock.getsockname()[1]}"
+        other_sock.settimeout(0.25)
+
+        r_h = _run_cli_proc(cli_path, extract_dir, ["--peer", other_peer, "send", f"udp:{srv_peer}", "PING"])
+        if r_h.returncode != 2 or other_peer not in r_h.stdout or srv_peer not in r_h.stdout or "accept_any_peer" not in r_h.stdout:
+            return [f"human UDP --peer refusal failed: rc={r_h.returncode} stdout={r_h.stdout!r} stderr={r_h.stderr!r}"]
+
+        rc_j, j_err, detail_j = _run_cli_json(
+            cli_path, extract_dir, ["--json", "--peer", other_peer, "send", f"udp:{srv_peer}", "PING"]
+        )
+        err_txt = str(j_err.get("error", "")) if j_err else ""
+        if (
+            rc_j != 2
+            or j_err is None
+            or j_err.get("ok") is not False
+            or other_peer not in err_txt
+            or srv_peer not in err_txt
+            or "accept_any_peer" not in err_txt
+        ):
+            return [f"json UDP --peer refusal failed: {detail_j}"]
+
+        try:
+            leaked, _ = other_sock.recvfrom(256)
+            return [f"refused UDP send_to leaked datagram to non-peer socket: {leaked!r}"]
+        except socket.timeout:
+            pass
+
+        received: list[bytes] = []
+
+        def _respond_once() -> None:
+            other_sock.settimeout(2.0)
+            try:
+                data, addr = other_sock.recvfrom(256)
+                received.append(data)
+                other_sock.sendto(b"PONG", addr)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_respond_once, daemon=True)
+        t.start()
+        rc_ok, j_ok, detail_ok = _run_cli_json(
+            cli_path,
+            extract_dir,
+            ["--json", "--timeout", "1000", "--peer", other_peer, "send", f"udp:{srv_peer}?accept_any_peer=1", "PING"],
+        )
+        t.join(timeout=3.0)
+        if rc_ok != 0 or j_ok is None or j_ok.get("ok") is not True or j_ok.get("reply") != "PONG" or received != [b"PING"]:
+            return [f"UDP accept_any_peer=1 opt-in failed: {detail_ok} received={received!r}"]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f"UDP --peer refusal check exception: {exc}"]
+    finally:
+        srv_sock.close()
+        other_sock.close()
+    return []
+
+
+def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
+    if raw_line == "@RESET":
+        state["darkness"] = "10"
+        return "OK RESET\r\n"
+    if raw_line == "@ID?":
+        return "PL-REF-LP1,PKG-RFC2217,0.7.0\r\n"
+    if raw_line.startswith("@SET media.darkness="):
+        val = raw_line.split("=", 1)[1].strip()
+        state["darkness"] = val
+        return f"OK media.darkness={val}\r\n"
+    if raw_line == "@GET media.darkness":
+        return f"media.darkness={state['darkness']}\r\n"
+    if raw_line == "@STAT?":
+        return f"STATE=READY DARKNESS={state['darkness']}\r\n"
+    return f"ECHO {raw_line}\r\n"
+
+
+def _start_rfc2217_loopback_server():
+    IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
+    OPT_BINARY, OPT_SGA, OPT_COM_PORT = 0, 3, 44
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.1)
+    port = int(srv.getsockname()[1])
+
+    stop_ev = threading.Event()
+    state: dict[str, str] = {"darkness": "10"}
+    observed: list[tuple[str, bytes]] = []
+    obs_lock = threading.Lock()
+    stats: dict[str, int] = {"com_port_subnegs": 0}
+
+    def _esc(data: bytes) -> bytes:
+        return data.replace(b"\xff", b"\xff\xff")
+
+    def _handle_client(conn: socket.socket) -> None:
+        conn.settimeout(0.1)
+        try:
+            conn.sendall(bytes([
+                IAC, WILL, OPT_COM_PORT,
+                IAC, DO, OPT_COM_PORT,
+                IAC, WILL, OPT_BINARY,
+                IAC, DO, OPT_BINARY,
+                IAC, WILL, OPT_SGA,
+            ]))
+            sent_will: set[int] = {OPT_COM_PORT, OPT_BINARY, OPT_SGA}
+            sent_do: set[int] = {OPT_COM_PORT, OPT_BINARY}
+            pstate = 0
+            pending_cmd = 0
+            sb_buf = bytearray()
+            line_buf = bytearray()
+            while not stop_ev.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                for b in chunk:
+                    if pstate == 0:
+                        if b == IAC:
+                            pstate = 1
+                        else:
+                            line_buf.append(b)
+                    elif pstate == 1:
+                        if b == IAC:
+                            line_buf.append(IAC)
+                            pstate = 0
+                        elif b in (DO, DONT, WILL, WONT):
+                            pending_cmd = b
+                            pstate = 2
+                        elif b == SB:
+                            sb_buf.clear()
+                            pstate = 3
+                        else:
+                            pstate = 0
+                    elif pstate == 2:
+                        if pending_cmd == DO and b in (OPT_COM_PORT, OPT_BINARY, OPT_SGA) and b not in sent_will:
+                            conn.sendall(bytes([IAC, WILL, b]))
+                            sent_will.add(b)
+                        elif pending_cmd == WILL and b in (OPT_COM_PORT, OPT_BINARY, OPT_SGA) and b not in sent_do:
+                            conn.sendall(bytes([IAC, DO, b]))
+                            sent_do.add(b)
+                        pstate = 0
+                    elif pstate == 3:
+                        if b == IAC:
+                            pstate = 4
+                        else:
+                            sb_buf.append(b)
+                    elif pstate == 4:
+                        if b == IAC:
+                            sb_buf.append(IAC)
+                            pstate = 3
+                        elif b == SE:
+                            if len(sb_buf) >= 2 and sb_buf[0] == OPT_COM_PORT:
+                                subcmd = sb_buf[1]
+                                payload = bytes(sb_buf[2:])
+                                if subcmd in (1, 2, 3, 4, 5):
+                                    with obs_lock:
+                                        stats["com_port_subnegs"] += 1
+                                    conn.sendall(bytes([IAC, SB, OPT_COM_PORT, subcmd + 100]) + _esc(payload) + bytes([IAC, SE]))
+                            pstate = 0
+                        else:
+                            pstate = 0
+                while b"\n" in line_buf:
+                    idx = line_buf.index(b"\n")
+                    raw_line = bytes(line_buf[:idx]).rstrip(b"\r").decode("utf-8", errors="replace")
+                    del line_buf[: idx + 1]
+                    reply_bytes = _rfc2217_handle_cmd(raw_line, state).encode("utf-8")
+                    with obs_lock:
+                        observed.append((raw_line, reply_bytes))
+                    conn.sendall(_esc(reply_bytes))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop() -> None:
+        try:
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                _handle_client(conn)
+        finally:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    thr = threading.Thread(target=_accept_loop, daemon=True)
+    thr.start()
+    return port, stop_ev, thr, state, observed, obs_lock, stats
+
+
+def _verify_packaged_rfc2217_record_replay(
+    cli_path: Path,
+    extract_dir: Path,
+    plugin_archive: Path,
+    platform: str,
+) -> tuple[list[str], int]:
+    if not plugin_archive.is_file():
+        return [f"RFC 2217 plugin archive not found: {plugin_archive}"], 0
+
+    plugin_rel = _plugin_rel_for_platform(platform)
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_rfc_") as ptmp_str:
+        ptmp = Path(ptmp_str)
+        pdir = ptmp / "plugin"
+        pdir.mkdir()
+        ext_errs = _extract_archive(plugin_archive, pdir)
+        if ext_errs:
+            return ext_errs, 0
+        plugin_lib = pdir / plugin_rel
+        if not plugin_lib.is_file():
+            return [f"missing RFC 2217 plugin library in unpacked archive: {plugin_rel}"], 0
+
+        port, stop_ev, thr, state, observed, obs_lock, stats = _start_rfc2217_loopback_server()
+        try:
+            uri = f"rfc2217:127.0.0.1:{port}@115200,8N1,none"
+            cmds = ["@ID?", "@SET media.darkness=19", "@GET media.darkness", "@STAT?", "@RESET"]
+            exp_state = {"darkness": "10"}
+            expected_pairs = [
+                ((c + "\r\n").encode("utf-8"), _rfc2217_handle_cmd(c, exp_state).encode("utf-8"))
+                for c in cmds
+            ]
+            cmd_file = ptmp / "commands.txt"
+            cmd_file.write_text("\n".join(cmds) + "\n", encoding="utf-8", newline="\n")
+            rec_file = ptmp / "rfc2217_session.jsonl"
+            pargs = ["--plugin", str(plugin_lib)]
+
+            def _reset() -> None:
+                state["darkness"] = "10"
+                with obs_lock:
+                    observed.clear()
+
+            # 1. Record
+            _reset()
+            rc_r, j_r, detail_r = _run_cli_json(
+                cli_path, extract_dir, ["--json"] + pargs + ["--commands", str(cmd_file), "record", str(rec_file), uri]
+            )
+            if rc_r != 0 or j_r is None or j_r.get("ok") is not True:
+                return [f"packaged RFC 2217 record failed: {detail_r}"], 0
+            raw_bytes = rec_file.read_bytes()
+            if b"\r\n" in raw_bytes or not raw_bytes.endswith(b"\n"):
+                return ["packaged RFC 2217 recording is not LF-only JSONL"], 0
+            lines = raw_bytes.decode("utf-8")[:-1].split("\n")
+            if len(lines) != 2 * len(cmds) + 2:
+                return [f"packaged RFC 2217 expected {2 * len(cmds) + 2} lines, got {len(lines)}"], 0
+            hdr = json.loads(lines[0])
+            entries = [json.loads(l) for l in lines[1:-1]]
+            ftr = json.loads(lines[-1])
+            exp_esha, exp_psha = _compute_session_hashes(lines)
+            if (
+                hdr.get("record_type") != "pl_session_header"
+                or ftr.get("record_type") != "pl_session_footer"
+                or ftr.get("entry_count") != 2 * len(cmds)
+                or ftr.get("entries_sha256") != exp_esha
+                or ftr.get("payload_sha256") != exp_psha
+            ):
+                return ["packaged RFC 2217 recording header/footer/digest verification failed"], 0
+            for i, (exp_tx, exp_rx) in enumerate(expected_pairs):
+                if bytes.fromhex(entries[2 * i]["payload_hex"]) != exp_tx or bytes.fromhex(entries[2 * i + 1]["payload_hex"]) != exp_rx:
+                    return [f"packaged RFC 2217 disk exchange {i + 1} mismatch"], 0
+            with obs_lock:
+                rec_obs = list(observed)
+            if len(rec_obs) != len(cmds):
+                return [f"packaged RFC 2217 expected {len(cmds)} wire exchanges on record, got {len(rec_obs)}"], 0
+
+            # 2. Clean replay
+            _reset()
+            rc_p, j_p, detail_p = _run_cli_json(cli_path, extract_dir, ["--json"] + pargs + ["replay", str(rec_file), uri])
+            if rc_p != 0 or j_p is None or j_p.get("ok") is not True or j_p.get("byte_exact") is not True or j_p.get("exchanges_replayed") != len(cmds):
+                return [f"packaged RFC 2217 replay failed: {detail_p}"], 0
+            with obs_lock:
+                rep_obs = list(observed)
+            if len(rep_obs) != len(cmds):
+                return [f"packaged RFC 2217 expected {len(cmds)} wire exchanges on replay, got {len(rep_obs)}"], 0
+            for i, (obs_cmd, obs_rx) in enumerate(rep_obs):
+                if (obs_cmd + "\r\n").encode("utf-8") != expected_pairs[i][0] or obs_rx != expected_pairs[i][1]:
+                    return [f"packaged RFC 2217 replay wire mismatch at exchange {i + 1}"], 0
+
+            # 3. Edited reply with recomputed digests -> live mismatch exit 3
+            edited_lines = list(lines)
+            rx0 = json.loads(edited_lines[2])
+            orig = bytearray(bytes.fromhex(rx0["payload_hex"]))
+            orig[3] ^= 0x01
+            rx0["payload_hex"] = bytes(orig).hex()
+            edited_lines[2] = json.dumps(rx0, separators=(",", ":"))
+            ne, np_ = _compute_session_hashes(edited_lines)
+            fm = json.loads(edited_lines[-1])
+            fm["entries_sha256"] = ne
+            fm["payload_sha256"] = np_
+            edited_lines[-1] = json.dumps(fm, separators=(",", ":"))
+            edited_file = ptmp / "rfc_edited.jsonl"
+            edited_file.write_bytes(("\n".join(edited_lines) + "\n").encode("utf-8"))
+
+            _reset()
+            r_mh = _run_cli_proc(cli_path, extract_dir, pargs + ["replay", str(edited_file), uri])
+            if r_mh.returncode != 3 or "exchange 1, byte offset 3" not in r_mh.stdout:
+                return [f"packaged RFC 2217 human mismatch failed: rc={r_mh.returncode} stdout={r_mh.stdout!r}"], 0
+            _reset()
+            rc_mj, j_mj, detail_mj = _run_cli_json(cli_path, extract_dir, ["--json"] + pargs + ["replay", str(edited_file), uri])
+            with obs_lock:
+                mm_obs = list(observed)
+            if (
+                rc_mj != 3
+                or j_mj is None
+                or j_mj.get("ok") is not False
+                or j_mj.get("tampered") is True
+                or j_mj.get("byte_exact") is not False
+                or j_mj.get("mismatch_exchange") != 1
+                or j_mj.get("mismatch_byte_offset") != 3
+                or "exchange 1, byte offset 3" not in str(j_mj.get("error", ""))
+                or len(mm_obs) < 1
+            ):
+                return [f"packaged RFC 2217 json mismatch failed: {detail_mj} obs={len(mm_obs)}"], 0
+
+            # 4. Digest tamper without recomputing digests -> exit 3 before wire
+            tamper_lines = list(lines)
+            rx_dt = json.loads(tamper_lines[2])
+            ph = rx_dt["payload_hex"]
+            rx_dt["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+            tamper_lines[2] = json.dumps(rx_dt, separators=(",", ":"))
+            tamper_file = ptmp / "rfc_tampered.jsonl"
+            tamper_file.write_bytes(("\n".join(tamper_lines) + "\n").encode("utf-8"))
+            _reset()
+            rc_dt, j_dt, detail_dt = _run_cli_json(cli_path, extract_dir, ["--json"] + pargs + ["replay", str(tamper_file), uri])
+            with obs_lock:
+                dt_obs = list(observed)
+            if rc_dt != 3 or j_dt is None or j_dt.get("ok") is not False or j_dt.get("tampered") is not True or len(dt_obs) != 0:
+                return [f"packaged RFC 2217 digest tamper failed: {detail_dt} obs={len(dt_obs)}"], 0
+
+            with obs_lock:
+                subnegs = stats["com_port_subnegs"]
+            if subnegs < 4:
+                return [f"packaged RFC 2217 expected >=4 COM-PORT subnegotiations, got {subnegs}"], subnegs
+            return [], subnegs
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, json.JSONDecodeError) as exc:
+            return [f"packaged RFC 2217 check exception: {exc}"], 0
+        finally:
+            stop_ev.set()
+            thr.join(timeout=3.0)
 
 
 def _find_java_tool(tool: str) -> str | None:
@@ -545,7 +1268,14 @@ def _verify_packaged_cmake_consumers(extract_dir: Path, platform: str, require_w
     return errs
 
 
-def verify_archive(archive_path: Path, platform: str, require_win_mt: bool = True) -> tuple[bool, list[str]]:
+def verify_archive(
+    archive_path: Path,
+    platform: str,
+    require_win_mt: bool = True,
+    plugin_archive: Path | None = None,
+    require_plugin: bool = True,
+    emit_markers: bool = False,
+) -> tuple[bool, list[str]]:
     errs: list[str] = []
     if not archive_path.is_file():
         return False, [f"archive not found: {archive_path}"]
@@ -787,17 +1517,58 @@ def verify_archive(archive_path: Path, platform: str, require_win_mt: bool = Tru
         if errs:
             return False, errs
 
-        # 6. Packaged pl-mcp-server initialize, tools/list, virtual fence & physical block
+        # 6. Packaged pl-cli fault injection (all 23 scenarios, two-step + one-shot)
+        errs.extend(_verify_packaged_faults_23(cli_path, extract_dir))
+        if errs:
+            return False, errs
+        if emit_markers:
+            print(f"PACKAGED_FAULTS_23_OK platform={platform} scenarios=23", flush=True)
+
+        # 7. Packaged pl-cli replay byte mismatch + digest tamper
+        errs.extend(_verify_packaged_replay_mismatch(cli_path, extract_dir))
+        if errs:
+            return False, errs
+        if emit_markers:
+            print(
+                f'PACKAGED_REPLAY_MISMATCH_OK platform={platform} exit=3 location="exchange 2, byte offset 4" tamper_exit=3',
+                flush=True,
+            )
+
+        # 8. Packaged pl-cli UDP --peer non-peer refusal + accept_any_peer opt-in
+        errs.extend(_verify_packaged_udp_peer_refusal(cli_path, extract_dir))
+        if errs:
+            return False, errs
+        if emit_markers:
+            print(
+                f"PACKAGED_UDP_PEER_REFUSAL_OK platform={platform} refused_exit=2 leaked_bytes=0 opt_in_exit=0",
+                flush=True,
+            )
+
+        # 9. Packaged pl-cli + unpacked RFC 2217 plugin record/replay
+        if plugin_archive is not None:
+            rfc_errs, subnegs = _verify_packaged_rfc2217_record_replay(cli_path, extract_dir, plugin_archive, platform)
+            errs.extend(rfc_errs)
+            if errs:
+                return False, errs
+            if emit_markers:
+                print(
+                    f"PACKAGED_RFC2217_RECORD_REPLAY_OK platform={platform} commands=5 subnegs={subnegs} byte_exact=true mismatch_exit=3 tamper_exit=3",
+                    flush=True,
+                )
+        elif require_plugin:
+            return False, ["missing required --plugin-archive for packaged RFC 2217 verification"]
+
+        # 10. Packaged pl-mcp-server initialize, tools/list, virtual fence & physical block
         errs.extend(_verify_packaged_mcp(mcp_path, extract_dir))
         if errs:
             return False, errs
 
-        # 7. Compile packaged Java sources (--release 8) and load unpacked JNI library
+        # 11. Compile packaged Java sources (--release 8) and load unpacked JNI library
         errs.extend(_verify_packaged_jni(extract_dir, jni_rel))
         if errs:
             return False, errs
 
-        # 8. Build & run standalone C++ and C consumers via find_package(PeripheralLink CONFIG REQUIRED)
+        # 12. Build & run standalone C++ and C consumers via find_package(PeripheralLink CONFIG REQUIRED)
         # Do not pre-check PeripheralLinkConfig.cmake existence so missing config fails at find_package.
         errs.extend(_verify_packaged_cmake_consumers(extract_dir, platform, require_win_mt=require_win_mt))
 
@@ -891,6 +1662,7 @@ def run_self_test(
     repo_root: Path,
     contract_root: Path,
     stage_prefix: Path | None = None,
+    plugin_lib: Path | None = None,
 ) -> int:
     if sys.platform == "win32":
         platform = "windows-x64"
@@ -910,19 +1682,37 @@ def run_self_test(
             print(f"ERROR: self-test {label} binary not found: {p}", file=sys.stderr)
             return 2
 
+    if plugin_lib is not None and not plugin_lib.is_file():
+        print(f"ERROR: self-test RFC 2217 plugin library not found: {plugin_lib}", file=sys.stderr)
+        return 2
+
     if stage_prefix is None:
         print("ERROR: --self-test requires --stage-prefix containing installed CMake package", file=sys.stderr)
         return 2
 
     with tempfile.TemporaryDirectory(prefix="pl_pkg_selftest_") as tmp_str:
         tmp = Path(tmp_str)
+        plugin_arc: Path | None = None
+        if plugin_lib is not None:
+            p_stage = tmp / "plugin_clean"
+            p_dst = p_stage / _plugin_rel_for_platform(platform)
+            p_dst.parent.mkdir(parents=True, exist_ok=True)
+            p_dst.write_bytes(plugin_lib.read_bytes())
+            if not use_zip:
+                os.chmod(p_dst, 0o755)
+            plugin_arc = tmp / f"plugin_clean{ext}"
+            _write_archive_from_stage(p_stage, plugin_arc, use_zip=use_zip)
+
+        req_plugin = plugin_arc is not None
 
         # 1. Clean archive must PASS
         clean_stage = tmp / "clean"
         _populate_stage(clean_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform, stage_prefix)
         clean_arc = tmp / f"clean{ext}"
         _write_archive_from_stage(clean_stage, clean_arc, use_zip=use_zip)
-        ok_clean, errs_clean = verify_archive(clean_arc, platform, require_win_mt=False)
+        ok_clean, errs_clean = verify_archive(
+            clean_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if not ok_clean:
             print(f"SELF-TEST FAIL: clean archive failed: {errs_clean}", file=sys.stderr)
             return 1
@@ -933,7 +1723,9 @@ def run_self_test(
         (miss_stage / "profiles/reference-label-printer.json").unlink()
         miss_arc = tmp / f"missing_profile{ext}"
         _write_archive_from_stage(miss_stage, miss_arc, use_zip=use_zip)
-        ok_miss, errs_miss = verify_archive(miss_arc, platform, require_win_mt=False)
+        ok_miss, errs_miss = verify_archive(
+            miss_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if ok_miss:
             print("SELF-TEST FAIL: missing-profile archive unexpectedly passed", file=sys.stderr)
             return 1
@@ -947,7 +1739,9 @@ def run_self_test(
         (corrupt_stage / "profiles/generic-serial.json").write_text("{corrupt", encoding="utf-8")
         corrupt_arc = tmp / f"corrupt_profile{ext}"
         _write_archive_from_stage(corrupt_stage, corrupt_arc, use_zip=use_zip)
-        ok_corrupt, _errs_corrupt = verify_archive(corrupt_arc, platform, require_win_mt=False)
+        ok_corrupt, _errs_corrupt = verify_archive(
+            corrupt_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if ok_corrupt:
             print("SELF-TEST FAIL: corrupt-profile archive unexpectedly passed", file=sys.stderr)
             return 1
@@ -958,7 +1752,9 @@ def run_self_test(
         (miss_mcp_stage / ("bin/pl-mcp-server.exe" if use_zip else "bin/pl-mcp-server")).unlink()
         miss_mcp_arc = tmp / f"missing_mcp{ext}"
         _write_archive_from_stage(miss_mcp_stage, miss_mcp_arc, use_zip=use_zip)
-        ok_mm, errs_mm = verify_archive(miss_mcp_arc, platform, require_win_mt=False)
+        ok_mm, errs_mm = verify_archive(
+            miss_mcp_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if ok_mm or not any("pl-mcp-server" in e for e in errs_mm):
             print(f"SELF-TEST FAIL: missing-mcp check failed: ok={ok_mm} errs={errs_mm}", file=sys.stderr)
             return 1
@@ -969,7 +1765,9 @@ def run_self_test(
         (miss_jni_stage / _jni_rel_for_platform(platform)).unlink()
         miss_jni_arc = tmp / f"missing_jni{ext}"
         _write_archive_from_stage(miss_jni_stage, miss_jni_arc, use_zip=use_zip)
-        ok_mj, errs_mj = verify_archive(miss_jni_arc, platform, require_win_mt=False)
+        ok_mj, errs_mj = verify_archive(
+            miss_jni_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if ok_mj or not any("peripherallink_jni" in e for e in errs_mj):
             print(f"SELF-TEST FAIL: missing-jni check failed: ok={ok_mj} errs={errs_mj}", file=sys.stderr)
             return 1
@@ -984,14 +1782,46 @@ def run_self_test(
         cfg_file.unlink()
         miss_cfg_arc = tmp / f"missing_cmake_config{ext}"
         _write_archive_from_stage(miss_cfg_stage, miss_cfg_arc, use_zip=use_zip)
-        ok_mc, errs_mc = verify_archive(miss_cfg_arc, platform, require_win_mt=False)
+        ok_mc, errs_mc = verify_archive(
+            miss_cfg_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
         if ok_mc or not any("PeripheralLinkConfig.cmake" in e or "find_package" in e for e in errs_mc):
             print(f"SELF-TEST FAIL: missing-cmake-config check failed: ok={ok_mc} errs={errs_mc}", file=sys.stderr)
             return 1
 
+        # 7. Missing fault-scenario.schema.json must FAIL naming fault-scenario.schema.json
+        miss_fs_stage = tmp / "missing_fault_schema"
+        _populate_stage(miss_fs_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform, stage_prefix)
+        (miss_fs_stage / "schemas/fault-scenario.schema.json").unlink()
+        miss_fs_arc = tmp / f"missing_fault_schema{ext}"
+        _write_archive_from_stage(miss_fs_stage, miss_fs_arc, use_zip=use_zip)
+        ok_fs, errs_fs = verify_archive(
+            miss_fs_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
+        if ok_fs or not any("fault-scenario.schema.json" in e for e in errs_fs):
+            print(f"SELF-TEST FAIL: missing-fault-schema check failed: ok={ok_fs} errs={errs_fs}", file=sys.stderr)
+            return 1
+
+        # 8. When plugin_lib is supplied, plugin archive missing pl_provider_rfc2217 must FAIL
+        plugin_case = ""
+        if plugin_arc is not None:
+            empty_p_stage = tmp / "plugin_empty"
+            empty_p_stage.mkdir()
+            (empty_p_stage / "README.txt").write_text("empty\n", encoding="utf-8")
+            empty_p_arc = tmp / f"plugin_empty{ext}"
+            _write_archive_from_stage(empty_p_stage, empty_p_arc, use_zip=use_zip)
+            ok_mp, errs_mp = verify_archive(
+                clean_arc, platform, require_win_mt=False, plugin_archive=empty_p_arc, require_plugin=True
+            )
+            if ok_mp or not any("pl_provider_rfc2217" in e for e in errs_mp):
+                print(f"SELF-TEST FAIL: missing-plugin check failed: ok={ok_mp} errs={errs_mp}", file=sys.stderr)
+                return 1
+            plugin_case = ", missing_plugin=fail"
+
     print(
         "PACKAGED_ARCHIVE_SELF_TEST_OK "
-        "(clean=pass, missing_profile=fail, corrupt_profile=fail, missing_mcp=fail, missing_jni=fail, missing_cmake_config=fail)"
+        "(clean=pass, missing_profile=fail, corrupt_profile=fail, missing_mcp=fail, "
+        f"missing_jni=fail, missing_cmake_config=fail, missing_fault_schema=fail{plugin_case})"
     )
     return 0
 
@@ -999,11 +1829,13 @@ def run_self_test(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify packaged PeripheralLink SDK release archive.")
     parser.add_argument("--archive", help="Path to .zip or .tar.gz release archive")
+    parser.add_argument("--plugin-archive", help="Path to packaged RFC 2217 plugin .zip or .tar.gz archive")
     parser.add_argument("--platform", help="Target platform (e.g., windows-x64, linux-x64, macos-arm64)")
     parser.add_argument("--self-test", action="store_true", help="Run clean + planted-fault archive self-test")
     parser.add_argument("--cli", help="Path to built pl-cli binary (required with --self-test)")
     parser.add_argument("--mcp", help="Path to built pl-mcp-server binary (required with --self-test)")
     parser.add_argument("--jni", help="Path to built peripherallink_jni shared library (required with --self-test)")
+    parser.add_argument("--plugin-lib", help="Optional path to built pl_provider_rfc2217 shared library for --self-test")
     parser.add_argument("--stage-prefix", help="Path to cmake --install prefix (required with --self-test)")
     parser.add_argument("--repo-root", help="Path to PeripheralLink repo root (required with --self-test)")
     parser.add_argument("--contract-root", help="Path to PeripheralLink-Contract repo root (required with --self-test)")
@@ -1019,12 +1851,20 @@ def main() -> int:
             Path(args.repo_root),
             Path(args.contract_root),
             Path(args.stage_prefix),
+            Path(args.plugin_lib) if args.plugin_lib else None,
         )
 
-    if not args.archive or not args.platform:
-        parser.error("--archive and --platform are required unless --self-test is passed")
+    if not args.archive or not args.platform or not args.plugin_archive:
+        parser.error("--archive, --plugin-archive, and --platform are required unless --self-test is passed")
 
-    ok, errs = verify_archive(Path(args.archive), args.platform, require_win_mt=True)
+    ok, errs = verify_archive(
+        Path(args.archive),
+        args.platform,
+        require_win_mt=True,
+        plugin_archive=Path(args.plugin_archive),
+        require_plugin=True,
+        emit_markers=True,
+    )
     if not ok:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -1034,7 +1874,9 @@ def main() -> int:
     print(
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
-        f"record_replay_ok=true mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
+        "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
+        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true "
+        f"mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0
 

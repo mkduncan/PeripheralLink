@@ -256,10 +256,13 @@ jobs:
           cmake --install build/selftest-contract-bld --prefix "$stageCt"
           Copy-Item -Recurse -Force "$stageCt/include/*" "$stageDir/include/"
           Copy-Item -Recurse -Force "$stageCt/lib/*" "$stageDir/lib/"
+          $pluginDll = (Get-ChildItem -Path ../PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          if (-not $pluginDll) { throw "pl_provider_rfc2217.dll not found for self-test" }
           python scripts/verify_packaged_sdk.py --self-test `
             --cli "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" `
             --mcp "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe" `
             --jni "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll" `
+            --plugin-lib $pluginDll `
             --stage-prefix "$stageDir" `
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Setup Temurin 11 for Java JNI Test
@@ -380,6 +383,12 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ needs.hygiene.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        if: ${{ matrix.preset == 'linux-x64-modern' }}
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
       - name: Verify Pinned Contract SHA
         shell: bash
         run: |
@@ -387,6 +396,11 @@ jobs:
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          if [ "${{ matrix.preset }}" = "linux-x64-modern" ]; then
+            rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+            echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+            test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+          fi
       - name: Install Ninja, Clang 19, GCC 14 libstdc++ & python3-jsonschema
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14 python3-jsonschema
       - name: Setup Temurin 17 for Packaged Archive JNI Self-Test
@@ -428,10 +442,16 @@ jobs:
           cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
           cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
           cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
+          cmake -S ../PeripheralLink-Provider-Rfc2217 -B build/selftest-rfc2217-bld -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$PWD/include"
+          cmake --build build/selftest-rfc2217-bld --parallel 4
           python3 scripts/verify_packaged_sdk.py --self-test \
             --cli "build/${{ matrix.preset }}/pl-cli" \
             --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
             --jni "build/${{ matrix.preset }}/libperipherallink_jni.so" \
+            --plugin-lib "build/selftest-rfc2217-bld/pl_provider_rfc2217.so" \
             --stage-prefix "$STAGE_DIR" \
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (Linux x64)
@@ -694,10 +714,13 @@ jobs:
           cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
           cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
           cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
+          PLUGIN_DYLIB="$(find ../PeripheralLink-Provider-Rfc2217/build -name '*pl_provider_rfc2217.dylib' | head -n1)"
+          test -f "$PLUGIN_DYLIB"
           /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test \
             --cli "build/${{ matrix.preset }}/pl-cli" \
             --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
             --jni "build/${{ matrix.preset }}/libperipherallink_jni.dylib" \
+            --plugin-lib "$PLUGIN_DYLIB" \
             --stage-prefix "$STAGE_DIR" \
             --repo-root . --contract-root ../PeripheralLink-Contract
 
