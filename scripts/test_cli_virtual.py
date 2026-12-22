@@ -222,7 +222,41 @@ def main() -> int:
         r_flag_s = run_default(["--json", "--virtual-state", str(custom_state), "send", "env-ser", "@ID?"])
         assert r_flag_s.returncode == 0 and "SN=PL-ENV9" in json.loads(r_flag_s.stdout)["reply"], r_flag_s.stdout
 
-    print("CLI_NAMED_VIRTUAL_DEVICES_OK printers=2 removed_not_found=true fault_attached_isolated=true")
+        # 12. Named-device faults MUST NOT leak into global --fault-state (and vice versa)
+        global_fault_state = tmp / "global_faults.json"
+        iso_state = tmp / "iso_devices.json"
+        assert run_cli(cli, ["--json", "--virtual-state", str(iso_state), "virtual", "create", "sim-tcp:192.0.2.41:9100", "--name", "iso-a", "--serial", "PL-ISOA"], cwd=tmp).returncode == 0
+        assert run_cli(cli, ["--json", "--virtual-state", str(iso_state), "virtual", "create", "sim-tcp:192.0.2.42:9100", "--name", "iso-b", "--serial", "PL-ISOB"], cwd=tmp).returncode == 0
+        assert run_cli(cli, ["--json", "--virtual-state", str(iso_state), "fault", "inject", "truncated_reply", "--device", "iso-a", "--limit-bytes", "6"], cwd=tmp).returncode == 0
+        r_ia = run_cli(cli, ["--json", "--virtual-state", str(iso_state), "--fault-state", str(global_fault_state), "send", "iso-a", "@ID?"], cwd=tmp)
+        assert r_ia.returncode == 0, r_ia.stdout
+        j_ia = json.loads(r_ia.stdout)
+        assert len(j_ia["reply"]) == 6, j_ia
+        r_ib = run_cli(cli, ["--json", "--virtual-state", str(iso_state), "--fault-state", str(global_fault_state), "send", "iso-b", "@ID?"], cwd=tmp)
+        assert r_ib.returncode == 0, r_ib.stdout
+        j_ib = json.loads(r_ib.stdout)
+        assert "SN=PL-ISOB" in j_ib["reply"] and j_ib.get("fault_activations") == [], j_ib
+        if global_fault_state.exists():
+            gf_disk = json.loads(global_fault_state.read_text(encoding="utf-8"))
+            assert gf_disk.get("rules", []) == [], f"Named fault leaked into global fault-state: {gf_disk}"
+
+        # 13. Concurrent updates to different named devices MUST NOT overwrite each other
+        assert run_cli(cli, ["--json", "--virtual-state", str(iso_state), "fault", "clear", "--device", "iso-a"], cwd=tmp).returncode == 0
+        assert run_cli(cli, ["--json", "--virtual-state", str(iso_state), "fault", "inject", "delayed_completion", "--device", "iso-a", "--delay-ms", "800"], cwd=tmp).returncode == 0
+        p_slow = subprocess.Popen(
+            [cli, "--json", "--virtual-state", str(iso_state), "--timeout", "3000", "send", "iso-a", "@ID?"],
+            cwd=str(tmp), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        import time
+        time.sleep(0.15)
+        r_fast = run_cli(cli, ["--json", "--virtual-state", str(iso_state), "send", "iso-b", "@SET media.darkness=30"], cwd=tmp)
+        assert r_fast.returncode == 0, r_fast.stdout
+        out_slow, err_slow = p_slow.communicate(timeout=10)
+        assert p_slow.returncode == 0, f"slow iso-a failed: {out_slow} {err_slow}"
+        r_check_b = run_cli(cli, ["--json", "--virtual-state", str(iso_state), "send", "iso-b", "@GET media.darkness"], cwd=tmp)
+        assert r_check_b.returncode == 0 and json.loads(r_check_b.stdout)["reply"] == "media.darkness=30", r_check_b.stdout
+
+    print("CLI_NAMED_VIRTUAL_DEVICES_OK printers=2 removed_not_found=true fault_attached_isolated=true global_fault_isolated=true concurrent_update_safe=true")
     return 0
 
 
