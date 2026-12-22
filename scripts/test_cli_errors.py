@@ -228,6 +228,67 @@ def main() -> int:
     assert run_cli(cli_exe, ["--json", "--timeout", "50", "receive", "sim-tcp:192.0.2.10:9100"]).returncode == 1
     assert run_cli(cli_exe, ["--json", "monitor", "sim-tcp:192.0.2.10:9100", "30"]).returncode == 0
 
+    # UDP batch send (--batch-hex --pace-us) + receive (--count --idle-timeout-ms --out-jsonl)
+    # and single --no-reply send + single receive round trip
+    with tempfile.TemporaryDirectory(prefix="pl_cli_udp_batch_") as udptd:
+        udptmp = Path(udptd)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        rx_port = probe.getsockname()[1]
+        probe.close()
+
+        payloads = [bytes([i] * (i + 1)) for i in range(1, 6)]
+        batch_file = udptmp / "batch.hex"
+        batch_file.write_text("\n".join(p.hex() for p in payloads) + "\n", encoding="utf-8")
+        out_jsonl = udptmp / "rx.jsonl"
+
+        rx_box = []
+
+        def _rx_worker():
+            rx_box.append(run_cli(cli_exe, [
+                "--json", "--timeout", "3000",
+                "--count", "5", "--idle-timeout-ms", "1500",
+                "--out-jsonl", str(out_jsonl),
+                "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+            ]))
+
+        rx_th = threading.Thread(target=_rx_worker, daemon=True)
+        rx_th.start()
+        time.sleep(0.15)
+        r_tx = run_cli(cli_exe, [
+            "--json", "--batch-hex", str(batch_file), "--pace-us", "500",
+            "send", f"udp:127.0.0.1:{rx_port}",
+        ])
+        rx_th.join(timeout=5.0)
+        assert r_tx.returncode == 0, f"UDP batch send failed: {r_tx.stdout} {r_tx.stderr}"
+        assert len(rx_box) == 1 and rx_box[0].returncode == 0, f"UDP batch receive failed: {rx_box}"
+        j_tx = json.loads(r_tx.stdout)
+        j_rx = json.loads(rx_box[0].stdout)
+        assert j_tx["sent_count"] == 5 and j_rx["count"] == 5 and j_rx["complete"] is True, (j_tx, j_rx)
+        assert j_tx["sha256"] == j_rx["sha256"], (j_tx, j_rx)
+        assert j_tx["framed_sha256"] == j_rx["framed_sha256"], (j_tx, j_rx)
+        lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 5 and [bytes.fromhex(l["payload_hex"]) for l in lines] == payloads, lines
+
+        # Single --no-reply send + single receive
+        rx_one = []
+
+        def _rx_single():
+            rx_one.append(run_cli(cli_exe, [
+                "--json", "--timeout", "3000",
+                "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+            ]))
+
+        t_one = threading.Thread(target=_rx_single, daemon=True)
+        t_one.start()
+        time.sleep(0.15)
+        r_one_tx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port}", "ONE-WAY-UDP"])
+        t_one.join(timeout=5.0)
+        assert r_one_tx.returncode == 0 and json.loads(r_one_tx.stdout)["no_reply"] is True, r_one_tx.stdout
+        assert len(rx_one) == 1 and rx_one[0].returncode == 0, rx_one
+        assert json.loads(rx_one[0].stdout)["text"] == "ONE-WAY-UDP", rx_one[0].stdout
+        print(f"CLI_UDP_BATCH_RECEIVE_OK count=5 sha256={j_tx['sha256'][:16]}...")
+
     # simulate / benchmark / verify / scenario
     assert run_cli(cli_exe, ["--json", "simulate", "0", "10", "8.8.8.8"]).returncode == 2
     assert run_cli(cli_exe, ["--json", "simulate", "0", "20", "127.0.0.1"]).returncode == 0

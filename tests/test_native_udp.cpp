@@ -483,5 +483,67 @@ int main() {
               << " msg=\"" << refused.error().message << "\"\n";
 #endif
 
+    /* Optional local_port binding test (also used for deterministic UDP reception). */
+    UdpSock probe_lp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (probe_lp == kBadSock) {
+        std::cerr << "FAIL: unable to allocate probe socket for local_port\n";
+        return 1;
+    }
+    sockaddr_in lp_addr{};
+    lp_addr.sin_family = AF_INET;
+    lp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lp_addr.sin_port = 0;
+    if (::bind(probe_lp, reinterpret_cast<const sockaddr*>(&lp_addr), sizeof(lp_addr)) != 0) {
+        close_udp_sock(probe_lp);
+        std::cerr << "FAIL: unable to bind probe socket for local_port\n";
+        return 1;
+    }
+#if defined(_WIN32)
+    int lplen = sizeof(lp_addr);
+#else
+    socklen_t lplen = sizeof(lp_addr);
+#endif
+    if (::getsockname(probe_lp, reinterpret_cast<sockaddr*>(&lp_addr), &lplen) != 0) {
+        close_udp_sock(probe_lp);
+        std::cerr << "FAIL: getsockname(probe_lp) failed\n";
+        return 1;
+    }
+    const uint16_t rx_port = ntohs(lp_addr.sin_port);
+    close_udp_sock(probe_lp);
+
+    const std::string rx_uri = "udp:127.0.0.1:" + std::to_string(port) +
+                               "?local_bind=127.0.0.1&local_port=" + std::to_string(rx_port) +
+                               "&accept_any_peer=1";
+    const std::string tx_uri = "udp:127.0.0.1:" + std::to_string(rx_port) + "?local_bind=127.0.0.1";
+    auto rx_dev = reg.create_from_uri(rx_uri);
+    auto tx_dev = reg.create_from_uri(tx_uri);
+    if (!rx_dev || !tx_dev ||
+        !(*rx_dev)->open(pl::Deadline::from_ms(2000)) ||
+        !(*tx_dev)->open(pl::Deadline::from_ms(2000))) {
+        std::cerr << "FAIL: unable to open local_port UDP pair on rx_port=" << rx_port << "\n";
+        return 1;
+    }
+    const char lp_msg[] = "LOCAL-PORT-OK";
+    const size_t lp_len = sizeof(lp_msg) - 1;
+    auto lp_sr = (*tx_dev)->as_datagram()->send_to(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(lp_msg), lp_len),
+        "", pl::Deadline::from_ms(2000));
+    std::vector<uint8_t> lp_buf(128);
+    auto lp_rr = (*rx_dev)->as_datagram()->recv_from(
+        std::span<std::byte>(reinterpret_cast<std::byte*>(lp_buf.data()), lp_buf.size()),
+        pl::Deadline::from_ms(2000));
+    (void)(*tx_dev)->close();
+    (void)(*rx_dev)->close();
+    if (!lp_sr || !lp_rr || lp_rr->first != lp_len || std::memcmp(lp_buf.data(), lp_msg, lp_len) != 0) {
+        std::cerr << "FAIL: local_port UDP delivery failed on rx_port=" << rx_port << "\n";
+        return 1;
+    }
+    if (reg.create_from_uri("udp:127.0.0.1:9100?local_port=0") ||
+        reg.create_from_uri("udp:127.0.0.1:9100?local_port=70000")) {
+        std::cerr << "FAIL: expected out-of-range local_port to be rejected\n";
+        return 1;
+    }
+    std::cout << "NATIVE_UDP_LOCAL_PORT_OK os=" << kOsName << " rx_port=" << rx_port << "\n";
+
     return 0;
 }
