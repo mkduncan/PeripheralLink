@@ -95,7 +95,18 @@ endif()
 
 add_library(peripherallink STATIC ${PL_CORE_SOURCES})
 add_library(PeripheralLink::SDK ALIAS peripherallink)
+set_target_properties(peripherallink PROPERTIES EXPORT_NAME _peripherallink_lib)
+target_compile_features(peripherallink PUBLIC cxx_std_23)
 target_compile_definitions(peripherallink PUBLIC ${PL_PROVIDER_DEFS})
+
+if(APPLE)
+    target_compile_options(peripherallink PUBLIC
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:AppleClang>>:-fexperimental-library>
+    )
+    target_link_options(peripherallink PUBLIC
+        $<$<CXX_COMPILER_ID:AppleClang>:-fexperimental-library>
+    )
+endif()
 
 target_include_directories(peripherallink
     PUBLIC
@@ -350,5 +361,20 @@ endif()
 install(EXPORT PeripheralLinkTargets
     FILE PeripheralLinkTargets.cmake
     NAMESPACE PeripheralLink::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PeripheralLink
+)
+configure_package_config_file(
+    cmake/PeripheralLinkConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PeripheralLink
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PeripheralLink
 )

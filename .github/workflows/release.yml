@@ -17,8 +17,8 @@ permissions:
   attestations: write
 
 jobs:
-  resolve-and-gate:
-    name: Resolve Pinned Siblings, Hygiene & Exact-Commit CI Gate
+  resolve-siblings:
+    name: Resolve Pinned Siblings & 4-Repo Hygiene
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -28,7 +28,6 @@ jobs:
       virt_sha: ${{ steps.lock.outputs.virt_sha }}
       rfc_tag: ${{ steps.lock.outputs.rfc_tag }}
       rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
-      ci_url: ${{ steps.gate.outputs.ci_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,6 +83,14 @@ jobs:
           done
           python3 PeripheralLink/scripts/hygiene_scan.py --allowed-vid 1209 \
             PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
+
+  ci-gate:
+    name: Exact-Commit Green CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ci_url: ${{ steps.gate.outputs.ci_url }}
+    steps:
       - name: Verify Exact-Commit Green CI Gate
         id: gate
         env:
@@ -103,14 +110,14 @@ jobs:
   build-package:
     name: Build & Package ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    needs: resolve-and-gate
+    needs: resolve-siblings
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: windows-x64
-            runner: windows-2025
+            runner: windows-2022
           - platform: linux-x64
             runner: ubuntu-22.04
           - platform: macos-arm64
@@ -122,7 +129,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
-          ref: ${{ needs.resolve-and-gate.outputs.contract_sha }}
+          ref: ${{ needs.resolve-siblings.outputs.contract_sha }}
           path: PeripheralLink-Contract
       - name: Verify Pinned Contract Checkout
         shell: bash
@@ -130,7 +137,7 @@ jobs:
           set -euo pipefail
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
-          test "$got" = "${{ needs.resolve-and-gate.outputs.contract_sha }}"
+          test "$got" = "${{ needs.resolve-siblings.outputs.contract_sha }}"
       - name: Install Ninja & jsonschema (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -281,25 +288,69 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $PWD "stage"
 
-          cmake -S PeripheralLink-Contract -B build-contract -G Ninja `
+          # 1. Build & test /MT variant (ships CLI/MCP/JNI executables and lib/mt/*.lib)
+          # Disable Contract v0.1.1 tests on windows-2022: immutable tests/test_contract.c:185-190 hits
+          # VS 2022 MSVC 14.44 C4127 under /W4 /WX (157402202700), while peripherallink_contract.lib
+          # builds cleanly with /W4 /WX /permissive- and Contract CI + build-sdk-mt CTest verify it.
+          cmake -S PeripheralLink-Contract -B build-contract-mt -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
             -DCMAKE_INSTALL_LIBDIR=lib `
-            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>"
-          cmake --build build-contract --parallel 4
-          ctest --test-dir build-contract --output-on-failure
-          cmake --install build-contract --prefix "$stage"
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+          cmake --build build-contract-mt --parallel 4
+          cmake --install build-contract-mt --prefix "$stage"
 
-          cmake -S PeripheralLink -B build-sdk -G Ninja `
+          cmake -S PeripheralLink -B build-sdk-mt -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
             -DCMAKE_INSTALL_LIBDIR=lib `
             "-DCMAKE_PREFIX_PATH=$stage" `
             -DPL_STATIC_RUNTIME=ON `
             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
-          cmake --build build-sdk --parallel 4
-          ctest --test-dir build-sdk --output-on-failure
-          cmake --install build-sdk --prefix "$stage"
+          cmake --build build-sdk-mt --parallel 4
+          ctest --test-dir build-sdk-mt --output-on-failure
+          cmake --install build-sdk-mt --prefix "$stage"
+
+          New-Item -ItemType Directory -Force -Path "$stage/lib/mt" | Out-Null
+          Copy-Item "$stage/lib/peripherallink_contract.lib" "$stage/lib/mt/peripherallink_contract.lib" -Force
+          Copy-Item "$stage/lib/peripherallink.lib" "$stage/lib/mt/peripherallink.lib" -Force
+
+          # 2. Build default /MD static libraries (installed to lib/*.lib alongside lib/cmake/*)
+          $stageContractMd = Join-Path $PWD "stage-contract-md"
+          cmake -S PeripheralLink-Contract -B build-contract-md -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF
+          cmake --build build-contract-md --parallel 4
+          cmake --install build-contract-md --prefix "$stageContractMd"
+          cmake --install build-contract-md --prefix "$stage"
+
+          cmake -S PeripheralLink -B build-sdk-md -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMd" `
+            -DPL_STATIC_RUNTIME=OFF `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-md --parallel 4
+          cmake --install build-sdk-md --prefix "$stage"
+
+          # Verify CRT directives on both /MD (lib/) and /MT (lib/mt/) static libraries
+          foreach ($libPath in @("$stage/lib/peripherallink.lib", "$stage/lib/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMT"?\b') {
+              throw "Expected /MD (MSVCRT, no LIBCMT) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/mt/peripherallink.lib", "$stage/lib/mt/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?LIBCMT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?MSVCRT"?\b') {
+              throw "Expected /MT (LIBCMT, no MSVCRT) directives in $libPath"
+            }
+          }
+          Write-Host "WINDOWS_DUAL_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/)"
 
           Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
           Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
@@ -323,7 +374,12 @@ jobs:
             $depOut = dumpbin /DEPENDENTS $full | Out-String
             foreach ($line in ($depOut -split "`r?`n")) {
               $t = $line.Trim()
-              if ($t -match '^[A-Za-z0-9_.\-]+\.dll$') { [void]$allDlls.Add($t) }
+              if ($t -match '^[A-Za-z0-9_.\-]+\.dll$') {
+                if ($t -match '^(?i)(MSVCP140|VCRUNTIME140)') {
+                  throw "Unexpected dynamic MSVC runtime dependency $t in /MT binary $($item.rel)"
+                }
+                [void]$allDlls.Add($t)
+              }
             }
             $fi = Get-Item $full
             $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -350,7 +406,7 @@ jobs:
   verify-package:
     name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    needs: [resolve-and-gate, build-package]
+    needs: [resolve-siblings, build-package]
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -401,7 +457,7 @@ jobs:
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
-    needs: [resolve-and-gate, build-package, verify-package]
+    needs: [resolve-siblings, ci-gate, build-package, verify-package]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -422,7 +478,7 @@ jobs:
             --deps-dir meta \
             --tag "${{ github.ref_name }}" \
             --commit "${{ github.sha }}" \
-            --ci-run-url "${{ needs.resolve-and-gate.outputs.ci_url }}"
+            --ci-run-url "${{ needs.ci-gate.outputs.ci_url }}"
           python3 - <<'PY'
           import json, re
           sbom = json.load(open("dist/sbom-peripherallink.cdx.json", encoding="utf-8"))
@@ -454,13 +510,13 @@ jobs:
       - name: Generate & Validate Release Notes (Dry-Run + Tag)
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_URL: ${{ needs.resolve-and-gate.outputs.ci_url }}
-          CT_TAG: ${{ needs.resolve-and-gate.outputs.contract_tag }}
-          CT_SHA: ${{ needs.resolve-and-gate.outputs.contract_sha }}
-          VT_TAG: ${{ needs.resolve-and-gate.outputs.virt_tag }}
-          VT_SHA: ${{ needs.resolve-and-gate.outputs.virt_sha }}
-          RF_TAG: ${{ needs.resolve-and-gate.outputs.rfc_tag }}
-          RF_SHA: ${{ needs.resolve-and-gate.outputs.rfc_sha }}
+          CI_URL: ${{ needs.ci-gate.outputs.ci_url }}
+          CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
+          CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
+          VT_TAG: ${{ needs.resolve-siblings.outputs.virt_tag }}
+          VT_SHA: ${{ needs.resolve-siblings.outputs.virt_sha }}
+          RF_TAG: ${{ needs.resolve-siblings.outputs.rfc_tag }}
+          RF_SHA: ${{ needs.resolve-siblings.outputs.rfc_sha }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: |
           set -euo pipefail

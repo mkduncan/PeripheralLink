@@ -1,0 +1,124 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(NOT WIN32)
+    find_dependency(Threads)
+endif()
+
+if(NOT TARGET PeripheralLink::peripherallink_contract)
+    set(_pl_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+    list(PREPEND CMAKE_PREFIX_PATH "${PACKAGE_PREFIX_DIR}")
+    find_dependency(PeripheralLinkContract 0.1 CONFIG)
+    set(CMAKE_PREFIX_PATH "${_pl_saved_prefix_path}")
+    unset(_pl_saved_prefix_path)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/PeripheralLinkTargets.cmake")
+
+if(NOT TARGET PeripheralLink::peripherallink)
+    add_library(PeripheralLink::peripherallink INTERFACE IMPORTED)
+
+    set(_pl_mt_sdk "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt/peripherallink.lib")
+    set(_pl_mt_contract "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/mt/peripherallink_contract.lib")
+
+    if(MSVC AND EXISTS "${_pl_mt_sdk}" AND EXISTS "${_pl_mt_contract}" AND TARGET PeripheralLink::peripherallink_contract)
+        if(NOT TARGET PeripheralLink::_peripherallink_contract_mt)
+            add_library(PeripheralLink::_peripherallink_contract_mt STATIC IMPORTED)
+            set_target_properties(PeripheralLink::_peripherallink_contract_mt PROPERTIES
+                IMPORTED_LOCATION "${_pl_mt_contract}"
+                IMPORTED_LINK_INTERFACE_LANGUAGES "C"
+            )
+            foreach(_pl_prop IN ITEMS INTERFACE_INCLUDE_DIRECTORIES INTERFACE_COMPILE_FEATURES)
+                get_target_property(_pl_val PeripheralLink::peripherallink_contract ${_pl_prop})
+                if(_pl_val)
+                    set_target_properties(PeripheralLink::_peripherallink_contract_mt PROPERTIES ${_pl_prop} "${_pl_val}")
+                endif()
+            endforeach()
+        endif()
+
+        if(NOT TARGET PeripheralLink::_peripherallink_mt)
+            add_library(PeripheralLink::_peripherallink_mt STATIC IMPORTED)
+            set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES
+                IMPORTED_LOCATION "${_pl_mt_sdk}"
+                IMPORTED_LINK_INTERFACE_LANGUAGES "CXX"
+            )
+            foreach(_pl_prop IN ITEMS
+                INTERFACE_INCLUDE_DIRECTORIES
+                INTERFACE_COMPILE_DEFINITIONS
+                INTERFACE_COMPILE_FEATURES
+                INTERFACE_COMPILE_OPTIONS
+                INTERFACE_LINK_OPTIONS)
+                get_target_property(_pl_val PeripheralLink::_peripherallink_lib ${_pl_prop})
+                if(_pl_val)
+                    set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES ${_pl_prop} "${_pl_val}")
+                endif()
+            endforeach()
+            get_target_property(_pl_link_libs PeripheralLink::_peripherallink_lib INTERFACE_LINK_LIBRARIES)
+            if(_pl_link_libs)
+                string(REPLACE "PeripheralLink::peripherallink_contract"
+                               "PeripheralLink::_peripherallink_contract_mt"
+                               _pl_mt_link_libs "${_pl_link_libs}")
+                set_target_properties(PeripheralLink::_peripherallink_mt PROPERTIES
+                    INTERFACE_LINK_LIBRARIES "${_pl_mt_link_libs}"
+                )
+            endif()
+        endif()
+
+        set(_pl_mt_base OFF)
+        set(_pl_mt_rel OFF)
+        set(_pl_mt_dbg OFF)
+        set(_pl_mt_rwdi OFF)
+        set(_pl_mt_msr OFF)
+        if("${CMAKE_CXX_FLAGS} ${CMAKE_C_FLAGS}" MATCHES "(^|[ \t])[/-]MT(d)?([ \t]|$)")
+            set(_pl_mt_base ON)
+        endif()
+        if("${CMAKE_CXX_FLAGS_RELEASE} ${CMAKE_C_FLAGS_RELEASE}" MATCHES "(^|[ \t])[/-]MT(d)?([ \t]|$)")
+            set(_pl_mt_rel ON)
+        endif()
+        if("${CMAKE_CXX_FLAGS_DEBUG} ${CMAKE_C_FLAGS_DEBUG}" MATCHES "(^|[ \t])[/-]MT(d)?([ \t]|$)")
+            set(_pl_mt_dbg ON)
+        endif()
+        if("${CMAKE_CXX_FLAGS_RELWITHDEBINFO} ${CMAKE_C_FLAGS_RELWITHDEBINFO}" MATCHES "(^|[ \t])[/-]MT(d)?([ \t]|$)")
+            set(_pl_mt_rwdi ON)
+        endif()
+        if("${CMAKE_CXX_FLAGS_MINSIZEREL} ${CMAKE_C_FLAGS_MINSIZEREL}" MATCHES "(^|[ \t])[/-]MT(d)?([ \t]|$)")
+            set(_pl_mt_msr ON)
+        endif()
+        set(_pl_legacy_mt_expr "$<OR:$<BOOL:${_pl_mt_base}>,$<AND:$<CONFIG:Release>,$<BOOL:${_pl_mt_rel}>>,$<AND:$<CONFIG:Debug>,$<BOOL:${_pl_mt_dbg}>>,$<AND:$<CONFIG:RelWithDebInfo>,$<BOOL:${_pl_mt_rwdi}>>,$<AND:$<CONFIG:MinSizeRel>,$<BOOL:${_pl_mt_msr}>>>")
+
+        set(_pl_rt_prop "$<GENEX_EVAL:$<TARGET_PROPERTY:MSVC_RUNTIME_LIBRARY>>")
+        set(_pl_use_mt "$<OR:$<STREQUAL:${_pl_rt_prop},MultiThreaded>,$<STREQUAL:${_pl_rt_prop},MultiThreadedDebug>,$<AND:$<STREQUAL:${_pl_rt_prop},>,${_pl_legacy_mt_expr}>>")
+        set_target_properties(PeripheralLink::peripherallink PROPERTIES
+            INTERFACE_LINK_LIBRARIES "$<IF:${_pl_use_mt},PeripheralLink::_peripherallink_mt,PeripheralLink::_peripherallink_lib>"
+        )
+    else()
+        set_target_properties(PeripheralLink::peripherallink PROPERTIES
+            INTERFACE_LINK_LIBRARIES "PeripheralLink::_peripherallink_lib"
+        )
+    endif()
+
+    unset(_pl_mt_sdk)
+    unset(_pl_mt_contract)
+    unset(_pl_prop)
+    unset(_pl_val)
+    unset(_pl_link_libs)
+    unset(_pl_mt_link_libs)
+    unset(_pl_mt_base)
+    unset(_pl_mt_rel)
+    unset(_pl_mt_dbg)
+    unset(_pl_mt_rwdi)
+    unset(_pl_mt_msr)
+    unset(_pl_legacy_mt_expr)
+    unset(_pl_rt_prop)
+    unset(_pl_use_mt)
+endif()
+
+if(NOT TARGET PeripheralLink::SDK)
+    add_library(PeripheralLink::SDK INTERFACE IMPORTED)
+    set_target_properties(PeripheralLink::SDK PROPERTIES
+        INTERFACE_LINK_LIBRARIES "PeripheralLink::peripherallink"
+    )
+endif()
+
+check_required_components(PeripheralLink)
