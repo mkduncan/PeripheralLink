@@ -22,11 +22,19 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "pl/win_compat.hpp"
 #include <windows.h>
 #else
+#include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
+#include "pl/win_compat.hpp"
 #endif
 
 #include "pl/c_api.h"
@@ -100,6 +108,9 @@ struct CliOptions {
     bool no_reply{false};
     uint32_t pace_us{0};
     uint32_t timeout_ms{2000};
+    bool has_timeout{false};
+    std::string serve_tcp_addr;
+    bool serve_pty{false};
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -272,6 +283,12 @@ CliOptions parse_args(int argc, char** argv) {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.timeout_ms)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --timeout"; break;
             }
+            opt.has_timeout = true;
+        } else if (a == "--tcp") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing host:port argument for --tcp"; break; }
+            opt.serve_tcp_addr = argv[++i];
+        } else if (a == "--pty") {
+            opt.serve_pty = true;
         } else if (a == "--probe") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing CIDR argument for --probe"; break; }
             opt.has_probe = true;
@@ -323,6 +340,7 @@ void print_usage() {
               << "  scenario run                 Execute multi-interface reference scenario\n"
               << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
+              << "  serve <file> --tcp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP or POSIX PTY (NDJSON lines under --json)\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify                       Run Provider Conformance Kit across registered providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
@@ -2120,6 +2138,509 @@ int main(int argc, char** argv) {
         print_result(out, opt.json_output,
                      "Replay PASSED byte-for-byte (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)");
         return 0;
+    }
+
+    if (cmd == "serve") {
+        if (opt.positional.size() < 2) { print_usage(); return 2; }
+        const bool use_tcp = !opt.serve_tcp_addr.empty();
+        const bool use_pty = opt.serve_pty;
+        if (use_tcp == use_pty) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "serve";
+            err["error"] = "Specify exactly one of --tcp <host:port> or --pty";
+            print_result(err, opt.json_output, "ERROR: specify exactly one of --tcp <host:port> or --pty");
+            return 2;
+        }
+        const std::string& in_path = opt.positional[1];
+        const uint32_t serve_timeout_ms = opt.has_timeout ? opt.timeout_ms : 10000u;
+
+        // 1. Validate recording integrity & alternating Tx/Rx pairs BEFORE opening any port or PTY.
+        auto loaded = pl::TrafficRecorder::import_verified_jsonl(in_path);
+        if (!loaded) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "serve";
+            err["file"] = in_path;
+            err["tampered"] = true;
+            err["error"] = loaded.error().message;
+            print_result(err, opt.json_output, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
+            return 3;
+        }
+
+        std::vector<std::pair<const pl::RecordedEntry*, const pl::RecordedEntry*>> pairs;
+        for (size_t i = 0; i + 1 < loaded->entries.size(); i += 2) {
+            if (loaded->entries[i].direction != pl::RecordDirection::Tx ||
+                loaded->entries[i + 1].direction != pl::RecordDirection::Rx) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                err["error"] = "Expected alternating Tx/Rx pairs in recording";
+                print_result(err, opt.json_output, "ERROR: expected alternating Tx/Rx pairs");
+                return 3;
+            }
+            pairs.emplace_back(&loaded->entries[i], &loaded->entries[i + 1]);
+        }
+        if (pairs.empty() || (loaded->entries.size() % 2u) != 0u) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+            err["error"] = "Recording contains empty or unpaired Tx/Rx entries";
+            print_result(err, opt.json_output, "ERROR: empty or unpaired recording");
+            return 3;
+        }
+
+        // 2. Validate transport arguments BEFORE opening any port or PTY.
+        uint32_t bind_net_ip = 0;
+        uint16_t bind_port = 0;
+        std::string bind_host;
+        if (use_tcp) {
+            auto colon = opt.serve_tcp_addr.rfind(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= opt.serve_tcp_addr.size()) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "Invalid --tcp address (expected IPv4 <host:port>)";
+                print_result(err, opt.json_output, "ERROR: invalid --tcp address (expected IPv4 <host:port>)");
+                return 2;
+            }
+            bind_host = opt.serve_tcp_addr.substr(0, colon);
+            uint32_t parsed_port = 0;
+            if (!parse_u32_strict(opt.serve_tcp_addr.substr(colon + 1).c_str(), parsed_port) || parsed_port > 65535u) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "Invalid --tcp port (expected 0..65535)";
+                print_result(err, opt.json_output, "ERROR: invalid --tcp port (expected 0..65535)");
+                return 2;
+            }
+            bind_port = static_cast<uint16_t>(parsed_port);
+            if (!pl::win_compat::parse_ipv4(bind_host, &bind_net_ip)) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "Invalid --tcp IPv4 host (expected dotted-quad loopback or RFC 5737)";
+                print_result(err, opt.json_output, "ERROR: invalid --tcp IPv4 host");
+                return 2;
+            }
+            uint8_t ipb[4] = {};
+            std::memcpy(ipb, &bind_net_ip, 4);
+            const bool is_loopback = (ipb[0] == 127u);
+            const bool is_rfc5737 =
+                (ipb[0] == 192u && ipb[1] == 0u && ipb[2] == 2u) ||
+                (ipb[0] == 198u && ipb[1] == 51u && ipb[2] == 100u) ||
+                (ipb[0] == 203u && ipb[1] == 0u && ipb[2] == 113u);
+            if (!is_loopback && !is_rfc5737) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "Refusing to bind non-loopback, non-RFC5737 address: " + bind_host;
+                print_result(err, opt.json_output, "ERROR: refusing to bind non-loopback, non-RFC5737 address: " + bind_host);
+                return 2;
+            }
+        }
+#ifdef _WIN32
+        if (use_pty) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve";
+            err["error"] = "--pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows";
+            print_result(err, opt.json_output, "ERROR: --pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows");
+            return 4;
+        }
+#endif
+
+        auto deadline_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(serve_timeout_ms);
+        auto remaining_ms = [&]() -> int {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline_end) return 0;
+            return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline_end - now).count());
+        };
+
+        auto emit_ready = [&](const std::string& transport, const std::string& endpoint, uint16_t actual_port) {
+            if (opt.json_output) {
+                pl::JsonValue rdy = pl::JsonValue::object();
+                rdy["ok"] = true;
+                rdy["command"] = "serve";
+                rdy["event"] = "ready";
+                rdy["transport"] = transport;
+                rdy["endpoint"] = endpoint;
+                if (transport == "tcp") {
+                    rdy["host"] = bind_host;
+                    rdy["port"] = static_cast<int64_t>(actual_port);
+                } else {
+                    rdy["pty_path"] = endpoint;
+                }
+                rdy["exchanges"] = static_cast<int64_t>(pairs.size());
+                std::cout << rdy.dump(-1) << "\n" << std::flush;
+            } else {
+                std::cout << "SERVE_READY " << transport << "=" << endpoint
+                          << " exchanges=" << pairs.size() << "\n" << std::flush;
+            }
+        };
+
+        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {
+            size_t tx_bytes = 0;
+            size_t rx_bytes = 0;
+            for (size_t idx = 0; idx < pairs.size(); ++idx) {
+                const size_t exchange_idx = idx + 1u;
+                const auto& expected = pairs[idx].first->payload;
+                const auto& reply = pairs[idx].second->payload;
+                std::vector<uint8_t> received;
+                received.reserve(expected.size());
+
+                while (received.size() < expected.size()) {
+                    const int wait_ms = remaining_ms();
+                    if (wait_ms <= 0) {
+                        const size_t off = received.size();
+                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                                ", byte offset " + std::to_string(off) + " (timed out waiting for request)";
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = transport; err["endpoint"] = endpoint;
+                        err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(off);
+                        err["expected_hex"] = bytes_to_hex_cli(expected);
+                        err["actual_hex"] = bytes_to_hex_cli(received);
+                        err["error"] = msg;
+                        print_result(err, opt.json_output, "ERROR: " + msg);
+                        return 3;
+                    }
+                    uint8_t buf[1024];
+                    const size_t want = std::min<size_t>(sizeof(buf), expected.size() - received.size());
+                    const int n = read_some(buf, want, wait_ms);
+                    if (n <= 0) {
+                        const size_t off = received.size();
+                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                                ", byte offset " + std::to_string(off) +
+                                                (n == 0 ? " (client closed early)" : " (read error/timeout)");
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = transport; err["endpoint"] = endpoint;
+                        err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(off);
+                        err["expected_hex"] = bytes_to_hex_cli(expected);
+                        err["actual_hex"] = bytes_to_hex_cli(received);
+                        err["error"] = msg;
+                        print_result(err, opt.json_output, "ERROR: " + msg);
+                        return 3;
+                    }
+                    received.insert(received.end(), buf, buf + n);
+                    for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
+                        if (received[k] != expected[k]) {
+                            // Best-effort brief drain so error message shows full unexpected frame.
+                            while (received.size() < 256u) {
+                                uint8_t extra[64];
+                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), 30);
+                                if (en <= 0) break;
+                                received.insert(received.end(), extra, extra + en);
+                            }
+                            const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                                    ", byte offset " + std::to_string(k);
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                            err["transport"] = transport; err["endpoint"] = endpoint;
+                            err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                            err["mismatch_byte_offset"] = static_cast<int64_t>(k);
+                            err["expected_hex"] = bytes_to_hex_cli(expected);
+                            err["actual_hex"] = bytes_to_hex_cli(received);
+                            err["error"] = msg;
+                            print_result(err, opt.json_output, "ERROR: " + msg);
+                            return 3;
+                        }
+                    }
+                }
+                tx_bytes += received.size();
+                if (!write_all(reply.data(), reply.size())) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = transport; err["endpoint"] = endpoint;
+                    err["error"] = "Failed to write recorded reply at exchange " + std::to_string(exchange_idx);
+                    print_result(err, opt.json_output, "ERROR: failed to write recorded reply at exchange " + std::to_string(exchange_idx));
+                    return 1;
+                }
+                rx_bytes += reply.size();
+            }
+
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "serve";
+            out["event"] = "done";
+            out["file"] = in_path;
+            out["transport"] = transport;
+            out["endpoint"] = endpoint;
+            out["exchanges_served"] = static_cast<int64_t>(pairs.size());
+            out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
+            out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
+            out["entries_sha256"] = loaded->entries_sha256;
+            out["payload_sha256"] = loaded->payload_sha256;
+            print_result(out, opt.json_output,
+                         "Serve PASSED (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " reply bytes)");
+            return 0;
+        };
+
+        if (use_tcp) {
+#ifdef _WIN32
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "WSAStartup failed";
+                print_result(err, opt.json_output, "ERROR: WSAStartup failed");
+                return 1;
+            }
+            SOCKET srv = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (srv == INVALID_SOCKET) {
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
+                print_result(err, opt.json_output, "ERROR: socket() failed");
+                return 1;
+            }
+            BOOL yes = TRUE;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
+            addr.sin_port = htons(bind_port);
+            if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 1) != 0) {
+                int werr = WSAGetLastError();
+                ::closesocket(srv);
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (wsa=" + std::to_string(werr) + ")";
+                print_result(err, opt.json_output, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
+                return 1;
+            }
+            sockaddr_in bound{};
+            int blen = sizeof(bound);
+            uint16_t actual_port = bind_port;
+            if (::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+                actual_port = ntohs(bound.sin_port);
+            }
+            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
+            emit_ready("tcp", endpoint, actual_port);
+
+            int pr = pl::win_compat::poll_socket_read(srv, remaining_ms());
+            if (pr <= 0) {
+                ::closesocket(srv);
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
+                err["error"] = "Timed out waiting for TCP client connection";
+                print_result(err, opt.json_output, "ERROR: timed out waiting for TCP client connection");
+                return 1;
+            }
+            SOCKET cli = ::accept(srv, nullptr, nullptr);
+            ::closesocket(srv);
+            if (cli == INVALID_SOCKET) {
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
+                print_result(err, opt.json_output, "ERROR: accept() failed");
+                return 1;
+            }
+            int rc = serve_exchanges(
+                [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
+                    int r = pl::win_compat::poll_socket_read(cli, wait_ms);
+                    if (r <= 0) return -1;
+                    return ::recv(cli, reinterpret_cast<char*>(buf), static_cast<int>(max_len), 0);
+                },
+                [&](const uint8_t* data, size_t len) -> bool {
+                    size_t off = 0;
+                    while (off < len) {
+                        int n = ::send(cli, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
+                        if (n <= 0) return false;
+                        off += static_cast<size_t>(n);
+                    }
+                    return true;
+                },
+                "tcp", endpoint);
+            ::shutdown(cli, SD_SEND);
+            uint8_t drain[64];
+            if (pl::win_compat::poll_socket_read(cli, 150) > 0) {
+                (void)::recv(cli, reinterpret_cast<char*>(drain), sizeof(drain), 0);
+            }
+            ::closesocket(cli);
+            WSACleanup();
+            return rc;
+#else
+            int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (srv < 0) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
+                print_result(err, opt.json_output, "ERROR: socket() failed");
+                return 1;
+            }
+            int yes = 1;
+            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
+            addr.sin_port = htons(bind_port);
+            if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 1) != 0) {
+                int e = errno;
+                ::close(srv);
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (errno=" + std::to_string(e) + ")";
+                print_result(err, opt.json_output, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
+                return 1;
+            }
+            sockaddr_in bound{};
+            socklen_t blen = sizeof(bound);
+            uint16_t actual_port = bind_port;
+            if (::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+                actual_port = ntohs(bound.sin_port);
+            }
+            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
+            emit_ready("tcp", endpoint, actual_port);
+
+            struct pollfd pfd{};
+            pfd.fd = srv;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, remaining_ms());
+            if (pr <= 0) {
+                ::close(srv);
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
+                err["error"] = "Timed out waiting for TCP client connection";
+                print_result(err, opt.json_output, "ERROR: timed out waiting for TCP client connection");
+                return 1;
+            }
+            int cli = ::accept(srv, nullptr, nullptr);
+            ::close(srv);
+            if (cli < 0) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
+                print_result(err, opt.json_output, "ERROR: accept() failed");
+                return 1;
+            }
+            int rc = serve_exchanges(
+                [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
+                    struct pollfd cpfd{};
+                    cpfd.fd = cli;
+                    cpfd.events = POLLIN;
+                    int r = ::poll(&cpfd, 1, wait_ms);
+                    if (r <= 0) return -1;
+                    return static_cast<int>(::recv(cli, buf, max_len, 0));
+                },
+                [&](const uint8_t* data, size_t len) -> bool {
+                    size_t off = 0;
+                    while (off < len) {
+#ifdef MSG_NOSIGNAL
+                        ssize_t n = ::send(cli, data + off, len - off, MSG_NOSIGNAL);
+#else
+                        ssize_t n = ::send(cli, data + off, len - off, 0);
+#endif
+                        if (n <= 0) return false;
+                        off += static_cast<size_t>(n);
+                    }
+                    return true;
+                },
+                "tcp", endpoint);
+            ::shutdown(cli, SHUT_WR);
+            struct pollfd dpfd{};
+            dpfd.fd = cli;
+            dpfd.events = POLLIN;
+            uint8_t drain[64];
+            if (::poll(&dpfd, 1, 150) > 0) {
+                (void)::recv(cli, drain, sizeof(drain), 0);
+            }
+            ::close(cli);
+            return rc;
+#endif
+        }
+
+#ifndef _WIN32
+        int mfd = ::posix_openpt(O_RDWR | O_NOCTTY);
+        if (mfd < 0 || ::grantpt(mfd) != 0 || ::unlockpt(mfd) != 0) {
+            if (mfd >= 0) ::close(mfd);
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve"; err["error"] = "Failed to allocate POSIX PTY";
+            print_result(err, opt.json_output, "ERROR: failed to allocate POSIX PTY");
+            return 1;
+        }
+        const char* slave_c = ::ptsname(mfd);
+        if (!slave_c || !*slave_c) {
+            ::close(mfd);
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve"; err["error"] = "ptsname() failed";
+            print_result(err, opt.json_output, "ERROR: ptsname() failed");
+            return 1;
+        }
+        const std::string slave_path(slave_c);
+        struct termios tio{};
+        if (::tcgetattr(mfd, &tio) == 0) {
+            tio.c_iflag = 0;
+            tio.c_oflag = 0;
+            tio.c_cflag = (tio.c_cflag & ~CSIZE) | CS8 | CLOCAL | CREAD;
+            tio.c_lflag = 0;
+            tio.c_cc[VMIN] = 1;
+            tio.c_cc[VTIME] = 0;
+            (void)::tcsetattr(mfd, TCSANOW, &tio);
+        }
+        emit_ready("pty", slave_path, 0);
+
+        bool got_any_data = false;
+        int rc = serve_exchanges(
+            [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
+                auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+                while (true) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now >= end_t) return -1;
+                    int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
+                    struct pollfd pfd{};
+                    pfd.fd = mfd;
+                    pfd.events = POLLIN;
+                    int r = ::poll(&pfd, 1, slice);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        return -1;
+                    }
+                    if (r == 0) return -1;
+                    if (pfd.revents & POLLIN) {
+                        ssize_t n = ::read(mfd, buf, max_len);
+                        if (n > 0) {
+                            got_any_data = true;
+                            return static_cast<int>(n);
+                        }
+                        if (n == 0) return 0;
+                        if (errno == EINTR) continue;
+                        if (errno == EIO && !got_any_data) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            continue;
+                        }
+                        return -1;
+                    }
+                    if ((pfd.revents & (POLLHUP | POLLERR)) && !got_any_data) {
+                        // On Linux, master reports POLLHUP until a slave opens the PTY.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    if (pfd.revents & (POLLHUP | POLLERR)) return 0;
+                }
+            },
+            [&](const uint8_t* data, size_t len) -> bool {
+                size_t off = 0;
+                while (off < len) {
+                    ssize_t n = ::write(mfd, data + off, len - off);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        return false;
+                    }
+                    if (n == 0) return false;
+                    off += static_cast<size_t>(n);
+                }
+                return true;
+            },
+            "pty", slave_path);
+        (void)::tcdrain(mfd);
+        auto wait_close = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (std::chrono::steady_clock::now() < wait_close) {
+            struct pollfd pfd{};
+            pfd.fd = mfd;
+            pfd.events = POLLIN;
+            int r = ::poll(&pfd, 1, 20);
+            if (r > 0 && (pfd.revents & POLLHUP)) break;
+        }
+        ::close(mfd);
+        return rc;
+#endif
+        return 1;
     }
 
     if (cmd == "virtual") {

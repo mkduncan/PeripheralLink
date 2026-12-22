@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import select
 import shutil
 import socket
 import struct
@@ -1643,8 +1644,173 @@ def verify_archive(
                 f"PACKAGED_VERIFY_NAMED_VIRTUAL_OK platform={platform} printers=2 fault_isolated=true removed_not_found=true",
                 flush=True,
             )
+        if errs:
+            return False, errs
+
+        # 14. Packaged pl-cli serve <recording> (TCP on all OSes, PTY on POSIX, tampered refusal, mismatch exchange)
+        errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
+        if not errs and emit_markers:
+            mode_note = "tcp_and_pty=true" if os.name == "posix" else "tcp=true pty_exit4=true"
+            print(
+                f"PACKAGED_SERVE_RECORDING_OK platform={platform} {mode_note} tampered_refused=true mismatch_exchange=2",
+                flush=True,
+            )
 
     return len(errs) == 0, errs
+
+
+def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -> list[str]:
+    errs: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_serve_") as td:
+        tmp = Path(td)
+        rec = tmp / "session.jsonl"
+        rc_r, j_r, detail_r = _run_cli_json(cli_path, cwd, ["--json", "record", str(rec), "sim-tcp:192.0.2.10:9100"])
+        if rc_r != 0 or j_r is None or j_r.get("ok") is not True:
+            return [f"packaged serve: record failed: {detail_r}"]
+        lines = rec.read_text(encoding="utf-8").splitlines()
+        entries = [json.loads(l) for l in lines[1:-1]]
+        pairs: list[tuple[bytes, bytes]] = []
+        for i in range(0, len(entries), 2):
+            pairs.append((bytes.fromhex(entries[i]["payload_hex"]), bytes.fromhex(entries[i + 1]["payload_hex"])))
+        if len(pairs) != 6:
+            return [f"packaged serve: expected 6 pairs, got {len(pairs)}"]
+
+        # 1. Tampered recording refused (exit 3) before port opens
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            unused_port = probe.getsockname()[1]
+        t_lines = list(lines)
+        rx0 = json.loads(t_lines[2])
+        ph = rx0["payload_hex"]
+        rx0["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+        t_lines[2] = json.dumps(rx0, separators=(",", ":"))
+        t_rec = tmp / "tampered.jsonl"
+        t_rec.write_text("\n".join(t_lines) + "\n", encoding="utf-8", newline="\n")
+        rc_t, j_t, detail_t = _run_cli_json(
+            cli_path, cwd, ["--json", "--timeout", "3000", "serve", str(t_rec), "--tcp", f"127.0.0.1:{unused_port}"]
+        )
+        if rc_t != 3 or j_t is None or j_t.get("ok") is not False or j_t.get("tampered") is not True:
+            return [f"packaged serve: tampered recording not refused properly: {detail_t}"]
+
+        # 2. Non-loopback bind refused (exit 2)
+        rc_b, j_b, detail_b = _run_cli_json(cli_path, cwd, ["--json", "serve", str(rec), "--tcp", "0.0.0.0:0"])
+        if rc_b != 2 or j_b is None or j_b.get("ok") is not False:
+            return [f"packaged serve: non-loopback bind not refused: {detail_b}"]
+
+        # 3. TCP happy path via independent Python socket client
+        def _recv_exact(sock: socket.socket, n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            return bytes(buf)
+
+        proc = subprocess.Popen(
+            [str(cli_path), "--json", "--timeout", "10000", "serve", str(rec), "--tcp", "127.0.0.1:0"],
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rline = proc.stdout.readline() if proc.stdout else ""
+            if not rline:
+                return [f"packaged serve tcp: missing ready line on {platform}"]
+            ready = json.loads(rline)
+            port = int(ready["port"])
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                s.settimeout(5.0)
+                for idx, (tx, exp_rx) in enumerate(pairs, start=1):
+                    s.sendall(tx)
+                    got = _recv_exact(s, len(exp_rx))
+                    if got != exp_rx:
+                        return [f"packaged serve tcp: byte mismatch at exchange {idx}"]
+            rest, stderr = proc.communicate(timeout=10)
+            if proc.returncode != 0 or json.loads(rest.strip()).get("exchanges_served") != 6:
+                return [f"packaged serve tcp: bad exit rc={proc.returncode} out={rest!r} err={stderr!r}"]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        # 4. Unexpected request at exchange 2 -> exit 3 with mismatch_exchange == 2
+        proc2 = subprocess.Popen(
+            [str(cli_path), "--json", "--timeout", "5000", "serve", str(rec), "--tcp", "127.0.0.1:0"],
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rline2 = proc2.stdout.readline() if proc2.stdout else ""
+            port2 = int(json.loads(rline2)["port"])
+            with socket.create_connection(("127.0.0.1", port2), timeout=5.0) as s:
+                s.settimeout(5.0)
+                s.sendall(pairs[0][0])
+                if _recv_exact(s, len(pairs[0][1])) != pairs[0][1]:
+                    return ["packaged serve mismatch test: exchange 1 reply mismatch"]
+                bad = bytearray(pairs[1][0])
+                bad[0] = ord("X") if bad[0] != ord("X") else ord("Y")
+                s.sendall(bytes(bad))
+            rest2, _ = proc2.communicate(timeout=10)
+            j2 = json.loads(rest2.strip())
+            if proc2.returncode != 3 or j2.get("mismatch_exchange") != 2:
+                return [f"packaged serve mismatch test failed: rc={proc2.returncode} out={rest2!r}"]
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+
+        # 5. POSIX PTY happy path (or exit 4 check on Windows)
+        if os.name == "posix":
+            import termios
+            p3 = subprocess.Popen(
+                [str(cli_path), "--json", "--timeout", "10000", "serve", str(rec), "--pty"],
+                cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                rline3 = p3.stdout.readline() if p3.stdout else ""
+                pty_path = json.loads(rline3)["pty_path"]
+                fd = os.open(pty_path, os.O_RDWR | os.O_NOCTTY)
+                try:
+                    attrs = termios.tcgetattr(fd)
+                    attrs[0] = 0
+                    attrs[1] = 0
+                    attrs[2] = (attrs[2] & ~termios.CSIZE) | termios.CS8 | termios.CLOCAL | termios.CREAD
+                    attrs[3] = 0
+                    attrs[6][termios.VMIN] = 1
+                    attrs[6][termios.VTIME] = 0
+                    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+                    for idx, (tx, exp_rx) in enumerate(pairs, start=1):
+                        mv = memoryview(tx)
+                        sent = 0
+                        while sent < len(tx):
+                            sent += os.write(fd, mv[sent:])
+                        got = bytearray()
+                        dl = time.monotonic() + 5.0
+                        while len(got) < len(exp_rx):
+                            rem = dl - time.monotonic()
+                            if rem <= 0:
+                                break
+                            rd, _, _ = select.select([fd], [], [], rem)
+                            if not rd:
+                                break
+                            ch = os.read(fd, len(exp_rx) - len(got))
+                            if not ch:
+                                break
+                            got.extend(ch)
+                        if bytes(got) != exp_rx:
+                            return [f"packaged serve pty: byte mismatch at exchange {idx}"]
+                finally:
+                    os.close(fd)
+                rest3, err3 = p3.communicate(timeout=10)
+                if p3.returncode != 0 or json.loads(rest3.strip()).get("exchanges_served") != 6:
+                    return [f"packaged serve pty: bad exit rc={p3.returncode} out={rest3!r} err={err3!r}"]
+            finally:
+                if p3.poll() is None:
+                    p3.kill()
+                    p3.wait(timeout=5)
+        else:
+            rc_p, _, detail_p = _run_cli_json(cli_path, cwd, ["--json", "serve", str(rec), "--pty"])
+            if rc_p != 4:
+                return [f"packaged serve pty on Windows expected exit 4: {detail_p}"]
+    return errs
 
 
 def _write_archive_from_stage(stage_dir: Path, archive_path: Path, use_zip: bool) -> None:
@@ -1947,7 +2113,7 @@ def main() -> int:
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
         "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
-        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true "
+        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true serve_recording_ok=true "
         f"mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0
