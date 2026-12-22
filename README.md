@@ -68,7 +68,7 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
-On Windows, the archive ships both default `/MD` (`lib/*.lib`) and static `/MT` (`lib/mt/*.lib`) libraries, selected automatically by your project's `CMAKE_MSVC_RUNTIME_LIBRARY` setting.
+On Windows, the archive ships both default `/MD` (`lib/*.lib`) and static `/MT` (`lib/mt/*.lib`) libraries, selected automatically by your project's `CMAKE_MSVC_RUNTIME_LIBRARY` setting. On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring).
 
 `CMakeLists.txt`:
 <!-- pl-example:cpp-cmake -->
@@ -105,7 +105,23 @@ int main() {
 }
 ```
 
-Build and run against the unpacked archive with `cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/pl-sdk && cmake --build build`.
+Linux / macOS:
+<!-- pl-example:cpp-build-bash -->
+```bash
+PL_SDK_DIR="${PL_SDK_DIR:-$PWD/pl-sdk}"
+cmake -S . -B build -DCMAKE_PREFIX_PATH="${PL_SDK_DIR}"
+cmake --build build
+./build/pl_cpp_consumer
+```
+
+Windows (PowerShell):
+<!-- pl-example:cpp-build-powershell -->
+```powershell
+$sdkDir = if ($env:PL_SDK_DIR) { $env:PL_SDK_DIR } else { Join-Path $PWD "pl-sdk" }
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$sdkDir"
+cmake --build build --config Release
+if (Test-Path .\build\Release\pl_cpp_consumer.exe) { .\build\Release\pl_cpp_consumer.exe } else { .\build\pl_cpp_consumer.exe }
+```
 
 ### C Example (`pl/c_api.h`)
 
@@ -143,6 +159,24 @@ int main(void) {
     puts(reply);
     return (len == strlen(exp) && memcmp(reply, exp, len) == 0) ? 0 : 5;
 }
+```
+
+Linux / macOS:
+<!-- pl-example:c-build-bash -->
+```bash
+PL_SDK_DIR="${PL_SDK_DIR:-$PWD/pl-sdk}"
+cmake -S . -B build -DCMAKE_PREFIX_PATH="${PL_SDK_DIR}"
+cmake --build build
+./build/pl_c_consumer
+```
+
+Windows (PowerShell):
+<!-- pl-example:c-build-powershell -->
+```powershell
+$sdkDir = if ($env:PL_SDK_DIR) { $env:PL_SDK_DIR } else { Join-Path $PWD "pl-sdk" }
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$sdkDir"
+cmake --build build --config Release
+if (Test-Path .\build\Release\pl_c_consumer.exe) { .\build\Release\pl_c_consumer.exe } else { .\build\pl_c_consumer.exe }
 ```
 
 ### Java Example (JNI)

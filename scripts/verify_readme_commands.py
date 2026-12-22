@@ -37,8 +37,12 @@ REQUIRED_MARKERS = (
     "pl-quickstart:powershell",
     "pl-example:cpp-cmake",
     "pl-example:cpp-main",
+    "pl-example:cpp-build-bash",
+    "pl-example:cpp-build-powershell",
     "pl-example:c-cmake",
     "pl-example:c-main",
+    "pl-example:c-build-bash",
+    "pl-example:c-build-powershell",
     "pl-example:java-src",
     "pl-example:java-bash",
     "pl-example:java-powershell",
@@ -173,45 +177,39 @@ def _build_and_run_cmake_example(
     cmake_txt: str,
     main_name: str,
     main_txt: str,
+    build_script: str,
     sdk_root: Path,
     work_dir: Path,
     is_windows: bool,
     env: dict[str, str],
 ) -> list[str]:
     src = work_dir / f"ex_{label}"
-    bld = work_dir / f"bld_{label}"
     src.mkdir(parents=True, exist_ok=True)
     (src / "CMakeLists.txt").write_text(cmake_txt, encoding="utf-8")
     (src / main_name).write_text(main_txt, encoding="utf-8")
 
-    cfg = subprocess.run(
-        ["cmake", "-S", str(src), "-B", str(bld), f"-DCMAKE_PREFIX_PATH={sdk_root}"],
-        cwd=str(work_dir), env=env, text=True, capture_output=True, timeout=60,
-    )
-    if cfg.returncode != 0:
-        return [f"[{label}] cmake configure failed rc={cfg.returncode}: {cfg.stderr.strip()} {cfg.stdout.strip()}"]
-
-    bld_cmd = ["cmake", "--build", str(bld)]
+    ex_env = env.copy()
+    ex_env["PL_SDK_DIR"] = str(sdk_root)
     if is_windows:
-        bld_cmd.extend(["--config", "Release"])
-    bld_cmd.extend(["--parallel", "4"])
-    b = subprocess.run(bld_cmd, cwd=str(work_dir), env=env, text=True, capture_output=True, timeout=120)
-    if b.returncode != 0:
-        return [f"[{label}] cmake build failed rc={b.returncode}: {b.stderr.strip()} {b.stdout.strip()}"]
-
-    m = re.search(r"add_executable\s*\(\s*([A-Za-z0-9_.-]+)", cmake_txt)
-    if not m:
-        return [f"[{label}] could not parse executable name from CMakeLists.txt"]
-    exe_name = m.group(1)
-    cands = [bld / "Release" / f"{exe_name}.exe", bld / f"{exe_name}.exe"] if is_windows else [bld / exe_name]
-    exe = next((c for c in cands if c.is_file()), None)
-    if exe is None:
-        return [f"[{label}] built executable not found in {[str(c) for c in cands]}"]
-
-    runp = subprocess.run([str(exe)], cwd=str(work_dir), env=env, text=True, capture_output=True, timeout=20)
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        if not pwsh:
+            return [f"[{label}] neither pwsh nor powershell found"]
+        ps_script = (
+            "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            + build_script
+            + "\n"
+        )
+        cmd = [pwsh, "-NoProfile", "-Command", ps_script]
+    else:
+        cmd = ["bash", "-euo", "pipefail", "-c", build_script]
+    runp = subprocess.run(cmd, cwd=str(src), env=ex_env, text=True, capture_output=True, timeout=180)
     got = runp.stdout.strip()
     if runp.returncode != 0 or EXPECTED_ID_REPLY not in got:
-        return [f"[{label}] output mismatch rc={runp.returncode} got={got!r} expected~={EXPECTED_ID_REPLY!r} stderr={runp.stderr.strip()!r}"]
+        return [
+            f"[{label}] verbatim README build/run failed rc={runp.returncode} "
+            f"stdout={got!r} expected~={EXPECTED_ID_REPLY!r} stderr={runp.stderr.strip()!r}"
+        ]
     return []
 
 
@@ -312,11 +310,13 @@ def verify_readme(
             if sdk_root is None:
                 return False, ["could not locate unpacked SDK root (bin/pl-cli) after quickstart"]
 
+            cpp_build_key = "pl-example:cpp-build-powershell" if is_windows else "pl-example:cpp-build-bash"
+            c_build_key = "pl-example:c-build-powershell" if is_windows else "pl-example:c-build-bash"
             errs.extend(_build_and_run_cmake_example(
-                "cpp", blocks["pl-example:cpp-cmake"], "main.cpp", blocks["pl-example:cpp-main"], sdk_root, work_dir, is_windows, env
+                "cpp", blocks["pl-example:cpp-cmake"], "main.cpp", blocks["pl-example:cpp-main"], blocks[cpp_build_key], sdk_root, work_dir, is_windows, env
             ))
             errs.extend(_build_and_run_cmake_example(
-                "c", blocks["pl-example:c-cmake"], "main.c", blocks["pl-example:c-main"], sdk_root, work_dir, is_windows, env
+                "c", blocks["pl-example:c-cmake"], "main.c", blocks["pl-example:c-main"], blocks[c_build_key], sdk_root, work_dir, is_windows, env
             ))
             errs.extend(_run_java_example(blocks, sdk_root, work_dir, is_windows, env))
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -371,7 +371,23 @@ def run_self_test(
             print("SELF-TEST FAIL: README with mutated --limit-bytes 4 unexpectedly passed", file=sys.stderr)
             return 1
 
-    print(f"README_COMMANDS_SELF_TEST_OK platform={platform} (clean=pass, bad_cmd=fail, bad_fault_limit=fail)")
+        # 4. Mutated build block (broken executable name) must FAIL verbatim execution
+        mut3 = (
+            orig.replace("./build/pl_cpp_consumer", "./build/pl_cpp_missing_exe")
+            .replace(".\\build\\Release\\pl_cpp_consumer.exe", ".\\build\\Release\\pl_cpp_missing_exe.exe")
+            .replace(".\\build\\pl_cpp_consumer.exe", ".\\build\\pl_cpp_missing_exe.exe")
+        )
+        if mut3 == orig:
+            print("SELF-TEST FAIL: could not mutate cpp build block in README", file=sys.stderr)
+            return 1
+        r3 = tmp / "README_bad_build.md"
+        r3.write_text(mut3, encoding="utf-8")
+        ok3, _ = verify_readme(r3, platform, serve_dir=serve_dir, archive_name=archive_name)
+        if ok3:
+            print("SELF-TEST FAIL: README with mutated cpp build block unexpectedly passed", file=sys.stderr)
+            return 1
+
+    print(f"README_COMMANDS_SELF_TEST_OK platform={platform} (clean=pass, bad_cmd=fail, bad_fault_limit=fail, bad_build_cmd=fail)")
     return 0
 
 
