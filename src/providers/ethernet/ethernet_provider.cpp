@@ -916,12 +916,25 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
         if (out_peer && peer_cap) std::snprintf(out_peer, peer_cap, "%s:%u", inst->host.c_str(), inst->port);
         return PL_OK;
     }
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
+    int pr = 0;
+    while (true) {
+        int slice = 0;
+        if (deadline_ms > 0) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= end) { pr = 0; break; }
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+            slice = static_cast<int>(std::min<int64_t>(100, std::max<int64_t>(1, rem)));
+        }
 #if defined(_WIN32)
-    int pr = win_compat::poll_socket_read(inst->sock, static_cast<int>(deadline_ms));
+        pr = win_compat::poll_socket_read(inst->sock, slice);
 #else
-    struct pollfd pfd{inst->sock, POLLIN, 0};
-    int pr = ::poll(&pfd, 1, static_cast<int>(deadline_ms));
+        struct pollfd pfd{inst->sock, POLLIN, 0};
+        pr = ::poll(&pfd, 1, slice);
+        if (pr < 0 && errno == EINTR) continue;
 #endif
+        if (pr != 0 || deadline_ms == 0) break;
+    }
     if (pr == 0) return PL_ERR_TIMEOUT;
     if (pr < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
     sockaddr_storage ss{};
