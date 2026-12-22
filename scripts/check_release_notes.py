@@ -220,16 +220,44 @@ def check_changelog_dates(
     return errs
 
 
+def parse_paginated_json_list(raw_text: str) -> list[dict]:
+    """Parse single array, concatenated multi-page arrays, or --slurp nested arrays."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(raw_text)
+    items: list[dict] = []
+    while idx < n:
+        while idx < n and raw_text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(raw_text, idx)
+        idx = end
+        if not isinstance(obj, list):
+            raise json.JSONDecodeError("expected JSON array page", raw_text, idx)
+        for entry in obj:
+            if isinstance(entry, list):
+                for inner in entry:
+                    if not isinstance(inner, dict):
+                        raise json.JSONDecodeError("expected object inside nested array", raw_text, idx)
+                    items.append(inner)
+            elif isinstance(entry, dict):
+                items.append(entry)
+            else:
+                raise json.JSONDecodeError("expected object or array page", raw_text, idx)
+    return items
+
+
 def fetch_published_release_dates(release_repo: str) -> tuple[dict[str, str], str | None]:
     p = subprocess.run(
-        ["gh", "api", f"repos/{release_repo}/releases", "--paginate"],
+        ["gh", "api", f"repos/{release_repo}/releases", "--paginate", "--slurp"],
         capture_output=True,
         text=True,
     )
     if p.returncode != 0:
         return {}, f"failed to list releases for {release_repo}: {p.stderr.strip()}"
     try:
-        items = json.loads(p.stdout)
+        items = parse_paginated_json_list(p.stdout)
     except json.JSONDecodeError as exc:
         return {}, f"invalid JSON listing releases for {release_repo}: {exc}"
     out: dict[str, str] = {}
@@ -501,6 +529,12 @@ def run_self_test() -> int:
         expected_version="v0.5.1",
         expected_publish_date="2026-12-21",
     ), "matching expected publication date must pass"
+
+    # 9. Paginated release list parsing: concatenated pages and --slurp nested pages.
+    p_concat = parse_paginated_json_list('[{"tag_name":"v0.5.0"}]\n[{"tag_name":"v0.6.1"}]')
+    p_slurp = parse_paginated_json_list('[[{"tag_name":"v0.5.0"}],[{"tag_name":"v0.6.1"}]]')
+    assert [x["tag_name"] for x in p_concat] == ["v0.5.0", "v0.6.1"], p_concat
+    assert [x["tag_name"] for x in p_slurp] == ["v0.5.0", "v0.6.1"], p_slurp
 
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0

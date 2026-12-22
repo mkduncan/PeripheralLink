@@ -87,16 +87,44 @@ def read_sibling_versions(lock_path: Path) -> dict[str, tuple[int, int, int]]:
     return out
 
 
+def parse_paginated_releases(raw_text: str) -> list[dict]:
+    """Parse single array, concatenated multi-page arrays, or --slurp nested arrays."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(raw_text)
+    items: list[dict] = []
+    while idx < n:
+        while idx < n and raw_text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(raw_text, idx)
+        idx = end
+        if not isinstance(obj, list):
+            raise json.JSONDecodeError("expected JSON array page", raw_text, idx)
+        for entry in obj:
+            if isinstance(entry, list):
+                for inner in entry:
+                    if not isinstance(inner, dict):
+                        raise json.JSONDecodeError("expected release object inside nested array", raw_text, idx)
+                    items.append(inner)
+            elif isinstance(entry, dict):
+                items.append(entry)
+            else:
+                raise json.JSONDecodeError("expected release object or array page", raw_text, idx)
+    return items
+
+
 def fetch_latest_published_version(repo: str) -> tuple[tuple[int, int, int] | None, str | None]:
     p = subprocess.run(
-        ["gh", "api", f"repos/{repo}/releases", "--paginate"],
+        ["gh", "api", f"repos/{repo}/releases", "--paginate", "--slurp"],
         capture_output=True,
         text=True,
     )
     if p.returncode != 0:
         return None, f"gh api failed for {repo}: {p.stderr.strip()}"
     try:
-        items = json.loads(p.stdout)
+        items = parse_paginated_releases(p.stdout)
     except json.JSONDecodeError as exc:
         return None, f"invalid JSON listing releases for {repo}: {exc}"
     best: tuple[int, int, int] | None = None
@@ -129,6 +157,9 @@ def _classify_component(line: str, match_start: int, match_text: str) -> str | N
     # Require marker to be reasonably close (avoid cross-sentence bleed on long table rows).
     if best_comp is not None and (match_start - best_end) <= 80:
         return best_comp
+    # Explicitly recognize quickstart download version selectors as SDK versions.
+    if re.search(r"\bPL_VERSION\b|^\s*\$ver\s*=", prefix):
+        return "sdk"
     return None
 
 
@@ -197,12 +228,24 @@ def run_self_test() -> int:
         "plugin": (0, 2, 4),
         "contract": (0, 1, 1),
     }
+    # Pagination tests: concatenated multi-page arrays and --slurp nested arrays.
+    concat_pages = '[{"tag_name":"v0.6.1","draft":false}]\n[{"tag_name":"v0.7.0","draft":false}]'
+    slurp_pages = '[[{"tag_name":"v0.6.1","draft":false}],[{"tag_name":"v0.7.0","draft":false}]]'
+    for label, payload in (("concat", concat_pages), ("slurp", slurp_pages)):
+        parsed = parse_paginated_releases(payload)
+        tags = [item.get("tag_name") for item in parsed]
+        if tags != ["v0.6.1", "v0.7.0"]:
+            print(f"SELF-TEST FAIL: paginated {label} parse returned {tags}", file=sys.stderr)
+            return 1
+
     clean_readme = (
         "# PeripheralLink (`v0.7.0`)\n\n"
         "- Consumes `PeripheralLink-Contract` (`v0.1.1`), `PeripheralLink-Virtualization` (`v0.6.0`), "
         "and `PeripheralLink-Provider-Rfc2217` (`v0.2.4`).\n"
         "- `PlUsbEndpointVTableV1` in `include/pl/extension_abi.h` is unchanged from `v0.1.2`.\n"
         "- Download `peripherallink-v0.7.0-linux-x64.tar.gz`.\n"
+        'PL_VERSION="${PL_VERSION:-0.7.0}"\n'
+        '$ver = "0.7.0"\n'
     )
     clean_notes = (
         "## PeripheralLink `v0.7.0`\n\n"
@@ -230,6 +273,8 @@ def run_self_test() -> int:
 
         cases = [
             ("stale_sdk_readme", clean_readme.replace("v0.7.0", "v0.6.1", 1), clean_notes, "sdk"),
+            ("stale_bash_quickstart", clean_readme.replace("PL_VERSION:-0.7.0", "PL_VERSION:-0.5.0"), clean_notes, "sdk"),
+            ("stale_ps_quickstart", clean_readme.replace('$ver = "0.7.0"', '$ver = "0.5.0"'), clean_notes, "sdk"),
             ("stale_lab_notes", clean_readme, clean_notes.replace("PeripheralLink-Virtualization` `v0.6.0`", "PeripheralLink-Virtualization` `v0.5.0`"), "lab"),
             ("stale_plugin_readme", clean_readme.replace("v0.2.4", "v0.2.3"), clean_notes, "plugin"),
             ("stale_contract_notes", clean_readme, clean_notes.replace("v0.1.1", "v0.1.0"), "contract"),
@@ -244,7 +289,11 @@ def run_self_test() -> int:
                 print(f"SELF-TEST FAIL: {label} expected stale {expected_comp} error, got: {c_errs}", file=sys.stderr)
                 return 1
 
-    print("VERSION_FRESHNESS_SELF_TEST_OK (clean=pass, stale_sdk=fail, stale_lab=fail, stale_plugin=fail, stale_contract=fail)")
+    print(
+        "VERSION_FRESHNESS_SELF_TEST_OK "
+        "(pagination=pass, clean=pass, stale_sdk=fail, stale_bash_quickstart=fail, "
+        "stale_ps_quickstart=fail, stale_lab=fail, stale_plugin=fail, stale_contract=fail)"
+    )
     return 0
 
 
