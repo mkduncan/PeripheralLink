@@ -246,10 +246,21 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $stageDir = Join-Path $PWD "build/selftest-stage"
+          $stageCt = Join-Path $PWD "build/selftest-contract"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $stageCt) { Remove-Item -Recurse -Force $stageCt }
+          cmake --install "build/${{ matrix.preset }}-${{ matrix.arch }}" --prefix "$stageDir"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$stageCt"
+          Copy-Item -Recurse -Force "$stageCt/include/*" "$stageDir/include/"
+          Copy-Item -Recurse -Force "$stageCt/lib/*" "$stageDir/lib/"
           python scripts/verify_packaged_sdk.py --self-test `
             --cli "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" `
             --mcp "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe" `
             --jni "build/${{ matrix.preset }}-${{ matrix.arch }}/peripherallink_jni.dll" `
+            --stage-prefix "$stageDir" `
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Setup Temurin 11 for Java JNI Test
         if: ${{ matrix.run_java_jni == true }}
@@ -407,10 +418,21 @@ jobs:
         if: ${{ matrix.preset == 'linux-x64-modern' }}
         working-directory: PeripheralLink
         run: |
+          set -euo pipefail
+          STAGE_DIR="$PWD/build/selftest-stage"
+          STAGE_CT="$PWD/build/selftest-contract"
+          rm -rf "$STAGE_DIR" "$STAGE_CT"
+          cmake --install "build/${{ matrix.preset }}" --prefix "$STAGE_DIR"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
+          cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
+          cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
           python3 scripts/verify_packaged_sdk.py --self-test \
             --cli "build/${{ matrix.preset }}/pl-cli" \
             --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
             --jni "build/${{ matrix.preset }}/libperipherallink_jni.so" \
+            --stage-prefix "$STAGE_DIR" \
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (Linux x64)
         if: ${{ matrix.preset == 'linux-x64-modern' }}
@@ -662,10 +684,21 @@ jobs:
         if: ${{ matrix.preset == 'macos-arm64-modern' }}
         working-directory: PeripheralLink
         run: |
+          set -euo pipefail
+          STAGE_DIR="$PWD/build/selftest-stage"
+          STAGE_CT="$PWD/build/selftest-contract"
+          rm -rf "$STAGE_DIR" "$STAGE_CT"
+          cmake --install "build/${{ matrix.preset }}" --prefix "$STAGE_DIR"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
+          cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
+          cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
           /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test \
             --cli "build/${{ matrix.preset }}/pl-cli" \
             --mcp "build/${{ matrix.preset }}/pl-mcp-server" \
             --jni "build/${{ matrix.preset }}/libperipherallink_jni.dylib" \
+            --stage-prefix "$STAGE_DIR" \
             --repo-root . --contract-root ../PeripheralLink-Contract
 
   linux-installed-contract:
@@ -715,6 +748,45 @@ jobs:
           cmake --build PeripheralLink/build/installed-contract --parallel 4
           ctest --test-dir PeripheralLink/build/installed-contract --output-on-failure
           cmake --install PeripheralLink/build/installed-contract --prefix "$STAGE_SDK"
+
+          # Verify installed PeripheralLinkConfig.cmake finds separately-installed PeripheralLinkContract
+          CONSUMER_DIR="/tmp/pl-separate-prefix-consumer"
+          rm -rf "$CONSUMER_DIR"
+          mkdir -p "$CONSUMER_DIR"
+          cat > "$CONSUMER_DIR/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(pl_sep_consumer LANGUAGES CXX)
+          find_package(PeripheralLink CONFIG REQUIRED)
+          add_executable(pl_sep_consumer main.cpp)
+          target_link_libraries(pl_sep_consumer PRIVATE PeripheralLink::SDK)
+          EOF
+          cat > "$CONSUMER_DIR/main.cpp" <<'EOF'
+          #include <iostream>
+          #include "pl/diagnostics.hpp"
+          #include "pl/providers.hpp"
+          #include "pl/registry.hpp"
+          #include "pl/session.hpp"
+          int main() {
+              pl::DiagnosticsBus diag(64);
+              auto hub = pl::SimulationHub::create_default();
+              pl::ProviderRegistry reg(diag);
+              if (!reg.register_provider(pl::make_ethernet_provider_descriptor(hub))) return 1;
+              auto dev = reg.create_from_uri("sim-tcp:192.0.2.10:9100");
+              if (!dev || !(*dev)->open(pl::Deadline::from_ms(2000))) return 2;
+              pl::DeviceSession s(**dev, pl::ProfileSessionConfig{}, &diag);
+              auto r = s.send_command("@ID?", true, pl::Deadline::from_ms(2000));
+              (void)(*dev)->close();
+              if (!r) return 3;
+              std::cout << r->reply << "\n";
+              return r->reply == "PL-REF-LP1 FW=1.0.0 SN=PLREF-000001 PROTO=PLDL-1" ? 0 : 4;
+          }
+          EOF
+          cmake -S "$CONSUMER_DIR" -B "$CONSUMER_DIR/build" -DCMAKE_PREFIX_PATH="$STAGE_SDK;$STAGE_CONTRACT"
+          cmake --build "$CONSUMER_DIR/build" --parallel 4
+          OUT="$("$CONSUMER_DIR/build/pl_sep_consumer")"
+          echo "SEPARATE_PREFIX_OUT=$OUT"
+          test "$OUT" = "PL-REF-LP1 FW=1.0.0 SN=PLREF-000001 PROTO=PLDL-1"
+          echo "SEPARATE_PREFIX_CMAKE_CONSUMER_OK"
 
   linux-v3-pty-netns:
     name: Linux V3 SDK (pl-cli Over PTY & Two-Namespace veth)
