@@ -5,6 +5,7 @@ startup failures, device commands, provisioning, and record/replay validation.
 """
 import hashlib
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -287,6 +288,35 @@ def main() -> int:
         assert r_one_tx.returncode == 0 and json.loads(r_one_tx.stdout)["no_reply"] is True, r_one_tx.stdout
         assert len(rx_one) == 1 and rx_one[0].returncode == 0, rx_one
         assert json.loads(rx_one[0].stdout)["text"] == "ONE-WAY-UDP", rx_one[0].stdout
+
+        # --out-jsonl open error (exit 2)
+        bad_jsonl = udptmp / "missing_dir" / "rx.jsonl"
+        r_bad_j = run_cli(cli_exe, [
+            "--json", "--timeout", "300", "--count", "1", "--out-jsonl", str(bad_jsonl),
+            "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+        ])
+        assert r_bad_j.returncode == 2, f"expected exit 2 for bad --out-jsonl path, got {r_bad_j.returncode}: {r_bad_j.stdout}"
+
+        # On POSIX systems with /dev/full, write failure MUST exit 1 with error_code=IO
+        if os.path.exists("/dev/full"):
+            rx_full = []
+
+            def _rx_full():
+                rx_full.append(run_cli(cli_exe, [
+                    "--json", "--timeout", "3000", "--count", "1", "--out-jsonl", "/dev/full",
+                    "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+                ]))
+
+            t_full = threading.Thread(target=_rx_full, daemon=True)
+            t_full.start()
+            time.sleep(0.15)
+            r_ftx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port}", "FULL-TEST"])
+            t_full.join(timeout=5.0)
+            assert r_ftx.returncode == 0, r_ftx.stdout
+            assert len(rx_full) == 1 and rx_full[0].returncode == 1, f"expected exit 1 on /dev/full write failure, got: {rx_full}"
+            j_full = json.loads(rx_full[0].stdout)
+            assert j_full.get("ok") is False and j_full.get("error_code") == "IO", j_full
+
         print(f"CLI_UDP_BATCH_RECEIVE_OK count=5 sha256={j_tx['sha256'][:16]}...")
 
     # simulate / benchmark / verify / scenario
