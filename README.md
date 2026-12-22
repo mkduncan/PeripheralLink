@@ -196,7 +196,7 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 
 - **Orthogonal Capability Interfaces** (`IDevice`, `IStream`, `IDatagram`, `IMessage`, `IWriteOnlySink`, `IUsbEndpoint`, `IGattAttribute`, `IRawFrame`, `IManagement`) queried dynamically by string identifier.
 - **Open Extension ABI (`pl/extension_abi.h`, ABI v2; v1 backwards-compatible)** — built-in families and external plugins (demonstrated out of tree by [`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) register via `pl_provider_v1_init` with Draft 2020-12 configuration schemas. `PlUsbEndpointVTableV1` is unchanged from `v0.1.2`; cancel-aware USB signatures live in the new `PlUsbEndpointVTableV2` table negotiated via `PL_EXTENSION_ABI_VERSION`.
-- **Canonical Freestanding C11 Wire Contract** — consumes [`PeripheralLink-Contract`](https://github.com/mkduncan/PeripheralLink-Contract) (`v0.1.1`, `PLK1` wire major `1`, pinned in `siblings.lock` for release builds) alongside [`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (`v0.5.2`).
+- **Canonical Freestanding C11 Wire Contract** — consumes [`PeripheralLink-Contract`](https://github.com/mkduncan/PeripheralLink-Contract) (`v0.1.1`, `PLK1` wire major `1`, pinned in `siblings.lock` for release builds) alongside [`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (`v0.5.0`).
 - **Hardware-Free Simulation Lab** — seeded discrete-event simulator, fault injection across all 23 scenarios, named persistent virtual devices (`virtual create --name`), synthetic Reference Label Printer (`PL-REF-LP1`, invented **PLDL** command language), and multi-interface scenario runner.
 
 ---
