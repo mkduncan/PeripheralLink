@@ -354,6 +354,20 @@ def main() -> int:
         r_cmd = run_cli(cli, ["--json", sub])
         assert_no_not_implemented(r_cmd, f"subcommand {sub}")
 
+    # 7. Named virtual devices (create/inspect/connect/send/record/replay/fault/remove by name)
+    virt_script = Path(__file__).resolve().parent / "test_cli_virtual.py"
+    r_virt = subprocess.run(
+        [sys.executable, str(virt_script), cli],
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    if r_virt.stdout:
+        print(r_virt.stdout.rstrip())
+    assert r_virt.returncode == 0 and "CLI_NAMED_VIRTUAL_DEVICES_OK" in r_virt.stdout, (
+        f"test_cli_virtual.py failed rc={r_virt.returncode}\nSTDOUT: {r_virt.stdout}\nSTDERR: {r_virt.stderr}"
+    )
+
     print(f"CLI_FAULT_INJECTION_ALL_{len(verified)}_SCENARIOS_OK")
     return 0
 

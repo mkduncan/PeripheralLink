@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -10,7 +11,23 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include "pl/c_api.h"
 #include "pl/conformance_kit.hpp"
@@ -68,6 +85,20 @@ struct CliOptions {
     std::string action_opt;
     std::string action_arg_opt;
     std::string name_opt;
+    std::string serial_opt;
+    std::string firmware_opt;
+    std::vector<std::pair<std::string, std::string>> set_vars;
+    bool paper_out_opt{false};
+    bool cover_open_opt{false};
+    std::string device_opt;
+    uint32_t count_opt{1};
+    bool has_count{false};
+    uint32_t idle_timeout_ms{0};
+    bool has_idle_timeout_ms{false};
+    std::string out_jsonl_path;
+    std::string batch_hex_path;
+    bool no_reply{false};
+    uint32_t pace_us{0};
     uint32_t timeout_ms{2000};
     bool has_probe{false};
     std::string probe_cidr;
@@ -78,6 +109,28 @@ struct CliOptions {
     std::string parse_error_msg;
     std::vector<std::string> positional;
 };
+
+static bool has_ctrl_chars(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7Fu) return true;
+    }
+    return false;
+}
+
+static std::string get_env_var(const char* name) {
+    if (!name || !*name) return {};
+#if defined(_WIN32)
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : std::string{};
+#endif
+}
 
 static bool parse_u32_strict(const char* s, uint32_t& out) {
     if (!s || !*s) return false;
@@ -163,6 +216,58 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--name") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --name"; break; }
             opt.name_opt = argv[++i];
+        } else if (a == "--serial") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --serial"; break; }
+            opt.serial_opt = argv[++i];
+            if (opt.serial_opt.empty() || opt.serial_opt.size() > 64 || has_ctrl_chars(opt.serial_opt)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --serial (expected 1..64 printable chars)"; break;
+            }
+        } else if (a == "--firmware") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --firmware"; break; }
+            opt.firmware_opt = argv[++i];
+            if (opt.firmware_opt.empty() || opt.firmware_opt.size() > 64 || has_ctrl_chars(opt.firmware_opt)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --firmware (expected 1..64 printable chars)"; break;
+            }
+        } else if (a == "--set") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --set (expected key=value)"; break; }
+            std::string_view kv(argv[++i]);
+            auto eq = kv.find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq > 64 || (kv.size() - eq - 1) > 256 || has_ctrl_chars(kv)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --set (expected key=value, key<=64, value<=256)"; break;
+            }
+            opt.set_vars.emplace_back(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
+        } else if (a == "--paper-out") {
+            opt.paper_out_opt = true;
+        } else if (a == "--cover-open") {
+            opt.cover_open_opt = true;
+        } else if (a == "--device") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --device"; break; }
+            opt.device_opt = argv[++i];
+            if (opt.device_opt.empty()) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid empty argument for --device"; break;
+            }
+        } else if (a == "--count") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.count_opt) || opt.count_opt == 0 || opt.count_opt > 100000u) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --count (expected 1..100000)"; break;
+            }
+            opt.has_count = true;
+        } else if (a == "--idle-timeout-ms") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.idle_timeout_ms) || opt.idle_timeout_ms == 0 || opt.idle_timeout_ms > 600000u) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --idle-timeout-ms (expected 1..600000)"; break;
+            }
+            opt.has_idle_timeout_ms = true;
+        } else if (a == "--out-jsonl") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --out-jsonl"; break; }
+            opt.out_jsonl_path = argv[++i];
+        } else if (a == "--batch-hex") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --batch-hex"; break; }
+            opt.batch_hex_path = argv[++i];
+        } else if (a == "--no-reply") {
+            opt.no_reply = true;
+        } else if (a == "--pace-us") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.pace_us) || opt.pace_us > 1000000u) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid argument for --pace-us (expected 0..1000000)"; break;
+            }
         } else if (a == "--timeout") {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.timeout_ms)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --timeout"; break;
@@ -199,25 +304,25 @@ void print_result(const pl::JsonValue& j, bool json_mode, std::string_view human
 }
 
 void print_usage() {
-    std::cout << "PeripheralLink CLI v0.6.1\n"
+    std::cout << "PeripheralLink CLI v" << pl_sdk_version() << "\n"
               << "Usage: pl-cli [--json] [--profile <id>] [--profile-file <path>] [--plugin <lib>] [--timeout <ms>] <command> [args...]\n\n"
               << "Commands:\n"
               << "  list                         List registered transport providers & schemas\n"
               << "  discover [--probe <cidr>]    Discover physical & virtual devices (optional bounded active TCP probe: loopback/RFC5737/RFC1918, /24../32, <=254 hosts)\n"
               << "    [--probe-port <p>] [--probe-max-hosts <n>] [--probe-timeout <ms>]\n"
-              << "  inspect <uri|provider_kind>  Inspect provider schema or device descriptor\n"
-              << "  connect <uri>                Connect to target URI and report capabilities\n"
-              << "  send <uri> <command>         Send a PLDL/line command or UDP datagram ([--peer <host:port>]; exit 1 on timeout/no reply, exit 2 on non-peer refusal)\n"
-              << "  receive <uri>                Read pending bytes from target stream\n"
-              << "  monitor <uri> [ms]           Monitor unsolicited status lines\n"
-              << "  download <uri> <file>        Paced 1 KB chunked binary download\n"
-              << "  provision <uri> <action>     BLE/Wi-Fi provisioning (status|scan|set|forget|associate <ssid>|disassociate|wifi-status)\n"
+              << "  inspect <uri|name|provider>  Inspect provider schema, named virtual device, or device descriptor\n"
+              << "  connect <uri|name>           Connect to target URI or named virtual device and report capabilities\n"
+              << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
+              << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
+              << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
+              << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
+              << "  provision <uri|name> <act>   BLE/Wi-Fi provisioning (status|scan|set|forget|associate <ssid>|disassociate|wifi-status)\n"
               << "  simulate [port] [ms] [ip]    Run Reference Label Printer loopback/test-subnet TCP server\n"
-              << "  virtual <list|create|remove> Manage virtual devices ([--virtual-state <path>])\n"
-              << "  fault <list|schema|inject|clear> Inject, list, inspect schema, or clear deterministic faults ([--fault-state <path>])\n"
+              << "  virtual <list|create|remove> Manage named virtual devices ([--name <n>] [--serial <sn>] [--firmware <v>] [--set <k=v>] [--paper-out] [--cover-open] [--virtual-state <path>])\n"
+              << "  fault <list|schema|inject|clear> Inject, list, inspect schema, or clear deterministic faults ([--device <name>] [--fault-state <path>])\n"
               << "  scenario run                 Execute multi-interface reference scenario\n"
-              << "  record <file> [uri]          Record a session (--commands <file> for user commands) with SHA-256 footer\n"
-              << "  replay <file> [uri]          Verify SHA-256 footer and replay a recorded session byte for byte\n"
+              << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
+              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify                       Run Provider Conformance Kit across registered providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
@@ -260,6 +365,32 @@ std::string bytes_to_hex_cli(const std::vector<uint8_t>& b) {
         out.push_back(kHex[x & 0x0Fu]);
     }
     return out;
+}
+
+static bool hex_to_bytes_cli(std::string_view hex, std::vector<uint8_t>& out) {
+    out.clear();
+    if ((hex.size() % 2u) != 0u) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    out.reserve(hex.size() / 2u);
+    for (size_t i = 0; i < hex.size(); i += 2u) {
+        int hi = nibble(hex[i]);
+        int lo = nibble(hex[i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+static void append_u32_be(std::vector<uint8_t>& dst, uint32_t v) {
+    dst.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>(v & 0xFFu));
 }
 
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms) {
@@ -365,10 +496,25 @@ static const char* termination_name(pl::ReplyTermination t) {
     return "unknown";
 }
 
+static constexpr std::string_view kGlobalFaultRulePrefix = "__pl_global__:";
+
+static std::string strip_global_fault_prefix(std::string_view rule_id) {
+    if (!rule_id.starts_with(kGlobalFaultRulePrefix)) return std::string(rule_id);
+    std::string_view rest = rule_id.substr(kGlobalFaultRulePrefix.size());
+    size_t colon = rest.find(':');
+    if (colon == std::string_view::npos || colon == 0) return std::string(rule_id);
+    for (size_t i = 0; i < colon; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(rest[i]))) return std::string(rule_id);
+    }
+    return std::string(rest.substr(colon + 1));
+}
+
 static pl::JsonValue activations_to_json(const pl::FaultInjector& fi) {
     pl::JsonValue arr = pl::JsonValue::array();
     for (const auto& a : fi.activations()) {
-        arr.push_back(a.to_json());
+        pl::JsonValue j = a.to_json();
+        j["rule_id"] = strip_global_fault_prefix(a.rule_id);
+        arr.push_back(std::move(j));
     }
     return arr;
 }
@@ -382,12 +528,100 @@ static bool read_text_file(const std::string& path, std::string& out) {
     return true;
 }
 
+static std::atomic<uint64_t> g_tmp_seq{0};
+
 static bool write_text_file(const std::string& path, const std::string& content) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return static_cast<bool>(f);
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        f.flush();
+        if (!f) {
+            f.close();
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        f.close();
+        if (f.fail()) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+#else
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+#endif
+    return true;
 }
+
+class ScopedFileLock {
+public:
+    explicit ScopedFileLock(const std::string& target_path) : lock_path_(target_path + ".lock") {
+#ifdef _WIN32
+        handle_ = CreateFileA(lock_path_.c_str(),
+                              GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr,
+                              OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            locked_ = LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov) != 0;
+        }
+#else
+        fd_ = ::open(lock_path_.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ >= 0) {
+            locked_ = (::flock(fd_, LOCK_EX) == 0);
+        }
+#endif
+    }
+
+    ~ScopedFileLock() {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (locked_) {
+                OVERLAPPED ov{};
+                UnlockFileEx(handle_, 0, 1, 0, &ov);
+            }
+            CloseHandle(handle_);
+        }
+#else
+        if (fd_ >= 0) {
+            if (locked_) (void)::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+#endif
+    }
+
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+
+    [[nodiscard]] bool is_locked() const noexcept { return locked_; }
+
+private:
+    std::string lock_path_;
+    bool locked_{false};
+#ifdef _WIN32
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+#else
+    int fd_{-1};
+#endif
+};
 
 static bool load_fault_state_file(const std::string& path, pl::FaultInjector& fi, std::string& err_msg) {
     std::string raw;
@@ -480,6 +714,273 @@ static bool save_virtual_state_file(const std::string& path, const pl::JsonValue
     pl::JsonValue root = pl::JsonValue::object();
     root["devices"] = arr;
     return write_text_file(path, root.dump(2) + "\n");
+}
+
+static bool looks_like_uri(std::string_view s) {
+    return s.find(':') != std::string_view::npos;
+}
+
+static bool is_valid_virtual_name(std::string_view name) {
+    if (name.empty() || name.size() > 64) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20u || c == 0x7Fu || c == ':' || std::isspace(c)) return false;
+    }
+    return true;
+}
+
+static std::string resolve_virtual_state_path(const CliOptions& opt) {
+    if (!opt.virtual_state_path.empty()) return opt.virtual_state_path;
+    std::string env_path = get_env_var("PL_VIRTUAL_STATE");
+    if (!env_path.empty()) return env_path;
+    return ".pl-virtual-devices.json";
+}
+
+struct ResolvedVirtualDevice {
+    bool is_named{false};
+    std::string name;
+    std::string uri;
+    std::string state_path;
+    bool has_merged_global_faults{false};
+    pl::JsonValue global_fault_snapshot{pl::JsonValue::object()};
+    struct MergedGlobalRule {
+        std::string merged_id;
+        std::string orig_id;
+        uint64_t prior_count{0};
+    };
+    std::vector<MergedGlobalRule> merged_global_rules;
+};
+
+static int resolve_target_or_virtual(const std::string& target,
+                                     const CliOptions& opt,
+                                     const std::shared_ptr<pl::SimulationHub>& hub,
+                                     ResolvedVirtualDevice& out,
+                                     std::string& err_msg,
+                                     std::string& err_code,
+                                     bool preserve_existing_fault_rules = true) {
+    out = ResolvedVirtualDevice{};
+    if (looks_like_uri(target)) {
+        out.is_named = false;
+        out.uri = target;
+        return 0;
+    }
+    const std::string vpath = resolve_virtual_state_path(opt);
+    pl::JsonValue arr = pl::JsonValue::array();
+    std::string verr;
+    {
+        ScopedFileLock lock(vpath);
+        if (!load_virtual_state_file(vpath, arr, verr)) {
+            err_msg = verr;
+            err_code = "SCHEMA_INVALID";
+            return 2;
+        }
+    }
+    const auto& items = arr.as_array();
+    size_t found_idx = items.size();
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (!item.is_object()) continue;
+        auto* nm = item.find("name");
+        auto* id = item.find("id");
+        if ((nm && nm->is_string() && nm->as_string() == target) ||
+            (id && id->is_string() && id->as_string() == target)) {
+            found_idx = i;
+            break;
+        }
+    }
+    if (found_idx >= items.size()) {
+        err_msg = "Virtual device not found: " + target;
+        err_code = "NOT_FOUND";
+        return 1;
+    }
+    const auto& entry = items[found_idx];
+    auto* u = entry.find("uri");
+    if (!u || !u->is_string() || !is_virtual_uri(u->as_string())) {
+        err_msg = "Invalid or non-virtual URI stored for virtual device: " + target;
+        err_code = "SCHEMA_INVALID";
+        return 2;
+    }
+    out.is_named = true;
+    if (auto* nm = entry.find("name"); nm && nm->is_string() && !nm->as_string().empty()) {
+        out.name = nm->as_string();
+    } else {
+        out.name = target;
+    }
+    out.uri = u->as_string();
+    out.state_path = vpath;
+
+    if (hub && hub->reference_printer) {
+        if (auto* ps = entry.find("printer_state"); ps && ps->is_object()) {
+            hub->reference_printer->restore(*ps);
+        }
+    }
+    if (hub && hub->engine) {
+        const bool merge_global = preserve_existing_fault_rules && !opt.fault_state_path.empty();
+        if (merge_global) {
+            out.global_fault_snapshot = hub->engine->faults().snapshot();
+            out.has_merged_global_faults = true;
+        }
+        if (auto* fs = entry.find("faults"); fs && fs->is_object()) {
+            hub->engine->faults().restore(*fs);
+        } else if (merge_global) {
+            hub->engine->faults().clear_rules();
+            hub->engine->faults().clear_activations();
+        }
+        if (merge_global) {
+            const auto* rules_arr = out.global_fault_snapshot.find("rules");
+            const auto* counts_obj = out.global_fault_snapshot.find("counts");
+            if (rules_arr && rules_arr->is_array()) {
+                size_t idx = 0;
+                for (const auto& rj : rules_arr->as_array()) {
+                    auto parsed = pl::FaultRule::from_json(rj);
+                    ++idx;
+                    if (!parsed) continue;
+                    const std::string orig_id = parsed->rule_id;
+                    uint64_t prior_cnt = 0;
+                    if (counts_obj && counts_obj->is_object()) {
+                        if (auto* cv = counts_obj->find(orig_id); cv && cv->is_int() && cv->as_int() > 0) {
+                            prior_cnt = static_cast<uint64_t>(cv->as_int());
+                        }
+                    }
+                    std::string merged_id = std::string(kGlobalFaultRulePrefix) + std::to_string(idx - 1) + ":" + orig_id;
+                    out.merged_global_rules.push_back({merged_id, orig_id, prior_cnt});
+                    if (parsed->max_activations > 0) {
+                        if (prior_cnt >= parsed->max_activations) continue;
+                        parsed->max_activations -= prior_cnt;
+                    }
+                    parsed->rule_id = merged_id;
+                    hub->engine->faults().add_rule(*parsed);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static bool persist_resolved_virtual(const ResolvedVirtualDevice& rv,
+                                     const std::shared_ptr<pl::SimulationHub>& hub,
+                                     bool save_faults = true,
+                                     const pl::JsonValue* override_fault_snap = nullptr) {
+    if (!rv.is_named || rv.state_path.empty()) return true;
+    ScopedFileLock lock(rv.state_path);
+    pl::JsonValue fresh_arr = pl::JsonValue::array();
+    std::string verr;
+    if (!load_virtual_state_file(rv.state_path, fresh_arr, verr)) return false;
+    auto& items = fresh_arr.as_array_mut();
+    size_t match_idx = items.size();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].is_object()) continue;
+        auto* nm = items[i].find("name");
+        auto* id = items[i].find("id");
+        if ((nm && nm->is_string() && nm->as_string() == rv.name) ||
+            (id && id->is_string() && id->as_string() == rv.name)) {
+            match_idx = i;
+            break;
+        }
+    }
+    if (match_idx >= items.size()) {
+        /* Concurrently removed; do not resurrect */
+        return true;
+    }
+    if (hub && hub->reference_printer) {
+        items[match_idx]["printer_state"] = hub->reference_printer->snapshot();
+    }
+    if (save_faults && hub && hub->engine) {
+        items[match_idx]["faults"] = override_fault_snap ? *override_fault_snap : hub->engine->faults().snapshot();
+    }
+    return save_virtual_state_file(rv.state_path, fresh_arr);
+}
+
+static bool split_and_save_fault_states(const ResolvedVirtualDevice& rv,
+                                        const CliOptions& opt,
+                                        const std::shared_ptr<pl::SimulationHub>& hub,
+                                        bool save_named_faults = true,
+                                        bool save_global_faults = true) {
+    if (!hub || !hub->engine) return true;
+    const pl::JsonValue cur = hub->engine->faults().snapshot();
+    bool ok = true;
+
+    if (rv.is_named) {
+        pl::JsonValue named_snap = pl::JsonValue::object();
+        if (auto* rng = cur.find("rng")) named_snap["rng"] = *rng;
+        if (auto* ns = cur.find("next_seq")) named_snap["next_seq"] = *ns;
+        pl::JsonValue n_rules = pl::JsonValue::array();
+        if (auto* ra = cur.find("rules"); ra && ra->is_array()) {
+            for (const auto& rj : ra->as_array()) {
+                auto* rid = rj.find("rule_id");
+                if (rid && rid->is_string() && rid->as_string().starts_with(kGlobalFaultRulePrefix)) continue;
+                n_rules.push_back(rj);
+            }
+        }
+        named_snap["rules"] = std::move(n_rules);
+        pl::JsonValue n_counts = pl::JsonValue::object();
+        if (auto* co = cur.find("counts"); co && co->is_object()) {
+            for (const auto& [k, v] : co->as_object()) {
+                if (std::string_view(k).starts_with(kGlobalFaultRulePrefix)) continue;
+                n_counts[k] = v;
+            }
+        }
+        named_snap["counts"] = std::move(n_counts);
+        pl::JsonValue n_acts = pl::JsonValue::array();
+        if (auto* aa = cur.find("activations"); aa && aa->is_array()) {
+            for (const auto& aj : aa->as_array()) {
+                auto* rid = aj.find("rule_id");
+                if (rid && rid->is_string() && rid->as_string().starts_with(kGlobalFaultRulePrefix)) continue;
+                n_acts.push_back(aj);
+            }
+        }
+        named_snap["activations"] = std::move(n_acts);
+        if (!persist_resolved_virtual(rv, hub, save_named_faults, &named_snap)) ok = false;
+    }
+
+    if (save_global_faults && !opt.fault_state_path.empty()) {
+        if (!rv.is_named || !rv.has_merged_global_faults) {
+            if (!save_fault_state_file(opt.fault_state_path, hub->engine->faults())) ok = false;
+        } else {
+            pl::JsonValue global_snap = rv.global_fault_snapshot;
+            if (!global_snap.is_object()) global_snap = pl::JsonValue::object();
+            if (!global_snap.find("counts") || !global_snap.find("counts")->is_object()) {
+                global_snap["counts"] = pl::JsonValue::object();
+            }
+            if (!global_snap.find("activations") || !global_snap.find("activations")->is_array()) {
+                global_snap["activations"] = pl::JsonValue::array();
+            }
+            int64_t next_seq = 1;
+            if (auto* ns = global_snap.find("next_seq"); ns && ns->is_int() && ns->as_int() >= 1) {
+                next_seq = ns->as_int();
+            }
+            const auto* cur_counts = cur.find("counts");
+            const auto* cur_acts = cur.find("activations");
+            for (const auto& m : rv.merged_global_rules) {
+                if (cur_counts && cur_counts->is_object()) {
+                    if (auto* cv = cur_counts->find(m.merged_id); cv && cv->is_int() && cv->as_int() > 0) {
+                        const int64_t delta = cv->as_int();
+                        int64_t prev = 0;
+                        if (auto* gv = global_snap["counts"].find(m.orig_id); gv && gv->is_int() && gv->as_int() > 0) {
+                            prev = gv->as_int();
+                        }
+                        global_snap["counts"][m.orig_id] = prev + delta;
+                    }
+                }
+            }
+            if (cur_acts && cur_acts->is_array()) {
+                for (const auto& aj : cur_acts->as_array()) {
+                    auto* rid = aj.find("rule_id");
+                    if (!rid || !rid->is_string() || !rid->as_string().starts_with(kGlobalFaultRulePrefix)) continue;
+                    std::string orig_id = strip_global_fault_prefix(rid->as_string());
+                    for (const auto& m : rv.merged_global_rules) {
+                        if (m.merged_id == rid->as_string()) { orig_id = m.orig_id; break; }
+                    }
+                    pl::JsonValue a_copy = aj;
+                    a_copy["rule_id"] = orig_id;
+                    a_copy["seq"] = next_seq++;
+                    global_snap["activations"].push_back(std::move(a_copy));
+                }
+            }
+            global_snap["next_seq"] = next_seq;
+            if (!write_text_file(opt.fault_state_path, global_snap.dump(2) + "\n")) ok = false;
+        }
+    }
+    return ok;
 }
 
 static bool parse_fault_rule_from_json_obj(const pl::JsonValue& obj,
@@ -709,12 +1210,37 @@ int main(int argc, char** argv) {
             print_result(out, opt.json_output, out.dump(2));
             return 0;
         }
-        auto dev = registry.create_from_uri(target);
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        int rrc = resolve_target_or_virtual(target, opt, sim_hub, rv, rerr, rcode, false);
+        if (rrc != 0) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["error"] = rerr;
+            err["error_code"] = rcode;
+            print_result(err, opt.json_output, "ERROR: " + rerr);
+            return rrc;
+        }
+        auto dev = registry.create_from_uri(rv.uri);
         if (!dev) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["error"] = dev.error().message;
             print_result(err, opt.json_output, "ERROR: " + dev.error().message);
             return 1;
+        }
+        if (rv.is_named) {
+            pl::JsonValue rules_arr = pl::JsonValue::array();
+            for (const auto& r : sim_hub->engine->faults().rules()) rules_arr.push_back(r.to_json());
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["device"] = rv.name;
+            out["uri"] = rv.uri;
+            out["printer_state"] = sim_hub->reference_printer->snapshot();
+            out["active_faults"] = std::move(rules_arr);
+            out["identity"] = (*dev)->identity().to_json();
+            print_result(out, opt.json_output, out.dump(2));
+            return 0;
         }
         pl::JsonValue out = (*dev)->identity().to_json();
         print_result(out, opt.json_output, out.dump(2));
@@ -723,21 +1249,36 @@ int main(int argc, char** argv) {
 
     if (cmd == "connect" || cmd == "send" || cmd == "receive" || cmd == "monitor") {
         if (opt.positional.size() < 2) { print_usage(); return 2; }
-        const std::string& uri = opt.positional[1];
+        const std::string& target = opt.positional[1];
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        int rrc = resolve_target_or_virtual(target, opt, sim_hub, rv, rerr, rcode);
+        if (rrc != 0) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["error"] = rerr;
+            err["error_code"] = rcode;
+            print_result(err, opt.json_output, "ERROR: " + rerr);
+            return rrc;
+        }
+        const std::string& uri = rv.uri;
         auto dev = registry.create_from_uri(uri);
         if (!dev) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["error"] = dev.error().message;
+            if (rv.is_named) err["device"] = rv.name;
             print_result(err, opt.json_output, "ERROR: " + dev.error().message);
             return 1;
         }
         auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms));
         if (!op) {
-            (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false;
             err["error"] = op.error().message;
             err["error_code"] = std::string(pl::error_code_name(op.error().code));
+            if (rv.is_named) err["device"] = rv.name;
             err["fault_activations"] = activations_to_json(sim_hub->engine->faults());
             print_result(err, opt.json_output, "ERROR: " + op.error().message);
             return 1;
@@ -747,21 +1288,106 @@ int main(int argc, char** argv) {
         pl::DeviceSession session(**dev, scfg, &diag);
 
         if (cmd == "connect") {
-            (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
+            if (rv.is_named) out["device"] = rv.name;
             out["uri"] = uri;
             out["state"] = std::string(pl::connection_state_name((*dev)->state()));
             out["identity"] = (*dev)->identity().to_json();
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
-            print_result(out, opt.json_output, "Connected to " + uri + " (" + std::string(pl::connection_state_name((*dev)->state())) + ")");
+            std::string label = rv.is_named ? (rv.name + " (" + uri + ")") : uri;
+            print_result(out, opt.json_output, "Connected to " + label + " (" + std::string(pl::connection_state_name((*dev)->state())) + ")");
             (void)(*dev)->close();
             return 0;
         }
         if (cmd == "send") {
-            if (opt.positional.size() < 3) { print_usage(); return 2; }
-            const std::string& payload_str = opt.positional[2];
             if (auto* dg = (*dev)->as_datagram(); dg && !(*dev)->as_stream()) {
+                if (!opt.batch_hex_path.empty()) {
+                    std::ifstream bf(opt.batch_hex_path, std::ios::binary);
+                    if (!bf) {
+                        (void)(*dev)->close();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false;
+                        err["error"] = "Cannot open batch hex file: " + opt.batch_hex_path;
+                        print_result(err, opt.json_output, "ERROR: cannot open batch hex file: " + opt.batch_hex_path);
+                        return 2;
+                    }
+                    std::vector<std::vector<uint8_t>> packets;
+                    std::string line;
+                    size_t line_no = 0;
+                    while (std::getline(bf, line)) {
+                        ++line_no;
+                        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                        size_t start = 0;
+                        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+                        if (start >= line.size()) continue;
+                        std::vector<uint8_t> pkt;
+                        if (!hex_to_bytes_cli(std::string_view(line).substr(start), pkt)) {
+                            (void)(*dev)->close();
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false;
+                            err["error"] = "Invalid hex payload on line " + std::to_string(line_no);
+                            print_result(err, opt.json_output, "ERROR: invalid hex payload on line " + std::to_string(line_no));
+                            return 2;
+                        }
+                        packets.push_back(std::move(pkt));
+                    }
+                    if (packets.empty()) {
+                        (void)(*dev)->close();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false;
+                        err["error"] = "Batch hex file contains no payloads: " + opt.batch_hex_path;
+                        print_result(err, opt.json_output, "ERROR: batch hex file is empty");
+                        return 2;
+                    }
+                    auto wall_start = std::chrono::steady_clock::now();
+                    std::vector<uint8_t> raw_concat;
+                    std::vector<uint8_t> framed_concat;
+                    size_t total_bytes = 0;
+                    size_t sent_count = 0;
+                    for (const auto& pkt : packets) {
+                        std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(pkt.data()), pkt.size());
+                        auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
+                        if (!sr) {
+                            const auto code = sr.error().code;
+                            const std::string msg = sr.error().message;
+                            (void)(*dev)->close();
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false;
+                            err["sent_count"] = static_cast<int64_t>(sent_count);
+                            err["error"] = msg;
+                            err["error_code"] = std::string(pl::error_code_name(code));
+                            print_result(err, opt.json_output, "ERROR: " + msg);
+                            if (code == pl::ErrorCode::InvalidArg || code == pl::ErrorCode::SchemaInvalid) return 2;
+                            if (code == pl::ErrorCode::Unsupported) return 4;
+                            return 1;
+                        }
+                        ++sent_count;
+                        total_bytes += pkt.size();
+                        raw_concat.insert(raw_concat.end(), pkt.begin(), pkt.end());
+                        append_u32_be(framed_concat, static_cast<uint32_t>(pkt.size()));
+                        framed_concat.insert(framed_concat.end(), pkt.begin(), pkt.end());
+                        if (opt.pace_us > 0) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(opt.pace_us));
+                        }
+                    }
+                    auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - wall_start).count();
+                    (void)(*dev)->close();
+                    pl::JsonValue out = pl::JsonValue::object();
+                    out["ok"] = true;
+                    out["sent_count"] = static_cast<int64_t>(sent_count);
+                    out["total_bytes"] = static_cast<int64_t>(total_bytes);
+                    out["sha256"] = pl::TrafficRecorder::sha256_hex(raw_concat);
+                    out["framed_sha256"] = pl::TrafficRecorder::sha256_hex(framed_concat);
+                    out["elapsed_ms"] = static_cast<int64_t>(wall_ms);
+                    print_result(out, opt.json_output,
+                                 "Sent " + std::to_string(sent_count) + " UDP datagrams (" + std::to_string(total_bytes) + " bytes)");
+                    return 0;
+                }
+                if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
+                const std::string& payload_str = opt.positional[2];
                 auto wall_start = std::chrono::steady_clock::now();
                 std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(payload_str.data()), payload_str.size());
                 auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
@@ -777,6 +1403,18 @@ int main(int argc, char** argv) {
                     if (code == pl::ErrorCode::InvalidArg || code == pl::ErrorCode::SchemaInvalid) return 2;
                     if (code == pl::ErrorCode::Unsupported) return 4;
                     return 1;
+                }
+                if (opt.no_reply) {
+                    auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - wall_start).count();
+                    (void)(*dev)->close();
+                    pl::JsonValue out = pl::JsonValue::object();
+                    out["ok"] = true;
+                    out["bytes_sent"] = static_cast<int64_t>(*sr);
+                    out["no_reply"] = true;
+                    out["elapsed_ms"] = static_cast<int64_t>(wall_ms);
+                    print_result(out, opt.json_output, "Sent " + std::to_string(*sr) + " UDP bytes (no-reply)");
+                    return 0;
                 }
                 std::vector<std::byte> rxbuf(4096);
                 auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(opt.timeout_ms));
@@ -814,6 +1452,17 @@ int main(int argc, char** argv) {
                 print_result(out, opt.json_output, reply_str);
                 return 0;
             }
+            if (!opt.batch_hex_path.empty()) {
+                (void)(*dev)->close();
+                const std::string msg = "--batch-hex is only supported for datagram (udp:) transports";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["error"] = msg;
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 2;
+            }
+            if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
+            const std::string& payload_str = opt.positional[2];
             if (!opt.peer.empty()) {
                 (void)(*dev)->close();
                 const std::string msg = "--peer is only supported for datagram (udp:) transports";
@@ -829,10 +1478,11 @@ int main(int argc, char** argv) {
             auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
             auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wall_start).count();
             (void)(*dev)->close();
-            (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
             if (!res) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
+                if (rv.is_named) err["device"] = rv.name;
                 err["error"] = res.error().message;
                 err["error_code"] = std::string(pl::error_code_name(res.error().code));
                 err["elapsed_ms"] = static_cast<int64_t>(wall_ms);
@@ -842,6 +1492,7 @@ int main(int argc, char** argv) {
             }
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
+            if (rv.is_named) out["device"] = rv.name;
             out["reply"] = res->reply;
             out["termination"] = termination_name(res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
@@ -850,6 +1501,142 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (cmd == "receive") {
+            if (auto* dg = (*dev)->as_datagram(); dg && !(*dev)->as_stream()) {
+                if (!opt.has_count && opt.out_jsonl_path.empty()) {
+                    std::vector<std::byte> rxbuf(65536);
+                    auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(opt.timeout_ms));
+                    (void)(*dev)->close();
+                    pl::JsonValue out = pl::JsonValue::object();
+                    out["ok"] = rr.has_value();
+                    if (rr) {
+                        std::vector<uint8_t> raw(reinterpret_cast<const uint8_t*>(rxbuf.data()),
+                                                 reinterpret_cast<const uint8_t*>(rxbuf.data()) + rr->first);
+                        std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+                        out["bytes"] = static_cast<int64_t>(raw.size());
+                        out["text"] = text;
+                        out["payload_hex"] = bytes_to_hex_cli(raw);
+                        out["peer"] = rr->second;
+                        print_result(out, opt.json_output, text);
+                        return 0;
+                    }
+                    out["error"] = rr.error().message;
+                    out["error_code"] = std::string(pl::error_code_name(rr.error().code));
+                    print_result(out, opt.json_output, "ERROR: " + rr.error().message);
+                    return 1;
+                }
+                std::ofstream jf;
+                if (!opt.out_jsonl_path.empty()) {
+                    jf.open(opt.out_jsonl_path, std::ios::binary | std::ios::trunc);
+                    if (!jf) {
+                        (void)(*dev)->close();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false;
+                        err["error"] = "Cannot open --out-jsonl file: " + opt.out_jsonl_path;
+                        print_result(err, opt.json_output, "ERROR: cannot open --out-jsonl file: " + opt.out_jsonl_path);
+                        return 2;
+                    }
+                }
+                const uint32_t target_count = opt.has_count ? opt.count_opt : 1u;
+                const auto overall_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.timeout_ms);
+                auto idle_end = overall_end;
+                std::vector<std::byte> rxbuf(65536);
+                std::vector<uint8_t> raw_concat;
+                std::vector<uint8_t> framed_concat;
+                uint32_t count = 0;
+                size_t total_bytes = 0;
+                bool timed_out = false;
+                while (count < target_count) {
+                    const auto now = std::chrono::steady_clock::now();
+                    auto step_end = (count > 0 && opt.has_idle_timeout_ms) ? std::min(overall_end, idle_end) : overall_end;
+                    if (now >= step_end) {
+                        timed_out = true;
+                        break;
+                    }
+                    auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(step_end - now).count();
+                    if (rem_ms <= 0) rem_ms = 1;
+                    auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(static_cast<uint32_t>(rem_ms)));
+                    if (!rr) {
+                        if (rr.error().code == pl::ErrorCode::Timeout) {
+                            timed_out = true;
+                            break;
+                        }
+                        (void)(*dev)->close();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false;
+                        err["count"] = static_cast<int64_t>(count);
+                        err["error"] = rr.error().message;
+                        err["error_code"] = std::string(pl::error_code_name(rr.error().code));
+                        print_result(err, opt.json_output, "ERROR: " + rr.error().message);
+                        return 1;
+                    }
+                    std::vector<uint8_t> pkt(reinterpret_cast<const uint8_t*>(rxbuf.data()),
+                                             reinterpret_cast<const uint8_t*>(rxbuf.data()) + rr->first);
+                    if (jf.is_open()) {
+                        pl::JsonValue rec = pl::JsonValue::object();
+                        rec["index"] = static_cast<int64_t>(count);
+                        rec["bytes"] = static_cast<int64_t>(pkt.size());
+                        rec["peer"] = rr->second;
+                        rec["payload_hex"] = bytes_to_hex_cli(pkt);
+                        jf << rec.dump() << "\n";
+                        if (!jf) {
+                            (void)(*dev)->close();
+                            jf.close();
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false;
+                            err["count"] = static_cast<int64_t>(count);
+                            err["error"] = "Failed writing --out-jsonl file: " + opt.out_jsonl_path;
+                            err["error_code"] = "IO";
+                            print_result(err, opt.json_output, "ERROR: failed writing --out-jsonl file: " + opt.out_jsonl_path);
+                            return 1;
+                        }
+                    }
+                    raw_concat.insert(raw_concat.end(), pkt.begin(), pkt.end());
+                    append_u32_be(framed_concat, static_cast<uint32_t>(pkt.size()));
+                    framed_concat.insert(framed_concat.end(), pkt.begin(), pkt.end());
+                    total_bytes += pkt.size();
+                    ++count;
+                    if (opt.has_idle_timeout_ms) {
+                        idle_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.idle_timeout_ms);
+                    }
+                }
+                (void)(*dev)->close();
+                if (jf.is_open()) {
+                    jf.flush();
+                    jf.close();
+                    if (!jf) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false;
+                        err["count"] = static_cast<int64_t>(count);
+                        err["error"] = "Failed flushing --out-jsonl file: " + opt.out_jsonl_path;
+                        err["error_code"] = "IO";
+                        print_result(err, opt.json_output, "ERROR: failed flushing --out-jsonl file: " + opt.out_jsonl_path);
+                        return 1;
+                    }
+                }
+                if (count == 0) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false;
+                    err["count"] = 0;
+                    err["expected_count"] = static_cast<int64_t>(target_count);
+                    err["error"] = "Timed out waiting for UDP datagrams";
+                    err["error_code"] = "TIMEOUT";
+                    print_result(err, opt.json_output, "ERROR: Timed out waiting for UDP datagrams");
+                    return 1;
+                }
+                pl::JsonValue out = pl::JsonValue::object();
+                out["ok"] = true;
+                out["count"] = static_cast<int64_t>(count);
+                out["expected_count"] = static_cast<int64_t>(target_count);
+                out["complete"] = (count == target_count);
+                out["timed_out"] = timed_out;
+                out["total_bytes"] = static_cast<int64_t>(total_bytes);
+                out["sha256"] = pl::TrafficRecorder::sha256_hex(raw_concat);
+                out["framed_sha256"] = pl::TrafficRecorder::sha256_hex(framed_concat);
+                print_result(out, opt.json_output,
+                             "Received " + std::to_string(count) + "/" + std::to_string(target_count) +
+                             " UDP datagrams (" + std::to_string(total_bytes) + " bytes)");
+                return (count == target_count || opt.has_idle_timeout_ms) ? 0 : 1;
+            }
             auto* st = (*dev)->as_stream();
             if (!st) { (void)(*dev)->close(); return 4; }
             std::vector<std::byte> buf(4096);
@@ -890,7 +1677,17 @@ int main(int argc, char** argv) {
         std::ifstream f(opt.positional[2], std::ios::binary);
         if (!f) { std::cerr << "Cannot open file: " << opt.positional[2] << "\n"; return 2; }
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        auto dev = registry.create_from_uri(opt.positional[1]);
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        int rrc = resolve_target_or_virtual(opt.positional[1], opt, sim_hub, rv, rerr, rcode);
+        if (rrc != 0) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["error"] = rerr; err["error_code"] = rcode;
+            print_result(err, opt.json_output, "ERROR: " + rerr);
+            return rrc;
+        }
+        auto dev = registry.create_from_uri(rv.uri);
         if (!dev || !(*dev)->open(pl::Deadline::from_ms(opt.timeout_ms))) return 1;
         pl::DeviceSession session(**dev, pl::ProfileSessionConfig{}, &diag);
         pl::BulkDownloadOptions dopts;
@@ -901,9 +1698,11 @@ int main(int argc, char** argv) {
         auto res = session.bulk_download(hdr, std::span<const std::byte>(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()),
                                          dopts, pl::Deadline::from_ms(opt.timeout_ms));
         (void)(*dev)->close();
+        (void)persist_resolved_virtual(rv, sim_hub, opt.fault_state_path.empty());
         if (!res) return 1;
         pl::JsonValue out = pl::JsonValue::object();
         out["ok"] = true;
+        if (rv.is_named) out["device"] = rv.name;
         out["bytes_sent"] = static_cast<int64_t>(res->bytes_sent);
         out["chunks_sent"] = static_cast<int64_t>(res->chunks_sent);
         print_result(out, opt.json_output, "Downloaded " + std::to_string(res->bytes_sent) + " bytes in " + std::to_string(res->chunks_sent) + " chunks");
@@ -1019,15 +1818,27 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    /* Subcommands: record & replay are live; virtual/fault remain pre-1.0 stubs */
+    /* Subcommands: record, replay, named virtual devices, and fault injection */
     if (cmd == "record") {
         if (opt.positional.size() < 2) { print_usage(); return 2; }
         const std::string& out_path = opt.positional[1];
-        const std::string uri = opt.positional.size() >= 3 ? opt.positional[2] : "sim-tcp:192.0.2.10:9100";
+        const std::string target = opt.positional.size() >= 3 ? opt.positional[2] : "sim-tcp:192.0.2.10:9100";
         const uint64_t sim_seed = 42;
 
         pl::DiagnosticsBus rec_diag(1024);
         auto rec_hub = pl::SimulationHub::create_default(sim_seed);
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        int rrc = resolve_target_or_virtual(target, opt, rec_hub, rv, rerr, rcode, false);
+        if (rrc != 0) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record";
+            err["error"] = rerr; err["error_code"] = rcode;
+            print_result(err, opt.json_output, "ERROR: " + rerr);
+            return rrc;
+        }
+        const std::string& uri = rv.uri;
         pl::ProviderRegistry rec_reg(rec_diag);
         register_all_builtin_providers(rec_reg, rec_hub);
         if (!opt.plugin_path.empty()) {
@@ -1134,7 +1945,7 @@ int main(int argc, char** argv) {
 
         pl::SessionMetadata meta;
         meta.format_version = 1;
-        meta.target_uri = uri;
+        meta.target_uri = rv.is_named ? rv.name : uri;
         meta.profile_id = opt.profile_id;
         meta.sim_seed = sim_seed;
         meta.sdk_version = pl_sdk_version();
@@ -1153,6 +1964,7 @@ int main(int argc, char** argv) {
         out["ok"] = true;
         out["command"] = "record";
         out["file"] = out_path;
+        if (rv.is_named) out["device"] = rv.name;
         out["uri"] = uri;
         out["profile_id"] = opt.profile_id;
         out["sim_seed"] = static_cast<int64_t>(sim_seed);
@@ -1202,9 +2014,21 @@ int main(int argc, char** argv) {
             return 3;
         }
 
-        const std::string uri = opt.positional.size() >= 3 ? opt.positional[2] : loaded->meta.target_uri;
+        const std::string target = opt.positional.size() >= 3 ? opt.positional[2] : loaded->meta.target_uri;
         pl::DiagnosticsBus rep_diag(1024);
         auto rep_hub = pl::SimulationHub::create_default(loaded->meta.sim_seed);
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        int rrc = resolve_target_or_virtual(target, opt, rep_hub, rv, rerr, rcode, false);
+        if (rrc != 0) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "replay";
+            err["error"] = rerr; err["error_code"] = rcode;
+            print_result(err, opt.json_output, "ERROR: " + rerr);
+            return rrc;
+        }
+        const std::string& uri = rv.uri;
         pl::ProviderRegistry rep_reg(rep_diag);
         register_all_builtin_providers(rep_reg, rep_hub);
         if (!opt.plugin_path.empty()) {
@@ -1284,6 +2108,7 @@ int main(int argc, char** argv) {
         out["ok"] = true;
         out["command"] = "replay";
         out["file"] = in_path;
+        if (rv.is_named) out["device"] = rv.name;
         out["uri"] = uri;
         out["entries_verified"] = static_cast<int64_t>(loaded->entries.size());
         out["exchanges_replayed"] = static_cast<int64_t>(pairs.size());
@@ -1315,10 +2140,12 @@ int main(int argc, char** argv) {
                     if (d.is_virtual) devices.push_back(d.to_json());
                 }
             }
+            const std::string vpath = resolve_virtual_state_path(opt);
             pl::JsonValue custom = pl::JsonValue::array();
-            if (!opt.virtual_state_path.empty()) {
-                std::string verr;
-                if (!load_virtual_state_file(opt.virtual_state_path, custom, verr)) {
+            std::string verr;
+            {
+                ScopedFileLock lock(vpath);
+                if (!load_virtual_state_file(vpath, custom, verr)) {
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "virtual"; err["error"] = verr;
                     print_result(err, opt.json_output, "ERROR: " + verr);
@@ -1329,6 +2156,7 @@ int main(int argc, char** argv) {
             out["ok"] = true;
             out["command"] = "virtual";
             out["action"] = "list";
+            out["virtual_state"] = vpath;
             out["devices"] = std::move(devices);
             out["custom_devices"] = std::move(custom);
             print_result(out, opt.json_output, out.dump(2));
@@ -1338,7 +2166,7 @@ int main(int argc, char** argv) {
             if (opt.positional.size() < 3) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "virtual";
-                err["error"] = "Usage: pl-cli virtual create <sim-uri> [--name <name>] [--virtual-state <path>]";
+                err["error"] = "Usage: pl-cli virtual create <sim-uri> [--name <name>] [--serial <sn>] [--firmware <v>] [--set <k=v>]... [--paper-out] [--cover-open] [--virtual-state <path>]";
                 print_result(err, opt.json_output, "ERROR: missing virtual device URI");
                 return 2;
             }
@@ -1348,6 +2176,13 @@ int main(int argc, char** argv) {
                 err["ok"] = false; err["command"] = "virtual"; err["uri"] = uri;
                 err["error"] = "virtual create refuses non-virtual/physical URI: " + uri;
                 print_result(err, opt.json_output, "ERROR: virtual create refuses non-virtual URI: " + uri);
+                return 2;
+            }
+            if (!opt.name_opt.empty() && !is_valid_virtual_name(opt.name_opt)) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "virtual"; err["name"] = opt.name_opt;
+                err["error"] = "Invalid virtual device name (must be 1..64 printable non-whitespace chars without ':'): " + opt.name_opt;
+                print_result(err, opt.json_output, "ERROR: invalid virtual device name: " + opt.name_opt);
                 return 2;
             }
             auto dev = registry.create_from_uri(uri);
@@ -1369,26 +2204,75 @@ int main(int argc, char** argv) {
             }
             pl::JsonValue ident = (*dev)->identity().to_json();
             (void)(*dev)->close();
-            std::string entry_id = opt.name_opt.empty() ? uri : opt.name_opt;
-            if (!opt.virtual_state_path.empty()) {
+
+            pl::ReferenceLabelPrinter printer(opt.serial_opt.empty() ? "PLREF-000001" : opt.serial_opt);
+            if (!opt.firmware_opt.empty()) {
+                pl::JsonValue snap = printer.snapshot();
+                snap["firmware_version"] = opt.firmware_opt;
+                printer.restore(snap);
+            }
+            for (const auto& [k, v] : opt.set_vars) {
+                printer.set_variable(k, v);
+            }
+            if (opt.paper_out_opt) printer.set_paper_out(true);
+            if (opt.cover_open_opt) printer.set_cover_open(true);
+            pl::JsonValue pstate = printer.snapshot();
+            pl::FaultInjector fresh_faults(42ull ^ 0xA5A5A5A5ull);
+
+            const std::string vpath = resolve_virtual_state_path(opt);
+            std::string entry_id = opt.name_opt;
+            {
+                ScopedFileLock lock(vpath);
                 pl::JsonValue arr = pl::JsonValue::array();
                 std::string verr;
-                if (!load_virtual_state_file(opt.virtual_state_path, arr, verr)) {
+                if (!load_virtual_state_file(vpath, arr, verr)) {
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "virtual"; err["error"] = verr;
                     print_result(err, opt.json_output, "ERROR: " + verr);
                     return 2;
                 }
-                entry_id = opt.name_opt.empty() ? ("virt-" + std::to_string(arr.as_array().size() + 1)) : opt.name_opt;
+                if (!entry_id.empty()) {
+                    for (const auto& item : arr.as_array()) {
+                        if (!item.is_object()) continue;
+                        auto* id = item.find("id");
+                        auto* nm = item.find("name");
+                        if ((id && id->is_string() && id->as_string() == entry_id) ||
+                            (nm && nm->is_string() && nm->as_string() == entry_id)) {
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false; err["command"] = "virtual"; err["name"] = entry_id;
+                            err["error"] = "Virtual device already exists: " + entry_id;
+                            print_result(err, opt.json_output, "ERROR: virtual device already exists: " + entry_id);
+                            return 2;
+                        }
+                    }
+                } else {
+                    for (size_t idx = 1; ; ++idx) {
+                        std::string cand = "virt-" + std::to_string(idx);
+                        bool used = false;
+                        for (const auto& item : arr.as_array()) {
+                            if (!item.is_object()) continue;
+                            auto* id = item.find("id");
+                            auto* nm = item.find("name");
+                            if ((id && id->is_string() && id->as_string() == cand) ||
+                                (nm && nm->is_string() && nm->as_string() == cand)) {
+                                used = true;
+                                break;
+                            }
+                        }
+                        if (!used) { entry_id = std::move(cand); break; }
+                    }
+                }
                 pl::JsonValue entry = pl::JsonValue::object();
                 entry["id"] = entry_id;
-                entry["name"] = opt.name_opt.empty() ? entry_id : opt.name_opt;
+                entry["name"] = entry_id;
                 entry["uri"] = uri;
+                entry["printer_state"] = pstate;
+                entry["faults"] = fresh_faults.snapshot();
                 arr.push_back(std::move(entry));
-                if (!save_virtual_state_file(opt.virtual_state_path, arr)) {
+                if (!save_virtual_state_file(vpath, arr)) {
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "virtual";
-                    err["error"] = "Failed to save virtual state file: " + opt.virtual_state_path;
+                    err["error"] = "Failed to save virtual state file: " + vpath;
                     print_result(err, opt.json_output, "ERROR: failed to save virtual state file");
                     return 1;
                 }
@@ -1398,53 +2282,61 @@ int main(int argc, char** argv) {
             out["command"] = "virtual";
             out["action"] = "create";
             out["id"] = entry_id;
+            out["name"] = entry_id;
             out["uri"] = uri;
+            out["virtual_state"] = vpath;
+            out["printer_state"] = std::move(pstate);
             out["identity"] = std::move(ident);
             print_result(out, opt.json_output, "Created virtual device " + entry_id + " (" + uri + ")");
             return 0;
         }
         if (sub == "remove") {
-            if (opt.positional.size() < 3 || opt.virtual_state_path.empty()) {
+            if (opt.positional.size() < 3) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "virtual";
-                err["error"] = "Usage: pl-cli virtual remove <id_or_uri> --virtual-state <path>";
-                print_result(err, opt.json_output, "ERROR: virtual remove requires <id_or_uri> and --virtual-state <path>");
+                err["error"] = "Usage: pl-cli virtual remove <name_or_id_or_uri> [--virtual-state <path>]";
+                print_result(err, opt.json_output, "ERROR: virtual remove requires <name_or_id_or_uri>");
                 return 2;
             }
             const std::string& target = opt.positional[2];
-            pl::JsonValue arr = pl::JsonValue::array();
-            std::string verr;
-            if (!load_virtual_state_file(opt.virtual_state_path, arr, verr)) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "virtual"; err["error"] = verr;
-                print_result(err, opt.json_output, "ERROR: " + verr);
-                return 2;
-            }
-            pl::JsonValue kept = pl::JsonValue::array();
-            bool removed = false;
-            for (const auto& item : arr.as_array()) {
-                bool match = false;
-                if (item.is_object()) {
-                    if (auto* id = item.find("id"); id && id->is_string() && id->as_string() == target) match = true;
-                    if (auto* u = item.find("uri"); u && u->is_string() && u->as_string() == target) match = true;
-                    if (auto* nm = item.find("name"); nm && nm->is_string() && nm->as_string() == target) match = true;
+            const std::string vpath = resolve_virtual_state_path(opt);
+            {
+                ScopedFileLock lock(vpath);
+                pl::JsonValue arr = pl::JsonValue::array();
+                std::string verr;
+                if (!load_virtual_state_file(vpath, arr, verr)) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "virtual"; err["error"] = verr;
+                    print_result(err, opt.json_output, "ERROR: " + verr);
+                    return 2;
                 }
-                if (match) removed = true;
-                else kept.push_back(item);
-            }
-            if (!removed) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "virtual"; err["target"] = target;
-                err["error"] = "Virtual device not found: " + target;
-                print_result(err, opt.json_output, "ERROR: virtual device not found: " + target);
-                return 1;
-            }
-            if (!save_virtual_state_file(opt.virtual_state_path, kept)) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "virtual";
-                err["error"] = "Failed to save virtual state file: " + opt.virtual_state_path;
-                print_result(err, opt.json_output, "ERROR: failed to save virtual state file");
-                return 1;
+                pl::JsonValue kept = pl::JsonValue::array();
+                bool removed = false;
+                for (const auto& item : arr.as_array()) {
+                    bool match = false;
+                    if (item.is_object()) {
+                        if (auto* id = item.find("id"); id && id->is_string() && id->as_string() == target) match = true;
+                        if (auto* u = item.find("uri"); u && u->is_string() && u->as_string() == target) match = true;
+                        if (auto* nm = item.find("name"); nm && nm->is_string() && nm->as_string() == target) match = true;
+                    }
+                    if (match) removed = true;
+                    else kept.push_back(item);
+                }
+                if (!removed) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "virtual"; err["target"] = target;
+                    err["error_code"] = "NOT_FOUND";
+                    err["error"] = "Virtual device not found: " + target;
+                    print_result(err, opt.json_output, "ERROR: virtual device not found: " + target);
+                    return 1;
+                }
+                if (!save_virtual_state_file(vpath, kept)) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "virtual";
+                    err["error"] = "Failed to save virtual state file: " + vpath;
+                    print_result(err, opt.json_output, "ERROR: failed to save virtual state file");
+                    return 1;
+                }
             }
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
@@ -1472,6 +2364,20 @@ int main(int argc, char** argv) {
         }
         const std::string& sub = opt.positional[1];
         if (sub == "list") {
+            std::string list_dev = !opt.device_opt.empty() ? opt.device_opt : (opt.positional.size() >= 3 ? opt.positional[2] : "");
+            ResolvedVirtualDevice rv;
+            if (!list_dev.empty()) {
+                std::string rerr;
+                std::string rcode;
+                int rrc = resolve_target_or_virtual(list_dev, opt, sim_hub, rv, rerr, rcode, false);
+                if (rrc != 0) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault"; err["device"] = list_dev;
+                    err["error"] = rerr; err["error_code"] = rcode;
+                    print_result(err, opt.json_output, "ERROR: " + rerr);
+                    return rrc;
+                }
+            }
             pl::JsonValue scenarios = pl::JsonValue::array();
             std::ostringstream human;
             for (const auto& s : kScenarios) {
@@ -1486,6 +2392,7 @@ int main(int argc, char** argv) {
             out["ok"] = true;
             out["command"] = "fault";
             out["action"] = "list";
+            if (rv.is_named) out["device"] = rv.name;
             out["scenarios"] = std::move(scenarios);
             out["active_rules"] = std::move(rules_arr);
             out["activations"] = activations_to_json(sim_hub->engine->faults());
@@ -1505,11 +2412,49 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (sub == "clear") {
+            std::string clr_dev = !opt.device_opt.empty() ? opt.device_opt : (opt.positional.size() >= 3 ? opt.positional[2] : "");
+            if (!clr_dev.empty()) {
+                ResolvedVirtualDevice rv;
+                std::string rerr;
+                std::string rcode;
+                int rrc = resolve_target_or_virtual(clr_dev, opt, sim_hub, rv, rerr, rcode, false);
+                if (rrc != 0) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault"; err["device"] = clr_dev;
+                    err["error"] = rerr; err["error_code"] = rcode;
+                    print_result(err, opt.json_output, "ERROR: " + rerr);
+                    return rrc;
+                }
+                if (!rv.is_named) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault";
+                    err["error"] = "fault clear --device expects a named virtual device, not a URI: " + clr_dev;
+                    print_result(err, opt.json_output, "ERROR: fault clear --device expects a named virtual device");
+                    return 2;
+                }
+                sim_hub->engine->faults().clear_rules();
+                sim_hub->engine->faults().clear_activations();
+                if (!persist_resolved_virtual(rv, sim_hub, true)) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault";
+                    err["error"] = "Failed to save virtual state file: " + rv.state_path;
+                    print_result(err, opt.json_output, "ERROR: failed to save virtual state file");
+                    return 1;
+                }
+                pl::JsonValue out = pl::JsonValue::object();
+                out["ok"] = true;
+                out["command"] = "fault";
+                out["action"] = "clear";
+                out["device"] = rv.name;
+                out["active_rules"] = 0;
+                print_result(out, opt.json_output, "Cleared fault rules on virtual device " + rv.name);
+                return 0;
+            }
             if (opt.fault_state_path.empty()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "fault";
-                err["error"] = "fault clear requires --fault-state <path>";
-                print_result(err, opt.json_output, "ERROR: fault clear requires --fault-state <path>");
+                err["error"] = "fault clear requires --device <name> or --fault-state <path>";
+                print_result(err, opt.json_output, "ERROR: fault clear requires --device <name> or --fault-state <path>");
                 return 2;
             }
             sim_hub->engine->faults().clear_rules();
@@ -1594,16 +2539,71 @@ int main(int argc, char** argv) {
             if (opt.has_limit_bytes) rule.limit_bytes = opt.limit_bytes;
             if (opt.has_max_activations) rule.max_activations = opt.max_activations;
 
-            if (!opt.uri_opt.empty() && !is_virtual_uri(opt.uri_opt)) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "fault"; err["uri"] = opt.uri_opt;
-                err["error"] = "One-shot fault inject refuses non-virtual/physical URI: " + opt.uri_opt;
-                print_result(err, opt.json_output, "ERROR: fault inject refuses non-virtual URI: " + opt.uri_opt);
-                return 2;
+            std::string fault_target;
+            bool attach_to_named = false;
+            if (!opt.device_opt.empty()) {
+                fault_target = opt.device_opt;
+                attach_to_named = true;
+            } else if (!opt.uri_opt.empty() && !looks_like_uri(opt.uri_opt)) {
+                fault_target = opt.uri_opt;
+                attach_to_named = (opt.command_opt.empty() && opt.action_opt.empty());
+            } else if (opt.fault_file_path.empty() && opt.positional.size() >= 4) {
+                fault_target = opt.positional[3];
+                attach_to_named = true;
+            } else if (!opt.fault_file_path.empty() && opt.positional.size() >= 3) {
+                fault_target = opt.positional[2];
+                attach_to_named = true;
+            }
+
+            std::string exec_uri = opt.uri_opt;
+            ResolvedVirtualDevice rv;
+            bool has_one_shot_target = false;
+            if (!fault_target.empty()) {
+                if (looks_like_uri(fault_target)) {
+                    if (!is_virtual_uri(fault_target)) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "fault"; err["uri"] = fault_target;
+                        err["error"] = "One-shot fault inject refuses non-virtual/physical URI: " + fault_target;
+                        print_result(err, opt.json_output, "ERROR: fault inject refuses non-virtual URI: " + fault_target);
+                        return 2;
+                    }
+                    exec_uri = fault_target;
+                    has_one_shot_target = (!opt.command_opt.empty() || !opt.action_opt.empty() || !opt.uri_opt.empty());
+                } else {
+                    std::string rerr;
+                    std::string rcode;
+                    int rrc = resolve_target_or_virtual(fault_target, opt, sim_hub, rv, rerr, rcode, false);
+                    if (rrc != 0) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "fault"; err["device"] = fault_target;
+                        err["error"] = rerr; err["error_code"] = rcode;
+                        print_result(err, opt.json_output, "ERROR: " + rerr);
+                        return rrc;
+                    }
+                    exec_uri = rv.uri;
+                    has_one_shot_target = (!opt.command_opt.empty() || !opt.action_opt.empty());
+                }
+            } else if (!exec_uri.empty()) {
+                if (!is_virtual_uri(exec_uri)) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault"; err["uri"] = exec_uri;
+                    err["error"] = "One-shot fault inject refuses non-virtual/physical URI: " + exec_uri;
+                    print_result(err, opt.json_output, "ERROR: fault inject refuses non-virtual URI: " + exec_uri);
+                    return 2;
+                }
+                has_one_shot_target = true;
             }
 
             sim_hub->engine->faults().add_rule(rule);
-            if (!save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults())) {
+            if (attach_to_named && rv.is_named) {
+                if (!persist_resolved_virtual(rv, sim_hub, true)) {
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "fault";
+                    err["error"] = "Failed to save virtual state file: " + rv.state_path;
+                    print_result(err, opt.json_output, "ERROR: failed to save virtual state file");
+                    return 1;
+                }
+            } else if (!save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults())) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "fault";
                 err["error"] = "Failed to save fault state file: " + opt.fault_state_path;
@@ -1619,9 +2619,13 @@ int main(int argc, char** argv) {
             out["kind"] = static_cast<int64_t>(rule.kind);
             out["rule"] = rule.to_json();
             out["active_rules"] = static_cast<int64_t>(sim_hub->engine->faults().rules().size());
+            if (rv.is_named) {
+                out["device"] = rv.name;
+                out["uri"] = rv.uri;
+            }
 
-            if (!opt.uri_opt.empty()) {
-                out["uri"] = opt.uri_opt;
+            if (has_one_shot_target && !exec_uri.empty()) {
+                out["uri"] = exec_uri;
                 bool op_ok = false;
                 std::string reply_str;
                 std::string term_str;
@@ -1629,7 +2633,7 @@ int main(int argc, char** argv) {
                 std::string err_str;
                 std::string err_code_str;
 
-                auto dev = registry.create_from_uri(opt.uri_opt);
+                auto dev = registry.create_from_uri(exec_uri);
                 if (!dev) {
                     err_str = dev.error().message;
                     err_code_str = std::string(pl::error_code_name(dev.error().code));
@@ -1689,7 +2693,7 @@ int main(int argc, char** argv) {
                         op_ok = true;
                     }
                 }
-                (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+                (void)split_and_save_fault_states(rv, opt, sim_hub, attach_to_named && rv.is_named, !(attach_to_named && rv.is_named));
                 out["operation_ok"] = op_ok;
                 out["reply"] = reply_str;
                 out["termination"] = term_str;
@@ -1727,7 +2731,18 @@ int main(int argc, char** argv) {
                 print_result(out, opt.json_output, "ERROR: provision associate requires <ssid>");
                 return 2;
             }
-            auto dev = registry.create_from_uri(opt.positional[1]);
+            ResolvedVirtualDevice rv;
+            std::string rerr;
+            std::string rcode;
+            int rrc = resolve_target_or_virtual(opt.positional[1], opt, sim_hub, rv, rerr, rcode);
+            if (rrc != 0) {
+                out["ok"] = false;
+                out["error"] = rerr;
+                out["error_code"] = rcode;
+                print_result(out, opt.json_output, out.dump(2));
+                return rrc;
+            }
+            auto dev = registry.create_from_uri(rv.uri);
             if (!dev) {
                 out["ok"] = false;
                 out["error"] = dev.error().message;
@@ -1738,7 +2753,7 @@ int main(int argc, char** argv) {
             }
             auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms));
             if (!op) {
-                (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+                (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
                 out["ok"] = false;
                 out["error"] = op.error().message;
                 out["error_code"] = std::string(pl::error_code_name(op.error().code));
@@ -1774,7 +2789,7 @@ int main(int argc, char** argv) {
             }
             auto r = mgmt->query(qname, args, pl::Deadline::from_ms(opt.timeout_ms));
             (void)(*dev)->close();
-            (void)save_fault_state_file(opt.fault_state_path, sim_hub->engine->faults());
+            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
             if (!r) {
                 out["ok"] = false;
                 out["error"] = r.error().message;
