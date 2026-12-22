@@ -32,7 +32,7 @@
  * PeripheralLink CLI (`pl-cli`).
  * Exit codes:
  *   0 = OK
- *   1 = General / runtime / I/O error
+ *   1 = General / runtime / I/O error (including command and UDP reply timeouts)
  *   2 = Usage / argument / schema error (including UDP send_to non-peer refusal without accept_any_peer)
  *   3 = Verification / conformance failure
  *   4 = Unsupported / blocked on host
@@ -207,7 +207,7 @@ void print_usage() {
               << "    [--probe-port <p>] [--probe-max-hosts <n>] [--probe-timeout <ms>]\n"
               << "  inspect <uri|provider_kind>  Inspect provider schema or device descriptor\n"
               << "  connect <uri>                Connect to target URI and report capabilities\n"
-              << "  send <uri> <command>         Send a PLDL/line command or UDP datagram ([--peer <host:port>]; exit 2 on non-peer refusal)\n"
+              << "  send <uri> <command>         Send a PLDL/line command or UDP datagram ([--peer <host:port>]; exit 1 on timeout/no reply, exit 2 on non-peer refusal)\n"
               << "  receive <uri>                Read pending bytes from target stream\n"
               << "  monitor <uri> [ms]           Monitor unsolicited status lines\n"
               << "  download <uri> <file>        Paced 1 KB chunked binary download\n"
@@ -223,7 +223,7 @@ void print_usage() {
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
               << "Exit codes:\n"
               << "  0  OK\n"
-              << "  1  General / runtime / I/O error\n"
+              << "  1  General / runtime / I/O error (including command and UDP reply timeouts)\n"
               << "  2  Usage / argument / schema error (including UDP send_to non-peer refusal without accept_any_peer)\n"
               << "  3  Verification / conformance failure\n"
               << "  4  Unsupported / blocked on host\n";
@@ -762,6 +762,7 @@ int main(int argc, char** argv) {
             if (opt.positional.size() < 3) { print_usage(); return 2; }
             const std::string& payload_str = opt.positional[2];
             if (auto* dg = (*dev)->as_datagram(); dg && !(*dev)->as_stream()) {
+                auto wall_start = std::chrono::steady_clock::now();
                 std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(payload_str.data()), payload_str.size());
                 auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
                 if (!sr) {
@@ -777,18 +778,40 @@ int main(int argc, char** argv) {
                     if (code == pl::ErrorCode::Unsupported) return 4;
                     return 1;
                 }
-                std::string reply_str;
                 std::vector<std::byte> rxbuf(4096);
-                auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(std::min<uint32_t>(opt.timeout_ms, 250u)));
-                if (rr) {
-                    reply_str.assign(reinterpret_cast<const char*>(rxbuf.data()), rr->first);
-                }
+                auto rr = dg->recv_from(rxbuf, pl::Deadline::from_ms(opt.timeout_ms));
+                auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - wall_start).count();
                 (void)(*dev)->close();
+                if (!rr) {
+                    const auto code = rr.error().code;
+                    std::string msg;
+                    if (code == pl::ErrorCode::Timeout) {
+                        msg = "Timed out waiting for UDP reply after " + std::to_string(opt.timeout_ms) +
+                              " ms (no reply received)";
+                    } else if (!rr.error().message.empty()) {
+                        msg = rr.error().message;
+                    } else {
+                        msg = "UDP receive failed (" + std::string(pl::error_code_name(code)) + ")";
+                    }
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false;
+                    err["bytes_sent"] = static_cast<int64_t>(*sr);
+                    err["error"] = msg;
+                    err["error_code"] = std::string(pl::error_code_name(code));
+                    err["timeout_ms"] = static_cast<int64_t>(opt.timeout_ms);
+                    err["elapsed_ms"] = static_cast<int64_t>(wall_ms);
+                    print_result(err, opt.json_output, "ERROR: " + msg);
+                    return 1;
+                }
+                std::string reply_str(reinterpret_cast<const char*>(rxbuf.data()), rr->first);
                 pl::JsonValue out = pl::JsonValue::object();
                 out["ok"] = true;
                 out["bytes_sent"] = static_cast<int64_t>(*sr);
                 out["reply"] = reply_str;
-                print_result(out, opt.json_output, reply_str.empty() ? ("Sent " + std::to_string(*sr) + " bytes") : reply_str);
+                out["peer"] = rr->second;
+                out["elapsed_ms"] = static_cast<int64_t>(wall_ms);
+                print_result(out, opt.json_output, reply_str);
                 return 0;
             }
             if (!opt.peer.empty()) {
