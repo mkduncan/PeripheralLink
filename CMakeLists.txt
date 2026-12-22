@@ -373,8 +373,3 @@ write_basic_package_version_file(
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
-install(FILES
-    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfig.cmake
-    ${CMAKE_CURRENT_BINARY_DIR}/PeripheralLinkConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PeripheralLink
-)
