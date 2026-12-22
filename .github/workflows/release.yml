@@ -579,6 +579,9 @@ jobs:
           P_ARCHIVES=(plugin-dl/*.tar.gz)
           test "${#P_ARCHIVES[@]}" -eq 1
           python3 repo-scripts/scripts/verify_packaged_sdk.py --archive "${ARCHIVES[0]}" --plugin-archive "${P_ARCHIVES[0]}" --platform "${{ matrix.platform }}"
+          ARC_BASE="$(basename "${ARCHIVES[0]}")"
+          python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE"
+          python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE" --self-test
       - name: Verify Unpacked Release Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -590,6 +593,9 @@ jobs:
           $pArchives = @(Get-ChildItem -Path "plugin-dl" -Filter "*.zip")
           if ($pArchives.Count -ne 1) { throw "Expected exactly 1 plugin .zip archive in plugin-dl, got $($pArchives.Count)" }
           python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --plugin-archive $pArchives[0].FullName --platform "${{ matrix.platform }}"
+          $arcBase = $archives[0].Name
+          python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase
+          python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase --self-test
 
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
@@ -675,135 +681,24 @@ jobs:
             fi
           fi
           export TODAY_UTC TARGET_VER ENFORCE_PUBLISH_DATE
-          python3 - <<'PY'
-          import os, re
-          tag = os.environ["GITHUB_REF_NAME"]
-          ver = tag.lstrip("v")
-          sha = os.environ["GITHUB_SHA"]
-          ci_url = os.environ["CI_URL"]
-          today_utc = os.environ["TODAY_UTC"]
-          target_ver = os.environ["TARGET_VER"]
-          assert ci_url and ci_url.strip(), "Release gate failed: missing ci_url"
-          if os.environ["ENFORCE_PUBLISH_DATE"] == "true":
-              changelog = open("CHANGELOG.md", encoding="utf-8").read()
-              m_cl = re.search(rf"^## \[{re.escape(target_ver)}\] - (\d{{4}}-\d{{2}}-\d{{2}})", changelog, re.MULTILINE)
-              assert m_cl, f"CHANGELOG.md missing dated section for {target_ver}"
-              assert m_cl.group(1) == today_utc, (
-                  f"CHANGELOG.md [{target_ver}] date {m_cl.group(1)} != UTC publication date {today_utc}"
-              )
-          ci_match = re.search(r"/actions/runs/(\d+)", ci_url)
-          assert ci_match, f"Could not parse run ID from ci_url={ci_url!r}"
-          ci_run_id = ci_match.group(1)
-          import json, shutil, subprocess
-          cov_dir = "/tmp/sdk-release-cov"
-          shutil.rmtree(cov_dir, ignore_errors=True)
-          subprocess.check_call([
-              "gh", "run", "download", ci_run_id,
-              "-R", os.environ["GITHUB_REPOSITORY"],
-              "-n", "sdk-llvm-cov-report",
-              "-D", cov_dir,
-          ])
-          cov = json.load(open(f"{cov_dir}/coverage-summary.json", encoding="utf-8"))
-          tot = cov["data"][0]["totals"]
-          unit_cnt = cov["unit_profraw_count"]
-          kvm_cnt = cov["kvm_profraw_count"]
-          ctest_passed = cov["ctest_passed"]
-          ctest_total = cov["ctest_total"]
-          np_cov = cov["native_providers"]
-          for req_p in ("usb_provider.cpp", "bluetooth_provider.cpp", "wifi_provider.cpp", "serial_provider.cpp"):
-              assert req_p in np_cov and np_cov[req_p]["covered_lines"] > 0, f"Missing coverage for {req_p}"
-          cov_line = (
-              f"- **Merged Coverage (exact commit `{sha[:7]}`, {ci_url}):** "
-              f"`{tot['lines']['percent']:.2f}%` lines (`{tot['lines']['covered']}/{tot['lines']['count']}`), "
-              f"`{tot['regions']['percent']:.2f}%` regions (`{tot['regions']['covered']}/{tot['regions']['count']}`), "
-              f"`{tot['functions']['percent']:.2f}%` functions (`{tot['functions']['covered']}/{tot['functions']['count']}`), "
-              f"`{tot['branches']['percent']:.2f}%` branches (`{tot['branches']['covered']}/{tot['branches']['count']}`) "
-              f"(`{unit_cnt}` unit + `{kvm_cnt}` KVM native `.profraw` files; "
-              f"`usb_provider.cpp` `{np_cov['usb_provider.cpp']['line_percent']:.2f}%`, "
-              f"`bluetooth_provider.cpp` `{np_cov['bluetooth_provider.cpp']['line_percent']:.2f}%`, "
-              f"`wifi_provider.cpp` `{np_cov['wifi_provider.cpp']['line_percent']:.2f}%`, "
-              f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
-          )
-          delta_lines = tot['lines']['percent'] - 84.56
-          import glob
-          baseline_sizes = {
-              "windows-x64.zip": 4425539,
-              "linux-x64.tar.gz": 3484884,
-              "macos-arm64.tar.gz": 2297178,
-          }
-          size_parts = []
-          for suffix, old_sz in baseline_sizes.items():
-              matches = sorted(glob.glob(f"dist/peripherallink-*-{suffix}"))
-              assert len(matches) == 1, f"Expected 1 archive for {suffix}, got {matches}"
-              new_sz = os.path.getsize(matches[0])
-              diff_b = new_sz - old_sz
-              pct = (diff_b / old_sz) * 100.0
-              plat_label = suffix.split(".")[0]
-              size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
-          size_line = (
-              "- **Archive sizes vs `v0.6.0`:** "
-              + "; ".join(size_parts)
-              + ".\n"
-          )
-          reg_line = (
-              f"- **Regressions:** `linux-x64` and `windows-x64` archive sizes grow vs `v0.6.0` due to static C/C++ runtime linking (`-static-libgcc -static-libstdc++` on `ubuntu-22.04` and static `/MT` on Windows) for `ubuntu-22.04` and `windows-2022` portability; line coverage delta vs `v0.6.0` is `{delta_lines:+.2f}` percentage points (`{tot['lines']['covered']}` vs `12223` covered lines across `{tot['lines']['count']}` vs `14454` instrumented lines). No test or ABI regressions.\n\n"
-          )
-          cmp_line = (
-              "### Comparison vs `v0.6.0`\n"
-              f"- **Merged line coverage delta vs `v0.6.0` (`be0a019`, `84.56%`, `12223/14454`, `50752855254`):** `{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
-              + size_line
-              + "- **Oldest-supported-runner archive verification:** `verify-package` unpacks and runs packaged `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (`PACKAGED_ARCHIVE_VERIFY_OK`) on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15` (`-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3`) in this release workflow before publishing. GitHub Actions rejected `macos-14` at `0s` (`The configuration 'macos-14-arm64-us-default' is not supported`; recorded in `docs/VERIFICATION.md`), so `macos-15` is the oldest supported free macOS arm64 runner.\n"
-              "- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `v0.6.0` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
-              f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `SBOM_COMPONENTS_COMPLETE_OK`.\n"
-              + reg_line
-          )
-          notes = (
-              f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
-              "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, and device profiles/schemas.\n\n"
-              "### Changed behaviour\n"
-              "- **Static C/C++ runtime linking in release archives:** `linux-x64` release archives are built on `ubuntu-22.04` (glibc 2.35 base) with `-static-libgcc -static-libstdc++` across `pl-cli`, `pl-mcp-server`, and `peripherallink_jni` (eliminating `libstdc++.so.6` and `libgcc_s.so.1` runtime dependencies), and `windows-x64` release archives are built with static `/MT` (eliminating `MSVCP140.dll` and `VCRUNTIME140.dll` dependencies). Archive sizes increase vs `v0.6.0` as listed below. No CLI flags, exit codes, wire formats, or C/C++ API defaults changed since `v0.6.0`.\n\n"
-              "### Verified Release Gate & Sibling Pins\n"
-              f"- **CI Run (exact `main` commit `{sha}`):** {ci_url}\n"
-              "### Pinned Sibling Repositories (`siblings.lock`)\n"
-              f"  - `mkduncan/PeripheralLink-Contract`: `{os.environ['CT_TAG']}` (`{os.environ['CT_SHA']}`)\n"
-              f"  - `mkduncan/PeripheralLink-Virtualization`: `{os.environ['VT_TAG']}` (`{os.environ['VT_SHA']}`)\n"
-              f"  - `mkduncan/PeripheralLink-Provider-Rfc2217`: `{os.environ['RF_TAG']}` (`{os.environ['RF_SHA']}`)\n"
-              "- **Companion `PeripheralLink-Virtualization` `v0.5.2` Rig Runs (`6f063ab`, pinned `SDK v0.6.0` `be0a019`):** "
-              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771663890`, "
-              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771664019`, "
-              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771664022`, "
-              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50771663989`, "
-              "Release `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50780850508`.\n"
-              "- **Companion `PeripheralLink-Virtualization` `main` `pl_vnet` SDK UDP V3 Runs (`cd7db87`):** "
-              "CI `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113908`, "
-              "Linux KVM & TCG `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113889`, "
-              "Windows Hosted `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113915`, "
-              "Windows KVM `https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50743113756`.\n\n"
-              + cov_line
-              + cmp_line
-              + "### Extension ABI v1/v2 Compatibility\n"
-              "- `PlUsbEndpointVTableV1` in `include/pl/extension_abi.h` is **unchanged** from `v0.1.2`.\n"
-              "- Cancel-aware USB endpoint signatures (`PlCancelCheckFn cancel_fn, void* cancel_ctx`) are added as a **new table**, `PlUsbEndpointVTableV2` (`PL_EXTENSION_ABI_VERSION_V2 = 2`), appended as `usb_vtable_v2` on `PlProviderDescriptorV1`.\n"
-              "- **Behavior of `v0.1.2` plugins:** `ProviderRegistry::load_plugin()` probes ABI v2 first and automatically retries ABI v1 (`PL_EXTENSION_ABI_VERSION_V1 = 1`) on `PL_ERR_VERSION_MISMATCH`, copying strictly `out_descriptor->struct_size` bytes. Plugins compiled against `v0.1.2` continue working unchanged; unsupported ABI versions are refused with `VersionMismatch`.\n\n"
-              "### Verified Fidelity Labels (Per Path)\n"
-              "- **Linux native USB (`usbfs`):** **V4** on `dummy_hcd` (control/bulk 1..4096 B + ZLP, timeout, cancellation, interrupt OUT/IN + timeout on `hid` `0x1209:0x0003`, alternate settings `0->1->0` + invalid alt rejection + bidirectional bulk frame on CDC ECM `0x1209:0x0007`, and mid-transfer UDC unplug returning `ErrorCode::DeviceRemoved`; `sslb`, `printer`, `acm`, `hid`, `ecm`); `unverified` otherwise.\n"
-              "- **Windows native USB (`winusb.dll`, dynamic):** **V4** strictly on `PeripheralLink-Virtualization`'s `pl_vusb` devnode (`0x1209:0x0004` under `ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\`, control/bulk 1..4096 B + ZLP, timeout, `WinUsb_AbortPipe`+`CancelIoEx` cancellation, `5/5` hosted + `5/5` guest with `comp_fail=0` in `PeripheralLink-Virtualization` `v0.5.0` `fb398fb` using pinned `SDK v0.5.0` `6cd891a`, 10-trial repeat proof `10/10` fixed vs `1/10` passed / `9/10` failed reverted recorded in `PeripheralLink-Virtualization/docs/VERIFICATION.md`); `unverified` otherwise (live non-`pl_vusb` WinUSB device checked in the KVM guest `50655039591` only: `other_native_live_checked=1`, `live_other_planted_v4_rejected=true`; plus a 5-node injected device tree check `other_native_injected_checked=4`, `planted_v4_rejected=true`).\n"
-              "- **Linux native Bluetooth (`AF_BLUETOOTH` RFCOMM/L2CAP):** **V3** on `hci_vhci` (unified across both repositories to match `PeripheralLink-Virtualization`); `unverified` otherwise.\n"
-              "- **Linux native Wi-Fi (`nl80211` + SDK UDP):** **V4** on `mac80211_hwsim` (discovery, status, scan; association refused by default with `PermissionDenied`; opt-in `allow_explicit_associate` associates via ephemeral `wpa_supplicant` without touching host profiles; UDP payload exchange runs through the SDK UDP provider bound to `wlan1` via `SO_BINDTODEVICE`, with invalid-interface negative check and rising `wlan1` RX/TX counters); `unverified` otherwise (verified on `wifi:lo`).\n"
-              "- **Serial:** **V3** over Linux PTY (`/dev/pts/*`), macOS PTY (`/dev/ttys*`, `PTY_SERIAL_OK`, `OK media.darkness=29`, and `REAL_RECORD_REPLAY_OK transport=pty`), Linux `pl_vtty` on `6.6.165` LTS and `6.12.123` LTS (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY; clean unload logged; Ubuntu `6.8` ran module C runtime test only, not the SDK test), and Windows `pl_vserial` (single `COM3` plus null-modem pair DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data with `--single` failing on an unpaired COM port in both KVM `50655039591` and hosted `windows-2025` `50655039593`, using pinned `SDK v0.5.0` `6cd891a` in `PeripheralLink-Virtualization` `v0.5.0` `fb398fb`; note `pl_vserial` is UMDF user-mode so kernel Driver Verifier does not apply to it); `unverified` on physical hardware.\n"
-              "- **Ethernet / IP:** **V3** over Linux two-namespace `veth` and Windows `pl_vnet` NetAdapterCx (`PeripheralLink-Virtualization` `cd7db87`: hosted `50743113915` & KVM `50743113756`, `SDK_PL_VNET_UDP_V3_OK packets=4 bytes=1816`, `VNET_ADAPTER_STATS_OK`, DV `0x001209bb`, `0` bugchecks); **V2** loopback TCP and **V2** loopback UDP across Windows/Linux/macOS (default peer filtering verified in all 9 CI platform jobs; opt-in `?accept_any_peer=1`; `bind_interface` refused outside Linux with `PL_ERR_UNSUPPORTED`).\n"
-              "- **Out-of-tree RFC 2217 plugin (`v0.2.3`):** **V3** against `ser2net` PTY in `PeripheralLink-Provider-Rfc2217` `v0.2.3` (`c9e54bc`) CI (run `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50684850774`, release `https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217/actions/runs/50691785800`, `27/27` plus `sdk_loader_rejects_missing_plugin` through `ProviderRegistry::load_plugin()` for both `v0.1.2` ABI v1 headers and pinned `SDK v0.5.1` `5b63ba7` headers), plus real `pl-cli record`/`replay` effect checks over RFC 2217 on Linux, Windows, and macOS in SDK CI.\n"
-              "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
-              "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
-              "### Packages, Integrity & Notes\n"
-              "- **Included Binaries & Packages:** `windows-x64`, `linux-x64`, and `macos-arm64` archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni` (`.dll`/`.so`/`.dylib`), `bindings/java/src/`, static SDK & Contract libraries, CMake packages, public headers (`include/pl/*`, `include/pl_contract/*`), profiles, and schemas.\n"
-              "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json` from `siblings.lock`, archive hashes, and `dumpbin`/`ldd`/`otool` dependency capture), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
-              "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Java JNI compiles `--release 8` bytecode (`javac 17.0.21.1`) and is verified at runtime on Windows (Eclipse Temurin `17`, `11`, and `8` x64) as well as Linux and macOS (Temurin `17`, plus local OpenJDK 21 in `docs/VERIFICATION.md`). `pl_vserial`/`pl_vhid`/`pl_vnet`/`pl_vusb` release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
-              "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
-          )
-          with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
-              f.write(notes)
-          PY
+          CI_RUN_ID="$(python3 -c 'import os, re; u=os.environ["CI_URL"]; m=re.search(r"/actions/runs/(\d+)", u); assert m, f"Bad CI_URL: {u}"; print(m.group(1))')"
+          rm -rf /tmp/sdk-release-cov
+          gh run download "$CI_RUN_ID" -R "${{ github.repository }}" -n sdk-llvm-cov-report -D /tmp/sdk-release-cov
+          GEN_EXTRA=()
+          if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
+            GEN_EXTRA=(--enforce-publish-date)
+          fi
+          python3 scripts/generate_release_notes.py \
+            --repo-root . \
+            --dist-dir dist \
+            --coverage-json /tmp/sdk-release-cov/coverage-summary.json \
+            --tag "${GITHUB_REF_NAME}" \
+            --commit "${GITHUB_SHA}" \
+            --ci-url "${CI_URL}" \
+            --out /tmp/release-notes.md \
+            --sdk-repo "${{ github.repository }}" \
+            --today-utc "${TODAY_UTC}" \
+            ${GEN_EXTRA[@]+"${GEN_EXTRA[@]}"}
           EXTRA_DATE_ARGS=()
           if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
             EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TODAY_UTC}")
@@ -817,6 +712,7 @@ jobs:
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
             --repo mkduncan/PeripheralLink-Contract
+          python3 scripts/check_version_freshness.py --readme README.md --notes /tmp/release-notes.md --repo-root . --online
           cp /tmp/release-notes.md dist/release-notes-preview.md
       - name: Publish GitHub Pre-Release (on Version Tag)
         if: startsWith(github.ref, 'refs/tags/v')

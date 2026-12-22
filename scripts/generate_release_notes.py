@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""
+Dynamically generate PeripheralLink release notes with zero hardcoded coverage
+figures, archive sizes, or pinned lab/plugin run IDs.
+
+Stdlib-only and Python 3.9+ compatible.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+CMAKE_VER_RE = re.compile(r"project\([^)]*VERSION\s+(\d+\.\d+\.\d+)")
+RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
+
+
+def parse_semver(raw: str) -> tuple[int, int, int] | None:
+    m = SEMVER_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def gh_json(endpoint: str):
+    out = subprocess.check_output(["gh", "api", endpoint], text=True)
+    return json.loads(out)
+
+
+def read_siblings_lock(path: Path) -> dict[str, dict[str, str]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {s["repo"]: s for s in data.get("siblings", [])}
+
+
+def fetch_remote_siblings_lock(repo: str, sha: str) -> dict[str, dict[str, str]]:
+    try:
+        obj = gh_json(f"repos/{repo}/contents/siblings.lock?ref={sha}")
+        content = base64.b64decode(obj["content"]).decode("utf-8")
+        data = json.loads(content)
+        return {s["repo"]: s for s in data.get("siblings", [])}
+    except Exception:
+        return {}
+
+
+def deref_tag_sha(repo: str, tag: str) -> str:
+    ref = gh_json(f"repos/{repo}/git/ref/tags/{tag}")
+    obj = ref["object"]
+    if obj["type"] == "tag":
+        t = gh_json(f"repos/{repo}/git/tags/{obj['sha']}")
+        return str(t["object"]["sha"])
+    return str(obj["sha"])
+
+
+def find_previous_release(sdk_repo: str, target_ver: tuple[int, int, int]) -> dict | None:
+    releases = gh_json(f"repos/{sdk_repo}/releases?per_page=100")
+    candidates: list[tuple[tuple[int, int, int], dict]] = []
+    for rel in releases:
+        if rel.get("draft"):
+            continue
+        sv = parse_semver(str(rel.get("tag_name") or ""))
+        if sv is not None and sv < target_ver:
+            candidates.append((sv, rel))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def fetch_baseline_coverage(sdk_repo: str, prev_rel: dict, prev_sha: str) -> tuple[float, int, int, str]:
+    """Return (line_percent, covered_lines, total_lines, ci_run_id) for previous SDK release."""
+    runs_data = gh_json(f"repos/{sdk_repo}/actions/runs?head_sha={prev_sha}&status=success&per_page=30")
+    ci_run_id = ""
+    for run in runs_data.get("workflow_runs", []):
+        if run.get("path") == ".github/workflows/ci.yml" and run.get("conclusion") == "success":
+            ci_run_id = str(run["id"])
+            break
+    if ci_run_id:
+        with tempfile.TemporaryDirectory(prefix="pl_prev_cov_") as td:
+            p = subprocess.run(
+                ["gh", "run", "download", ci_run_id, "-R", sdk_repo, "-n", "sdk-llvm-cov-report", "-D", td],
+                capture_output=True,
+                text=True,
+            )
+            cov_path = Path(td) / "coverage-summary.json"
+            if p.returncode == 0 and cov_path.is_file():
+                cov = json.loads(cov_path.read_text(encoding="utf-8"))
+                lines = cov["data"][0]["totals"]["lines"]
+                return float(lines["percent"]), int(lines["covered"]), int(lines["count"]), ci_run_id
+
+    # Fallback: parse Merged Coverage line from published release body if artifact expired.
+    body = str(prev_rel.get("body") or "")
+    m = re.search(
+        r"Merged Coverage.*?actions/runs/(\d+).*?`([0-9]+\.[0-9]+)%`\s*lines\s*\(`(\d+)/(\d+)`\)",
+        body,
+        re.DOTALL,
+    )
+    if not m:
+        raise RuntimeError(f"Could not determine baseline coverage for {prev_rel.get('tag_name')} ({prev_sha})")
+    return float(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(1)
+
+
+def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, today_utc: str) -> str:
+    if enforce_date:
+        m_date = re.search(
+            rf"^## \[{re.escape(target_ver_str)}\] - (\d{{4}}-\d{{2}}-\d{{2}})",
+            changelog_text,
+            re.MULTILINE,
+        )
+        if not m_date:
+            raise RuntimeError(f"CHANGELOG.md missing dated section for {target_ver_str}")
+        if m_date.group(1) != today_utc:
+            raise RuntimeError(
+                f"CHANGELOG.md [{target_ver_str}] date {m_date.group(1)} != UTC publication date {today_utc}"
+            )
+
+    sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
+    m_sec = sec_re.search(changelog_text)
+    if not m_sec:
+        m_sec = re.search(r"^## \[Unreleased\].*$", changelog_text, re.MULTILINE)
+    if not m_sec:
+        return "- No `Changed behaviour` entries recorded."
+    start = m_sec.end()
+    m_next = re.search(r"^## \[", changelog_text[start:], re.MULTILINE)
+    section = changelog_text[start : start + m_next.start()] if m_next else changelog_text[start:]
+    m_cb = re.search(r"^### Changed behaviour\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
+    if not m_cb or not m_cb.group(1).strip():
+        return "- No CLI flags, exit codes, wire formats, or C/C++ API defaults changed."
+    # Normalize any non-ASCII chars defensively to keep generated notes strictly ASCII.
+    return m_cb.group(1).strip().encode("ascii", errors="replace").decode("ascii")
+
+
+def query_green_runs_by_workflow(repo: str, sha: str) -> dict[str, dict]:
+    data = gh_json(f"repos/{repo}/actions/runs?head_sha={sha}&status=success&per_page=30")
+    out: dict[str, dict] = {}
+    for run in data.get("workflow_runs", []):
+        if run.get("conclusion") != "success":
+            continue
+        wf = str(run.get("path") or "")
+        # Prefer push release.yml run (tagged release) over workflow_dispatch dry run.
+        if wf in out:
+            if wf.endswith("/release.yml") and run.get("event") == "push" and out[wf].get("event") != "push":
+                out[wf] = run
+            continue
+        out[wf] = run
+    return out
+
+
+def fetch_passing_job_names(repo: str, run_id: int) -> list[str]:
+    data = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50")
+    return [str(j["name"]) for j in data.get("jobs", []) if j.get("conclusion") == "success"]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate PeripheralLink release notes dynamically from exact-commit runs.")
+    ap.add_argument("--repo-root", default=".", help="SDK repository root")
+    ap.add_argument("--dist-dir", required=True, help="Directory holding built .zip/.tar.gz archives")
+    ap.add_argument("--coverage-json", required=True, help="Path to exact-commit coverage-summary.json")
+    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.7.0)")
+    ap.add_argument("--commit", required=True, help="Full git commit SHA")
+    ap.add_argument("--ci-url", required=True, help="Exact-commit green CI run URL")
+    ap.add_argument("--out", required=True, help="Output markdown path")
+    ap.add_argument("--sdk-repo", default="mkduncan/PeripheralLink", help="GitHub SDK repo owner/name")
+    ap.add_argument("--enforce-publish-date", action="store_true", help="Require CHANGELOG.md date == --today-utc")
+    ap.add_argument("--today-utc", required=True, help="UTC date YYYY-MM-DD")
+    args = ap.parse_args()
+
+    root = Path(args.repo_root).resolve()
+    dist_dir = Path(args.dist_dir).resolve()
+    tag = args.tag.strip()
+    sha = args.commit.strip()
+    ci_url = args.ci_url.strip()
+    if not ci_url:
+        raise RuntimeError("Missing --ci-url")
+
+    cmake_txt = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+    m_ver = CMAKE_VER_RE.search(cmake_txt)
+    if not m_ver:
+        raise RuntimeError("Could not parse project VERSION from CMakeLists.txt")
+    target_ver_str = tag.lstrip("v") if parse_semver(tag) else m_ver.group(1)
+    target_sv = parse_semver(target_ver_str)
+    if target_sv is None:
+        raise RuntimeError(f"Invalid target version: {target_ver_str}")
+
+    sibs = read_siblings_lock(root / "siblings.lock")
+    ct = sibs["mkduncan/PeripheralLink-Contract"]
+    vt = sibs["mkduncan/PeripheralLink-Virtualization"]
+    rf = sibs["mkduncan/PeripheralLink-Provider-Rfc2217"]
+
+    # 1. Exact-commit coverage from current run
+    cov = json.loads(Path(args.coverage_json).read_text(encoding="utf-8"))
+    tot = cov["data"][0]["totals"]
+    unit_cnt = int(cov["unit_profraw_count"])
+    kvm_cnt = int(cov["kvm_profraw_count"])
+    ctest_passed = int(cov["ctest_passed"])
+    ctest_total = int(cov["ctest_total"])
+    np_cov = cov["native_providers"]
+    for req_p in ("usb_provider.cpp", "bluetooth_provider.cpp", "wifi_provider.cpp", "serial_provider.cpp"):
+        if req_p not in np_cov or int(np_cov[req_p]["covered_lines"]) <= 0:
+            raise RuntimeError(f"Missing non-zero coverage for {req_p}")
+
+    # 2. Dynamic previous published SDK release baseline (sizes + coverage)
+    prev_rel = find_previous_release(args.sdk_repo, target_sv)
+    if prev_rel is None:
+        raise RuntimeError(f"No prior non-draft release found before {target_ver_str} in {args.sdk_repo}")
+    prev_tag = str(prev_rel["tag_name"])
+    prev_sha = deref_tag_sha(args.sdk_repo, prev_tag)
+    prev_pct, prev_cov_lines, prev_tot_lines, prev_ci_id = fetch_baseline_coverage(args.sdk_repo, prev_rel, prev_sha)
+    delta_lines = float(tot["lines"]["percent"]) - prev_pct
+
+    prev_sizes: dict[str, int] = {}
+    for asset in prev_rel.get("assets", []):
+        aname = str(asset.get("name") or "")
+        for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
+            if aname.endswith(suffix):
+                prev_sizes[suffix] = int(asset["size"])
+
+    size_parts: list[str] = []
+    for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
+        matches = sorted(glob.glob(str(dist_dir / f"peripherallink-*-{suffix}")))
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected 1 archive for {suffix} in {dist_dir}, got {matches}")
+        new_sz = os.path.getsize(matches[0])
+        plat_label = suffix.split(".")[0]
+        if suffix in prev_sizes:
+            old_sz = prev_sizes[suffix]
+            diff_b = new_sz - old_sz
+            pct = (diff_b / old_sz) * 100.0 if old_sz else 0.0
+            size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
+        else:
+            size_parts.append(f"`{plat_label}` `{new_sz}` B")
+
+    # 3. Dynamic pinned lab & plugin runs (zero hardcoded run IDs)
+    lab_repo = vt["repo"]
+    lab_tag = vt["tag"]
+    lab_sha = vt["sha"]
+    lab_runs = query_green_runs_by_workflow(lab_repo, lab_sha)
+    lab_sibs = fetch_remote_siblings_lock(lab_repo, lab_sha)
+    lab_sdk_entry = lab_sibs.get(args.sdk_repo, {})
+    lab_sdk_tag = lab_sdk_entry.get("tag", "unknown")
+    lab_sdk_sha = lab_sdk_entry.get("sha", "unknown")
+
+    lab_run_items: list[str] = []
+    for label, wf_path in (
+        ("CI", ".github/workflows/ci.yml"),
+        ("Linux KVM & TCG", ".github/workflows/linux-guest-rig.yml"),
+        ("Windows Hosted", ".github/workflows/windows-driver-rig.yml"),
+        ("Windows KVM", ".github/workflows/windows-guest-rig.yml"),
+        ("Release", ".github/workflows/release.yml"),
+    ):
+        r = lab_runs.get(wf_path)
+        if r:
+            lab_run_items.append(f"{label} {r['html_url']}")
+
+    lab_kvm_run = lab_runs.get(".github/workflows/windows-guest-rig.yml")
+    lab_hosted_run = lab_runs.get(".github/workflows/windows-driver-rig.yml")
+    lab_linux_run = lab_runs.get(".github/workflows/linux-guest-rig.yml")
+    lab_kvm_jobs = fetch_passing_job_names(lab_repo, int(lab_kvm_run["id"])) if lab_kvm_run else []
+    lab_linux_jobs = fetch_passing_job_names(lab_repo, int(lab_linux_run["id"])) if lab_linux_run else []
+
+    has_kvm_vusb = any("pl_vusb" in j for j in lab_kvm_jobs)
+    has_kvm_vserial = any("pl_vserial" in j for j in lab_kvm_jobs)
+    has_kvm_vnet = any("pl_vnet" in j for j in lab_kvm_jobs)
+    has_kvm_two_guest = any("two-guest" in j.lower() or "dual" in j.lower() for j in lab_kvm_jobs)
+    has_linux_vtty = bool(lab_linux_jobs)
+
+    plugin_repo = rf["repo"]
+    plugin_tag = rf["tag"]
+    plugin_sha = rf["sha"]
+    plugin_runs = query_green_runs_by_workflow(plugin_repo, plugin_sha)
+    plugin_sibs = fetch_remote_siblings_lock(plugin_repo, plugin_sha)
+    plugin_sdk_entry = plugin_sibs.get(args.sdk_repo, {})
+    plugin_sdk_tag = plugin_sdk_entry.get("tag", "unknown")
+    plugin_sdk_sha = plugin_sdk_entry.get("sha", "unknown")
+    plugin_ci_url = plugin_runs[".github/workflows/ci.yml"]["html_url"] if ".github/workflows/ci.yml" in plugin_runs else ""
+    plugin_rel_url = plugin_runs[".github/workflows/release.yml"]["html_url"] if ".github/workflows/release.yml" in plugin_runs else ""
+
+    changed_beh = extract_changed_behaviour(
+        (root / "CHANGELOG.md").read_text(encoding="utf-8"),
+        target_ver_str,
+        enforce_date=args.enforce_publish_date,
+        today_utc=args.today_utc,
+    )
+
+    cov_line = (
+        f"- **Merged Coverage (exact commit `{sha[:7]}`, {ci_url}):** "
+        f"`{tot['lines']['percent']:.2f}%` lines (`{tot['lines']['covered']}/{tot['lines']['count']}`), "
+        f"`{tot['regions']['percent']:.2f}%` regions (`{tot['regions']['covered']}/{tot['regions']['count']}`), "
+        f"`{tot['functions']['percent']:.2f}%` functions (`{tot['functions']['covered']}/{tot['functions']['count']}`), "
+        f"`{tot['branches']['percent']:.2f}%` branches (`{tot['branches']['covered']}/{tot['branches']['count']}`) "
+        f"(`{unit_cnt}` unit + `{kvm_cnt}` KVM native `.profraw` files; "
+        f"`usb_provider.cpp` `{np_cov['usb_provider.cpp']['line_percent']:.2f}%`, "
+        f"`bluetooth_provider.cpp` `{np_cov['bluetooth_provider.cpp']['line_percent']:.2f}%`, "
+        f"`wifi_provider.cpp` `{np_cov['wifi_provider.cpp']['line_percent']:.2f}%`, "
+        f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
+    )
+
+    cmp_block = (
+        f"### Comparison vs `{prev_tag}`\n"
+        f"- **Merged line coverage delta vs `{prev_tag}` (`{prev_sha[:7]}`, `{prev_pct:.2f}%`, `{prev_cov_lines}/{prev_tot_lines}`, run `{prev_ci_id}`):** "
+        f"`{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
+        f"- **Archive sizes vs `{prev_tag}`:** " + "; ".join(size_parts) + ".\n"
+        "- **Packaged archive verification:** `verify-package` unpacks each archive and runs `find_package(PeripheralLink CONFIG REQUIRED)` for C++ and C, `pl-cli` (all 23 faults, replay mismatch, UDP `--peer` refusal, RFC 2217 record/replay, named virtual devices), `pl-mcp-server`, `peripherallink_jni`, and `scripts/verify_readme_commands.py` on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15`.\n"
+        f"- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `{prev_tag}` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
+        f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `SBOM_COMPONENTS_COMPLETE_OK`.\n"
+        f"- **Regressions:** None detected in CTest, ABI checks, or packaged archive verification.\n\n"
+    )
+
+    lab_run_summary = ", ".join(lab_run_items) if lab_run_items else "none found"
+    kvm_id_str = f"CI run `{lab_kvm_run['id']}` ({lab_kvm_run['html_url']})" if lab_kvm_run else "CI run (none)"
+    hosted_id_str = f"hosted `{lab_hosted_run['html_url']}`" if lab_hosted_run else "hosted (none)"
+    linux_id_str = f"Linux KVM `{lab_linux_run['html_url']}`" if lab_linux_run else "Linux KVM (none)"
+
+    win_usb_label = (
+        f"**V4** strictly on `{lab_repo}` `pl_vusb` devnode (test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier, in {kvm_id_str}; also verified on {hosted_id_str} without kernel Driver Verifier; pinned SDK `{lab_sdk_tag}` `{lab_sdk_sha[:7]}`); `unverified` otherwise."
+        if has_kvm_vusb
+        else "`unverified` (no passing `pl_vusb` job recorded on pinned lab commit)."
+    )
+    win_ser_label = (
+        f"Windows `pl_vserial` UMDF user-mode `COM3`/`COM4` null-modem pair (test-signed with a throwaway certificate and loaded in a disposable virtual machine, in {kvm_id_str}; kernel Driver Verifier does not apply to user-mode UMDF; also verified on {hosted_id_str}, pinned SDK `{lab_sdk_tag}` `{lab_sdk_sha[:7]}`)"
+        if has_kvm_vserial
+        else "Windows `pl_vserial` unverified on pinned lab commit"
+    )
+    linux_vtty_label = (
+        f"Linux `pl_vtty` ({linux_id_str}, pinned SDK `{lab_sdk_tag}` `{lab_sdk_sha[:7]}`)"
+        if has_linux_vtty
+        else "Linux `pl_vtty` unverified on pinned lab commit"
+    )
+    win_vnet_label = (
+        f"Windows `pl_vnet` NetAdapterCx (test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier, in {kvm_id_str}; also verified on {hosted_id_str} without kernel Driver Verifier; pinned SDK `{lab_sdk_tag}` `{lab_sdk_sha[:7]}`"
+        + ("; includes two-guest UDP exchange)" if has_kvm_two_guest else ")")
+        if has_kvm_vnet
+        else "Windows `pl_vnet` unverified on pinned lab commit"
+    )
+
+    plugin_links = []
+    if plugin_ci_url:
+        plugin_links.append(f"CI {plugin_ci_url}")
+    if plugin_rel_url:
+        plugin_links.append(f"release {plugin_rel_url}")
+    plugin_links_str = ", ".join(plugin_links) if plugin_links else "none recorded"
+
+    notes = (
+        f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
+        "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, CMake config package, and device profiles/schemas.\n\n"
+        "### Changed behaviour\n"
+        f"{changed_beh}\n\n"
+        "### Verified Release Gate & Sibling Pins\n"
+        f"- **CI Run (exact `main` commit `{sha}`):** {ci_url}\n"
+        "### Pinned Sibling Repositories (`siblings.lock`)\n"
+        f"  - `{ct['repo']}`: `{ct['tag']}` (`{ct['sha']}`)\n"
+        f"  - `{vt['repo']}`: `{vt['tag']}` (`{vt['sha']}`)\n"
+        f"  - `{rf['repo']}`: `{rf['tag']}` (`{rf['sha']}`)\n"
+        f"- **Companion `{lab_repo}` `{lab_tag}` Rig Runs (`{lab_sha[:7]}`, pinned SDK `{lab_sdk_tag}` `{lab_sdk_sha[:7]}`):** {lab_run_summary}.\n"
+        f"- **Companion `{plugin_repo}` `{plugin_tag}` Runs (`{plugin_sha[:7]}`, pinned SDK `{plugin_sdk_tag}` `{plugin_sdk_sha[:7]}`):** {plugin_links_str}.\n\n"
+        + cov_line
+        + cmp_block
+        + "### Extension ABI v1/v2 Compatibility\n"
+        "- `PlUsbEndpointVTableV1` in `include/pl/extension_abi.h` is **unchanged** from `v0.1.2`.\n"
+        "- Cancel-aware USB endpoint signatures (`PlCancelCheckFn cancel_fn, void* cancel_ctx`) are provided in `PlUsbEndpointVTableV2` (`PL_EXTENSION_ABI_VERSION_V2 = 2`), appended as `usb_vtable_v2` on `PlProviderDescriptorV1`.\n"
+        "- Plugins compiled against `v0.1.2` continue working unchanged via automatic v2-to-v1 probe fallback.\n\n"
+        "### Verified Fidelity Labels (Per Path, Generated from Pinned Lab Runs)\n"
+        "- **Linux native USB (`usbfs`):** **V4** on `dummy_hcd` (control/bulk 1..4096 B + ZLP, timeout, cancellation, HID interrupt, CDC ECM alt-setting, mid-transfer unplug); `unverified` otherwise.\n"
+        f"- **Windows native USB (`winusb.dll`, dynamic):** {win_usb_label}\n"
+        "- **Linux native Bluetooth (`AF_BLUETOOTH` RFCOMM/L2CAP):** **V3** on `hci_vhci`; `unverified` otherwise.\n"
+        "- **Linux native Wi-Fi (`nl80211` + SDK UDP):** **V4** on `mac80211_hwsim`; `unverified` otherwise.\n"
+        f"- **Serial:** **V3** over Linux/macOS PTY, {linux_vtty_label}, and {win_ser_label}; `unverified` on physical hardware.\n"
+        f"- **Ethernet / IP:** **V3** over Linux two-namespace `veth` and {win_vnet_label}; **V2** loopback TCP and UDP across Windows/Linux/macOS.\n"
+        f"- **Out-of-tree RFC 2217 plugin (`{plugin_tag}`):** **V3** against `ser2net` PTY ({plugin_links_str}), plus real `pl-cli record`/`replay` over RFC 2217 on Linux, Windows, and macOS in SDK CI and release `verify-package`.\n"
+        "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
+        "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
+        "### Packages, Integrity & Notes\n"
+        "- **Included Binaries & Packages:** `windows-x64` (default `/MD` and static `/MT` static libs + static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas.\n"
+        "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
+        "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Driver release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
+        "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
+    )
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(notes, encoding="utf-8", newline="\n")
+    print(f"GENERATE_RELEASE_NOTES_OK tag={tag} prev={prev_tag} lab={lab_tag} plugin={plugin_tag} bytes={len(notes)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

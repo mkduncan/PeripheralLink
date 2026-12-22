@@ -1268,6 +1268,68 @@ def _verify_packaged_cmake_consumers(extract_dir: Path, platform: str, require_w
     return errs
 
 
+def _verify_packaged_named_virtuals(cli_path: Path, extract_dir: Path) -> list[str]:
+    errs: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_virt_") as td:
+        vstate = Path(td) / "devices.json"
+
+        def _vrun(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return _run_cli_proc(cli_path, extract_dir, ["--json", "--virtual-state", str(vstate)] + args)
+
+        r_a = _vrun(["virtual", "create", "sim-tcp:192.0.2.10:9100", "--name", "pkg-a", "--serial", "PL-PKGA", "--set", "media.darkness=28"])
+        if r_a.returncode != 0:
+            return [f"named virtual create pkg-a failed: rc={r_a.returncode} out={r_a.stdout} err={r_a.stderr}"]
+        r_b = _vrun(["virtual", "create", "sim-tcp:192.0.2.20:9100", "--name", "pkg-b", "--serial", "PL-PKGB", "--set", "media.darkness=12", "--paper-out"])
+        if r_b.returncode != 0:
+            return [f"named virtual create pkg-b failed: rc={r_b.returncode} out={r_b.stdout} err={r_b.stderr}"]
+
+        try:
+            id_a = json.loads(_vrun(["send", "pkg-a", "@ID?"]).stdout)
+            id_b = json.loads(_vrun(["send", "pkg-b", "@ID?"]).stdout)
+            dk_a = json.loads(_vrun(["send", "pkg-a", "@GET media.darkness"]).stdout)
+            dk_b = json.loads(_vrun(["send", "pkg-b", "@GET media.darkness"]).stdout)
+        except json.JSONDecodeError as exc:
+            return [f"named virtual send returned invalid JSON: {exc}"]
+        if not id_a.get("ok") or "SN=PL-PKGA" not in id_a.get("reply", ""):
+            errs.append(f"named virtual pkg-a @ID? mismatch: {id_a}")
+        if not id_b.get("ok") or "SN=PL-PKGB" not in id_b.get("reply", ""):
+            errs.append(f"named virtual pkg-b @ID? mismatch: {id_b}")
+        if dk_a.get("reply") != "media.darkness=28" or dk_b.get("reply") != "media.darkness=12":
+            errs.append(f"named virtual settings mismatch: a={dk_a} b={dk_b}")
+
+        r_fi = _vrun(["fault", "inject", "device_absent", "--device", "pkg-a"])
+        if r_fi.returncode != 0:
+            errs.append(f"named virtual fault inject failed: rc={r_fi.returncode} out={r_fi.stdout}")
+        else:
+            r_ca = _vrun(["connect", "pkg-a"])
+            try:
+                j_ca = json.loads(r_ca.stdout)
+            except json.JSONDecodeError:
+                j_ca = {}
+            if r_ca.returncode != 1 or j_ca.get("error_code") != "NOT_FOUND":
+                errs.append(f"expected device_absent on pkg-a (exit 1 NOT_FOUND): rc={r_ca.returncode} out={r_ca.stdout}")
+            r_sb = _vrun(["send", "pkg-b", "@ID?"])
+            try:
+                j_sb = json.loads(r_sb.stdout)
+            except json.JSONDecodeError:
+                j_sb = {}
+            if r_sb.returncode != 0 or not j_sb.get("ok") or j_sb.get("fault_activations") != []:
+                errs.append(f"pkg-b unexpectedly affected by pkg-a fault: rc={r_sb.returncode} out={r_sb.stdout}")
+
+        r_rm = _vrun(["virtual", "remove", "pkg-b"])
+        if r_rm.returncode != 0:
+            errs.append(f"named virtual remove pkg-b failed: rc={r_rm.returncode} out={r_rm.stdout}")
+        else:
+            r_gone = _vrun(["send", "pkg-b", "@ID?"])
+            try:
+                j_gone = json.loads(r_gone.stdout)
+            except json.JSONDecodeError:
+                j_gone = {}
+            if r_gone.returncode != 1 or j_gone.get("error_code") != "NOT_FOUND" or "not found" not in j_gone.get("error", "").lower():
+                errs.append(f"expected removed pkg-b NOT_FOUND (exit 1): rc={r_gone.returncode} out={r_gone.stdout}")
+    return errs
+
+
 def verify_archive(
     archive_path: Path,
     platform: str,
@@ -1571,6 +1633,16 @@ def verify_archive(
         # 12. Build & run standalone C++ and C consumers via find_package(PeripheralLink CONFIG REQUIRED)
         # Do not pre-check PeripheralLinkConfig.cmake existence so missing config fails at find_package.
         errs.extend(_verify_packaged_cmake_consumers(extract_dir, platform, require_win_mt=require_win_mt))
+        if errs:
+            return False, errs
+
+        # 13. Packaged pl-cli named virtual devices (create/send/fault/remove)
+        errs.extend(_verify_packaged_named_virtuals(cli_path, extract_dir))
+        if not errs and emit_markers:
+            print(
+                f"PACKAGED_VERIFY_NAMED_VIRTUAL_OK platform={platform} printers=2 fault_isolated=true removed_not_found=true",
+                flush=True,
+            )
 
     return len(errs) == 0, errs
 
@@ -1875,7 +1947,7 @@ def main() -> int:
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
         "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
-        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true "
+        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true "
         f"mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0
