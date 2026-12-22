@@ -70,6 +70,13 @@ jobs:
             echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
           fi
           echo "KERNEL_PIN_SELF_TEST_OK"
+      - name: Check README Version Freshness & Self-Test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_version_freshness.py --self-test
+          python3 scripts/check_version_freshness.py --readme README.md --repo-root . --online
       - name: Check C API & Extension ABI Compatibility vs v0.6.1
         run: |
           set -euo pipefail
@@ -1073,3 +1080,178 @@ jobs:
             /tmp/pl-usbfs-kvm-out
             !/tmp/pl-usbfs-kvm-out/kvm-*.profraw
           retention-days: 14
+
+  verify-readme-commands:
+    name: Verify README Quickstart & Examples (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    needs: hygiene
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - name: Setup Temurin 17 for README Java Example
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Check Whether README Target Release Is Published
+        id: relcheck
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAT: ${{ matrix.platform }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          README_VER="$(python3 -c 'import re; txt=open("PeripheralLink/README.md", encoding="utf-8").read(); m=re.search(r"PL_VERSION:-(\d+\.\d+\.\d+)", txt); assert m, "Missing PL_VERSION in README"; print(m.group(1))')"
+          EXT="tar.gz"
+          if [ "$PLAT" = "windows-x64" ]; then EXT="zip"; fi
+          ARCHIVE_NAME="peripherallink-v${README_VER}-${PLAT}.${EXT}"
+          LIVE="false"
+          if REL_JSON="$(gh release view "v${README_VER}" -R "$REPO" --json isDraft,assets 2>/dev/null)"; then
+            LIVE="$(REL_JSON="$REL_JSON" ARC="$ARCHIVE_NAME" python3 - <<'PY'
+          import json, os
+          d = json.loads(os.environ["REL_JSON"])
+          names = {a.get("name", "") for a in d.get("assets", [])}
+          ok = (not d.get("isDraft", True)) and (os.environ["ARC"] in names) and ("SHA256SUMS.txt" in names)
+          print("true" if ok else "false")
+          PY
+          )"
+          fi
+          echo "readme_ver=$README_VER" >> "$GITHUB_OUTPUT"
+          echo "archive_name=$ARCHIVE_NAME" >> "$GITHUB_OUTPUT"
+          echo "live_published=$LIVE" >> "$GITHUB_OUTPUT"
+          echo "README target release v${README_VER} archive=${ARCHIVE_NAME} live_published=${LIVE}"
+      - name: Verify Verbatim README Commands Against Live Release (Unix)
+        if: runner.os != 'Windows' && steps.relcheck.outputs.live_published == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p live-serve
+          gh release download "v${{ steps.relcheck.outputs.readme_ver }}" -R "${{ github.repository }}"             -p "${{ steps.relcheck.outputs.archive_name }}" -p "SHA256SUMS.txt" -D live-serve --clobber
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --live-release
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir live-serve --self-test
+          echo "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
+      - name: Verify Verbatim README Commands Against Live Release (Windows)
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path live-serve | Out-Null
+          gh release download "v${{ steps.relcheck.outputs.readme_ver }}" -R "${{ github.repository }}" `
+            -p "${{ steps.relcheck.outputs.archive_name }}" -p "SHA256SUMS.txt" -D live-serve --clobber
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --live-release
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir live-serve --self-test
+          Write-Host "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
+      - name: Install Ninja (Linux Pre-Release Build)
+        if: runner.os == 'Linux' && steps.relcheck.outputs.live_published != 'true'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja (macOS Pre-Release Build)
+        if: runner.os == 'macOS' && steps.relcheck.outputs.live_published != 'true'
+        run: brew install ninja
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        with:
+          arch: x64
+      - name: Build Pre-Release Archive & Verify README Commands (Unix)
+        if: runner.os != 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/pre-stage"
+          SERVE="$PWD/pre-serve"
+          rm -rf "$STAGE" "$SERVE" build-ct build-sdk
+          mkdir -p "$STAGE" "$SERVE"
+          CMAKE_EXTRA=()
+          if [ "$(uname -s)" = "Darwin" ]; then
+            CMAKE_EXTRA=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3)
+          fi
+          cmake -S PeripheralLink-Contract -B build-ct -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DCMAKE_POSITION_INDEPENDENT_CODE=ON             -DCMAKE_INSTALL_LIBDIR=lib             -DPL_CONTRACT_BUILD_TESTS=OFF             ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
+          cmake --build build-ct --parallel 4
+          cmake --install build-ct --prefix "$STAGE"
+          cmake -S PeripheralLink -B build-sdk -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DCMAKE_POSITION_INDEPENDENT_CODE=ON             -DCMAKE_INSTALL_LIBDIR=lib             -DCMAKE_PREFIX_PATH="$STAGE"             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON             ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
+          cmake --build build-sdk --parallel 4
+          cmake --install build-sdk --prefix "$STAGE"
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+          ARC_NAME="${{ steps.relcheck.outputs.archive_name }}"
+          tar -czf "$SERVE/$ARC_NAME" -C "$STAGE" .
+          python3 - "$SERVE" "$ARC_NAME" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          serve = Path(sys.argv[1])
+          arc = sys.argv[2]
+          h = hashlib.sha256((serve / arc).read_bytes()).hexdigest()
+          (serve / "SHA256SUMS.txt").write_text(f"{h}  {arc}\n", encoding="utf-8", newline="\n")
+          PY
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir "$SERVE"
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir "$SERVE" --self-test
+      - name: Build Pre-Release Archive & Verify README Commands (Windows)
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = Join-Path $PWD "pre-stage"
+          $serve = Join-Path $PWD "pre-serve"
+          foreach ($d in @($stage, $serve, "build-ct", "build-sdk")) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+          }
+          New-Item -ItemType Directory -Force -Path $stage, $serve | Out-Null
+          cmake -S PeripheralLink-Contract -B build-ct -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF
+          cmake --build build-ct --parallel 4
+          cmake --install build-ct --prefix "$stage"
+          cmake -S PeripheralLink -B build-sdk -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stage" `
+            -DPL_STATIC_RUNTIME=OFF `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
+          cmake --build build-sdk --parallel 4
+          cmake --install build-sdk --prefix "$stage"
+          Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
+          Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
+          $arcName = "${{ steps.relcheck.outputs.archive_name }}"
+          $arcPath = Join-Path $serve $arcName
+          Compress-Archive -Path "$stage\*" -DestinationPath $arcPath
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $arcPath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $serve "SHA256SUMS.txt"), "$hash  $arcName`n", (New-Object System.Text.UTF8Encoding($false)))
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir $serve
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir $serve --self-test

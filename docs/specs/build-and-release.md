@@ -1,7 +1,7 @@
 # Build System, Compiler Matrix, CI Gates & Release Specification
 
 **Document ID:** `PL-SPEC-BUILD-001`  
-**Version:** `0.2.0`  
+**Version:** `0.6.1`  
 **Status:** Normative (aligned to pre-1.0 CI & release workflows)  
 **Traces To:** `REQ-VIRT-001`, `REQ-SEC-001`, `REQ-TOOL-004`
 
@@ -12,9 +12,9 @@
 Four repositories consume one canonical freestanding contract and Extension ABI without duplication (`REQ-VIRT-001`):
 
 1. **`PeripheralLink-Contract`** (`v0.1.1`, CMake package `PeripheralLinkContract`): freestanding C11 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only), zero dependencies.
-2. **`PeripheralLink`** (`v0.2.0`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI, Studio GUI, Java 8 bytecode JNI binding, optional MCP server. Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds — never copied).
-3. **`PeripheralLink-Virtualization`** (`v0.1.1`, Project B): Windows drivers (MSBuild `/W4 /WX`, `/analyze`, `InfVerif /v /u`, `Inf2Cat`, CodeQL, hosted & KVM rig loads; unsigned release archives), Linux adapters (`PTY`/`veth`/`netem` + KVM guest scripts), QEMU QMP orchestration. Consumes the same `PeripheralLinkContract` package.
-4. **`PeripheralLink-Provider-Rfc2217`** (`v0.1.1`, Out-of-Tree Extension Proof): Compiles exclusively against public header `pl/extension_abi.h` (ABI v1).
+2. **`PeripheralLink`** (`v0.6.1`, Project A): C++23 user-mode SDK, C ABI, providers, protocols, session, simulator, fault injection, recorder, CLI (`pl-cli`), Studio GUI (`pl-studio`), Java 8 bytecode JNI binding (`peripherallink_jni`), and optional MCP server (`pl-mcp-server`). Consumes `PeripheralLinkContract` via `find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` (with `PL_CONTRACT_DIR` fallback for unified workspace builds -- never copied), and ships `PeripheralLinkConfig.cmake` with Windows default `/MD` and static `/MT` libraries.
+3. **`PeripheralLink-Virtualization`** (`v0.5.2`, Project B): Windows drivers (MSBuild `/W4 /WX`, `/analyze`, `InfVerif /v /u`, `Inf2Cat`, CodeQL, hosted `windows-2025` & Server 2025 Eval KVM rig loads; unsigned release archives), Linux adapters (`PTY`/`veth`/`netem` + `pl_vtty` + KVM guest scripts), QEMU QMP orchestration. Consumes the same `PeripheralLinkContract` package.
+4. **`PeripheralLink-Provider-Rfc2217`** (`v0.2.3`, Out-of-Tree Extension Proof): Compiles exclusively against public header `pl/extension_abi.h` (Extension ABI v1/v2; `PlUsbEndpointVTableV1` unchanged from `v0.1.2`).
 
 Release builds pin sibling checkouts via committed `siblings.lock` files (`repo`, `tag`, `sha`); push/PR CI on `main` tests against `main`.
 
@@ -119,7 +119,7 @@ Target CI pipelines define the following pass/fail gates:
      - Any private keys (`-----BEGIN ... PRIVATE KEY-----`), API tokens, signing certificates (`.pfx`/`.p12`), or hardcoded real credentials.
 8. **License & Dependency Pinning Gate:** Verifies every dependency against the vetted manifest and verifies `GPL-2.0-only` code stays strictly isolated inside Linux kernel module directories.
 9. **SBOM & Packaging Gate:** Generates CycloneDX 1.5 JSON SBOM and verifies reproducible package install/uninstall smoke test.
-10. **Hosted-CI Honesty Rule:** Privileged virtualization, WDK kernel driver loading, Driver Verifier, KASAN/lockdep, and QEMU V4 suites execute ONLY on isolated self-hosted VM runners (`self-hosted-vm-win-wdk`, `self-hosted-vm-linux-kvm`). Standard hosted CI workflows MUST NEVER claim to have executed kernel/driver tests they skipped.
+10. **Hosted-CI Honesty Rule:** Privileged virtualization, WDK driver loading, Driver Verifier, KASAN/lockdep, and QEMU V4 suites execute ONLY inside isolated disposable virtual machines launched by dedicated CI rigs (`ubuntu-24.04` `/dev/kvm` booting pinned Linux `6.12.123` LTS and Windows Server 2025 Evaluation KVM guests, plus hosted `windows-2025` running WDF framework verifier only in `PeripheralLink-Virtualization`). Standard hosted CI workflows MUST NEVER claim to have executed kernel/driver tests they skipped.
 
 ---
 
@@ -129,7 +129,7 @@ Target CI pipelines define the following pass/fail gates:
 
 - Each repository uses independent Semantic Versioning (`MAJOR.MINOR.PATCH`).
 - Release archives contain:
-  - Compiled libraries (`libperipherallink`, `libperipherallink_contract`), public C++23 & C11 headers, exported `PeripheralLinkTargets.cmake` & `PeripheralLinkContractConfig.cmake`, and `pl-cli` for `windows-x64`, `linux-x64`, and `macos-arm64` (`Studio`, `pl-mcp-server`, and JNI build in `ci.yml` / local presets)
+  - Compiled libraries (`peripherallink`, `peripherallink_contract`; Windows ships default `/MD` in `lib/` and static `/MT` in `lib/mt/`, Linux builds on `ubuntu-22.04` with static `libgcc`/`libstdc++`, macOS builds for `arm64` `13.3+`), public C++23 & C11 headers, exported `PeripheralLinkConfig.cmake`, `PeripheralLinkConfigVersion.cmake`, `PeripheralLinkTargets.cmake`, and `PeripheralLinkContractConfig.cmake`, `pl-cli`, `pl-mcp-server`, `peripherallink_jni` (`.dll`/`.so`/`.dylib`), and `bindings/java/src/` for `windows-x64`, `linux-x64`, and `macos-arm64` (`pl-studio` builds in `ci.yml` / local Windows presets)
   - Built-in device schemas, generic profiles, reference-device (`PL-REF-LP1`) profile & models
   - Driver source/INF packages (`PeripheralLink-Virtualization`) + QEMU guest build/fetch scripts (never redistributing proprietary or third-party OS images)
   - **`sbom-peripherallink.cdx.json`** (build-derived CycloneDX 1.5 JSON SBOM capturing `siblings.lock`, archive SHA-256 hashes, and `dumpbin`/`ldd`/`otool` dynamic dependencies)
