@@ -117,7 +117,7 @@ jobs:
       matrix:
         include:
           - platform: windows-x64
-            runner: windows-2025
+            runner: windows-2022
           - platform: linux-x64
             runner: ubuntu-22.04
           - platform: macos-arm64
