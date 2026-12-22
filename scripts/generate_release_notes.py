@@ -108,7 +108,7 @@ def fetch_baseline_coverage(sdk_repo: str, prev_rel: dict, prev_sha: str) -> tup
     return float(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(1)
 
 
-def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, today_utc: str) -> str:
+def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, tag_date_utc: str) -> str:
     if enforce_date:
         m_date = re.search(
             rf"^## \[{re.escape(target_ver_str)}\] - (\d{{4}}-\d{{2}}-\d{{2}})",
@@ -117,9 +117,9 @@ def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_
         )
         if not m_date:
             raise RuntimeError(f"CHANGELOG.md missing dated section for {target_ver_str}")
-        if m_date.group(1) != today_utc:
+        if m_date.group(1) != tag_date_utc:
             raise RuntimeError(
-                f"CHANGELOG.md [{target_ver_str}] date {m_date.group(1)} != UTC publication date {today_utc}"
+                f"CHANGELOG.md [{target_ver_str}] date {m_date.group(1)} != annotated tag UTC date {tag_date_utc}"
             )
 
     sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
@@ -159,19 +159,104 @@ def fetch_passing_job_names(repo: str, run_id: int) -> list[str]:
     return [str(j["name"]) for j in data.get("jobs", []) if j.get("conclusion") == "success"]
 
 
+def format_regressions(
+    delta_lines: float,
+    prev_pct: float,
+    cur_pct: float,
+    size_deltas: list[tuple[str, int, int]],
+    ctest_passed: int,
+    ctest_total: int,
+    prev_tag: str,
+) -> str:
+    items: list[str] = []
+    if delta_lines < -0.005:
+        items.append(
+            f"line coverage `{prev_pct:.2f}%` -> `{cur_pct:.2f}%` (`{delta_lines:+.2f}` pp vs `{prev_tag}`)"
+        )
+    for plat_label, old_sz, new_sz in size_deltas:
+        diff_b = new_sz - old_sz
+        if diff_b > 0:
+            pct = (diff_b / old_sz) * 100.0 if old_sz else 0.0
+            items.append(
+                f"`{plat_label}` archive `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%` vs `{prev_tag}`)"
+            )
+    if ctest_passed < ctest_total:
+        items.append(f"CTest `{ctest_passed}/{ctest_total}` passing")
+    if not items:
+        return "None detected in line coverage, archive sizes, CTest, ABI checks, or packaged archive verification."
+    return "; ".join(items) + "."
+
+
+def run_self_test() -> int:
+    # 1. Regression reporter must flag coverage drops and archive growth, never claim "None detected".
+    reg_txt = format_regressions(
+        delta_lines=83.92 - 84.55,
+        prev_pct=84.55,
+        cur_pct=83.92,
+        size_deltas=[
+            ("windows-x64", 5201258, 8478050),
+            ("linux-x64", 4922162, 4900000),
+        ],
+        ctest_passed=14,
+        ctest_total=14,
+        prev_tag="v0.6.1",
+    )
+    assert "None detected" not in reg_txt, reg_txt
+    assert "84.55%" in reg_txt and "83.92%" in reg_txt and "-0.63" in reg_txt, reg_txt
+    assert "windows-x64" in reg_txt and "+63.00%" in reg_txt, reg_txt
+    assert "linux-x64" not in reg_txt, reg_txt
+
+    clean_txt = format_regressions(
+        delta_lines=0.25,
+        prev_pct=84.55,
+        cur_pct=84.80,
+        size_deltas=[("windows-x64", 5201258, 5200000)],
+        ctest_passed=14,
+        ctest_total=14,
+        prev_tag="v0.6.1",
+    )
+    assert clean_txt.startswith("None detected"), clean_txt
+
+    # 2. Annotated tag date comparison: tag dated 2026-12-22 passes even if run finishes 2026-12-23.
+    cl_tag22 = "## [0.7.1] - 2026-12-22\n\n### Changed behaviour\n- Example change.\n"
+    cl_tag23 = "## [0.7.1] - 2026-12-23\n\n### Changed behaviour\n- Example change.\n"
+    cb = extract_changed_behaviour(cl_tag22, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
+    assert "Example change." in cb, cb
+    try:
+        extract_changed_behaviour(cl_tag23, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
+        raise AssertionError("Expected mismatch when CHANGELOG date is next day 2026-12-23 vs tag 2026-12-22")
+    except RuntimeError as exc:
+        assert "2026-12-23" in str(exc) and "2026-12-22" in str(exc), exc
+
+    print("GENERATE_RELEASE_NOTES_SELF_TEST_OK")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate PeripheralLink release notes dynamically from exact-commit runs.")
     ap.add_argument("--repo-root", default=".", help="SDK repository root")
-    ap.add_argument("--dist-dir", required=True, help="Directory holding built .zip/.tar.gz archives")
-    ap.add_argument("--coverage-json", required=True, help="Path to exact-commit coverage-summary.json")
-    ap.add_argument("--tag", required=True, help="Release tag (e.g. v0.7.0)")
-    ap.add_argument("--commit", required=True, help="Full git commit SHA")
-    ap.add_argument("--ci-url", required=True, help="Exact-commit green CI run URL")
-    ap.add_argument("--out", required=True, help="Output markdown path")
+    ap.add_argument("--dist-dir", help="Directory holding built .zip/.tar.gz archives")
+    ap.add_argument("--coverage-json", help="Path to exact-commit coverage-summary.json")
+    ap.add_argument("--tag", help="Release tag (e.g. v0.7.0)")
+    ap.add_argument("--commit", help="Full git commit SHA")
+    ap.add_argument("--ci-url", help="Exact-commit green CI run URL")
+    ap.add_argument("--out", help="Output markdown path")
     ap.add_argument("--sdk-repo", default="mkduncan/PeripheralLink", help="GitHub SDK repo owner/name")
-    ap.add_argument("--enforce-publish-date", action="store_true", help="Require CHANGELOG.md date == --today-utc")
-    ap.add_argument("--today-utc", required=True, help="UTC date YYYY-MM-DD")
+    ap.add_argument("--enforce-publish-date", action="store_true", help="Require CHANGELOG.md date == annotated tag UTC date")
+    ap.add_argument("--tag-date-utc", default=None, help="Annotated tag UTC date YYYY-MM-DD")
+    ap.add_argument("--today-utc", default=None, help="Deprecated alias for --tag-date-utc")
+    ap.add_argument("--self-test", action="store_true", help="Run regression-line and tag-date self-tests")
     args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    for req_arg in ("dist_dir", "coverage_json", "tag", "commit", "ci_url", "out"):
+        if not getattr(args, req_arg):
+            ap.error(f"--{req_arg.replace('_', '-')} is required unless --self-test is passed")
+    tag_date_utc = args.tag_date_utc or args.today_utc
+    if not tag_date_utc:
+        ap.error("--tag-date-utc (or --today-utc) is required unless --self-test is passed")
 
     root = Path(args.repo_root).resolve()
     dist_dir = Path(args.dist_dir).resolve()
@@ -224,6 +309,7 @@ def main() -> int:
                 prev_sizes[suffix] = int(asset["size"])
 
     size_parts: list[str] = []
+    size_deltas: list[tuple[str, int, int]] = []
     for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
         matches = sorted(glob.glob(str(dist_dir / f"peripherallink-*-{suffix}")))
         if len(matches) != 1:
@@ -235,6 +321,7 @@ def main() -> int:
             diff_b = new_sz - old_sz
             pct = (diff_b / old_sz) * 100.0 if old_sz else 0.0
             size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
+            size_deltas.append((plat_label, old_sz, new_sz))
         else:
             size_parts.append(f"`{plat_label}` `{new_sz}` B")
 
@@ -287,7 +374,7 @@ def main() -> int:
         (root / "CHANGELOG.md").read_text(encoding="utf-8"),
         target_ver_str,
         enforce_date=args.enforce_publish_date,
-        today_utc=args.today_utc,
+        tag_date_utc=tag_date_utc,
     )
 
     cov_line = (
@@ -303,6 +390,15 @@ def main() -> int:
         f"`serial_provider.cpp` `{np_cov['serial_provider.cpp']['line_percent']:.2f}%`).\n\n"
     )
 
+    regressions_text = format_regressions(
+        delta_lines=delta_lines,
+        prev_pct=prev_pct,
+        cur_pct=float(tot["lines"]["percent"]),
+        size_deltas=size_deltas,
+        ctest_passed=ctest_passed,
+        ctest_total=ctest_total,
+        prev_tag=prev_tag,
+    )
     cmp_block = (
         f"### Comparison vs `{prev_tag}`\n"
         f"- **Merged line coverage delta vs `{prev_tag}` (`{prev_sha[:7]}`, `{prev_pct:.2f}%`, `{prev_cov_lines}/{prev_tot_lines}`, run `{prev_ci_id}`):** "
@@ -311,7 +407,7 @@ def main() -> int:
         "- **Packaged archive verification:** `verify-package` unpacks each archive and runs `find_package(PeripheralLink CONFIG REQUIRED)` for C++ and C, `pl-cli` (all 23 faults, replay mismatch, UDP `--peer` refusal, RFC 2217 record/replay, named virtual devices), `pl-mcp-server`, `peripherallink_jni`, and `scripts/verify_readme_commands.py` on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15`.\n"
         f"- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `{prev_tag}` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
         f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `SBOM_COMPONENTS_COMPLETE_OK`.\n"
-        f"- **Regressions:** None detected in CTest, ABI checks, or packaged archive verification.\n\n"
+        f"- **Regressions:** {regressions_text}\n\n"
     )
 
     lab_run_summary = ", ".join(lab_run_items) if lab_run_items else "none found"
