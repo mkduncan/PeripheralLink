@@ -1,8 +1,8 @@
-# PeripheralLink (`v0.7.0`)
+# PeripheralLink (`v0.7.1`)
 
 **Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
 
-> **Status:** Pre-1.0 engineering preview (`v0.7.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
+> **Status:** Pre-1.0 engineering preview (`v0.7.1`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
 > **USB Test Identifiers:** Virtual USB profiles and models use [pid.codes](https://pid.codes/1209/0001/) private test IDs (`VID 0x1209`, `PID 0x0001`-`0x000F`). These are **for private testing only, are not unique, and must not be redistributed on physical hardware**.
 
 ---
@@ -15,7 +15,7 @@ Download a prebuilt release archive, verify its SHA-256 checksum, unpack it, and
 
 <!-- pl-quickstart:bash -->
 ```bash
-PL_VERSION="${PL_VERSION:-0.7.0}"
+PL_VERSION="${PL_VERSION:-0.7.1}"
 if [ "$(uname -s)" = "Darwin" ]; then
   PL_PLATFORM="macos-arm64"
 else
@@ -43,7 +43,7 @@ tar -xzf "${PL_ARCHIVE}" -C pl-sdk
 
 <!-- pl-quickstart:powershell -->
 ```powershell
-$ver = "0.7.0"
+$ver = "0.7.1"
 $baseUrl = if ($env:PL_RELEASE_URL) { $env:PL_RELEASE_URL } else { "https://github.com/mkduncan/PeripheralLink/releases/download/v$ver" }
 $archive = if ($env:PL_ARCHIVE_NAME) { $env:PL_ARCHIVE_NAME } else { "peripherallink-v$ver-windows-x64.zip" }
 
@@ -68,7 +68,7 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
-On Windows, the archive ships both default `/MD` (`lib/*.lib`) and static `/MT` (`lib/mt/*.lib`) libraries, selected automatically by your project's `CMAKE_MSVC_RUNTIME_LIBRARY` setting.
+On Windows, the archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting. On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring).
 
 `CMakeLists.txt`:
 <!-- pl-example:cpp-cmake -->
@@ -105,7 +105,23 @@ int main() {
 }
 ```
 
-Build and run against the unpacked archive with `cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/pl-sdk && cmake --build build`.
+Linux / macOS:
+<!-- pl-example:cpp-build-bash -->
+```bash
+PL_SDK_DIR="${PL_SDK_DIR:-$PWD/pl-sdk}"
+cmake -S . -B build -DCMAKE_PREFIX_PATH="${PL_SDK_DIR}"
+cmake --build build
+./build/pl_cpp_consumer
+```
+
+Windows (PowerShell):
+<!-- pl-example:cpp-build-powershell -->
+```powershell
+$sdkDir = if ($env:PL_SDK_DIR) { $env:PL_SDK_DIR } else { Join-Path $PWD "pl-sdk" }
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$sdkDir"
+cmake --build build --config Release
+if (Test-Path .\build\Release\pl_cpp_consumer.exe) { .\build\Release\pl_cpp_consumer.exe } else { .\build\pl_cpp_consumer.exe }
+```
 
 ### C Example (`pl/c_api.h`)
 
@@ -143,6 +159,24 @@ int main(void) {
     puts(reply);
     return (len == strlen(exp) && memcmp(reply, exp, len) == 0) ? 0 : 5;
 }
+```
+
+Linux / macOS:
+<!-- pl-example:c-build-bash -->
+```bash
+PL_SDK_DIR="${PL_SDK_DIR:-$PWD/pl-sdk}"
+cmake -S . -B build -DCMAKE_PREFIX_PATH="${PL_SDK_DIR}"
+cmake --build build
+./build/pl_c_consumer
+```
+
+Windows (PowerShell):
+<!-- pl-example:c-build-powershell -->
+```powershell
+$sdkDir = if ($env:PL_SDK_DIR) { $env:PL_SDK_DIR } else { Join-Path $PWD "pl-sdk" }
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$sdkDir"
+cmake --build build --config Release
+if (Test-Path .\build\Release\pl_c_consumer.exe) { .\build\Release\pl_c_consumer.exe } else { .\build\pl_c_consumer.exe }
 ```
 
 ### Java Example (JNI)
@@ -196,7 +230,7 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 
 - **Orthogonal Capability Interfaces** (`IDevice`, `IStream`, `IDatagram`, `IMessage`, `IWriteOnlySink`, `IUsbEndpoint`, `IGattAttribute`, `IRawFrame`, `IManagement`) queried dynamically by string identifier.
 - **Open Extension ABI (`pl/extension_abi.h`, ABI v2; v1 backwards-compatible)** — built-in families and external plugins (demonstrated out of tree by [`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) register via `pl_provider_v1_init` with Draft 2020-12 configuration schemas. `PlUsbEndpointVTableV1` is unchanged from `v0.1.2`; cancel-aware USB signatures live in the new `PlUsbEndpointVTableV2` table negotiated via `PL_EXTENSION_ABI_VERSION`.
-- **Canonical Freestanding C11 Wire Contract** — consumes [`PeripheralLink-Contract`](https://github.com/mkduncan/PeripheralLink-Contract) (`v0.1.1`, `PLK1` wire major `1`, pinned in `siblings.lock` for release builds) alongside [`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (`v0.5.2`).
+- **Canonical Freestanding C11 Wire Contract** — consumes [`PeripheralLink-Contract`](https://github.com/mkduncan/PeripheralLink-Contract) (`v0.1.1`, `PLK1` wire major `1`, pinned in `siblings.lock` for release builds) alongside [`PeripheralLink-Virtualization`](https://github.com/mkduncan/PeripheralLink-Virtualization) (`v0.6.0`).
 - **Hardware-Free Simulation Lab** — seeded discrete-event simulator, fault injection across all 23 scenarios, named persistent virtual devices (`virtual create --name`), synthetic Reference Label Printer (`PL-REF-LP1`, invented **PLDL** command language), and multi-interface scenario runner.
 
 ---
@@ -207,14 +241,14 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 
 | Interface Family / Surface | Implemented Scope | Platforms Built & Tested | Highest Verified Fidelity | Honest Native vs. Simulated Status |
 |---|---|---|---|---|
-| **Serial** (`serial:`, `sim-serial:`) | RS-232/422/485 options, baud sweep, flow control, floating-CTS simulation, BT-COM sweep-skip, Linux modem-line control (`get_modem_lines`/`set_modem_lines`/`send_break` via `TIOCMGET`/`TIOCMSET`/`TIOCSBRK`/`TIOCCBRK`) | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` on `windows-2025` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan & `llvm-cov`), macOS 15 (`arm64` `13.3+` & `x86_64` `11.0+` headless CI) | **V3 (Linux & macOS PTY, `pl_vtty`, Windows `pl_vserial` in CI)** | Live Linux `/dev/pts/*` V3 and macOS `/dev/ttys*` V3 (`PTY_SERIAL_OK`, `REAL_RECORD_REPLAY_OK transport=pty` with `reply_mismatch_exit=3` & `digest_tamper_exit=3`) verified in SDK CI; Linux `pl_vtty` modem-line/break V3 (`6.6.165` LTS and `6.12.123` LTS; clean unload logged; Ubuntu `6.8` ran module C runtime test only) and Windows `pl_vserial` UMDF `COM3` + null-modem pair (`SDK_PL_VSERIAL_NULLMODEM_V3_OK`) verified in `PeripheralLink-Virtualization` `v0.5.2` (`6f063ab`, pinned SDK `v0.6.0` `be0a019`, runs `50771664019`, `50771664022`, `50771663989`). Note: `pl_vserial` documents an upstream UMDF 2 wait-mask race limit (`3/300` trace run `50980015895`, `22/1000` in `v0.5.2` baseline; bounded by a 200-trial `<=6%` gate). Physical hardware (`V5`) unverified. |
-| **Ethernet / IP** (`tcp:`, `udp:`, `sim-tcp:`, `sim-udp:`) | Raw TCP 9100, UDP (kernel-connected peer filtering by default; non-peer `send_to()` refusal exits `2` naming `?accept_any_peer=1`; honest `--timeout` exiting `1` naming timeout when no reply arrives; optional `?local_port=<1..65535>` and `pl-cli receive` / `send --batch-hex`; `bind_interface` / `SO_BINDTODEVICE` on Linux, refused outside Linux with `PL_ERR_UNSUPPORTED`), LPD, FTP, TFTP, Telnet, HTTP/1.1 chunked, SNMP v1/v2c BER, CLI-only bounded active IPv4 TCP probe (`discover --probe`), Tier 2 codecs | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan, `libFuzzer`, `llvm-cov`), macOS 15 (`arm64` & `x86_64` CI) | **V3 (Linux netns/veth & Windows `pl_vnet` UDP in CI)** / **V2 (Win/Linux/macOS loopback TCP & UDP)** | Out-of-process Python V2 TCP oracle, native UDP loopback round trip + peer-filter drop + `accept_any_peer` delivery + `local_port` binding (`NATIVE_UDP_LOOPBACK_ROUNDTRIP_OK`, `NATIVE_UDP_LOCAL_PORT_OK`), `CLI_UDP_HONEST_TIMEOUT_OK`, `CLI_UDP_REFUSAL_ERROR_PATH_OK`, `CLI_UDP_BATCH_RECEIVE_OK`, Linux two-namespace `veth` with `pl-cli`, and Windows SDK UDP across `pl_vnet` verified in `PeripheralLink-Virtualization` `v0.5.2` (`6f063ab`, pinned SDK `v0.6.0` `be0a019`, hosted `50771664022` and Server 2025 Eval KVM `50771663989`, DV `0x001209bb`, `0` bugchecks). Active probing excluded from `pl-mcp-server`; TLS is policy-only. |
-| **USB** (`usb:`, `printqueue:`, `sim-usb:`) | Native Linux `usbfs` (`/dev/bus/usb` via direct `ioctl`s: sysfs enumeration, descriptor parsing, EP0 control, bulk & interrupt transfers with timeouts and `std::stop_token` cancellation, alt settings, unplug detection); simulated Printer Class `0x07/0x01/0x02`, `printqueue` write-only sink, multi-binding dedup, CDC/HID/Vendor/Composite/MSC | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan & `llvm-cov`, **Linux `6.12.123` KVM KASAN+UBSAN+lockdep guest**), macOS 15 (`arm64` & `x86_64` CI) | **V4 (Linux `usbfs`; Windows WinUSB on `pl_vusb` in Lab `v0.5.2`)** / **V1 (macOS simulated)** | On Linux, `usb:` runs natively over `usbfs` in the `6.12.123` KASAN+UBSAN+lockdep KVM guest against ConfigFS `sslb`, `printer`, `acm`, `hid`, and CDC ECM (`0x1209:0x0007`), reporting `V4` only when backed by `dummy_hcd` and `unverified` otherwise. On Windows, dynamic `winusb.dll` passed against `pl_vusb` (`comp_fail=0`, live non-`pl_vusb` checked in KVM guest only) in `PeripheralLink-Virtualization` `v0.5.2` (`6f063ab`, pinned SDK `v0.6.0` `be0a019`, hosted `50771664022` and KVM `50771663989`). macOS IOKit is unimplemented and USBTMC has no automated test. |
+| **Serial** (`serial:`, `sim-serial:`) | RS-232/422/485 options, baud sweep, flow control, floating-CTS simulation, BT-COM sweep-skip, Linux modem-line control (`get_modem_lines`/`set_modem_lines`/`send_break` via `TIOCMGET`/`TIOCMSET`/`TIOCSBRK`/`TIOCCBRK`) | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` on `windows-2025` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan & `llvm-cov`), macOS 15 (`arm64` `13.3+` & `x86_64` `11.0+` headless CI) | **V3 (Linux & macOS PTY, `pl_vtty`, Windows `pl_vserial` in CI)** | Live Linux `/dev/pts/*` V3 and macOS `/dev/ttys*` V3 (`PTY_SERIAL_OK`, `REAL_RECORD_REPLAY_OK transport=pty` with `reply_mismatch_exit=3` & `digest_tamper_exit=3`) verified in SDK CI; Linux `pl_vtty` modem-line/break V3 (`6.6.165` LTS and `6.12.123` LTS; clean unload logged; Ubuntu `6.8` ran module C runtime test only) and Windows `pl_vserial` UMDF `COM3` + null-modem pair (`SDK_PL_VSERIAL_NULLMODEM_V3_OK`) verified in `PeripheralLink-Virtualization` `v0.6.0` (`be0fc71`, pinned SDK `v0.7.0` `a16139d`, runs `51249696094`, `51249696017`, `51249696008`). Note: `pl_vserial` documents an upstream UMDF 2 wait-mask race limit (`3/300` trace run `50980015895`, `22/1000` in PR #48 sequential baseline `50725032270`; bounded by a 200-trial `<=6%` gate). Physical hardware (`V5`) unverified. |
+| **Ethernet / IP** (`tcp:`, `udp:`, `sim-tcp:`, `sim-udp:`) | Raw TCP 9100, UDP (kernel-connected peer filtering by default; non-peer `send_to()` refusal exits `2` naming `?accept_any_peer=1`; honest `--timeout` exiting `1` naming timeout when no reply arrives; optional `?local_port=<1..65535>` and `pl-cli receive` / `send --batch-hex`; `bind_interface` / `SO_BINDTODEVICE` on Linux, refused outside Linux with `PL_ERR_UNSUPPORTED`), LPD, FTP, TFTP, Telnet, HTTP/1.1 chunked, SNMP v1/v2c BER, CLI-only bounded active IPv4 TCP probe (`discover --probe`), Tier 2 codecs | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan, `libFuzzer`, `llvm-cov`), macOS 15 (`arm64` & `x86_64` CI) | **V3 (Linux netns/veth & Windows `pl_vnet` UDP in CI)** / **V2 (Win/Linux/macOS loopback TCP & UDP)** | Out-of-process Python V2 TCP oracle, native UDP loopback round trip + peer-filter drop + `accept_any_peer` delivery + `local_port` binding (`NATIVE_UDP_LOOPBACK_ROUNDTRIP_OK`, `NATIVE_UDP_LOCAL_PORT_OK`), `CLI_UDP_HONEST_TIMEOUT_OK`, `CLI_UDP_REFUSAL_ERROR_PATH_OK`, `CLI_UDP_BATCH_RECEIVE_OK`, Linux two-namespace `veth` with `pl-cli`, and Windows SDK UDP across `pl_vnet` (including two concurrent Server 2025 Eval KVM guests exchanging `1,000/1,000` datagrams with `5%` planted loss matching drop log `50/50`: `TWO_WINDOWS_GUEST_UDP_OK clean=1000/1000 loss5_gaps_eq_drop_log=50/50 arp_dynamic=true`, `51237339226` job `158277240417`) verified in `PeripheralLink-Virtualization` `v0.6.0` (`be0fc71`, pinned SDK `v0.7.0` `a16139d`, hosted `51249696017` and Server 2025 Eval KVM `51249696008`, DV `0x001209bb`, `0` bugchecks). Active probing excluded from `pl-mcp-server`; TLS is policy-only. |
+| **USB** (`usb:`, `printqueue:`, `sim-usb:`) | Native Linux `usbfs` (`/dev/bus/usb` via direct `ioctl`s: sysfs enumeration, descriptor parsing, EP0 control, bulk & interrupt transfers with timeouts and `std::stop_token` cancellation, alt settings, unplug detection); simulated Printer Class `0x07/0x01/0x02`, `printqueue` write-only sink, multi-binding dedup, CDC/HID/Vendor/Composite/MSC | Win (MSVC x64/x86 Modern & Win7-targeted `6.01` CI), Linux (GCC 13/15 Modern & Static, Clang 19 ASan+fatal UBSan & `llvm-cov`, **Linux `6.12.123` KVM KASAN+UBSAN+lockdep guest**), macOS 15 (`arm64` & `x86_64` CI) | **V4 (Linux `usbfs`; Windows WinUSB on `pl_vusb` in Lab `v0.6.0`)** / **V1 (macOS simulated)** | On Linux, `usb:` runs natively over `usbfs` in the `6.12.123` KASAN+UBSAN+lockdep KVM guest against ConfigFS `sslb`, `printer`, `acm`, `hid`, and CDC ECM (`0x1209:0x0007`), reporting `V4` only when backed by `dummy_hcd` and `unverified` otherwise. On Windows, dynamic `winusb.dll` passed against `pl_vusb` (`comp_fail=0`, live non-`pl_vusb` checked in KVM guest only) in `PeripheralLink-Virtualization` `v0.6.0` (`be0fc71`, pinned SDK `v0.7.0` `a16139d`, hosted `51249696017` and KVM `51249696008`). macOS IOKit is unimplemented and USBTMC has no automated test. |
 | **Parallel** (`parallel:`, `sim-parallel:`) | Forward `IWriteOnlySink` & stuck-BUSY simulation; IEEE 1284 reverse modes declared as strings only | Win, Linux, macOS 15 | **V1 (simulated)** | Never uses raw port I/O; IEEE 1284 reverse modes unverified; OS LPT/`ppdev` V4/V5 **blocked**. |
 | **Bluetooth** (`bt:`, `ble:`) | Native Linux Classic RFCOMM/L2CAP over `AF_BLUETOOTH` (`HCIGETDEVINFO`, non-blocking timeouts, `std::stop_token` cancellation); simulated Classic SPP and BLE `IGattAttribute` + BLE Wi-Fi Provisioning Service (`7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3`) | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V3 (Linux RFCOMM/L2CAP over `hci_vhci` in KVM CI)** / **V1 (Win/macOS & BLE simulated)** | Native Classic RFCOMM and L2CAP sockets pass in KVM against `hci_vhci` + `btvirt` (reported as `V3`, `unverified` otherwise). Native BLE GATT, SDP, and Windows/macOS Bluetooth remain simulated (`V1`). |
 | **Wi-Fi** (`wifi:`) | Native Linux `nl80211` over `AF_NETLINK` (discovery, status, scan; association refused by default; opt-in `allow_explicit_associate` via ephemeral `wpa_supplicant`); SDK UDP `bind_interface` (`SO_BINDTODEVICE` on Linux); native Windows `wlanapi.dll` enumeration only | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V4 (Linux `nl80211` + SDK UDP over `mac80211_hwsim` in KVM CI)** / **V1 (Win/macOS simulated)** | Passes in KVM against `mac80211_hwsim` (`V4`, `unverified` otherwise). Native Windows `wlanapi` lists adapters only (`unverified`); macOS CoreWLAN remains unimplemented. |
-| **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.3` (`c9e54bc`, `50684850774`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`. |
-| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location & SHA-256 verification, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, and Windows `/MD`+`/MT` libraries all ship in release archives and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15`. |
+| **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.4` (`0d43bb2`, `51254430301`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`. |
+| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location & SHA-256 verification, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15`. |
 
 See [`inventory/interface-inventory.csv`](inventory/interface-inventory.csv), [`inventory/interface-inventory.json`](inventory/interface-inventory.json), [`verification/traceability-matrix.md`](verification/traceability-matrix.md), and [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for the complete item-by-item breakdown.
 
@@ -242,8 +276,8 @@ sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
 
 - **Physical Hardware (`V5`):** Not tested; host peripherals are never written to without explicit opt-in.
 - **CLI-Only Active Probing:** `pl-cli discover --probe <cidr>` is restricted to loopback (`127.0.0.0/8`), RFC 5737 test ranges, and RFC 1918 private subnets (`/24`-`/32`, `<= 254` hosts), and is intentionally **not exposed** in `pl-mcp-server`.
-- **Native OS Transports:** Automated CI verifies simulated (`V1`), loopback TCP/UDP (`V2`), Linux PTY/two-namespace `veth` (`V3`), native Linux `usbfs` USB (`V4`), `AF_BLUETOOTH` RFCOMM/L2CAP over `hci_vhci` (`V3`), and `nl80211` Wi-Fi + SDK UDP over `wlan1` (`V4`), plus in `PeripheralLink-Virtualization` `v0.5.2` (`6f063ab`, pinned SDK `v0.6.0` `be0a019`): native Windows WinUSB on `pl_vusb` (`V4`, `50771664022`/`50771663989`, `comp_fail=0`), Windows `pl_vserial` null-modem pair (`V3`, hosted & KVM), Windows `pl_vnet` UDP (`V3`, hosted & KVM), Linux `pl_vtty` modem-line/break (`V3`, `6.6.165`/`6.12.123` LTS; Ubuntu `6.8` ran module C runtime test only), and QEMU TCG (`50771664019`). Native Windows USBPRINT, macOS IOKit USB, native BLE GATT/SDP, Windows/macOS Bluetooth, non-Linux Wi-Fi association, physical parallel port I/O, and live TLS sockets remain incomplete or unverified.
-- **Windows WDF Drivers (`PeripheralLink-Virtualization` `v0.5.2`):** In `windows-guest-rig.yml` (`50771663989`, Server 2025 Eval KVM), `pl_vhid.sys` (**V3**), `pl_vnet.sys` (**V3**), and `pl_vusb.sys` (**V4**) were test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, `0` bugchecks), and `pl_vserial.dll` (**V3**, UMDF user-mode `COM3`/`COM4` null-modem pair; kernel Driver Verifier does not apply to user-mode UMDF) was test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI runs `50771663989` (KVM) and `50771664022` (hosted). Release archives ship **unsigned** binaries only.
+- **Native OS Transports:** Automated CI verifies simulated (`V1`), loopback TCP/UDP (`V2`), Linux PTY/two-namespace `veth` (`V3`), native Linux `usbfs` USB (`V4`), `AF_BLUETOOTH` RFCOMM/L2CAP over `hci_vhci` (`V3`), and `nl80211` Wi-Fi + SDK UDP over `wlan1` (`V4`), plus in `PeripheralLink-Virtualization` `v0.6.0` (`be0fc71`, pinned SDK `v0.7.0` `a16139d`): native Windows WinUSB on `pl_vusb` (`V4`, `51249696017`/`51249696008`, `comp_fail=0`), Windows `pl_vserial` null-modem pair (`V3`, hosted & KVM), Windows `pl_vnet` UDP (`V3`, hosted & KVM, plus two concurrent KVM guests `51237339226` job `158277240417`), Linux `pl_vtty` modem-line/break (`V3`, `6.6.165`/`6.12.123` LTS; Ubuntu `6.8` ran module C runtime test only), and QEMU TCG (`51249696094`). Native Windows USBPRINT, macOS IOKit USB, native BLE GATT/SDP, Windows/macOS Bluetooth, non-Linux Wi-Fi association, physical parallel port I/O, and live TLS sockets remain incomplete or unverified.
+- **Windows WDF Drivers (`PeripheralLink-Virtualization` `v0.6.0`):** In `windows-guest-rig.yml` (`51249696008`, Server 2025 Eval KVM), `pl_vhid.sys` (**V3**), `pl_vnet.sys` (**V3**), and `pl_vusb.sys` (**V4**) were test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, `0` bugchecks), and `pl_vserial.dll` (**V3**, UMDF user-mode `COM3`/`COM4` null-modem pair; kernel Driver Verifier does not apply to user-mode UMDF) was test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI runs `51249696008` (KVM) and `51249696017` (hosted). Release archives ship **unsigned** binaries only.
 - **CLI Exit Codes & Named Virtual Devices:** `0` OK, `1` general/runtime/I/O error (including command and UDP reply timeouts and missing/removed named virtual devices), `2` usage/argument/schema error (including UDP `send_to` non-peer refusal without `accept_any_peer`), `3` verification/conformance failure, `4` unsupported/blocked on host.
 - **Windows 7 Target Builds:** `win7-x64-legacy` and `win7-x86-legacy` target PE subsystem `6.01` with `/MT` and `_WIN32_WINNT=0x0601` and have **never run on Windows 7**.
 - **macOS Hardware Bindings & macOS 10.15:** Headless SDK/CLI is verified on `macos-15` (`arm64`, `13.3+`) and `macos-15-intel` (`x86_64`, `11.0+`). CoreBluetooth/IOKit/CoreWLAN bindings remain **blocked**, and macOS `10.15` is unsupported under Xcode 16.4 (`std::stop_token` requires `11.0+`).

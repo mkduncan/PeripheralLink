@@ -155,11 +155,12 @@ jobs:
       - name: Install Ninja & jsonschema (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          set -euo pipefail
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           if command -v g++-13 >/dev/null 2>&1; then
-            sudo apt-get install -y ninja-build python3-venv
+            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build python3-venv
           else
-            sudo apt-get install -y ninja-build python3-venv g++-12 gcc-12
+            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build python3-venv g++-12 gcc-12
           fi
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
@@ -353,6 +354,24 @@ jobs:
           fi
           cp PeripheralLink-Provider-Rfc2217/LICENSE PeripheralLink-Provider-Rfc2217/CHANGELOG.md PeripheralLink-Provider-Rfc2217/siblings.lock "$PLUGIN_STAGE/"
           tar -czf "plugin-out/peripherallink-provider-rfc2217-test-${PLAT}.tar.gz" -C "$PLUGIN_STAGE" .
+          if [ "$(uname -s)" = "Darwin" ]; then
+            echo "=== Verifying packaged macos-arm64 archive & README inside the single macOS job ==="
+            python3 PeripheralLink/scripts/verify_packaged_sdk.py \
+              --archive "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" \
+              --plugin-archive "plugin-out/peripherallink-provider-rfc2217-test-${PLAT}.tar.gz" \
+              --platform "${PLAT}"
+            python3 PeripheralLink/scripts/verify_readme_commands.py \
+              --readme PeripheralLink/README.md \
+              --platform "${PLAT}" \
+              --serve-dir out \
+              --archive-name "peripherallink-${SAFE_TAG}-${PLAT}.tar.gz"
+            python3 PeripheralLink/scripts/verify_readme_commands.py \
+              --readme PeripheralLink/README.md \
+              --platform "${PLAT}" \
+              --serve-dir out \
+              --archive-name "peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" \
+              --self-test
+          fi
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -436,7 +455,62 @@ jobs:
           cmake --build build-sdk-md --parallel 4
           cmake --install build-sdk-md --prefix "$stage"
 
-          # Verify CRT directives on both /MD (lib/) and /MT (lib/mt/) static libraries
+          # 3. Build Windows Debug /MDd (lib/debug/) and /MTd (lib/mt-debug/) static libs (no /Zi PDB bloat)
+          $stageContractMdd = Join-Path $PWD "stage-contract-mdd"
+          cmake -S PeripheralLink-Contract -B build-contract-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mdd --parallel 4
+          cmake --install build-contract-mdd --prefix "$stageContractMdd"
+
+          cmake -S PeripheralLink -B build-sdk-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMdd" `
+            -DPL_STATIC_RUNTIME=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mdd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/debug" | Out-Null
+          Copy-Item "$stageContractMdd/lib/peripherallink_contract.lib" "$stage/lib/debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mdd/peripherallink.lib" "$stage/lib/debug/peripherallink.lib" -Force
+
+          $stageContractMtd = Join-Path $PWD "stage-contract-mtd"
+          cmake -S PeripheralLink-Contract -B build-contract-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mtd --parallel 4
+          cmake --install build-contract-mtd --prefix "$stageContractMtd"
+
+          cmake -S PeripheralLink -B build-sdk-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMtd" `
+            -DPL_STATIC_RUNTIME=ON `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mtd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/mt-debug" | Out-Null
+          Copy-Item "$stageContractMtd/lib/peripherallink_contract.lib" "$stage/lib/mt-debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mtd/peripherallink.lib" "$stage/lib/mt-debug/peripherallink.lib" -Force
+
+          # Verify CRT directives on all 4 static library sets (/MD, /MT, /MDd, /MTd)
           foreach ($libPath in @("$stage/lib/peripherallink.lib", "$stage/lib/peripherallink_contract.lib")) {
             $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
             if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMT"?\b') {
@@ -449,7 +523,19 @@ jobs:
               throw "Expected /MT (LIBCMT, no MSVCRT) directives in $libPath"
             }
           }
-          Write-Host "WINDOWS_DUAL_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/)"
+          foreach ($libPath in @("$stage/lib/debug/peripherallink.lib", "$stage/lib/debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMTD"?\b') {
+              throw "Expected /MDd (MSVCRTD, no LIBCMTD) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/mt-debug/peripherallink.lib", "$stage/lib/mt-debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?LIBCMTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?MSVCRTD"?\b') {
+              throw "Expected /MTd (LIBCMTD, no MSVCRTD) directives in $libPath"
+            }
+          }
+          Write-Host "WINDOWS_QUAD_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/, /MDd in lib/debug/, /MTd in lib/mt-debug/)"
 
           Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
           Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
@@ -549,8 +635,6 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux-x64
             runner: ubuntu-22.04
-          - platform: macos-arm64
-            runner: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -604,6 +688,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: sdk-pkg-*
@@ -668,11 +754,23 @@ jobs:
             echo "::error::Refusing to publish release when plant_fault_disable=true"
             exit 1
           fi
-          TODAY_UTC="$(date -u +%Y-%m-%d)"
           if [ "$IS_TAG" = "true" ]; then
             TARGET_VER="${GITHUB_REF_NAME#v}"
             ENFORCE_PUBLISH_DATE="true"
+            git fetch --tags --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+            TAG_DATE_UTC="$(python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import datetime, subprocess, sys
+          tag = sys.argv[1]
+          out = subprocess.check_output(["git", "for-each-ref", "--format=%(objecttype) %(taggerdate:unix)", f"refs/tags/{tag}"], text=True).strip()
+          parts = out.split()
+          assert len(parts) >= 2 and parts[0] == "tag" and parts[1].isdigit(), (
+              f"Release tag {tag} must be an annotated tag with a tagger date (got {out!r})"
+          )
+          print(datetime.datetime.fromtimestamp(int(parts[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%d"))
+          PY
+          )"
           else
+            TAG_DATE_UTC="$(date -u +%Y-%m-%d)"
             TARGET_VER="$(python3 -c 'import re; txt=open("CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
             if gh api "repos/${{ github.repository }}/releases/tags/v${TARGET_VER}" --jq '.draft' 2>/dev/null | grep -qx 'false'; then
               ENFORCE_PUBLISH_DATE="false"
@@ -680,7 +778,7 @@ jobs:
               ENFORCE_PUBLISH_DATE="true"
             fi
           fi
-          export TODAY_UTC TARGET_VER ENFORCE_PUBLISH_DATE
+          export TAG_DATE_UTC TARGET_VER ENFORCE_PUBLISH_DATE
           CI_RUN_ID="$(python3 -c 'import os, re; u=os.environ["CI_URL"]; m=re.search(r"/actions/runs/(\d+)", u); assert m, f"Bad CI_URL: {u}"; print(m.group(1))')"
           rm -rf /tmp/sdk-release-cov
           gh run download "$CI_RUN_ID" -R "${{ github.repository }}" -n sdk-llvm-cov-report -D /tmp/sdk-release-cov
@@ -697,11 +795,11 @@ jobs:
             --ci-url "${CI_URL}" \
             --out /tmp/release-notes.md \
             --sdk-repo "${{ github.repository }}" \
-            --today-utc "${TODAY_UTC}" \
+            --tag-date-utc "${TAG_DATE_UTC}" \
             ${GEN_EXTRA[@]+"${GEN_EXTRA[@]}"}
           EXTRA_DATE_ARGS=()
           if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
-            EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TODAY_UTC}")
+            EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TAG_DATE_UTC}")
           fi
           python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
             --primary-repo "${{ github.repository }}" \

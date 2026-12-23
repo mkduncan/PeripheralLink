@@ -509,7 +509,7 @@ def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,PKG-RFC2217,0.7.0\r\n"
+        return "PL-REF-LP1,PKG-RFC2217,0.7.1\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val
@@ -1111,6 +1111,7 @@ def _run_cmake_consumer(
     env: dict[str, str] | None,
     extra_cfg: list[str] | None = None,
     expect_win_crt: str | None = None,
+    build_config: str = "Release",
 ) -> list[str]:
     cfg_cmd = ["cmake", "-S", str(src_dir), "-B", str(bld_dir), f"-DCMAKE_PREFIX_PATH={extract_dir}"]
     if extra_cfg:
@@ -1127,7 +1128,7 @@ def _run_cmake_consumer(
 
     bld_cmd = ["cmake", "--build", str(bld_dir)]
     if is_windows:
-        bld_cmd.extend(["--config", "Release"])
+        bld_cmd.extend(["--config", build_config])
     bld_cmd.extend(["--parallel", "4"])
     try:
         bld = subprocess.run(bld_cmd, cwd=str(bld_dir.parent), env=env, text=True, capture_output=True, timeout=120)
@@ -1140,7 +1141,7 @@ def _run_cmake_consumer(
         ]
 
     candidates = (
-        [bld_dir / "Release" / f"{exe_name}.exe", bld_dir / f"{exe_name}.exe"]
+        [bld_dir / build_config / f"{exe_name}.exe", bld_dir / f"{exe_name}.exe"]
         if is_windows
         else [bld_dir / exe_name]
     )
@@ -1151,11 +1152,17 @@ def _run_cmake_consumer(
     if is_windows and expect_win_crt:
         raw = exe_path.read_bytes().lower()
         has_vcr = b"vcruntime140.dll" in raw
+        has_vcrd = b"vcruntime140d.dll" in raw
         has_msvcp = b"msvcp140.dll" in raw
-        if expect_win_crt == "MD" and not has_vcr:
-            return [f"CMake {label} expected dynamic /MD CRT (vcruntime140.dll) in {exe_path.name}"]
-        if expect_win_crt == "MT" and (has_vcr or has_msvcp):
-            return [f"CMake {label} expected static /MT CRT (no vcruntime140.dll/msvcp140.dll) in {exe_path.name}"]
+        has_msvcpd = b"msvcp140d.dll" in raw
+        if expect_win_crt == "MD" and (not has_vcr or has_vcrd):
+            return [f"CMake {label} expected dynamic /MD CRT (vcruntime140.dll, not d) in {exe_path.name}"]
+        if expect_win_crt == "MT" and (has_vcr or has_vcrd or has_msvcp or has_msvcpd):
+            return [f"CMake {label} expected static /MT CRT (no vcruntime140/msvcp140) in {exe_path.name}"]
+        if expect_win_crt == "MDD" and not has_vcrd:
+            return [f"CMake {label} expected dynamic Debug /MDd CRT (vcruntime140d.dll) in {exe_path.name}"]
+        if expect_win_crt == "MTD" and (has_vcr or has_vcrd or has_msvcp or has_msvcpd):
+            return [f"CMake {label} expected static Debug /MTd CRT (no vcruntime140/msvcp140) in {exe_path.name}"]
 
     try:
         runp = subprocess.run([str(exe_path)], cwd=str(bld_dir.parent), text=True, capture_output=True, timeout=20)
@@ -1264,6 +1271,52 @@ def _verify_packaged_cmake_consumers(extract_dir: Path, platform: str, require_w
                     is_windows=True,
                     env=env,
                     expect_win_crt="MT",
+                )
+            )
+            if errs:
+                return errs
+            # 4. Windows Debug consumer verification (/MDd default and /MTd genex)
+            errs.extend(
+                _run_cmake_consumer(
+                    "cpp-debug-mdd",
+                    cpp_src,
+                    root / "bld_cpp_debug_mdd",
+                    extract_dir,
+                    "pl_cpp_consumer",
+                    is_windows=True,
+                    env=env,
+                    expect_win_crt="MDD",
+                    build_config="Debug",
+                )
+            )
+            if errs:
+                return errs
+            errs.extend(
+                _run_cmake_consumer(
+                    "c-debug-mdd",
+                    c_src,
+                    root / "bld_c_debug_mdd",
+                    extract_dir,
+                    "pl_c_consumer",
+                    is_windows=True,
+                    env=env,
+                    expect_win_crt="MDD",
+                    build_config="Debug",
+                )
+            )
+            if errs:
+                return errs
+            errs.extend(
+                _run_cmake_consumer(
+                    "cpp-debug-mtd-genex",
+                    cpp_mt_genex,
+                    root / "bld_cpp_debug_mtd_genex",
+                    extract_dir,
+                    "pl_cpp_consumer",
+                    is_windows=True,
+                    env=env,
+                    expect_win_crt="MTD",
+                    build_config="Debug",
                 )
             )
     return errs
@@ -2108,7 +2161,7 @@ def main() -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    win_extra = " cmake_win_md_mt_ok=true" if args.platform.lower().startswith("windows") else ""
+    win_extra = " cmake_win_md_mt_ok=true cmake_win_debug_ok=true" if args.platform.lower().startswith("windows") else ""
     print(
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
