@@ -4,7 +4,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
-## [0.7.1] - 2026-12-22
+## [0.7.1] - 2026-12-23
 
 ### Added
 - **Windows Debug static libraries (`/MDd` and `/MTd`) (`cmake/PeripheralLinkConfig.cmake.in`, `.github/workflows/release.yml`, `scripts/verify_packaged_sdk.py`):** Windows release archives now ship Debug static libraries alongside Release static libraries: `lib/debug/*.lib` (`/MDd`) and `lib/mt-debug/*.lib` (`/MTd`), built with `/Od /Ob0 /RTC1` (no PDB bloat), and `dumpbin /DIRECTIVES` verified on all four library sets (`WINDOWS_QUAD_CRT_LIBS_OK`). `PeripheralLinkConfig.cmake` now selects all four combinations automatically (`Release`+`/MD`, `Release`+`/MT`, `Debug`+`/MDd`, `Debug`+`/MTd`), and emits an actionable `FATAL_ERROR` if a single-config Debug consumer points at an install tree without Debug libraries. `verify-package` builds and runs both the C++ and C consumers in Debug (`--config Debug`, `/MDd` and `/MTd` genex) on `windows-2022` and `windows-2025`.
