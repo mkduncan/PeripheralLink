@@ -133,11 +133,27 @@ if(NOT TARGET PeripheralLink::peripherallink)
         endif()
     else()
         if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
-            message(FATAL_ERROR
-                "PeripheralLink at '${PACKAGE_PREFIX_DIR}' does not include Windows Debug libraries "
-                "(lib/debug/peripherallink.lib). Configure with -DCMAKE_BUILD_TYPE=Release, build with "
-                "--config Release, or unpack an official Windows release archive that ships Debug libraries."
-            )
+            set(_pl_has_src_dbg OFF)
+            if(TARGET PeripheralLink::_peripherallink_lib)
+                get_target_property(_pl_imp_cfgs PeripheralLink::_peripherallink_lib IMPORTED_CONFIGURATIONS)
+                if(_pl_imp_cfgs)
+                    string(TOUPPER "${_pl_imp_cfgs}" _pl_imp_cfgs_upper)
+                    if("DEBUG" IN_LIST _pl_imp_cfgs_upper)
+                        set(_pl_has_src_dbg ON)
+                    endif()
+                    unset(_pl_imp_cfgs_upper)
+                endif()
+                unset(_pl_imp_cfgs)
+            endif()
+            if(NOT _pl_has_src_dbg)
+                unset(_pl_has_src_dbg)
+                message(FATAL_ERROR
+                    "PeripheralLink at '${PACKAGE_PREFIX_DIR}' does not include Windows Debug libraries "
+                    "(lib/debug/peripherallink.lib). Configure with -DCMAKE_BUILD_TYPE=Release, build with "
+                    "--config Release, or unpack an official Windows release archive that ships Debug libraries."
+                )
+            endif()
+            unset(_pl_has_src_dbg)
         endif()
         set_target_properties(PeripheralLink::peripherallink PROPERTIES
             INTERFACE_LINK_LIBRARIES "PeripheralLink::_peripherallink_lib"
