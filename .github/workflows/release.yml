@@ -761,11 +761,12 @@ jobs:
             TAG_DATE_UTC="$(python3 - "${GITHUB_REF_NAME}" <<'PY'
           import datetime, subprocess, sys
           tag = sys.argv[1]
-          out = subprocess.check_output(["git", "for-each-ref", "--format=%(objecttype) %(taggerdate:unix) %(creatordate:unix)", f"refs/tags/{tag}"], text=True).strip()
+          out = subprocess.check_output(["git", "for-each-ref", "--format=%(objecttype) %(taggerdate:unix)", f"refs/tags/{tag}"], text=True).strip()
           parts = out.split()
-          ts = parts[1] if len(parts) >= 2 and parts[0] == "tag" and parts[1].isdigit() else (parts[-1] if parts and parts[-1].isdigit() else "")
-          assert ts, f"Could not resolve UTC date for tag {tag}: {out!r}"
-          print(datetime.datetime.fromtimestamp(int(ts), tz=datetime.timezone.utc).strftime("%Y-%m-%d"))
+          assert len(parts) >= 2 and parts[0] == "tag" and parts[1].isdigit(), (
+              f"Release tag {tag} must be an annotated tag with a tagger date (got {out!r})"
+          )
+          print(datetime.datetime.fromtimestamp(int(parts[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%d"))
           PY
           )"
           else
