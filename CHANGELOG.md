@@ -16,6 +16,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Fixed
 - **Single macOS job per workflow (`.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Consolidated `macos-arm64` packaged-archive verification and README verification inside the single `macos-15` build job so each workflow acquires only one macOS runner. Added `timeout 600` and HTTP retry flags to `apt-get` calls.
 - **Dated `v0.7.0` release notes correction:** Appended a `2026-12-22 UTC` correction to published `v0.7.0` release notes covering the Windows `--config Release` command, UDP `--no-reply`, line coverage delta (`84.55% -> 83.92%`, `-0.63` pp), and `windows-x64` archive growth (`5201258 -> 8540419` B, `+64.20%`).
+- **Updated sibling pins (`siblings.lock`, `README.md`):** Re-pinned `PeripheralLink-Virtualization` to `v0.6.0` (`be0fc712af6c55c58d57808cea2369a3185d499d`) and `PeripheralLink-Provider-Rfc2217` to `v0.2.4` (`0d43bb214fcf7abaeb24a70c8d97776e6f7c87b9`) and updated `README.md` companion citations accordingly.
 
 ## [0.7.0] - 2026-12-22
 
