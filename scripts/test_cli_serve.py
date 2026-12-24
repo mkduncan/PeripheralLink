@@ -676,12 +676,18 @@ def test_udp_boundaries_and_second_sender(cli_exe: str, tmp: Path) -> None:
             assert got4 == b"111", f"expected separate datagram b'111', got {got4!r}"
             assert got5 == b"2222", f"expected separate datagram b'2222', got {got5!r}"
 
+            # The last reply can be lost too, so its request may also be repeated.
+            time.sleep(0.2)
+            primary.sendto(pairs[4][0], ("127.0.0.1", port))
+            again, _ = primary.recvfrom(65536)
+            assert again == b"2222", f"expected the last reply again, got {again!r}"
+
         rest, stderr = proc.communicate(timeout=5.0)
         assert proc.returncode == 0, f"UDP bounds serve failed: {proc.returncode} {rest} {stderr}"
         done = parse_ndjson_lines(rest, expected_count=1)[0]
         assert done["ok"] is True and done["exchanges_served"] == len(pairs)
         assert done["ignored_other_sender_datagrams"] == 3, f"unexpected ignored count: {done}"
-        assert done["repeated_requests_answered"] == 2, f"unexpected repeat count: {done}"
+        assert done["repeated_requests_answered"] == 3, f"unexpected repeat count: {done}"
     finally:
         if proc.poll() is None:
             proc.kill()

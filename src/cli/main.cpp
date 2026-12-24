@@ -2616,6 +2616,52 @@ int main(int argc, char** argv) {
             size_t rx_bytes = 0;
             std::vector<uint8_t> dgram_buf(65536u);
 
+            enum class RecvResult { Datagram, Nothing, PollFailed, RecvFailed };
+            std::string recv_error;
+            int dgram_len = 0; // of the datagram in dgram_buf
+            auto receive_datagram = [&](int wait_ms, sockaddr_in& src) -> RecvResult {
+#ifdef _WIN32
+                const int pr = pl::win_compat::poll_socket_read(sock, wait_ms);
+                if (pr == 0) return RecvResult::Nothing;
+                if (pr < 0) return RecvResult::PollFailed;
+                int srclen = sizeof(src);
+                const int n = ::recvfrom(sock, reinterpret_cast<char*>(dgram_buf.data()),
+                                         static_cast<int>(dgram_buf.size()), 0,
+                                         reinterpret_cast<sockaddr*>(&src), &srclen);
+                if (n == SOCKET_ERROR) {
+                    const int werr = WSAGetLastError();
+                    if (werr == WSAEWOULDBLOCK || werr == WSAECONNRESET) return RecvResult::Nothing;
+                    recv_error = "wsa=" + std::to_string(werr);
+                    return RecvResult::RecvFailed;
+                }
+                dgram_len = n;
+#else
+                struct pollfd pfd{};
+                pfd.fd = sock;
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr == 0 || (pr < 0 && errno == EINTR)) return RecvResult::Nothing;
+                if (pr < 0) return RecvResult::PollFailed;
+                socklen_t srclen = sizeof(src);
+                const ssize_t n = ::recvfrom(sock, dgram_buf.data(), dgram_buf.size(), 0,
+                                             reinterpret_cast<sockaddr*>(&src), &srclen);
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return RecvResult::Nothing;
+                    recv_error = "errno=" + std::to_string(errno);
+                    return RecvResult::RecvFailed;
+                }
+                dgram_len = static_cast<int>(n);
+#endif
+                return RecvResult::Datagram;
+            };
+            const auto datagram_is = [&](const std::vector<uint8_t>& payload) {
+                return payload.size() == static_cast<size_t>(dgram_len) &&
+                       std::equal(payload.begin(), payload.end(), dgram_buf.begin());
+            };
+            const auto from_peer = [&](const sockaddr_in& src) {
+                return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
+            };
+
             enum class SendResult { Ok, TimedOut, Failed };
             auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
                 while (true) {
@@ -2673,7 +2719,6 @@ int main(int argc, char** argv) {
                 const size_t exchange_idx = idx + 1u;
                 const auto& expected = pairs[idx].first->payload;
                 const auto& reply = pairs[idx].second->payload;
-                int received_len = -1;
 
                 while (true) {
                     const int wait_ms = remaining_ms();
@@ -2709,82 +2754,30 @@ int main(int argc, char** argv) {
                         emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
-#ifdef _WIN32
-                    int pr = pl::win_compat::poll_socket_read(sock, wait_ms);
-                    if (pr == 0) continue;
-                    if (pr < 0) {
-                        close_udp();
-                        pl::JsonValue err = pl::JsonValue::object();
-                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                        err["transport"] = "udp"; err["endpoint"] = endpoint;
-                        err["error"] = "UDP poll read error";
-                        emit_serve_result(err, "ERROR: UDP poll read error");
-                        return 1;
-                    }
                     sockaddr_in src{};
-                    int srclen = sizeof(src);
-                    int n = ::recvfrom(sock, reinterpret_cast<char*>(dgram_buf.data()),
-                                       static_cast<int>(dgram_buf.size()), 0,
-                                       reinterpret_cast<sockaddr*>(&src), &srclen);
-                    if (n == SOCKET_ERROR) {
-                        int werr = WSAGetLastError();
-                        if (werr == WSAEWOULDBLOCK || werr == WSAECONNRESET) continue;
+                    const RecvResult got = receive_datagram(wait_ms, src);
+                    if (got == RecvResult::Nothing) continue;
+                    if (got != RecvResult::Datagram) {
                         close_udp();
+                        const std::string msg = got == RecvResult::PollFailed ? "UDP poll read error" : "UDP recvfrom() failed";
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = "udp"; err["endpoint"] = endpoint;
-                        err["error"] = "UDP recvfrom() failed (wsa=" + std::to_string(werr) + ")";
-                        emit_serve_result(err, "ERROR: UDP recvfrom() failed");
+                        err["error"] = msg + (got == RecvResult::PollFailed ? "" : " (" + recv_error + ")");
+                        emit_serve_result(err, "ERROR: " + msg);
                         return 1;
                     }
-#else
-                    struct pollfd pfd{};
-                    pfd.fd = sock;
-                    pfd.events = POLLIN;
-                    int pr = ::poll(&pfd, 1, wait_ms);
-                    if (pr == 0) continue;
-                    if (pr < 0) {
-                        if (errno == EINTR) continue;
-                        close_udp();
-                        pl::JsonValue err = pl::JsonValue::object();
-                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                        err["transport"] = "udp"; err["endpoint"] = endpoint;
-                        err["error"] = "UDP poll read error";
-                        emit_serve_result(err, "ERROR: UDP poll read error");
-                        return 1;
-                    }
-                    sockaddr_in src{};
-                    socklen_t srclen = sizeof(src);
-                    ssize_t nr = ::recvfrom(sock, dgram_buf.data(), dgram_buf.size(), 0,
-                                            reinterpret_cast<sockaddr*>(&src), &srclen);
-                    if (nr < 0) {
-                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                        close_udp();
-                        pl::JsonValue err = pl::JsonValue::object();
-                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                        err["transport"] = "udp"; err["endpoint"] = endpoint;
-                        err["error"] = "UDP recvfrom() failed (errno=" + std::to_string(errno) + ")";
-                        emit_serve_result(err, "ERROR: UDP recvfrom() failed");
-                        return 1;
-                    }
-                    int n = static_cast<int>(nr);
-#endif
-                    const auto datagram_is = [&](const std::vector<uint8_t>& payload) {
-                        return payload.size() == static_cast<size_t>(n) &&
-                               std::equal(payload.begin(), payload.end(), dgram_buf.begin());
-                    };
                     if (!has_peer) {
                         // The client is the first sender whose datagram is the recording's first request.
                         if (!datagram_is(expected)) {
-                            unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + n);
+                            unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + dgram_len);
                             ++ignored_other_sender;
                             continue;
                         }
                         locked_peer = src;
                         has_peer = true;
                         unmatched_first.clear();
-                    } else if (src.sin_addr.s_addr != locked_peer.sin_addr.s_addr ||
-                               src.sin_port != locked_peer.sin_port) {
+                    } else if (!from_peer(src)) {
                         ++ignored_other_sender;
                         continue;
                     } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
@@ -2794,11 +2787,10 @@ int main(int argc, char** argv) {
                         ++repeated_requests;
                         continue;
                     }
-                    received_len = n;
                     break;
                 }
 
-                const size_t recv_sz = static_cast<size_t>(received_len);
+                const size_t recv_sz = static_cast<size_t>(dgram_len);
                 if (recv_sz != expected.size() ||
                     (recv_sz > 0 && std::memcmp(dgram_buf.data(), expected.data(), recv_sz) != 0)) {
                     size_t first_diff = 0;
@@ -2827,6 +2819,27 @@ int main(int argc, char** argv) {
                 const SendResult sent = send_to_peer(reply);
                 if (sent != SendResult::Ok) return send_failed(sent, exchange_idx);
                 rx_bytes += reply.size();
+            }
+
+            // The last reply can be lost too: answer that request again until the client has been quiet for a second.
+            constexpr std::chrono::milliseconds kFinalRepeatWindow{1000};
+            auto quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
+            while (true) {
+                const auto quiet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          quiet_at - std::chrono::steady_clock::now()).count();
+                const int wait_ms = std::min(remaining_ms(), static_cast<int>(quiet_ms));
+                if (wait_ms <= 0) break;
+                sockaddr_in src{};
+                const RecvResult got = receive_datagram(wait_ms, src);
+                if (got == RecvResult::Nothing) continue;
+                if (got != RecvResult::Datagram) break;
+                if (!from_peer(src)) {
+                    ++ignored_other_sender;
+                } else if (datagram_is(pairs.back().first->payload)) {
+                    if (send_to_peer(pairs.back().second->payload) != SendResult::Ok) break;
+                    ++repeated_requests;
+                    quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
+                }
             }
 
             close_udp();
