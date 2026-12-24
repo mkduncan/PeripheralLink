@@ -156,6 +156,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #65 Full (`272b55c`)** | `work/sdk-release-0.8.0` | `v0.8.0` gate; `83.45%` lines (`13564/16255`), `395` unit + `4` KVM | Win/Linux/macOS | 2026-12-24 | 16/0/0 | `v0.8.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/51547557320 |
 | **PR #66 (`0e38de0`) - FAIL** | `work/sdk-0.9.0-features` | Linux ARM64 could not download Temurin (Adoptium API offline), twice; Att 2 macOS got no machine | Win/Linux/macOS | 2026-12-24 | 15/1/0 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51654480662 |
 | **PR #66 (`c594d48`) - FAIL** | `work/sdk-0.9.0-features` | Linux ARM64 ran for the first time: a test got a relative path to `pl-cli`; 15 other jobs passed, macOS stopped | Win/Linux | 2026-12-24 | 15/1/1 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51660412523 |
+| **PR #66 Full (`5729f57`)** | `work/sdk-0.9.0-features` | First full pass with the Linux ARM64 job; UDP serving, vcpkg ports, Java jar | Win/Linux/macOS | 2026-12-24 | 17/0/0 | `v0.9.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/51663111263 |
+| **`main` Push (`d8c63a6`)** | `main` (PR #66) | `hygiene` OK; the other jobs skipped via `51663111263` | `ubuntu-24.04` | 2026-12-24 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51667891594 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -220,6 +222,13 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-item6-serve` | `476fb2d` | PR #61 (merged `69e8394`) | Merged & deleted; draft `51520901823` Att 2 (`3/3`), full `51524817961` Att 2 (`16/16`), `main` `51528597384` skip (`1/0/10`) |
 | `work/sdk-item2-plugin-kit` | `158b1b0` | PR #64 (merged `48f5903`) | Merged & deleted; draft `51540613514` (`3/3`), full `51542077530` (`16/16`); Codex 0 findings `808ad17`, quota limit `158b1b0`, planner-audited |
 | `work/sdk-release-0.8.0` | `272b55c` | PR #65 (merged `0c40ab1`) | Merged & deleted; full `51547557320` (`16/16`), `main` `51567703800` (`1/0/10`), dry `51567719718` Att3 (`10/10`), tagged `v0.8.0` (`51579546267`, `10/10`) |
+| `work/sdk-0.9.0-features` | `5729f57` | PR #66 (merged `d8c63a6`) | Merged & deleted; full `51663111263` (`17/17`) |
+| `work/sdk-item8-serve-udp` | `4cee421` | none | Same commit rebased into PR #66 (`7b5b5e7`); deleted |
+| `item9-vcpkg-port` | `d28d5d4` | none | Same commit rebased into PR #66 (`604e40c`); deleted |
+| `item10-linux-arm64` | `65fa4c5` | none | Rebased into PR #66 (`e4148bc`) and completed there; deleted |
+| `item11-java-jar` | `e5b211b` | none | Rebased into PR #66 (`bab3b74`) and completed there; deleted |
+| `scratch/arm64` | `16802ba` | none | One job tried alone (`51661914386`) while finding the ARM64 failure of `51660412523`; deleted |
+| `work/sdk-further1-serve-faults` | `fafd4c0` | none | Replaced by a smaller `serve --fault` that acts only on replies and uses the existing fault injector; deleted unmerged |
 
 ### Verified Release Asset Digests (`v0.8.0`)
 
