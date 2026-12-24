@@ -68,6 +68,20 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 & $cli --json fault inject truncated_reply --uri sim-tcp:192.0.2.10:9100 --command "@ID?" --limit-bytes 8
 ```
 
+### Other Ways to Get It
+
+- **vcpkg** (C++ and C, built from source with your own compiler and settings):
+
+  ```bash
+  curl -fsSLO https://github.com/mkduncan/PeripheralLink/releases/download/v0.9.0/peripherallink-v0.9.0-vcpkg-ports.tar.gz
+  mkdir overlay-ports
+  tar -xzf peripherallink-v0.9.0-vcpkg-ports.tar.gz -C overlay-ports
+  vcpkg install peripherallink --overlay-ports=overlay-ports
+  ```
+
+  The C++ example below then builds without any other setting.
+- **Java**: one file, `peripherallink-v0.9.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
+
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
 On Windows, the full archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting; a smaller tools-only archive (`peripherallink-v0.9.0-windows-x64-tools.zip`, `< 5.87 MB`) ships only `pl-cli.exe`, `pl-mcp-server.exe`, and the Java JNI library (`peripherallink_jni.dll` + Java sources). On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring). If you use `vcpkg`, download `peripherallink-v0.9.0-vcpkg-ports.tar.gz`, unpack it, run `vcpkg install peripherallink --overlay-ports=<dir>`, and configure the C++ project below with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake`.
@@ -284,7 +298,7 @@ sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
 - **Windows WDF Drivers (`PeripheralLink-Virtualization` `v0.6.1`):** In `windows-guest-rig.yml` (`51583610771`, Server 2025 Eval KVM), `pl_vhid.sys` (**V3**), `pl_vnet.sys` (**V3**), and `pl_vusb.sys` (**V4**) were test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, `0` bugchecks), and `pl_vserial.dll` (**V3**, UMDF user-mode `COM3`/`COM4` null-modem pair; kernel Driver Verifier does not apply to user-mode UMDF) was test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI runs `51583610771` (KVM) and `51583610751` (hosted). Release archives ship **unsigned** binaries only.
 - **CLI Exit Codes & Named Virtual Devices:** `0` OK, `1` general/runtime/I/O error (including command and UDP reply timeouts and missing/removed named virtual devices), `2` usage/argument/schema error (including UDP `send_to` non-peer refusal without `accept_any_peer`), `3` verification/conformance failure, `4` unsupported/blocked on host.
 - **Windows 7 Target Builds:** `win7-x64-legacy` and `win7-x86-legacy` target PE subsystem `6.01` with `/MT` and `_WIN32_WINNT=0x0601` and have **never run on Windows 7**.
-- **macOS Hardware Bindings & macOS 10.15:** Headless SDK/CLI is verified on `macos-15` (`arm64`, `13.3+`) and `macos-15` cross-compiled `x86_64` (`11.0+`) in a single macOS CI job. CoreBluetooth/IOKit/CoreWLAN bindings remain **blocked**, and macOS `10.15` is unsupported under Xcode 16.4 (`std::stop_token` requires `11.0+`).
+- **macOS Hardware Bindings & macOS 10.15:** Headless SDK/CLI is verified on `macos-15` (`arm64`, `13.3+`) and `macos-15` cross-compiled `x86_64` (`11.0+`) in a single macOS CI job. Since `v0.8.0` the `x86_64` build is tested under Rosetta 2 on Apple silicon, no longer on an Intel Mac. CoreBluetooth/IOKit/CoreWLAN bindings remain **blocked**, and macOS `10.15` is unsupported under Xcode 16.4 (`std::stop_token` requires `11.0+`).
 - **Remaining Unrun / Blocked Presets:** Windows `ARM64`, Linux `i686`/`armhf`/`aarch64` cross-presets, Vista/XP toolchains, live Windows 7 execution, 32-bit `x86` JVM runtime execution, and TSan remain unrun or blocked.
 - **Tier 3 Extended Protocols & USB Isochronous / BT HOGP:** Explicitly `deferred`.
 

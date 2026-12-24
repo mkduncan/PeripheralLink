@@ -19,6 +19,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Changed
 - **Version bump, Lab `v0.6.1` pin & `v0.8.0` baselines:** Bumped version `0.8.0 -> 0.9.0` across `CMakeLists.txt`, `pl_sdk_version()`, `src/core/registry.cpp`, MCP server, Studio GUI, built-in providers, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.9.x`), `docs/specs/build-and-release.md`, `README.md`, and tests; re-pinned `siblings.lock` `PeripheralLink-Virtualization` to `v0.6.1` (`cdb7b203f49b2c3bedcf4863765bec19cf95bfbe`); updated CI `PUBLISHED_NOTES_CHECK_OK` and ABI compatibility baseline to `v0.8.0`; updated `generate_release_notes.py` to resolve same-tree full companion runs (instead of 1-job CI budget skips), recognize `Two Windows Guests UDP`, and report `vcpkg-ports` and `java-jar` archive sizes; recorded `v0.8.0` runs and verified asset digests in `docs/VERIFICATION.md`.
 
+- **Java in CI (`.github/workflows/{ci,release}.yml`):** The Linux ARM64 jobs and the Intel macOS tests use Microsoft's build of OpenJDK 17, because the machine images hold no Temurin for them. The other jobs still use the Temurin that is part of the image.
+- **`README.md`:** Shows vcpkg and the jar beside the archives, and says that the Intel macOS build is tested under Rosetta 2 since `v0.8.0`.
+
 ## [0.8.0] - 2026-12-24
 
 ### Changed behaviour

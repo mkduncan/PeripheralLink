@@ -197,10 +197,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --quiet jsonschema
-      - name: Setup Temurin 17 for JNI Build
+      # The machine images hold Temurin for their own processor only. For any other, setup-java would download it.
+      - name: Setup Java 17 for JNI Build
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: ${{ matrix.platform == 'linux-arm64' && 'microsoft' || 'temurin' }}
           java-version: '17'
       - name: Build, Test, Install & Archive (Unix)
         if: runner.os != 'Windows'
@@ -830,10 +831,10 @@ jobs:
         with:
           name: release-java-jar
           path: jar-dl
-      - name: Setup Temurin 17 for Packaged JNI Verification
+      - name: Setup Java 17 for Packaged JNI Verification
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: ${{ matrix.platform == 'linux-arm64' && 'microsoft' || 'temurin' }}
           java-version: '17'
       - name: Verify Unpacked Release Archive (Unix)
         if: runner.os != 'Windows'
