@@ -178,6 +178,20 @@ def extract_recorded_trees(jobs: list[dict]) -> set[str]:
     return trees
 
 
+def _fetch_workflow_runs_optional(repo: str, wf_name: str) -> list[dict]:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/workflows/{wf_name}/runs?status=success&per_page=30"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode == 0:
+        return list(json.loads(p.stdout).get("workflow_runs", []))
+    combined = (p.stderr or "") + (p.stdout or "")
+    if "404" in combined or "Not Found" in combined:
+        return []
+    raise RuntimeError(f"gh api failed ({p.returncode}) for {repo}/{wf_name}: {p.stderr.strip()}")
+
+
 def resolve_same_tree_full_run(
     repo: str,
     wf_path: str,
@@ -193,7 +207,7 @@ def resolve_same_tree_full_run(
     runs = (
         wf_runs_fetcher(repo, wf_name)
         if wf_runs_fetcher is not None
-        else gh_json(f"repos/{repo}/actions/workflows/{wf_name}/runs?status=success&per_page=30").get("workflow_runs", [])
+        else _fetch_workflow_runs_optional(repo, wf_name)
     )
     get_jobs = jobs_fetcher if jobs_fetcher is not None else lambda r, rid: gh_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
     get_tree = tree_fetcher if tree_fetcher is not None else lambda r, s: str((gh_json(f"repos/{r}/commits/{s}").get("commit") or {}).get("tree", {}).get("sha") or "")
@@ -222,6 +236,7 @@ def query_green_runs_by_workflow(
     repo: str,
     sha: str,
     *,
+    workflows: tuple[str, ...] | None = None,
     api_fn=None,
     jobs_fetcher=None,
     tree_fetcher=None,
@@ -244,7 +259,8 @@ def query_green_runs_by_workflow(
         out[wf] = run
 
     target_tree = ""
-    for wf in SKIP_AWARE_WORKFLOWS:
+    wf_list = workflows if workflows is not None else SKIP_AWARE_WORKFLOWS
+    for wf in wf_list:
         cur = out.get(wf)
         if cur is not None and is_full_green_jobs(get_jobs(repo, int(cur["id"]))):
             continue
@@ -410,6 +426,60 @@ def run_self_test() -> int:
     assert has_two_guest_job(["Two Windows Guests UDP via pl_vnet + SDK pl-cli.exe"])
     assert not has_two_guest_job(["Windows Server 2025 Eval KVM (pl_vusb)"])
 
+    # 5. Scoped companion workflows: plugin query never fetches Lab guest-rig workflows,
+    #    absent optional workflow (404 -> []) skips cleanly, and non-404 errors propagate.
+    plugin_api = {
+        "repos/o/plugin/actions/runs?head_sha=psha&status=success&per_page=30": {
+            "workflow_runs": [
+                {"id": 9101, "path": ".github/workflows/ci.yml", "conclusion": "success", "event": "push", "head_sha": "psha", "html_url": "https://example/9101"},
+                {"id": 9102, "path": ".github/workflows/release.yml", "conclusion": "success", "event": "push", "head_sha": "psha", "html_url": "https://example/9102"},
+            ]
+        }
+    }
+    queried_wfs: list[str] = []
+    def _track_wf(_r: str, wf: str) -> list[dict]:
+        queried_wfs.append(wf)
+        return []
+    plugin_res = query_green_runs_by_workflow(
+        "o/plugin",
+        "psha",
+        workflows=(".github/workflows/ci.yml",),
+        api_fn=lambda ep: plugin_api.get(ep, {"workflow_runs": []}),
+        jobs_fetcher=lambda _r, rid: [
+            {"name": "Job A", "conclusion": "success"},
+            {"name": "Job B", "conclusion": "success"},
+        ] if rid == 9101 else [],
+        tree_fetcher=lambda _r, _s: "c" * 40,
+        wf_runs_fetcher=_track_wf,
+    )
+    assert queried_wfs == [], f"Unexpected fallback workflow queries for plugin: {queried_wfs}"
+    assert plugin_res[".github/workflows/ci.yml"]["id"] == 9101
+    assert plugin_res[".github/workflows/release.yml"]["id"] == 9102
+
+    # Absent workflow returning [] skips cleanly without failing.
+    assert resolve_same_tree_full_run(
+        "o/plugin",
+        ".github/workflows/windows-guest-rig.yml",
+        "c" * 40,
+        wf_runs_fetcher=lambda _r, _wf: [],
+        jobs_fetcher=lambda _r, _rid: [],
+        tree_fetcher=lambda _r, _s: "c" * 40,
+    ) is None
+
+    # Non-404 API failure in _fetch_workflow_runs_optional must still raise.
+    orig_run = subprocess.run
+    try:
+        subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "HTTP 404: Not Found")
+        assert _fetch_workflow_runs_optional("o/r", "missing.yml") == []
+        subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "HTTP 502: Bad Gateway")
+        try:
+            _fetch_workflow_runs_optional("o/r", "ci.yml")
+            raise AssertionError("Expected HTTP 502 error to propagate")
+        except RuntimeError as exc:
+            assert "502" in str(exc), exc
+    finally:
+        subprocess.run = orig_run
+
     print("GENERATE_RELEASE_NOTES_SELF_TEST_OK")
     return 0
 
@@ -558,7 +628,7 @@ def main() -> int:
     lab_repo = vt["repo"]
     lab_tag = vt["tag"]
     lab_sha = vt["sha"]
-    lab_runs = query_green_runs_by_workflow(lab_repo, lab_sha)
+    lab_runs = query_green_runs_by_workflow(lab_repo, lab_sha, workflows=SKIP_AWARE_WORKFLOWS)
     lab_sibs = fetch_remote_siblings_lock(lab_repo, lab_sha)
     lab_sdk_entry = lab_sibs.get(args.sdk_repo, {})
     lab_sdk_tag = lab_sdk_entry.get("tag", "unknown")
@@ -591,7 +661,7 @@ def main() -> int:
     plugin_repo = rf["repo"]
     plugin_tag = rf["tag"]
     plugin_sha = rf["sha"]
-    plugin_runs = query_green_runs_by_workflow(plugin_repo, plugin_sha)
+    plugin_runs = query_green_runs_by_workflow(plugin_repo, plugin_sha, workflows=(".github/workflows/ci.yml",))
     plugin_sibs = fetch_remote_siblings_lock(plugin_repo, plugin_sha)
     plugin_sdk_entry = plugin_sibs.get(args.sdk_repo, {})
     plugin_sdk_tag = plugin_sdk_entry.get("tag", "unknown")
