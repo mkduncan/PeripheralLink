@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.8.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.9.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -350,7 +350,9 @@ install(TARGETS peripherallink
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(PROGRAMS scripts/new_provider.py DESTINATION scripts)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/new_provider.py")
+    install(PROGRAMS scripts/new_provider.py DESTINATION scripts)
+endif()
 if(PL_BUILD_CLI)
     install(TARGETS pl-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

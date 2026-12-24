@@ -154,8 +154,98 @@ def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_
     return m_cb.group(1).strip().encode("ascii", errors="replace").decode("ascii")
 
 
-def query_green_runs_by_workflow(repo: str, sha: str) -> dict[str, dict]:
-    data = gh_json(f"repos/{repo}/actions/runs?head_sha={sha}&status=success&per_page=30")
+RECORDED_TREE_RE = re.compile(r"\[tree=([0-9a-f]{40})\]")
+PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+SKIP_AWARE_WORKFLOWS = (
+    ".github/workflows/ci.yml",
+    ".github/workflows/linux-guest-rig.yml",
+    ".github/workflows/windows-driver-rig.yml",
+    ".github/workflows/windows-guest-rig.yml",
+)
+
+
+def is_full_green_jobs(jobs: list[dict]) -> bool:
+    return len(jobs) >= 2 and all(j.get("conclusion") == "success" for j in jobs)
+
+
+def extract_recorded_trees(jobs: list[dict]) -> set[str]:
+    trees: set[str] = set()
+    for j in jobs:
+        if j.get("conclusion") != "success":
+            continue
+        for m in RECORDED_TREE_RE.finditer(str(j.get("name") or "")):
+            trees.add(m.group(1))
+    return trees
+
+
+def _fetch_workflow_runs_optional(repo: str, wf_name: str) -> list[dict]:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/workflows/{wf_name}/runs?status=success&per_page=30"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode == 0:
+        return list(json.loads(p.stdout).get("workflow_runs", []))
+    combined = (p.stderr or "") + (p.stdout or "")
+    if "404" in combined or "Not Found" in combined:
+        return []
+    raise RuntimeError(f"gh api failed ({p.returncode}) for {repo}/{wf_name}: {p.stderr.strip()}")
+
+
+def resolve_same_tree_full_run(
+    repo: str,
+    wf_path: str,
+    target_tree: str,
+    *,
+    wf_runs_fetcher=None,
+    jobs_fetcher=None,
+    tree_fetcher=None,
+) -> dict | None:
+    if not target_tree:
+        return None
+    wf_name = wf_path.rsplit("/", 1)[-1]
+    runs = (
+        wf_runs_fetcher(repo, wf_name)
+        if wf_runs_fetcher is not None
+        else _fetch_workflow_runs_optional(repo, wf_name)
+    )
+    get_jobs = jobs_fetcher if jobs_fetcher is not None else lambda r, rid: gh_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
+    get_tree = tree_fetcher if tree_fetcher is not None else lambda r, s: str((gh_json(f"repos/{r}/commits/{s}").get("commit") or {}).get("tree", {}).get("sha") or "")
+    tree_cache: dict[str, str] = {}
+    for run in runs:
+        if run.get("conclusion") != "success":
+            continue
+        rid = int(run["id"])
+        event = str(run.get("event") or "")
+        head_sha = str(run.get("head_sha") or "")
+        jobs = get_jobs(repo, rid)
+        if not is_full_green_jobs(jobs):
+            continue
+        if event in PR_EVENTS:
+            if extract_recorded_trees(jobs) == {target_tree}:
+                return run
+        else:
+            if head_sha and head_sha not in tree_cache:
+                tree_cache[head_sha] = get_tree(repo, head_sha)
+            if head_sha and tree_cache.get(head_sha) == target_tree:
+                return run
+    return None
+
+
+def query_green_runs_by_workflow(
+    repo: str,
+    sha: str,
+    *,
+    workflows: tuple[str, ...] | None = None,
+    api_fn=None,
+    jobs_fetcher=None,
+    tree_fetcher=None,
+    wf_runs_fetcher=None,
+) -> dict[str, dict]:
+    call_api = api_fn if api_fn is not None else gh_json
+    get_jobs = jobs_fetcher if jobs_fetcher is not None else lambda r, rid: call_api(f"repos/{r}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
+    get_tree = tree_fetcher if tree_fetcher is not None else lambda r, s: str((call_api(f"repos/{r}/commits/{s}").get("commit") or {}).get("tree", {}).get("sha") or "")
+    data = call_api(f"repos/{repo}/actions/runs?head_sha={sha}&status=success&per_page=30")
     out: dict[str, dict] = {}
     for run in data.get("workflow_runs", []):
         if run.get("conclusion") != "success":
@@ -167,7 +257,33 @@ def query_green_runs_by_workflow(repo: str, sha: str) -> dict[str, dict]:
                 out[wf] = run
             continue
         out[wf] = run
+
+    target_tree = ""
+    wf_list = workflows if workflows is not None else SKIP_AWARE_WORKFLOWS
+    for wf in wf_list:
+        cur = out.get(wf)
+        if cur is not None and is_full_green_jobs(get_jobs(repo, int(cur["id"]))):
+            continue
+        if not target_tree:
+            target_tree = get_tree(repo, sha)
+        replacement = resolve_same_tree_full_run(
+            repo,
+            wf,
+            target_tree,
+            wf_runs_fetcher=wf_runs_fetcher,
+            jobs_fetcher=get_jobs,
+            tree_fetcher=get_tree,
+        )
+        if replacement is not None:
+            out[wf] = replacement
     return out
+
+
+def has_two_guest_job(job_names: list[str]) -> bool:
+    return any(
+        "two-guest" in j.lower() or "dual" in j.lower() or "two windows guests" in j.lower()
+        for j in job_names
+    )
 
 
 def fetch_passing_job_names(repo: str, run_id: int) -> list[str]:
@@ -272,6 +388,98 @@ def run_self_test() -> int:
     assert format_ci_commit_desc("a" * 40, "a" * 40, "push") == f"exact `main` commit `{'a' * 40}`"
     assert "tree identical to `main`" in format_ci_commit_desc("a" * 40, "b" * 40, "push")
 
+    # 4. Same-tree skip replacement & two-guest job detection.
+    skip_tree = "a" * 40
+    fake_api_data = {
+        "repos/o/lab/actions/runs?head_sha=mainsha&status=success&per_page=30": {
+            "workflow_runs": [
+                {"id": 9001, "path": ".github/workflows/windows-guest-rig.yml", "conclusion": "success", "event": "push", "head_sha": "mainsha", "html_url": "https://example/9001"},
+                {"id": 9010, "path": ".github/workflows/release.yml", "conclusion": "success", "event": "push", "head_sha": "mainsha", "html_url": "https://example/9010"},
+            ]
+        }
+    }
+    fake_jobs = {
+        9001: [
+            {"name": "CI Budget Gate", "conclusion": "success"},
+            {"name": "Windows Server 2025 Eval KVM (pl_vusb)", "conclusion": "skipped"},
+        ],
+        9002: [
+            {"name": "Build & Stage Unsigned Driver Packages [tree=" + skip_tree + "]", "conclusion": "success"},
+            {"name": "Two Windows Guests UDP via pl_vnet + SDK pl-cli.exe", "conclusion": "success"},
+            {"name": "Windows Server 2025 Eval KVM (pl_vusb)", "conclusion": "success"},
+        ],
+    }
+    resolved = query_green_runs_by_workflow(
+        "o/lab",
+        "mainsha",
+        api_fn=lambda ep: fake_api_data.get(ep, {"workflow_runs": []}),
+        jobs_fetcher=lambda _r, rid: fake_jobs.get(rid, []),
+        tree_fetcher=lambda _r, s: skip_tree if s == "mainsha" else "b" * 40,
+        wf_runs_fetcher=lambda _r, wf: (
+            [{"id": 9002, "conclusion": "success", "event": "pull_request", "head_sha": "prsha", "html_url": "https://example/9002"}]
+            if wf == "windows-guest-rig.yml"
+            else []
+        ),
+    )
+    assert resolved[".github/workflows/windows-guest-rig.yml"]["id"] == 9002, resolved
+    assert resolved[".github/workflows/release.yml"]["id"] == 9010, resolved
+    assert has_two_guest_job(["Two Windows Guests UDP via pl_vnet + SDK pl-cli.exe"])
+    assert not has_two_guest_job(["Windows Server 2025 Eval KVM (pl_vusb)"])
+
+    # 5. Scoped companion workflows: plugin query never fetches Lab guest-rig workflows,
+    #    absent optional workflow (404 -> []) skips cleanly, and non-404 errors propagate.
+    plugin_api = {
+        "repos/o/plugin/actions/runs?head_sha=psha&status=success&per_page=30": {
+            "workflow_runs": [
+                {"id": 9101, "path": ".github/workflows/ci.yml", "conclusion": "success", "event": "push", "head_sha": "psha", "html_url": "https://example/9101"},
+                {"id": 9102, "path": ".github/workflows/release.yml", "conclusion": "success", "event": "push", "head_sha": "psha", "html_url": "https://example/9102"},
+            ]
+        }
+    }
+    queried_wfs: list[str] = []
+    def _track_wf(_r: str, wf: str) -> list[dict]:
+        queried_wfs.append(wf)
+        return []
+    plugin_res = query_green_runs_by_workflow(
+        "o/plugin",
+        "psha",
+        workflows=(".github/workflows/ci.yml",),
+        api_fn=lambda ep: plugin_api.get(ep, {"workflow_runs": []}),
+        jobs_fetcher=lambda _r, rid: [
+            {"name": "Job A", "conclusion": "success"},
+            {"name": "Job B", "conclusion": "success"},
+        ] if rid == 9101 else [],
+        tree_fetcher=lambda _r, _s: "c" * 40,
+        wf_runs_fetcher=_track_wf,
+    )
+    assert queried_wfs == [], f"Unexpected fallback workflow queries for plugin: {queried_wfs}"
+    assert plugin_res[".github/workflows/ci.yml"]["id"] == 9101
+    assert plugin_res[".github/workflows/release.yml"]["id"] == 9102
+
+    # Absent workflow returning [] skips cleanly without failing.
+    assert resolve_same_tree_full_run(
+        "o/plugin",
+        ".github/workflows/windows-guest-rig.yml",
+        "c" * 40,
+        wf_runs_fetcher=lambda _r, _wf: [],
+        jobs_fetcher=lambda _r, _rid: [],
+        tree_fetcher=lambda _r, _s: "c" * 40,
+    ) is None
+
+    # Non-404 API failure in _fetch_workflow_runs_optional must still raise.
+    orig_run = subprocess.run
+    try:
+        subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "HTTP 404: Not Found")
+        assert _fetch_workflow_runs_optional("o/r", "missing.yml") == []
+        subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "HTTP 502: Bad Gateway")
+        try:
+            _fetch_workflow_runs_optional("o/r", "ci.yml")
+            raise AssertionError("Expected HTTP 502 error to propagate")
+        except RuntimeError as exc:
+            assert "502" in str(exc), exc
+    finally:
+        subprocess.run = orig_run
+
     print("GENERATE_RELEASE_NOTES_SELF_TEST_OK")
     return 0
 
@@ -352,16 +560,27 @@ def main() -> int:
     prev_sizes: dict[str, int] = {}
     for asset in prev_rel.get("assets", []):
         aname = str(asset.get("name") or "")
-        for suffix in ("windows-x64.zip", "windows-x64-tools.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
+        for suffix in (
+            "windows-x64.zip",
+            "windows-x64-tools.zip",
+            "linux-x64.tar.gz",
+            "linux-arm64.tar.gz",
+            "macos-arm64.tar.gz",
+            "vcpkg-ports.tar.gz",
+        ):
             if aname.endswith(suffix):
                 prev_sizes[suffix] = int(asset["size"])
+        if aname.endswith(".jar") and aname.startswith("peripherallink-"):
+            prev_sizes["java-jar"] = int(asset["size"])
 
     size_parts: list[str] = []
     size_deltas: list[tuple[str, int, int]] = []
     full_win_sz = 0
-    for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
+    for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "linux-arm64.tar.gz", "macos-arm64.tar.gz"):
         matches = sorted(glob.glob(str(dist_dir / f"peripherallink-*-{suffix}")))
         if len(matches) != 1:
+            if suffix == "linux-arm64.tar.gz" and len(matches) == 0:
+                continue
             raise RuntimeError(f"Expected 1 archive for {suffix} in {dist_dir}, got {matches}")
         new_sz = os.path.getsize(matches[0])
         if suffix == "windows-x64.zip":
@@ -374,7 +593,7 @@ def main() -> int:
             size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
             size_deltas.append((plat_label, old_sz, new_sz))
         else:
-            size_parts.append(f"`{plat_label}` `{new_sz}` B")
+            size_parts.append(f"`{plat_label}` `{new_sz}` B (new)")
 
     tools_matches = sorted(glob.glob(str(dist_dir / "peripherallink-*-windows-x64-tools.zip")))
     if len(tools_matches) == 1:
@@ -389,11 +608,27 @@ def main() -> int:
             ratio = (t_sz / full_win_sz * 100.0) if full_win_sz else 0.0
             size_parts.append(f"`windows-x64-tools` `{t_sz}` B (`{ratio:.2f}%` of `windows-x64`, new)")
 
+    for label, pattern, key in (
+        ("vcpkg-ports", "peripherallink-*-vcpkg-ports.tar.gz", "vcpkg-ports.tar.gz"),
+        ("java-jar", "peripherallink-*.jar", "java-jar"),
+    ):
+        matches = sorted(glob.glob(str(dist_dir / pattern)))
+        if len(matches) == 1:
+            n_sz = os.path.getsize(matches[0])
+            if key in prev_sizes:
+                old_nz = prev_sizes[key]
+                diff_nb = n_sz - old_nz
+                pct_n = (diff_nb / old_nz) * 100.0 if old_nz else 0.0
+                size_parts.append(f"`{label}` `{old_nz}` -> `{n_sz}` B (`{diff_nb:+d}` B, `{pct_n:+.2f}%`)")
+                size_deltas.append((label, old_nz, n_sz))
+            else:
+                size_parts.append(f"`{label}` `{n_sz}` B (new)")
+
     # 3. Dynamic pinned lab & plugin runs (zero hardcoded run IDs)
     lab_repo = vt["repo"]
     lab_tag = vt["tag"]
     lab_sha = vt["sha"]
-    lab_runs = query_green_runs_by_workflow(lab_repo, lab_sha)
+    lab_runs = query_green_runs_by_workflow(lab_repo, lab_sha, workflows=SKIP_AWARE_WORKFLOWS)
     lab_sibs = fetch_remote_siblings_lock(lab_repo, lab_sha)
     lab_sdk_entry = lab_sibs.get(args.sdk_repo, {})
     lab_sdk_tag = lab_sdk_entry.get("tag", "unknown")
@@ -420,13 +655,13 @@ def main() -> int:
     has_kvm_vusb = any("pl_vusb" in j for j in lab_kvm_jobs)
     has_kvm_vserial = any("pl_vserial" in j for j in lab_kvm_jobs)
     has_kvm_vnet = any("pl_vnet" in j for j in lab_kvm_jobs)
-    has_kvm_two_guest = any("two-guest" in j.lower() or "dual" in j.lower() for j in lab_kvm_jobs)
+    has_kvm_two_guest = has_two_guest_job(lab_kvm_jobs)
     has_linux_vtty = bool(lab_linux_jobs)
 
     plugin_repo = rf["repo"]
     plugin_tag = rf["tag"]
     plugin_sha = rf["sha"]
-    plugin_runs = query_green_runs_by_workflow(plugin_repo, plugin_sha)
+    plugin_runs = query_green_runs_by_workflow(plugin_repo, plugin_sha, workflows=(".github/workflows/ci.yml",))
     plugin_sibs = fetch_remote_siblings_lock(plugin_repo, plugin_sha)
     plugin_sdk_entry = plugin_sibs.get(args.sdk_repo, {})
     plugin_sdk_tag = plugin_sdk_entry.get("tag", "unknown")
@@ -474,7 +709,7 @@ def main() -> int:
         f"- **Merged line coverage delta vs `{prev_tag}` (`{prev_sha[:7]}`, `{prev_pct:.2f}%`, `{prev_cov_lines}/{prev_tot_lines}`, run `{prev_ci_id}`):** "
         f"`{delta_lines:+.2f}` percentage points (`{tot['lines']['percent']:.2f}%`, `{tot['lines']['covered']}/{tot['lines']['count']}`, zero code exclusions).\n"
         f"- **Archive sizes vs `{prev_tag}`:** " + "; ".join(size_parts) + ".\n"
-        "- **Packaged archive verification:** `verify-package` unpacks each archive and runs `find_package(PeripheralLink CONFIG REQUIRED)` for C++ and C, `pl-cli` (all 23 faults, replay mismatch, UDP `--peer` refusal, RFC 2217 record/replay, named virtual devices), `pl-mcp-server`, `peripherallink_jni`, and `scripts/verify_readme_commands.py` on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, and `macos-15`.\n"
+        "- **Packaged archive verification:** `verify-package` unpacks each archive and runs `find_package(PeripheralLink CONFIG REQUIRED)` for C++ and C, `pl-cli` (all 23 faults, replay mismatch, UDP `--peer` refusal, RFC 2217 record/replay, named virtual devices, `serve` over TCP/UDP/PTY), plugin author's kit (`scripts/new_provider.py` + planted violation), `pl-mcp-server`, `peripherallink_jni`, standalone multi-platform Java JAR, `vcpkg` overlay port (`ubuntu-24.04`, `windows-2025`, `macos-15`), and `scripts/verify_readme_commands.py` on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`.\n"
         f"- **ABI compatibility gate:** `scripts/check_abi_compat.py` checks `include/pl/c_api.h` and `include/pl/extension_abi.h` against `{prev_tag}` in the CI `hygiene` job (`ABI_COMPAT_OK`, plus `--self-test`).\n"
         f"- **CTest & packaged archives:** `{ctest_passed}/{ctest_total}` CTest (read from exact-commit `coverage-summary.json`); `SBOM_COMPONENTS_COMPLETE_OK`.\n"
         f"- **Regressions:** {regressions_text}\n\n"
@@ -545,7 +780,7 @@ def main() -> int:
         "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
         "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
         "### Packages, Integrity & Notes\n"
-        "- **Included Binaries & Packages:** `windows-x64` (Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libs, and static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas; plus a smaller `windows-x64-tools` archive containing `pl-cli.exe`, `pl-mcp-server.exe`, `peripherallink_jni.dll`, `bindings/java/src/`, profiles, schemas, models, and metadata (no static libraries or headers).\n"
+        "- **Included Binaries & Packages:** `windows-x64` (Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libs, and static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), `linux-arm64` (static `libgcc`/`libstdc++` on `ubuntu-24.04-arm`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas; plus a smaller `windows-x64-tools` archive containing `pl-cli.exe`, `pl-mcp-server.exe`, `peripherallink_jni.dll`, `bindings/java/src/`, profiles, schemas, models, and metadata (no static libraries or headers), a `vcpkg` overlay ports archive (`peripherallink-<tag>-vcpkg-ports.tar.gz`), and a standalone multi-platform Java jar (`peripherallink-<tag>.jar` with embedded native JNI libraries).\n"
         "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
         "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Driver release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
         "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"

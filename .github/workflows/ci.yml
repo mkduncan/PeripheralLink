@@ -59,7 +59,10 @@ jobs:
           python3 scripts/generate_release_notes.py --self-test
           python3 scripts/find_same_tree_ci_run.py --self-test
           python3 scripts/new_provider.py --self-test
-          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1; do
+          python3 scripts/package_vcpkg_ports.py --self-test
+          python3 scripts/test_vcpkg_port.py --self-test
+          python3 scripts/build_java_jar.py --self-test
+          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1 v0.8.0; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
               --primary-repo "${{ github.repository }}" \
@@ -70,7 +73,7 @@ jobs:
               --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
               --repo mkduncan/PeripheralLink-Contract
           done
-          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0,v0.6.1,v0.7.0,v0.7.1"
+          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0,v0.6.1,v0.7.0,v0.7.1,v0.8.0"
           KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
           if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
@@ -86,12 +89,12 @@ jobs:
           set -euo pipefail
           python3 scripts/check_version_freshness.py --self-test
           python3 scripts/check_version_freshness.py --readme README.md --repo-root . --online
-      - name: Check C API & Extension ABI Compatibility vs v0.7.1
+      - name: Check C API & Extension ABI Compatibility vs v0.8.0
         run: |
           set -euo pipefail
           command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade clang)
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.7.1 --require-clang
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.7.1 --require-clang --self-test
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.8.0 --require-clang
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.8.0 --require-clang --self-test
       - name: Determine CI Budget Mode (Docs-Only & Same-Tree Check)
         id: mode
         env:
@@ -282,6 +285,8 @@ jobs:
           if ($out17 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out17 -notmatch 'java\.version=17\.') {
             throw "Temurin 17 JNI check failed or wrong JVM version: $out17"
           }
+          python scripts/build_java_jar.py --repo-root . --out build/peripherallink-windows-x64.jar --native "windows-x64=$jniDll"
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar --repo-root . --self-test-missing-native
       - name: Self-Test Packaged Archive Verification Gate
         shell: pwsh
         working-directory: PeripheralLink
@@ -325,6 +330,7 @@ jobs:
           if ($out11 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out11 -notmatch 'java\.version=11\.') {
             throw "Temurin 11 JNI check failed or wrong JVM version: $out11"
           }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
       - name: Setup Temurin 8 for Java JNI Test
         uses: actions/setup-java@v4
         with:
@@ -343,6 +349,15 @@ jobs:
           if ($out8 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out8 -notmatch 'java\.version=1\.8\.') {
             throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
           }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
+      - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
         shell: pwsh
         working-directory: PeripheralLink
@@ -572,6 +587,14 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-linux-x64.jar --native "linux-x64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-linux-x64.jar --repo-root . --self-test-missing-native
+      - name: Verify vcpkg Overlay Port & README C++ Example (Linux x64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         working-directory: PeripheralLink
         run: |
@@ -589,6 +612,132 @@ jobs:
             -Iinclude tests/abi_compat/stub_usb_plugin_badver.c -o "$ABI_DIR/libstub_badver.so"
           ./build/linux-x64-modern/test_plugin_abi_compat \
             "$ABI_DIR/libstub_v012.so" "$ABI_DIR/libstub_v2.so" "$ABI_DIR/libstub_badver.so"
+
+  linux-arm64:
+    name: Linux ARM64 (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs (ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja & jsonschema (ARM64)
+        run: |
+          set -euo pipefail
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
+      # The machine images hold Temurin for their own processor only. For any other, setup-java would download it.
+      - name: Setup Java 17 (ARM64)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'microsoft'
+          java-version: '17'
+      - name: Build, Test, Package & Verify (linux-arm64)
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/stage-arm64"
+          SERVE="$PWD/serve-arm64"
+          PSTAGE="$PWD/plugin-stage-arm64"
+          POUT="$PWD/plugin-out-arm64"
+          rm -rf "$STAGE" "$SERVE" "$PSTAGE" "$POUT"
+          mkdir -p "$STAGE" "$SERVE" "$PSTAGE" "$POUT"
+          cmake -S PeripheralLink-Contract -B build-contract-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build-contract-arm64 --parallel 4
+          ctest --test-dir build-contract-arm64 --output-on-failure
+          cmake --install build-contract-arm64 --prefix "$STAGE"
+          cmake -S PeripheralLink -B build-sdk-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$STAGE" \
+            -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python \
+            -DPL_STATIC_RUNTIME=ON \
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
+          cmake --build build-sdk-arm64 --parallel 4
+          ctest --test-dir build-sdk-arm64 --output-on-failure
+          ./build-sdk-arm64/test_native_udp
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_errors.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_fault.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_tcp_oracle.py "$PWD/build-sdk-arm64/pl-cli"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_record_replay.py "$PWD/build-sdk-arm64/pl-cli"
+          cmake --install build-sdk-arm64 --prefix "$STAGE"
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+          SDK_VER="$(python3 -c 'import re; txt=open("PeripheralLink/CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
+          ARC_NAME="peripherallink-v${SDK_VER}-linux-arm64.tar.gz"
+          tar -czf "$SERVE/$ARC_NAME" -C "$STAGE" .
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$STAGE/include" \
+            -DPL_STATIC_RUNTIME=ON
+          cmake --build build-rfc2217-arm64 --parallel 4
+          cmake --install build-rfc2217-arm64 --prefix "$PSTAGE"
+          LDD_OUT="$(ldd "$PSTAGE/lib/pl_provider_rfc2217.so")"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -E 'libstdc\+\+\.so'; then
+            echo "::error::Unexpected dynamic libstdc++ in ARM64 pl_provider_rfc2217.so"
+            exit 1
+          fi
+          READELF_OUT="$(readelf --version-info "$PSTAGE/lib/pl_provider_rfc2217.so")"
+          if echo "$READELF_OUT" | grep -E 'GLIBCXX_'; then
+            echo "::error::Unexpected GLIBCXX symbol version in ARM64 pl_provider_rfc2217.so"
+            exit 1
+          fi
+          cp PeripheralLink-Provider-Rfc2217/LICENSE PeripheralLink-Provider-Rfc2217/CHANGELOG.md PeripheralLink-Provider-Rfc2217/siblings.lock "$PSTAGE/"
+          PARC_NAME="peripherallink-provider-rfc2217-test-linux-arm64.tar.gz"
+          tar -czf "$POUT/$PARC_NAME" -C "$PSTAGE" .
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_packaged_sdk.py \
+            --archive "$SERVE/$ARC_NAME" \
+            --plugin-archive "$POUT/$PARC_NAME" \
+            --platform linux-arm64
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_readme_commands.py \
+            --readme PeripheralLink/README.md \
+            --platform linux-arm64 \
+            --serve-dir "$SERVE" \
+            --archive-name "$ARC_NAME"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_readme_commands.py \
+            --readme PeripheralLink/README.md \
+            --platform linux-arm64 \
+            --serve-dir "$SERVE" \
+            --archive-name "$ARC_NAME" \
+            --self-test
+          python3 PeripheralLink/scripts/build_java_jar.py \
+            --repo-root PeripheralLink \
+            --out "peripherallink-linux-arm64.jar" \
+            --native "linux-arm64=$STAGE/lib/libperipherallink_jni.so"
+          python3 PeripheralLink/scripts/test_java_jar.py \
+            --jar "peripherallink-linux-arm64.jar" \
+            --repo-root PeripheralLink \
+            --self-test-missing-native
 
   linux-extended:
     name: Linux ${{ matrix.label }}
@@ -882,6 +1031,14 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-macos-arm64.jar --native "macos-arm64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-macos-arm64.jar --repo-root . --self-test-missing-native
+      - name: Verify vcpkg Overlay Port & README C++ Example (macOS arm64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Self-Test Packaged Archive Verification Gate (macOS arm64)
         working-directory: PeripheralLink
         run: |
@@ -951,10 +1108,10 @@ jobs:
             python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --serve-dir "$SERVE"
             python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --serve-dir "$SERVE" --self-test
           fi
-      - name: Setup Temurin 17 (x64) for Legacy Intel x86_64 Build & JNI Test
+      - name: Setup Java 17 (x64) for Legacy Intel x86_64 Build & JNI Test
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: 'microsoft'
           java-version: '17'
           architecture: 'x64'
       - name: Configure, Build & Test (macos-x86_64-legacy via Rosetta 2)

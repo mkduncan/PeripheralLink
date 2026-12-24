@@ -1,20 +1,131 @@
 package io.github.mkduncan.peripherallink;
 
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class PeripheralLink implements AutoCloseable {
+    private static final String EXTRACTION_PREFIX = "peripherallink-jni-";
+    private static volatile boolean nativeLoaded = false;
     private long ctxHandle;
     private final AtomicInteger openChildren = new AtomicInteger(0);
 
-    public static void loadNativeLibrary(String absoluteLibPath) {
+    public static synchronized void loadNativeLibrary(String absoluteLibPath) {
         System.load(absoluteLibPath);
+        nativeLoaded = true;
+    }
+
+    public static synchronized void ensureNativeLoaded() {
+        if (nativeLoaded) return;
+        String rawOs = System.getProperty("os.name", "");
+        String rawArch = System.getProperty("os.arch", "");
+        String osLower = rawOs.toLowerCase(Locale.ROOT);
+        String archLower = rawArch.toLowerCase(Locale.ROOT);
+
+        String os;
+        String libFile;
+        if (osLower.contains("win")) {
+            os = "windows";
+            libFile = "peripherallink_jni.dll";
+        } else if (osLower.contains("mac") || osLower.contains("darwin")) {
+            os = "macos";
+            libFile = "libperipherallink_jni.dylib";
+        } else if (osLower.contains("linux")) {
+            os = "linux";
+            libFile = "libperipherallink_jni.so";
+        } else {
+            throw new UnsatisfiedLinkError("Unsupported OS for bundled PeripheralLink JNI library: " + rawOs);
+        }
+
+        String arch;
+        if ("amd64".equals(archLower) || "x86_64".equals(archLower) || "x64".equals(archLower)) {
+            arch = "x64";
+        } else if ("aarch64".equals(archLower) || "arm64".equals(archLower)) {
+            arch = "arm64";
+        } else if ("x86".equals(archLower) || "i386".equals(archLower) || "i686".equals(archLower)) {
+            arch = "x86";
+        } else {
+            throw new UnsatisfiedLinkError("Unsupported CPU architecture for bundled PeripheralLink JNI library: " + rawArch);
+        }
+
+        String resourcePath = "/META-INF/native/" + os + "-" + arch + "/" + libFile;
+        InputStream in = PeripheralLink.class.getResourceAsStream(resourcePath);
+        if (in == null) {
+            throw new UnsatisfiedLinkError(
+                "Bundled native library not found on classpath at " + resourcePath
+                + " (call PeripheralLink.loadNativeLibrary(path) or use a jar containing this platform's native library)"
+            );
+        }
+        boolean windows = "windows".equals(os);
+        try (InputStream res = in) {
+            if (windows) removeUnusedExtractions(libFile);
+            Path tmpDir = Files.createTempDirectory(EXTRACTION_PREFIX);
+            Path libPath = tmpDir.resolve(libFile);
+            try (FileInputStream inUse = extract(res, libPath)) {
+                System.load(libPath.toAbsolutePath().toString());
+            } finally {
+                // Windows keeps a loaded library in place; the next process removes it.
+                if (!windows) deleteExtraction(tmpDir, libFile);
+            }
+            nativeLoaded = true;
+        } catch (IOException ex) {
+            UnsatisfiedLinkError err = new UnsatisfiedLinkError(
+                "Failed to extract bundled PeripheralLink JNI library from " + resourcePath + ": " + ex.getMessage()
+            );
+            err.initCause(ex);
+            throw err;
+        }
+    }
+
+    /**
+     * Copies the library and returns a stream that is already open on it. On Windows, java.io streams do not
+     * share a file for deletion, so no other process can take it for a leftover before it is loaded.
+     */
+    private static FileInputStream extract(InputStream res, Path libPath) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(libPath.toFile())) {
+            FileInputStream inUse = new FileInputStream(libPath.toFile());
+            try {
+                byte[] buf = new byte[65536];
+                for (int n = res.read(buf); n >= 0; n = res.read(buf)) out.write(buf, 0, n);
+            } catch (IOException ex) {
+                inUse.close();
+                throw ex;
+            }
+            return inUse;
+        }
+    }
+
+    /** Deletes the library first: that fails while a process uses it, and then its folder stays too. */
+    private static void deleteExtraction(Path dir, String libFile) {
+        try {
+            Files.delete(dir.resolve(libFile));
+            Files.delete(dir);
+        } catch (IOException | SecurityException ignored) {
+            // In use, already gone, or not ours to delete.
+        }
+    }
+
+    private static void removeUnusedExtractions(String libFile) {
+        Path tmp = Paths.get(System.getProperty("java.io.tmpdir", "."));
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(tmp, EXTRACTION_PREFIX + "*")) {
+            for (Path dir : dirs) deleteExtraction(dir, libFile);
+        } catch (IOException | DirectoryIteratorException | SecurityException ignored) {
+            // Leftovers cost disk space only; loading must go on.
+        }
     }
 
     public PeripheralLink() {
+        ensureNativeLoaded();
         this.ctxHandle = NativeBridge.contextCreate();
     }
 

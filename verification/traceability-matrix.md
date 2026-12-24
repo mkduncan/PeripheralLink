@@ -1,4 +1,4 @@
-# PeripheralLink - Verification Traceability Matrix (`REQ-*`, Pre-1.0 `v0.7.1`)
+# PeripheralLink - Verification Traceability Matrix (`REQ-*`, Pre-1.0 `v0.9.0`)
 
 Every normative requirement tracked from [`docs/specs/requirements.md`](../docs/specs/requirements.md) (**57 requirement rows** below) is traced to its implementing source files, actual automated tests, highest achieved fidelity level (`V1`–`V5`), and honest status/blockers.
 
