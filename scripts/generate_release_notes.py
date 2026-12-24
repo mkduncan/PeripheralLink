@@ -108,6 +108,22 @@ def fetch_baseline_coverage(sdk_repo: str, prev_rel: dict, prev_sha: str) -> tup
     return float(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(1)
 
 
+def extract_added(changelog_text: str, target_ver_str: str) -> str:
+    sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
+    m_sec = sec_re.search(changelog_text)
+    if not m_sec:
+        m_sec = re.search(r"^## \[Unreleased\].*$", changelog_text, re.MULTILINE)
+    if not m_sec:
+        return ""
+    start = m_sec.end()
+    m_next = re.search(r"^## \[", changelog_text[start:], re.MULTILINE)
+    section = changelog_text[start : start + m_next.start()] if m_next else changelog_text[start:]
+    m_add = re.search(r"^### Added\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
+    if not m_add or not m_add.group(1).strip():
+        return ""
+    return m_add.group(1).strip().encode("ascii", errors="replace").decode("ascii")
+
+
 def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, tag_date_utc: str) -> str:
     if enforce_date:
         m_date = re.search(
@@ -218,10 +234,17 @@ def run_self_test() -> int:
     assert clean_txt.startswith("None detected"), clean_txt
 
     # 2. Annotated tag date comparison: tag dated 2026-12-22 passes even if run finishes 2026-12-23.
-    cl_tag22 = "## [0.7.1] - 2026-12-22\n\n### Changed behaviour\n- Example change.\n"
+    cl_tag22 = (
+        "## [0.7.1] - 2026-12-22\n\n"
+        "### Changed behaviour\n- Example change.\n\n"
+        "### Added\n- Windows Debug static libraries (/MDd and /MTd).\n"
+    )
     cl_tag23 = "## [0.7.1] - 2026-12-23\n\n### Changed behaviour\n- Example change.\n"
     cb = extract_changed_behaviour(cl_tag22, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
     assert "Example change." in cb, cb
+    added = extract_added(cl_tag22, "0.7.1")
+    assert "Windows Debug static libraries" in added, added
+    assert extract_added(cl_tag23, "0.7.1") == "", "Expected empty Added when section missing"
     try:
         extract_changed_behaviour(cl_tag23, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
         raise AssertionError("Expected mismatch when CHANGELOG date is next day 2026-12-23 vs tag 2026-12-22")
@@ -239,6 +262,7 @@ def main() -> int:
     ap.add_argument("--coverage-json", help="Path to exact-commit coverage-summary.json")
     ap.add_argument("--tag", help="Release tag (e.g. v0.7.0)")
     ap.add_argument("--commit", help="Full git commit SHA")
+    ap.add_argument("--ci-commit", default=None, help="Commit SHA of the green CI run (defaults to --commit; used when a same-tree PR run stands in)")
     ap.add_argument("--ci-url", help="Exact-commit green CI run URL")
     ap.add_argument("--out", help="Output markdown path")
     ap.add_argument("--sdk-repo", default="mkduncan/PeripheralLink", help="GitHub SDK repo owner/name")
@@ -262,6 +286,7 @@ def main() -> int:
     dist_dir = Path(args.dist_dir).resolve()
     tag = args.tag.strip()
     sha = args.commit.strip()
+    ci_sha = args.ci_commit.strip() if args.ci_commit else sha
     ci_url = args.ci_url.strip()
     if not ci_url:
         raise RuntimeError("Missing --ci-url")
@@ -370,15 +395,29 @@ def main() -> int:
     plugin_ci_url = plugin_runs[".github/workflows/ci.yml"]["html_url"] if ".github/workflows/ci.yml" in plugin_runs else ""
     plugin_rel_url = plugin_runs[".github/workflows/release.yml"]["html_url"] if ".github/workflows/release.yml" in plugin_runs else ""
 
+    changelog_txt = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     changed_beh = extract_changed_behaviour(
-        (root / "CHANGELOG.md").read_text(encoding="utf-8"),
+        changelog_txt,
         target_ver_str,
         enforce_date=args.enforce_publish_date,
         tag_date_utc=tag_date_utc,
     )
+    added_text = extract_added(changelog_txt, target_ver_str)
+    added_block = f"### Added\n{added_text}\n\n" if added_text else ""
+
+    cov_commit_desc = (
+        f"exact commit `{sha[:7]}`"
+        if ci_sha.lower() == sha.lower()
+        else f"commit `{ci_sha[:7]}`, tree identical to `main` `{sha[:7]}`"
+    )
+    ci_commit_desc = (
+        f"exact `main` commit `{sha}`"
+        if ci_sha.lower() == sha.lower()
+        else f"commit `{ci_sha}`, tree identical to `main` `{sha}`"
+    )
 
     cov_line = (
-        f"- **Merged Coverage (exact commit `{sha[:7]}`, {ci_url}):** "
+        f"- **Merged Coverage ({cov_commit_desc}, {ci_url}):** "
         f"`{tot['lines']['percent']:.2f}%` lines (`{tot['lines']['covered']}/{tot['lines']['count']}`), "
         f"`{tot['regions']['percent']:.2f}%` regions (`{tot['regions']['covered']}/{tot['regions']['count']}`), "
         f"`{tot['functions']['percent']:.2f}%` functions (`{tot['functions']['covered']}/{tot['functions']['count']}`), "
@@ -449,8 +488,9 @@ def main() -> int:
         "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, CMake config package, and device profiles/schemas.\n\n"
         "### Changed behaviour\n"
         f"{changed_beh}\n\n"
-        "### Verified Release Gate & Sibling Pins\n"
-        f"- **CI Run (exact `main` commit `{sha}`):** {ci_url}\n"
+        + added_block
+        + "### Verified Release Gate & Sibling Pins\n"
+        f"- **CI Run ({ci_commit_desc}):** {ci_url}\n"
         "### Pinned Sibling Repositories (`siblings.lock`)\n"
         f"  - `{ct['repo']}`: `{ct['tag']}` (`{ct['sha']}`)\n"
         f"  - `{vt['repo']}`: `{vt['tag']}` (`{vt['sha']}`)\n"
@@ -474,7 +514,7 @@ def main() -> int:
         "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
         "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
         "### Packages, Integrity & Notes\n"
-        "- **Included Binaries & Packages:** `windows-x64` (default `/MD` and static `/MT` static libs + static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas.\n"
+        "- **Included Binaries & Packages:** `windows-x64` (Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libs, and static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas.\n"
         "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
         "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Driver release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
         "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"

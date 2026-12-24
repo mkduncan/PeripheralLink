@@ -4,6 +4,14 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pl-cli serve <recording>` over loopback/RFC 5737 TCP and POSIX PTY (`src/cli/main.cpp`, `scripts/test_cli_serve.py`, `scripts/verify_packaged_sdk.py`):** Serves SHA-256-verified JSONL recordings byte-for-byte without the device, validating integrity and bind addresses before opening a port or PTY, emitting compact single-line NDJSON on every stdout line under `--json`, enforcing deadline-aware non-blocking reads and writes (returning exit `1` with `timed_out: true` when a client stops reading), keeping POSIX PTY masters open until slave close or session deadline so slow final-reply readers do not lose bytes, and reporting unexpected requests with 1-based `mismatch_exchange`. Tested against both simulator and independent non-simulator recordings, including packaged-archive verification across all five runners.
+- **CI budget & release-note `### Added` support (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/find_same_tree_ci_run.py`, `scripts/generate_release_notes.py`, `scripts/check_release_notes.py`):** Draft pull requests now run quick checks only (`hygiene`, Windows Modern x64, Linux Modern x86_64; zero macOS jobs); docs-only changes run `hygiene` only; `main` pushes skip heavy jobs when a successful full run already matches `HEAD^{tree}` (accepted by `release.yml` `ci-gate` and `check_release_notes.py`); macOS arm64 and x86_64 checks run inside one `macos-15` job; and `generate_release_notes.py` now extracts and emits `### Added` after `### Changed behaviour`.
+
+### Fixed
+- **Dated `v0.7.1` release notes correction:** Appended a `2026-12-24 UTC` correction to published `v0.7.1` release notes documenting the four Windows Debug static libraries (`/MDd` and `/MTd`) omitted from the original notes and explaining why `peripherallink-v0.7.1-windows-x64.zip` doubled from `8540419` B to `17638588` B.
+- **Tagged `v0.6.0` citation in `README.md`:** Replaced pull-request run `51237339226` job `158277240417` with tagged `v0.6.0` (`be0fc71`) run `51249696008` job `158308519431`.
+
 ## [0.7.1] - 2026-12-23
 
 ### Added

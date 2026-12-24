@@ -2141,7 +2141,26 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve") {
-        if (opt.positional.size() < 2) { print_usage(); return 2; }
+        auto emit_serve_result = [&](const pl::JsonValue& j, std::string_view human_summary) {
+            if (opt.json_output) {
+                std::cout << j.dump(-1) << "\n" << std::flush;
+            } else {
+                std::cout << human_summary << "\n" << std::flush;
+            }
+        };
+
+        if (opt.positional.size() < 2) {
+            if (opt.json_output) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["command"] = "serve";
+                err["error"] = "Usage: pl-cli serve <recording> (--tcp <host:port> | --pty)";
+                emit_serve_result(err, "");
+            } else {
+                print_usage();
+            }
+            return 2;
+        }
         const bool use_tcp = !opt.serve_tcp_addr.empty();
         const bool use_pty = opt.serve_pty;
         if (use_tcp == use_pty) {
@@ -2149,7 +2168,7 @@ int main(int argc, char** argv) {
             err["ok"] = false;
             err["command"] = "serve";
             err["error"] = "Specify exactly one of --tcp <host:port> or --pty";
-            print_result(err, opt.json_output, "ERROR: specify exactly one of --tcp <host:port> or --pty");
+            emit_serve_result(err, "ERROR: specify exactly one of --tcp <host:port> or --pty");
             return 2;
         }
         const std::string& in_path = opt.positional[1];
@@ -2164,7 +2183,7 @@ int main(int argc, char** argv) {
             err["file"] = in_path;
             err["tampered"] = true;
             err["error"] = loaded.error().message;
-            print_result(err, opt.json_output, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
+            emit_serve_result(err, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
             return 3;
         }
 
@@ -2175,7 +2194,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                 err["error"] = "Expected alternating Tx/Rx pairs in recording";
-                print_result(err, opt.json_output, "ERROR: expected alternating Tx/Rx pairs");
+                emit_serve_result(err, "ERROR: expected alternating Tx/Rx pairs");
                 return 3;
             }
             pairs.emplace_back(&loaded->entries[i], &loaded->entries[i + 1]);
@@ -2184,7 +2203,7 @@ int main(int argc, char** argv) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
             err["error"] = "Recording contains empty or unpaired Tx/Rx entries";
-            print_result(err, opt.json_output, "ERROR: empty or unpaired recording");
+            emit_serve_result(err, "ERROR: empty or unpaired recording");
             return 3;
         }
 
@@ -2198,7 +2217,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "Invalid --tcp address (expected IPv4 <host:port>)";
-                print_result(err, opt.json_output, "ERROR: invalid --tcp address (expected IPv4 <host:port>)");
+                emit_serve_result(err, "ERROR: invalid --tcp address (expected IPv4 <host:port>)");
                 return 2;
             }
             bind_host = opt.serve_tcp_addr.substr(0, colon);
@@ -2207,7 +2226,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "Invalid --tcp port (expected 0..65535)";
-                print_result(err, opt.json_output, "ERROR: invalid --tcp port (expected 0..65535)");
+                emit_serve_result(err, "ERROR: invalid --tcp port (expected 0..65535)");
                 return 2;
             }
             bind_port = static_cast<uint16_t>(parsed_port);
@@ -2215,7 +2234,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "Invalid --tcp IPv4 host (expected dotted-quad loopback or RFC 5737)";
-                print_result(err, opt.json_output, "ERROR: invalid --tcp IPv4 host");
+                emit_serve_result(err, "ERROR: invalid --tcp IPv4 host");
                 return 2;
             }
             uint8_t ipb[4] = {};
@@ -2229,7 +2248,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "Refusing to bind non-loopback, non-RFC5737 address: " + bind_host;
-                print_result(err, opt.json_output, "ERROR: refusing to bind non-loopback, non-RFC5737 address: " + bind_host);
+                emit_serve_result(err, "ERROR: refusing to bind non-loopback, non-RFC5737 address: " + bind_host);
                 return 2;
             }
         }
@@ -2238,7 +2257,7 @@ int main(int argc, char** argv) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve";
             err["error"] = "--pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows";
-            print_result(err, opt.json_output, "ERROR: --pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows");
+            emit_serve_result(err, "ERROR: --pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows");
             return 4;
         }
 #endif
@@ -2272,6 +2291,7 @@ int main(int argc, char** argv) {
             }
         };
 
+        bool write_timed_out = false;
         auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
@@ -2295,8 +2315,9 @@ int main(int argc, char** argv) {
                         err["mismatch_byte_offset"] = static_cast<int64_t>(off);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(received);
+                        err["timed_out"] = true;
                         err["error"] = msg;
-                        print_result(err, opt.json_output, "ERROR: " + msg);
+                        emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
                     uint8_t buf[1024];
@@ -2304,6 +2325,7 @@ int main(int argc, char** argv) {
                     const int n = read_some(buf, want, wait_ms);
                     if (n <= 0) {
                         const size_t off = received.size();
+                        const bool timed_out = (remaining_ms() <= 0);
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
                                                 ", byte offset " + std::to_string(off) +
                                                 (n == 0 ? " (client closed early)" : " (read error/timeout)");
@@ -2314,17 +2336,19 @@ int main(int argc, char** argv) {
                         err["mismatch_byte_offset"] = static_cast<int64_t>(off);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(received);
+                        if (timed_out) err["timed_out"] = true;
                         err["error"] = msg;
-                        print_result(err, opt.json_output, "ERROR: " + msg);
+                        emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
                     received.insert(received.end(), buf, buf + n);
                     for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
                         if (received[k] != expected[k]) {
                             // Best-effort brief drain so error message shows full unexpected frame.
-                            while (received.size() < 256u) {
+                            while (received.size() < 256u && remaining_ms() > 0) {
                                 uint8_t extra[64];
-                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), 30);
+                                const int drain_ms = std::min(30, std::max(1, remaining_ms()));
+                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), drain_ms);
                                 if (en <= 0) break;
                                 received.insert(received.end(), extra, extra + en);
                             }
@@ -2338,18 +2362,23 @@ int main(int argc, char** argv) {
                             err["expected_hex"] = bytes_to_hex_cli(expected);
                             err["actual_hex"] = bytes_to_hex_cli(received);
                             err["error"] = msg;
-                            print_result(err, opt.json_output, "ERROR: " + msg);
+                            emit_serve_result(err, "ERROR: " + msg);
                             return 3;
                         }
                     }
                 }
                 tx_bytes += received.size();
                 if (!write_all(reply.data(), reply.size())) {
+                    const bool timed_out = write_timed_out || (remaining_ms() <= 0);
+                    const std::string msg = timed_out
+                        ? ("Timed out writing recorded reply at exchange " + std::to_string(exchange_idx))
+                        : ("Failed to write recorded reply at exchange " + std::to_string(exchange_idx));
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                     err["transport"] = transport; err["endpoint"] = endpoint;
-                    err["error"] = "Failed to write recorded reply at exchange " + std::to_string(exchange_idx);
-                    print_result(err, opt.json_output, "ERROR: failed to write recorded reply at exchange " + std::to_string(exchange_idx));
+                    err["timed_out"] = timed_out;
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
                     return 1;
                 }
                 rx_bytes += reply.size();
@@ -2367,8 +2396,8 @@ int main(int argc, char** argv) {
             out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
             out["entries_sha256"] = loaded->entries_sha256;
             out["payload_sha256"] = loaded->payload_sha256;
-            print_result(out, opt.json_output,
-                         "Serve PASSED (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " reply bytes)");
+            emit_serve_result(out,
+                              "Serve PASSED (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " reply bytes)");
             return 0;
         };
 
@@ -2378,7 +2407,7 @@ int main(int argc, char** argv) {
             if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "WSAStartup failed";
-                print_result(err, opt.json_output, "ERROR: WSAStartup failed");
+                emit_serve_result(err, "ERROR: WSAStartup failed");
                 return 1;
             }
             SOCKET srv = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -2386,7 +2415,7 @@ int main(int argc, char** argv) {
                 WSACleanup();
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
-                print_result(err, opt.json_output, "ERROR: socket() failed");
+                emit_serve_result(err, "ERROR: socket() failed");
                 return 1;
             }
             BOOL yes = TRUE;
@@ -2402,7 +2431,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (wsa=" + std::to_string(werr) + ")";
-                print_result(err, opt.json_output, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
+                emit_serve_result(err, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
                 return 1;
             }
             sockaddr_in bound{};
@@ -2420,8 +2449,9 @@ int main(int argc, char** argv) {
                 WSACleanup();
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
+                err["timed_out"] = (pr == 0 || remaining_ms() <= 0);
                 err["error"] = "Timed out waiting for TCP client connection";
-                print_result(err, opt.json_output, "ERROR: timed out waiting for TCP client connection");
+                emit_serve_result(err, "ERROR: timed out waiting for TCP client connection");
                 return 1;
             }
             SOCKET cli = ::accept(srv, nullptr, nullptr);
@@ -2430,29 +2460,69 @@ int main(int argc, char** argv) {
                 WSACleanup();
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
-                print_result(err, opt.json_output, "ERROR: accept() failed");
+                emit_serve_result(err, "ERROR: accept() failed");
+                return 1;
+            }
+            u_long nonblock = 1;
+            if (::ioctlsocket(cli, FIONBIO, &nonblock) != 0) {
+                ::closesocket(cli);
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "ioctlsocket(FIONBIO) failed";
+                emit_serve_result(err, "ERROR: ioctlsocket(FIONBIO) failed");
                 return 1;
             }
             int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
-                    int r = pl::win_compat::poll_socket_read(cli, wait_ms);
-                    if (r <= 0) return -1;
-                    return ::recv(cli, reinterpret_cast<char*>(buf), static_cast<int>(max_len), 0);
+                    auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+                    while (true) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (now >= end_t) return -1;
+                        int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
+                        if (slice <= 0) slice = 1;
+                        int r = pl::win_compat::poll_socket_read(cli, slice);
+                        if (r <= 0) return -1;
+                        int n = ::recv(cli, reinterpret_cast<char*>(buf), static_cast<int>(max_len), 0);
+                        if (n == SOCKET_ERROR) {
+                            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                            return -1;
+                        }
+                        return n;
+                    }
                 },
                 [&](const uint8_t* data, size_t len) -> bool {
                     size_t off = 0;
                     while (off < len) {
-                        int n = ::send(cli, reinterpret_cast<const char*>(data + off), static_cast<int>(len - off), 0);
-                        if (n <= 0) return false;
-                        off += static_cast<size_t>(n);
+                        int rem = remaining_ms();
+                        if (rem <= 0) { write_timed_out = true; return false; }
+                        int r = pl::win_compat::poll_socket_write(cli, rem);
+                        if (r == 0) {
+                            if (remaining_ms() > 0) continue;
+                            write_timed_out = true;
+                            return false;
+                        }
+                        if (r < 0) return false;
+                        const int chunk = static_cast<int>(std::min<size_t>(len - off, 65536u));
+                        int n = ::send(cli, reinterpret_cast<const char*>(data + off), chunk, 0);
+                        if (n > 0) {
+                            off += static_cast<size_t>(n);
+                            continue;
+                        }
+                        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+                            continue;
+                        }
+                        return false;
                     }
                     return true;
                 },
                 "tcp", endpoint);
-            ::shutdown(cli, SD_SEND);
-            uint8_t drain[64];
-            if (pl::win_compat::poll_socket_read(cli, 150) > 0) {
-                (void)::recv(cli, reinterpret_cast<char*>(drain), sizeof(drain), 0);
+            if (rc == 0) {
+                ::shutdown(cli, SD_SEND);
+                const int drain_ms = std::min(150, std::max(0, remaining_ms()));
+                if (drain_ms > 0 && pl::win_compat::poll_socket_read(cli, drain_ms) > 0) {
+                    uint8_t drain[64];
+                    (void)::recv(cli, reinterpret_cast<char*>(drain), sizeof(drain), 0);
+                }
             }
             ::closesocket(cli);
             WSACleanup();
@@ -2462,7 +2532,7 @@ int main(int argc, char** argv) {
             if (srv < 0) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
-                print_result(err, opt.json_output, "ERROR: socket() failed");
+                emit_serve_result(err, "ERROR: socket() failed");
                 return 1;
             }
             int yes = 1;
@@ -2477,7 +2547,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
                 err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (errno=" + std::to_string(e) + ")";
-                print_result(err, opt.json_output, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
+                emit_serve_result(err, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
                 return 1;
             }
             sockaddr_in bound{};
@@ -2497,8 +2567,9 @@ int main(int argc, char** argv) {
                 ::close(srv);
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
+                err["timed_out"] = (pr == 0 || remaining_ms() <= 0);
                 err["error"] = "Timed out waiting for TCP client connection";
-                print_result(err, opt.json_output, "ERROR: timed out waiting for TCP client connection");
+                emit_serve_result(err, "ERROR: timed out waiting for TCP client connection");
                 return 1;
             }
             int cli = ::accept(srv, nullptr, nullptr);
@@ -2506,39 +2577,96 @@ int main(int argc, char** argv) {
             if (cli < 0) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
-                print_result(err, opt.json_output, "ERROR: accept() failed");
+                emit_serve_result(err, "ERROR: accept() failed");
                 return 1;
             }
+            int cflags = ::fcntl(cli, F_GETFL, 0);
+            if (cflags < 0 || ::fcntl(cli, F_SETFL, cflags | O_NONBLOCK) != 0) {
+                ::close(cli);
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) failed";
+                emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) failed");
+                return 1;
+            }
+#ifdef SO_NOSIGPIPE
+            int no_sigpipe = 1;
+            (void)::setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
             int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
-                    struct pollfd cpfd{};
-                    cpfd.fd = cli;
-                    cpfd.events = POLLIN;
-                    int r = ::poll(&cpfd, 1, wait_ms);
-                    if (r <= 0) return -1;
-                    return static_cast<int>(::recv(cli, buf, max_len, 0));
+                    auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+                    while (true) {
+                        auto now = std::chrono::steady_clock::now();
+                        if (now >= end_t) return -1;
+                        int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
+                        if (slice <= 0) slice = 1;
+                        struct pollfd cpfd{};
+                        cpfd.fd = cli;
+                        cpfd.events = POLLIN;
+                        int r = ::poll(&cpfd, 1, slice);
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            return -1;
+                        }
+                        if (r == 0) return -1;
+                        ssize_t n = ::recv(cli, buf, max_len, 0);
+                        if (n < 0) {
+                            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                            return -1;
+                        }
+                        return static_cast<int>(n);
+                    }
                 },
                 [&](const uint8_t* data, size_t len) -> bool {
                     size_t off = 0;
                     while (off < len) {
+                        int rem = remaining_ms();
+                        if (rem <= 0) { write_timed_out = true; return false; }
+                        struct pollfd wpfd{};
+                        wpfd.fd = cli;
+                        wpfd.events = POLLOUT;
+                        int r = ::poll(&wpfd, 1, rem);
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            return false;
+                        }
+                        if (r == 0) {
+                            if (remaining_ms() > 0) continue;
+                            write_timed_out = true;
+                            return false;
+                        }
+                        if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) {
+                            return false;
+                        }
 #ifdef MSG_NOSIGNAL
                         ssize_t n = ::send(cli, data + off, len - off, MSG_NOSIGNAL);
 #else
                         ssize_t n = ::send(cli, data + off, len - off, 0);
 #endif
-                        if (n <= 0) return false;
-                        off += static_cast<size_t>(n);
+                        if (n > 0) {
+                            off += static_cast<size_t>(n);
+                            continue;
+                        }
+                        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            continue;
+                        }
+                        return false;
                     }
                     return true;
                 },
                 "tcp", endpoint);
-            ::shutdown(cli, SHUT_WR);
-            struct pollfd dpfd{};
-            dpfd.fd = cli;
-            dpfd.events = POLLIN;
-            uint8_t drain[64];
-            if (::poll(&dpfd, 1, 150) > 0) {
-                (void)::recv(cli, drain, sizeof(drain), 0);
+            if (rc == 0) {
+                ::shutdown(cli, SHUT_WR);
+                const int drain_ms = std::min(150, std::max(0, remaining_ms()));
+                if (drain_ms > 0) {
+                    struct pollfd dpfd{};
+                    dpfd.fd = cli;
+                    dpfd.events = POLLIN;
+                    if (::poll(&dpfd, 1, drain_ms) > 0) {
+                        uint8_t drain[64];
+                        (void)::recv(cli, drain, sizeof(drain), 0);
+                    }
+                }
             }
             ::close(cli);
             return rc;
@@ -2551,7 +2679,7 @@ int main(int argc, char** argv) {
             if (mfd >= 0) ::close(mfd);
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve"; err["error"] = "Failed to allocate POSIX PTY";
-            print_result(err, opt.json_output, "ERROR: failed to allocate POSIX PTY");
+            emit_serve_result(err, "ERROR: failed to allocate POSIX PTY");
             return 1;
         }
         const char* slave_c = ::ptsname(mfd);
@@ -2559,7 +2687,7 @@ int main(int argc, char** argv) {
             ::close(mfd);
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve"; err["error"] = "ptsname() failed";
-            print_result(err, opt.json_output, "ERROR: ptsname() failed");
+            emit_serve_result(err, "ERROR: ptsname() failed");
             return 1;
         }
         const std::string slave_path(slave_c);
@@ -2573,6 +2701,14 @@ int main(int argc, char** argv) {
             tio.c_cc[VTIME] = 0;
             (void)::tcsetattr(mfd, TCSANOW, &tio);
         }
+        int mflags = ::fcntl(mfd, F_GETFL, 0);
+        if (mflags < 0 || ::fcntl(mfd, F_SETFL, mflags | O_NONBLOCK) != 0) {
+            ::close(mfd);
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) on PTY failed";
+            emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) on PTY failed");
+            return 1;
+        }
         emit_ready("pty", slave_path, 0);
 
         bool got_any_data = false;
@@ -2583,6 +2719,7 @@ int main(int argc, char** argv) {
                     auto now = std::chrono::steady_clock::now();
                     if (now >= end_t) return -1;
                     int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
+                    if (slice <= 0) slice = 1;
                     struct pollfd pfd{};
                     pfd.fd = mfd;
                     pfd.events = POLLIN;
@@ -2599,7 +2736,7 @@ int main(int argc, char** argv) {
                             return static_cast<int>(n);
                         }
                         if (n == 0) return 0;
-                        if (errno == EINTR) continue;
+                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                         if (errno == EIO && !got_any_data) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(5));
                             continue;
@@ -2611,31 +2748,65 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         continue;
                     }
-                    if (pfd.revents & (POLLHUP | POLLERR)) return 0;
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 0;
                 }
             },
             [&](const uint8_t* data, size_t len) -> bool {
                 size_t off = 0;
                 while (off < len) {
-                    ssize_t n = ::write(mfd, data + off, len - off);
-                    if (n < 0) {
+                    int rem = remaining_ms();
+                    if (rem <= 0) { write_timed_out = true; return false; }
+                    struct pollfd wpfd{};
+                    wpfd.fd = mfd;
+                    wpfd.events = POLLOUT;
+                    int r = ::poll(&wpfd, 1, rem);
+                    if (r < 0) {
                         if (errno == EINTR) continue;
                         return false;
                     }
-                    if (n == 0) return false;
-                    off += static_cast<size_t>(n);
+                    if (r == 0) {
+                        if (remaining_ms() > 0) continue;
+                        write_timed_out = true;
+                        return false;
+                    }
+                    if ((wpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(wpfd.revents & POLLOUT)) {
+                        return false;
+                    }
+                    ssize_t n = ::write(mfd, data + off, len - off);
+                    if (n > 0) {
+                        off += static_cast<size_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        continue;
+                    }
+                    return false;
                 }
                 return true;
             },
             "pty", slave_path);
-        (void)::tcdrain(mfd);
-        auto wait_close = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (std::chrono::steady_clock::now() < wait_close) {
-            struct pollfd pfd{};
-            pfd.fd = mfd;
-            pfd.events = POLLIN;
-            int r = ::poll(&pfd, 1, 20);
-            if (r > 0 && (pfd.revents & POLLHUP)) break;
+        // Keep the PTY master open until the client closes the slave (or the session deadline
+        // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
+        if (rc == 0) {
+            while (remaining_ms() > 0) {
+                const int slice = std::min(remaining_ms(), 100);
+                struct pollfd pfd{};
+                pfd.fd = mfd;
+                pfd.events = POLLIN;
+                int r = ::poll(&pfd, 1, slice);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) continue;
+                if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+                if (pfd.revents & POLLIN) {
+                    uint8_t extra[64];
+                    ssize_t rn = ::read(mfd, extra, sizeof(extra));
+                    if (rn == 0) break;
+                    if (rn < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+                }
+            }
         }
         ::close(mfd);
         return rc;

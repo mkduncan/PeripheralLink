@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""
+Find a successful FULL ci.yml workflow run whose commit shares the exact git
+tree SHA (`git rev-parse <sha>^{tree}`) of the target commit.
+
+Used by:
+- `.github/workflows/ci.yml` on `push` to `main` so merging an up-to-date PR
+  that just passed the full suite does not test the exact same tree twice.
+- `.github/workflows/release.yml` `ci-gate` so a tag/dry-run accepts either an
+  exact-commit full run or a same-tree full run with non-expired coverage.
+
+Stdlib-only and Python 3.9+ compatible.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+REQUIRED_FULL_JOB_PREFIXES = (
+    "Hygiene",
+    "Windows Modern x64",
+    "Windows Modern x86",
+    "Windows Targeted for Win7 x64",
+    "Windows Targeted for Win7 x86",
+    "Linux Modern x86_64",
+    "Linux Legacy x86_64",
+    "Linux Clang ASan",
+    "Linux Clang libFuzzer",
+    "Linux Installed Contract",
+    "Linux V3 SDK",
+    "Linux V4 SDK",
+    "Linux Clang llvm-cov",
+    "macOS",
+    "Verify README Quickstart & Examples (windows-x64)",
+    "Verify README Quickstart & Examples (linux-x64)",
+)
+
+MIN_FULL_JOBS = 14
+
+
+def _gh_api_json(endpoint: str) -> dict:
+    out = subprocess.check_output(["gh", "api", endpoint], text=True)
+    return json.loads(out)
+
+
+def _git_tree_sha_local(commit_sha: str) -> str:
+    p = subprocess.run(
+        ["git", "rev-parse", f"{commit_sha}^{{tree}}"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode == 0:
+        return p.stdout.strip()
+    return ""
+
+
+def _resolve_tree_sha(repo: str, commit_sha: str) -> str:
+    local = _git_tree_sha_local(commit_sha)
+    if local:
+        return local
+    try:
+        data = _gh_api_json(f"repos/{repo}/git/commits/{commit_sha}")
+        return str((data.get("tree") or {}).get("sha") or "")
+    except Exception:
+        return ""
+
+
+def _jobs_satisfy_full_suite(jobs: list[dict]) -> bool:
+    if len(jobs) < MIN_FULL_JOBS:
+        return False
+    # Zero skipped, failed, cancelled, or incomplete jobs allowed in a full-suite match.
+    for j in jobs:
+        if j.get("conclusion") != "success":
+            return False
+    names = [str(j.get("name") or "") for j in jobs]
+    for req in REQUIRED_FULL_JOB_PREFIXES:
+        if not any(req in nm for nm in names):
+            return False
+    return True
+
+
+def _has_live_coverage_artifact(artifacts: list[dict]) -> bool:
+    for art in artifacts:
+        if art.get("name") == "sdk-llvm-cov-report" and not art.get("expired", True):
+            return True
+    return False
+
+
+def find_same_tree_run(
+    repo: str,
+    target_commit: str,
+    *,
+    workflow: str = "ci.yml",
+    current_run_id: str = "",
+    require_coverage_artifact: bool = False,
+    tree_fetcher: Callable[[str, str], str] = _resolve_tree_sha,
+    runs_fetcher: Callable[[str, str], list[dict]] | None = None,
+    jobs_fetcher: Callable[[str, int], list[dict]] | None = None,
+    artifacts_fetcher: Callable[[str, int], list[dict]] | None = None,
+) -> tuple[dict | None, str]:
+    target_tree = tree_fetcher(repo, target_commit)
+    if not target_tree:
+        return None, ""
+
+    if runs_fetcher is None:
+        runs_fetcher = lambda r, wf: list(
+            _gh_api_json(f"repos/{r}/actions/workflows/{wf}/runs?status=success&per_page=30").get(
+                "workflow_runs", []
+            )
+        )
+    if jobs_fetcher is None:
+        jobs_fetcher = lambda r, rid: list(
+            _gh_api_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=50").get("jobs", [])
+        )
+    if artifacts_fetcher is None:
+        artifacts_fetcher = lambda r, rid: list(
+            _gh_api_json(f"repos/{r}/actions/runs/{rid}/artifacts?per_page=50").get("artifacts", [])
+        )
+
+    runs = runs_fetcher(repo, workflow)
+    tree_cache: dict[str, str] = {target_commit: target_tree}
+    for run in runs:
+        rid = str(run.get("id") or "")
+        if not rid or (current_run_id and rid == str(current_run_id)):
+            continue
+        if run.get("conclusion") != "success":
+            continue
+        head_sha = str(run.get("head_sha") or "")
+        if not head_sha:
+            continue
+        if head_sha not in tree_cache:
+            tree_cache[head_sha] = tree_fetcher(repo, head_sha)
+        if tree_cache[head_sha] != target_tree:
+            continue
+        jobs = jobs_fetcher(repo, int(rid))
+        if not _jobs_satisfy_full_suite(jobs):
+            continue
+        if require_coverage_artifact:
+            arts = artifacts_fetcher(repo, int(rid))
+            if not _has_live_coverage_artifact(arts):
+                continue
+        return {
+            "id": rid,
+            "head_sha": head_sha,
+            "html_url": str(run.get("html_url") or ""),
+            "tree_sha": target_tree,
+            "job_count": len(jobs),
+        }, target_tree
+
+    return None, target_tree
+
+
+def _write_github_output(path: Path, values: dict[str, str]) -> None:
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        for k, v in values.items():
+            f.write(f"{k}={v}\n")
+
+
+def run_self_test() -> int:
+    full_jobs = [
+        {"name": "Hygiene, Allowlist Scan & Resolve Sibling Pins", "conclusion": "success"},
+        {"name": "Windows Modern x64 (MSVC)", "conclusion": "success"},
+        {"name": "Windows Modern x86 (MSVC 32-bit)", "conclusion": "success"},
+        {"name": "Windows Targeted for Win7 x64 (/MT, PE 6.01; Never Run on Win7)", "conclusion": "success"},
+        {"name": "Windows Targeted for Win7 x86 (/MT, SSE2, PE 6.01; Never Run on Win7)", "conclusion": "success"},
+        {"name": "Linux Modern x86_64 (GCC)", "conclusion": "success"},
+        {"name": "Linux Legacy x86_64 (Static libgcc/libstdc++)", "conclusion": "success"},
+        {"name": "Linux Clang ASan + Fatal UBSan", "conclusion": "success"},
+        {"name": "Linux Clang libFuzzer (3x60s, ASan + Fatal UBSan)", "conclusion": "success"},
+        {"name": "Linux Installed Contract Package Consumer Check", "conclusion": "success"},
+        {"name": "Linux V3 SDK (pl-cli Over PTY & Two-Namespace veth)", "conclusion": "success"},
+        {"name": "Linux V4 SDK usbfs, BT & Wi-Fi over KVM", "conclusion": "success"},
+        {"name": "Linux Clang llvm-cov Merged Coverage Report", "conclusion": "success"},
+        {"name": "macOS arm64 (13.3+) & Legacy Intel x86_64 (11.0+)", "conclusion": "success"},
+        {"name": "Verify README Quickstart & Examples (windows-x64)", "conclusion": "success"},
+        {"name": "Verify README Quickstart & Examples (linux-x64)", "conclusion": "success"},
+    ]
+    draft_jobs = [
+        {"name": "Hygiene, Allowlist Scan & Resolve Sibling Pins", "conclusion": "success"},
+        {"name": "Windows Modern x64 (MSVC)", "conclusion": "success"},
+        {"name": "Linux Modern x86_64 (GCC)", "conclusion": "success"},
+        {"name": "macOS arm64 (13.3+) & Legacy Intel x86_64 (11.0+)", "conclusion": "skipped"},
+    ]
+    skipped_full = [dict(j) for j in full_jobs]
+    skipped_full[-1]["conclusion"] = "skipped"
+
+    trees = {
+        "main_sha": "tree_aaa",
+        "pr_full_sha": "tree_aaa",
+        "pr_draft_sha": "tree_aaa",
+        "other_tree_sha": "tree_bbb",
+        "expired_cov_sha": "tree_aaa",
+        "current_sha": "tree_aaa",
+    }
+    tf = lambda _r, sha: trees.get(sha, "")
+    af_live = lambda _r, _rid: [{"name": "sdk-llvm-cov-report", "expired": False}]
+    af_expired = lambda _r, _rid: [{"name": "sdk-llvm-cov-report", "expired": True}]
+
+    # 1. Same tree + all required jobs green + live coverage artifact -> found
+    m, t = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        current_run_id="999",
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        runs_fetcher=lambda _r, _w: [{"id": 101, "conclusion": "success", "head_sha": "pr_full_sha", "html_url": "https://example/101"}],
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m is not None and m["id"] == "101" and t == "tree_aaa", (m, t)
+
+    # 2. Same tree + draft/skipped run -> rejected
+    for label, bad_jobs in (("draft", draft_jobs), ("skipped_one", skipped_full)):
+        m2, _ = find_same_tree_run(
+            "o/r",
+            "main_sha",
+            require_coverage_artifact=False,
+            tree_fetcher=tf,
+            runs_fetcher=lambda _r, _w: [{"id": 102, "conclusion": "success", "head_sha": "pr_draft_sha", "html_url": "https://example/102"}],
+            jobs_fetcher=lambda _r, _id, bj=bad_jobs: bj,
+            artifacts_fetcher=af_live,
+        )
+        assert m2 is None, f"Expected {label} run to be rejected, got {m2}"
+
+    # 3. Same tree + expired coverage artifact when required -> rejected
+    m3, _ = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        runs_fetcher=lambda _r, _w: [{"id": 103, "conclusion": "success", "head_sha": "expired_cov_sha", "html_url": "https://example/103"}],
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_expired,
+    )
+    assert m3 is None, f"Expected expired coverage artifact to be rejected, got {m3}"
+
+    # 4. Different tree + full jobs -> rejected
+    m4, _ = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        runs_fetcher=lambda _r, _w: [{"id": 104, "conclusion": "success", "head_sha": "other_tree_sha", "html_url": "https://example/104"}],
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m4 is None, f"Expected different tree run to be rejected, got {m4}"
+
+    # 5. Same tree + current_run_id -> skipped/rejected
+    m5, _ = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        current_run_id="105",
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        runs_fetcher=lambda _r, _w: [{"id": 105, "conclusion": "success", "head_sha": "current_sha", "html_url": "https://example/105"}],
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m5 is None, f"Expected current_run_id to be skipped, got {m5}"
+
+    print("FIND_SAME_TREE_CI_RUN_SELF_TEST_OK")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Find a successful full ci.yml run matching HEAD's git tree SHA.")
+    ap.add_argument("--repo", help="GitHub owner/repo")
+    ap.add_argument("--commit", default="HEAD", help="Target git commit SHA (default HEAD)")
+    ap.add_argument("--workflow", default="ci.yml", help="Workflow filename (default ci.yml)")
+    ap.add_argument("--current-run-id", default="", help="Exclude this run ID from matching")
+    ap.add_argument("--require-coverage-artifact", action="store_true", help="Require non-expired sdk-llvm-cov-report artifact")
+    ap.add_argument("--github-output", default="", help="Optional path to append key=value outputs")
+    ap.add_argument("--self-test", action="store_true", help="Run offline self-tests")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if not args.repo:
+        ap.error("--repo is required unless --self-test is passed")
+
+    match, tree_sha = find_same_tree_run(
+        args.repo,
+        args.commit,
+        workflow=args.workflow,
+        current_run_id=args.current_run_id,
+        require_coverage_artifact=args.require_coverage_artifact,
+    )
+    if match:
+        print(
+            f"SAME_TREE_FULL_CI_RUN_ID={match['id']} tree={match['tree_sha']} "
+            f"commit={match['head_sha']} jobs={match['job_count']} url={match['html_url']}"
+        )
+        if args.github_output:
+            _write_github_output(
+                Path(args.github_output),
+                {
+                    "found": "true",
+                    "run_id": match["id"],
+                    "run_url": match["html_url"],
+                    "head_sha": match["head_sha"],
+                    "tree_sha": match["tree_sha"],
+                },
+            )
+    else:
+        print(f"SAME_TREE_FULL_CI_RUN_NONE tree={tree_sha}")
+        if args.github_output:
+            _write_github_output(
+                Path(args.github_output),
+                {
+                    "found": "false",
+                    "run_id": "",
+                    "run_url": "",
+                    "head_sha": "",
+                    "tree_sha": tree_sha,
+                },
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
