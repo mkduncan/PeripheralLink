@@ -150,6 +150,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #61 Draft (`476fb2d`)** | `work/sdk-item6-serve` | Att 1 `159225281446` `apt-get` 124; Att 2 `159233347102` OK | `ubuntu-24.04`, `windows-2025` | 2026-12-24 | 3/0/0 (1 retry) | Draft `serve` | https://github.com/mkduncan/PeripheralLink/actions/runs/51520901823 |
 | **PR #61 Full (`476fb2d`)** | `work/sdk-item6-serve` | Att 1 `159237710946` `apt-get` 124; Att 2 `159247574651` OK | Win, Linux, macOS | 2026-12-24 | 16/0/0 (1 retry) | Items 1 & 4 | https://github.com/mkduncan/PeripheralLink/actions/runs/51524817961 |
 | **`main` Push (`69e8394`)** | `main` (PR #61) | `hygiene` OK; 10 jobs skipped via `51524817961` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51528597384 |
+| **PR #64 (`808ad17`) - FAIL** | `work/sdk-item2-plugin-kit` | Att1 `159261820709` no runner; Att2 `159274562293` macOS step 11 shared `bld_dir` mtime skip | Win/Linux/macOS | 2026-12-24 | 15/1/0 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51532040379 |
 
 ### Branch Disposition
 
