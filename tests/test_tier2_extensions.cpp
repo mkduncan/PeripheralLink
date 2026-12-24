@@ -8,6 +8,7 @@
 #include "pl/diagnostics.hpp"
 #include "pl/json.hpp"
 #include "pl/protocols_tier2.hpp"
+#include "pl/providers.hpp"
 #include "pl/registry.hpp"
 #include "pl/session.hpp"
 
@@ -145,8 +146,35 @@ void test_load_plugin_missing_path() {
     CHECK(!miss_r.has_value() && miss_r.error().code == pl::ErrorCode::NotFound && !miss_r.error().message.empty());
 }
 
+void test_conformance_rejects_foreign_provider_uris() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(42);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_serial_provider_descriptor(hub)).has_value());
+    CHECK(reg.register_provider(pl::make_ethernet_provider_descriptor(hub)).has_value());
+
+    // Valid URI belonging to ethernet must NOT pass conformance under serial.
+    auto rep_valid_foreign = pl::run_provider_conformance(reg, "serial", "sim-tcp:192.0.2.10:9100", "serial:");
+    CHECK(!rep_valid_foreign.all_passed());
+    bool found_uri_mismatch = false;
+    for (const auto& c : rep_valid_foreign.checks) {
+        if (c.check_name == "uri_matches_provider" && !c.passed) found_uri_mismatch = true;
+    }
+    CHECK(found_uri_mismatch);
+
+    // Invalid URI whose scheme belongs to ethernet must fail rejects_malformed_uri under serial.
+    auto rep_invalid_foreign = pl::run_provider_conformance(reg, "serial", "sim-serial:ref-lp1@115200,8N1,none", "tcp:[invalid");
+    CHECK(!rep_invalid_foreign.all_passed());
+    bool found_bad_uri_mismatch = false;
+    for (const auto& c : rep_invalid_foreign.checks) {
+        if (c.check_name == "rejects_malformed_uri" && !c.passed) found_bad_uri_mismatch = true;
+    }
+    CHECK(found_bad_uri_mismatch);
+}
+
 int main() {
     test_load_plugin_missing_path();
+    test_conformance_rejects_foreign_provider_uris();
     test_tier2_protocols();
     test_device_model_library_json();
     test_out_of_tree_rfc2217_plugin_if_present();

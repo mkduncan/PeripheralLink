@@ -15,10 +15,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
+
+RECORDED_TREE_RE = re.compile(r"\[tree=([0-9a-f]{40})\]")
+PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+
+
+def extract_recorded_trees(jobs: list[dict]) -> set[str]:
+    trees: set[str] = set()
+    for j in jobs:
+        if j.get("conclusion") != "success":
+            continue
+        for m in RECORDED_TREE_RE.finditer(str(j.get("name") or "")):
+            trees.add(m.group(1))
+    return trees
 
 REQUIRED_FULL_JOB_PREFIXES = (
     "Hygiene",
@@ -63,8 +77,13 @@ def _resolve_tree_sha(repo: str, commit_sha: str) -> str:
     if local:
         return local
     try:
-        data = _gh_api_json(f"repos/{repo}/git/commits/{commit_sha}")
-        return str((data.get("tree") or {}).get("sha") or "")
+        data = _gh_api_json(f"repos/{repo}/commits/{commit_sha}")
+        commit_obj = data.get("commit") or {}
+        return str(
+            (commit_obj.get("tree") or {}).get("sha")
+            or (data.get("tree") or {}).get("sha")
+            or ""
+        )
     except Exception:
         return ""
 
@@ -97,8 +116,11 @@ def find_same_tree_run(
     workflow: str = "ci.yml",
     current_run_id: str = "",
     require_coverage_artifact: bool = False,
+    max_pages: int = 5,
     tree_fetcher: Callable[[str, str], str] = _resolve_tree_sha,
+    exact_runs_fetcher: Callable[[str, str, str], list[dict]] | None = None,
     runs_fetcher: Callable[[str, str], list[dict]] | None = None,
+    page_fetcher: Callable[[str, str, int], list[dict]] | None = None,
     jobs_fetcher: Callable[[str, int], list[dict]] | None = None,
     artifacts_fetcher: Callable[[str, int], list[dict]] | None = None,
 ) -> tuple[dict | None, str]:
@@ -106,50 +128,94 @@ def find_same_tree_run(
     if not target_tree:
         return None, ""
 
-    if runs_fetcher is None:
-        runs_fetcher = lambda r, wf: list(
-            _gh_api_json(f"repos/{r}/actions/workflows/{wf}/runs?status=success&per_page=30").get(
-                "workflow_runs", []
-            )
+    use_default_exact = exact_runs_fetcher is None and runs_fetcher is None
+    if exact_runs_fetcher is None and use_default_exact:
+        exact_runs_fetcher = lambda r, wf, sha: list(
+            _gh_api_json(
+                f"repos/{r}/actions/workflows/{wf}/runs?head_sha={sha}&status=success&per_page=30"
+            ).get("workflow_runs", [])
+        )
+    if page_fetcher is None and runs_fetcher is None:
+        page_fetcher = lambda r, wf, page: list(
+            _gh_api_json(
+                f"repos/{r}/actions/workflows/{wf}/runs?status=success&per_page=100&page={page}"
+            ).get("workflow_runs", [])
         )
     if jobs_fetcher is None:
         jobs_fetcher = lambda r, rid: list(
-            _gh_api_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=50").get("jobs", [])
+            _gh_api_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
         )
     if artifacts_fetcher is None:
         artifacts_fetcher = lambda r, rid: list(
             _gh_api_json(f"repos/{r}/actions/runs/{rid}/artifacts?per_page=50").get("artifacts", [])
         )
 
-    runs = runs_fetcher(repo, workflow)
     tree_cache: dict[str, str] = {target_commit: target_tree}
-    for run in runs:
-        rid = str(run.get("id") or "")
-        if not rid or (current_run_id and rid == str(current_run_id)):
-            continue
-        if run.get("conclusion") != "success":
-            continue
-        head_sha = str(run.get("head_sha") or "")
-        if not head_sha:
-            continue
-        if head_sha not in tree_cache:
-            tree_cache[head_sha] = tree_fetcher(repo, head_sha)
-        if tree_cache[head_sha] != target_tree:
-            continue
-        jobs = jobs_fetcher(repo, int(rid))
-        if not _jobs_satisfy_full_suite(jobs):
-            continue
-        if require_coverage_artifact:
-            arts = artifacts_fetcher(repo, int(rid))
-            if not _has_live_coverage_artifact(arts):
+    seen_ids: set[str] = set()
+
+    def _check_runs(batch: list[dict]) -> dict | None:
+        for run in batch:
+            rid = str(run.get("id") or "")
+            if not rid or rid in seen_ids or (current_run_id and rid == str(current_run_id)):
                 continue
-        return {
-            "id": rid,
-            "head_sha": head_sha,
-            "html_url": str(run.get("html_url") or ""),
-            "tree_sha": target_tree,
-            "job_count": len(jobs),
-        }, target_tree
+            seen_ids.add(rid)
+            if run.get("conclusion") != "success":
+                continue
+            head_sha = str(run.get("head_sha") or "")
+            if not head_sha:
+                continue
+            event = str(run.get("event") or "")
+            if event in PR_EVENTS:
+                jobs = jobs_fetcher(repo, int(rid))
+                recorded = extract_recorded_trees(jobs)
+                if recorded != {target_tree}:
+                    continue
+                if not _jobs_satisfy_full_suite(jobs):
+                    continue
+            else:
+                if head_sha not in tree_cache:
+                    tree_cache[head_sha] = tree_fetcher(repo, head_sha)
+                if tree_cache[head_sha] != target_tree:
+                    continue
+                jobs = jobs_fetcher(repo, int(rid))
+                recorded = extract_recorded_trees(jobs)
+                if recorded and recorded != {target_tree}:
+                    continue
+                if not _jobs_satisfy_full_suite(jobs):
+                    continue
+            if require_coverage_artifact:
+                arts = artifacts_fetcher(repo, int(rid))
+                if not _has_live_coverage_artifact(arts):
+                    continue
+            return {
+                "id": rid,
+                "head_sha": head_sha,
+                "html_url": str(run.get("html_url") or ""),
+                "tree_sha": target_tree,
+                "job_count": len(jobs),
+                "event": event,
+            }
+        return None
+
+    if exact_runs_fetcher is not None:
+        found = _check_runs(exact_runs_fetcher(repo, workflow, target_commit))
+        if found is not None:
+            return found, target_tree
+
+    if runs_fetcher is not None:
+        found = _check_runs(runs_fetcher(repo, workflow))
+        return found, target_tree
+
+    if page_fetcher is not None:
+        for page in range(1, max_pages + 1):
+            batch = page_fetcher(repo, workflow, page)
+            if not batch:
+                break
+            found = _check_runs(batch)
+            if found is not None:
+                return found, target_tree
+            if len(batch) < 100:
+                break
 
     return None, target_tree
 
@@ -263,6 +329,142 @@ def run_self_test() -> int:
     )
     assert m5 is None, f"Expected current_run_id to be skipped, got {m5}"
 
+    # 6. Exact-commit run found even when unrelated runs crowd out the first page
+    noisy_runs = [
+        {"id": 200 + i, "conclusion": "success", "head_sha": "other_tree_sha", "html_url": f"https://example/{200 + i}"}
+        for i in range(40)
+    ]
+    m6, _ = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        exact_runs_fetcher=lambda _r, _w, sha: (
+            [{"id": 300, "conclusion": "success", "head_sha": sha, "html_url": "https://example/300"}]
+            if sha == "main_sha" else []
+        ),
+        runs_fetcher=lambda _r, _w: noisy_runs,
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m6 is not None and m6["id"] == "300", f"Expected exact-commit run 300, got {m6}"
+
+    # 7. Same-tree run on page 2 is found and page 3 is never fetched
+    pages_fetched: list[int] = []
+    page1 = [
+        {"id": 400 + i, "conclusion": "success", "head_sha": "other_tree_sha", "html_url": f"https://example/{400 + i}"}
+        for i in range(100)
+    ]
+    page2 = [
+        {"id": 600, "conclusion": "success", "head_sha": "pr_full_sha", "html_url": "https://example/600"}
+    ]
+    def _fake_page(_r: str, _w: str, page: int) -> list[dict]:
+        pages_fetched.append(page)
+        if page == 1:
+            return page1
+        if page == 2:
+            return page2
+        raise AssertionError(f"Unexpected fetch of page {page} after match on page 2")
+
+    m7, _ = find_same_tree_run(
+        "o/r",
+        "main_sha",
+        max_pages=5,
+        require_coverage_artifact=True,
+        tree_fetcher=tf,
+        exact_runs_fetcher=lambda _r, _w, _s: [],
+        page_fetcher=_fake_page,
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m7 is not None and m7["id"] == "600" and pages_fetched == [1, 2], (m7, pages_fetched)
+
+    # 8. Behind-base pull_request run: accepted for merge tree, rejected for PR head (even via exact_runs_fetcher)
+    t_head = "1" * 40
+    t_merge = "2" * 40
+    pr_trees = {"pr_behind": t_head, "main_merge": t_merge}
+    pr_tf = lambda _r, sha: pr_trees.get(sha, "")
+    pr_merge_jobs = [
+        dict(j, name=f"Linux Modern x86_64 (GCC) [tree={t_merge}]")
+        if "Linux Modern x86_64" in j["name"]
+        else dict(j)
+        for j in full_jobs
+    ]
+    pr_behind_run = {
+        "id": 701, "event": "pull_request", "conclusion": "success",
+        "head_sha": "pr_behind", "html_url": "https://example/701",
+    }
+    m8_ok, _ = find_same_tree_run(
+        "o/r", "main_merge",
+        require_coverage_artifact=True,
+        tree_fetcher=pr_tf,
+        runs_fetcher=lambda _r, _w: [pr_behind_run],
+        jobs_fetcher=lambda _r, _id: pr_merge_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m8_ok is not None and m8_ok["id"] == "701" and m8_ok["event"] == "pull_request", m8_ok
+    m8_bad, _ = find_same_tree_run(
+        "o/r", "pr_behind",
+        require_coverage_artifact=True,
+        tree_fetcher=pr_tf,
+        exact_runs_fetcher=lambda _r, _w, _s: [pr_behind_run],
+        page_fetcher=lambda _r, _w, _p: [],
+        jobs_fetcher=lambda _r, _id: pr_merge_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m8_bad is None, f"expected behind-base PR run rejected for PR head, got {m8_bad}"
+
+    # 9. pull_request run with NO [tree=...] tag rejected even when tree(head_sha) == target_tree
+    pr_untagged_run = {
+        "id": 702, "event": "pull_request", "conclusion": "success",
+        "head_sha": "main_merge", "html_url": "https://example/702",
+    }
+    m9, _ = find_same_tree_run(
+        "o/r", "main_merge",
+        require_coverage_artifact=True,
+        tree_fetcher=pr_tf,
+        runs_fetcher=lambda _r, _w: [pr_untagged_run],
+        jobs_fetcher=lambda _r, _id: full_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m9 is None, f"expected untagged PR run rejected, got {m9}"
+
+    # 10. pull_request run where [tree=<target>] appears ONLY on skipped or failure job -> rejected
+    for bad_conc in ("skipped", "failure"):
+        bad_tagged_jobs = list(full_jobs) + [
+            {"name": f"Extra [tree={t_merge}]", "conclusion": bad_conc}
+        ]
+        m10, _ = find_same_tree_run(
+            "o/r", "main_merge",
+            require_coverage_artifact=False,
+            tree_fetcher=pr_tf,
+            runs_fetcher=lambda _r, _w: [pr_behind_run],
+            jobs_fetcher=lambda _r, _id, bj=bad_tagged_jobs: bj,
+            artifacts_fetcher=af_live,
+        )
+        assert m10 is None, f"expected {bad_conc}-only tree tag rejected, got {m10}"
+
+    # 11. pull_request run where two succeeded jobs carry conflicting [tree=...] tags -> rejected
+    conflict_jobs = [
+        dict(j, name=f"Windows Modern x64 (MSVC) [tree={t_head}]")
+        if "Windows Modern x64" in j["name"]
+        else (
+            dict(j, name=f"Linux Modern x86_64 (GCC) [tree={t_merge}]")
+            if "Linux Modern x86_64" in j["name"]
+            else dict(j)
+        )
+        for j in full_jobs
+    ]
+    m11, _ = find_same_tree_run(
+        "o/r", "main_merge",
+        require_coverage_artifact=False,
+        tree_fetcher=pr_tf,
+        runs_fetcher=lambda _r, _w: [pr_behind_run],
+        jobs_fetcher=lambda _r, _id: conflict_jobs,
+        artifacts_fetcher=af_live,
+    )
+    assert m11 is None, f"expected conflicting tree tags rejected, got {m11}"
+
     print("FIND_SAME_TREE_CI_RUN_SELF_TEST_OK")
     return 0
 
@@ -304,6 +506,7 @@ def main() -> int:
                     "run_url": match["html_url"],
                     "head_sha": match["head_sha"],
                     "tree_sha": match["tree_sha"],
+                    "event": match["event"],
                 },
             )
     else:
@@ -317,6 +520,7 @@ def main() -> int:
                     "run_url": "",
                     "head_sha": "",
                     "tree_sha": tree_sha,
+                    "event": "",
                 },
             )
     return 0

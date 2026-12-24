@@ -97,6 +97,7 @@ jobs:
     outputs:
       ci_url: ${{ steps.gate.outputs.ci_url }}
       ci_commit: ${{ steps.gate.outputs.ci_commit }}
+      ci_event: ${{ steps.gate.outputs.ci_event }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,13 +117,15 @@ jobs:
           FOUND="$(grep '^found=' /tmp/same-tree.out | cut -d= -f2-)"
           CI_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
           CI_COMMIT="$(grep '^head_sha=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_EVENT="$(grep '^event=' /tmp/same-tree.out | cut -d= -f2-)"
           if [ "$FOUND" != "true" ] || [ -z "$CI_URL" ] || [ -z "$CI_COMMIT" ]; then
             echo "::error::Release gate blocked: no successful full ci.yml run with live coverage artifact matches tree of ${{ github.sha }}"
             exit 1
           fi
           echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
           echo "ci_commit=${CI_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT})"
+          echo "ci_event=${CI_EVENT}" >> "$GITHUB_OUTPUT"
+          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT}, event ${CI_EVENT})"
 
   build-package:
     name: Build & Package ${{ matrix.platform }}
@@ -285,6 +288,7 @@ jobs:
           test -f "$STAGE/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java"
           test -f "$STAGE/include/pl/c_api.h"
           test -f "$STAGE/include/pl/extension_abi.h"
+          test -f "$STAGE/scripts/new_provider.py"
           test -f "$STAGE/include/pl_contract/pl_contract_wire.h"
           test -f "$STAGE/include/pl_contract/pl_contract_defs.h"
 
@@ -556,6 +560,8 @@ jobs:
           if (-not (Test-Path "$stage/bin/peripherallink_jni.dll")) { throw "Missing peripherallink_jni.dll in staged install" }
           if (-not (Test-Path "$stage/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java")) { throw "Missing Java sources in staged install" }
           if (-not (Test-Path "$stage/include/pl/c_api.h")) { throw "Missing public SDK header pl/c_api.h" }
+          if (-not (Test-Path "$stage/include/pl/extension_abi.h")) { throw "Missing public SDK header pl/extension_abi.h" }
+          if (-not (Test-Path "$stage/scripts/new_provider.py")) { throw "Missing plugin scaffold scripts/new_provider.py" }
           if (-not (Test-Path "$stage/include/pl_contract/pl_contract_wire.h")) { throw "Missing public contract header" }
 
           New-Item -ItemType Directory -Force -Path out, meta | Out-Null
@@ -590,7 +596,27 @@ jobs:
           $dlls = @($allDlls | Sort-Object)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls; shipped_binaries = $shipped } | ConvertTo-Json -Depth 5 | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
           $safeTag = $env:TAG -replace '/', '-'
-          Compress-Archive -Path "$stage\*" -DestinationPath "out/peripherallink-$safeTag-$($env:PLAT).zip"
+          $fullZip = "out/peripherallink-$safeTag-$($env:PLAT).zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $fullZip
+
+          # Create small Windows tools-only zip (CLI, MCP server, JNI DLL + Java sources, profiles/schemas/models, metadata; no libs/headers/scripts)
+          $toolsStage = Join-Path $PWD "stage-tools"
+          if (Test-Path $toolsStage) { Remove-Item -Recurse -Force $toolsStage }
+          New-Item -ItemType Directory -Force -Path "$toolsStage/bin", "$toolsStage/bindings/java" | Out-Null
+          Copy-Item "$stage/bin/pl-cli.exe", "$stage/bin/pl-mcp-server.exe", "$stage/bin/peripherallink_jni.dll" "$toolsStage/bin/" -Force
+          Copy-Item -Recurse "$stage/bindings/java/src" "$toolsStage/bindings/java/"
+          Copy-Item -Recurse "$stage/profiles", "$stage/schemas", "$stage/models" "$toolsStage/"
+          Copy-Item "$stage/LICENSE", "$stage/CHANGELOG.md", "$stage/siblings.lock" "$toolsStage/"
+          $toolsZip = "out/peripherallink-$safeTag-$($env:PLAT)-tools.zip"
+          Compress-Archive -CompressionLevel Optimal -Path "$toolsStage\*" -DestinationPath $toolsZip
+          $fullBytes = (Get-Item $fullZip).Length
+          $toolsBytes = (Get-Item $toolsZip).Length
+          $maxToolsBytes = 5866666
+          $ratioPct = [math]::Round(($toolsBytes / $fullBytes) * 100.0, 2)
+          Write-Host "WINDOWS_TOOLS_ZIP_SIZE bytes=$toolsBytes full_bytes=$fullBytes pct_of_full=${ratioPct}% max_bytes=$maxToolsBytes"
+          if ($toolsBytes -ge $maxToolsBytes) {
+            throw "Windows tools-only archive $toolsZip ($toolsBytes B) must be strictly under $maxToolsBytes B (< 1/3 of 17.6 MB)"
+          }
 
           # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
           $pluginStage = Join-Path $PWD "plugin-stage"
@@ -683,11 +709,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "*.zip")
-          if ($archives.Count -ne 1) { throw "Expected exactly 1 .zip archive in pkg-dl/out, got $($archives.Count)" }
+          $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "peripherallink-*-windows-x64.zip")
+          if ($archives.Count -ne 1) { throw "Expected exactly 1 full .zip archive in pkg-dl/out, got $($archives.Count)" }
+          $toolsArchives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "peripherallink-*-windows-x64-tools.zip")
+          if ($toolsArchives.Count -ne 1) { throw "Expected exactly 1 tools .zip archive in pkg-dl/out, got $($toolsArchives.Count)" }
           $pArchives = @(Get-ChildItem -Path "plugin-dl" -Filter "*.zip")
           if ($pArchives.Count -ne 1) { throw "Expected exactly 1 plugin .zip archive in plugin-dl, got $($pArchives.Count)" }
           python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --plugin-archive $pArchives[0].FullName --platform "${{ matrix.platform }}"
+          python repo-scripts/scripts/verify_packaged_sdk.py --tools-archive $toolsArchives[0].FullName --platform "${{ matrix.platform }}" --max-bytes 5866666
           $arcBase = $archives[0].Name
           python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase
           python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase --self-test
@@ -804,6 +833,7 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             --commit "${GITHUB_SHA}" \
             --ci-commit "${{ needs.ci-gate.outputs.ci_commit }}" \
+            --ci-event "${{ needs.ci-gate.outputs.ci_event }}" \
             --ci-url "${CI_URL}" \
             --out /tmp/release-notes.md \
             --sdk-repo "${{ github.repository }}" \

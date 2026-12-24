@@ -29,6 +29,7 @@ jobs:
       skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
       same_tree_run_id: ${{ steps.mode.outputs.same_tree_run_id }}
       same_tree_run_url: ${{ steps.mode.outputs.same_tree_run_url }}
+      checked_out_tree: ${{ steps.mode.outputs.checked_out_tree }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,6 +58,7 @@ jobs:
           python3 scripts/check_release_notes.py --self-test
           python3 scripts/generate_release_notes.py --self-test
           python3 scripts/find_same_tree_ci_run.py --self-test
+          python3 scripts/new_provider.py --self-test
           for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
@@ -87,7 +89,7 @@ jobs:
       - name: Check C API & Extension ABI Compatibility vs v0.7.1
         run: |
           set -euo pipefail
-          command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y clang)
+          command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade clang)
           python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.7.1 --require-clang
           python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.7.1 --require-clang --self-test
       - name: Determine CI Budget Mode (Docs-Only & Same-Tree Check)
@@ -96,6 +98,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
+            exit 1
+          fi
           SKIP_HEAVY="false"
           SAME_ID=""
           SAME_URL=""
@@ -144,6 +151,7 @@ jobs:
             echo "skip_heavy=${SKIP_HEAVY}"
             echo "same_tree_run_id=${SAME_ID}"
             echo "same_tree_run_url=${SAME_URL}"
+            echo "checked_out_tree=${CHECKED_OUT_TREE}"
           } >> "$GITHUB_OUTPUT"
 
   windows-modern-x64:
@@ -462,7 +470,7 @@ jobs:
           Write-Host "Verified 6.01 subsystem version on build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe"
 
   linux-modern-x64:
-    name: Linux Modern x86_64 (GCC)
+    name: "Linux Modern x86_64 (GCC) [tree=${{ needs.hygiene.outputs.checked_out_tree }}]"
     runs-on: ubuntu-24.04
     needs: hygiene
     if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
@@ -496,7 +504,7 @@ jobs:
           echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
           test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
       - name: Install Ninja, ccache, GCC 14 & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build ccache g++-14 python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache g++-14 python3-jsonschema
       - uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
@@ -624,7 +632,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja, ccache, Clang 19, GCC 14 libstdc++ & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build ccache clang-19 g++-14 python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache clang-19 g++-14 python3-jsonschema
       - uses: actions/cache@v4
         if: ${{ matrix.run_fuzz == false }}
         with:
@@ -702,7 +710,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja, Clang 19, LLVM 19 & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
       - uses: actions/download-artifact@v4
         with:
           name: sdk-kvm-coverage-profraw
@@ -1012,7 +1020,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-jsonschema
       - name: Install Contract Package & Build SDK Against Exported Target
         run: |
           set -euo pipefail
@@ -1124,7 +1132,7 @@ jobs:
           echo "Pinned PeripheralLink-Provider-Rfc2217: $got"
           test "$got" = "${{ needs.hygiene.outputs.rfc_sha }}"
       - name: Install Ninja, iproute2, ser2net, socat & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build iproute2 ser2net socat python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build iproute2 ser2net socat python3-jsonschema
       - name: Build SDK & Linux PTY Bridge
         run: |
           set -euo pipefail
@@ -1292,10 +1300,10 @@ jobs:
       - name: Install Build, Kernel, QEMU, virtme-ng & jsonschema Dependencies
         run: |
           timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
             qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema \
             bluez bluez-test-tools hostapd wpasupplicant iw iproute2 clang-19 llvm-19 g++-14
-          if ! sudo apt-get install -y virtme-ng; then
+          if ! sudo apt-get install -y --no-upgrade virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
           sudo chmod 666 /dev/kvm
@@ -1435,7 +1443,7 @@ jobs:
           Write-Host "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
       - name: Install Ninja (Linux Pre-Release Build)
         if: runner.os == 'Linux' && steps.relcheck.outputs.live_published != 'true'
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build
       - name: Install Ninja (macOS Pre-Release Build)
         if: runner.os == 'macOS' && steps.relcheck.outputs.live_published != 'true'
         run: brew install ninja
