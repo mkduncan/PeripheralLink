@@ -430,8 +430,9 @@ In `main` run `50541801187` (attempt 1, commit `8ab215a`, job `155951575391`, ar
 [    0.165099] ==================================================================
 ```
 
-### Published Release Note Corrections (2026-12-20 / 2026-12-21 UTC)
+### Published Release Note Corrections (2026-12-20 / 2026-12-21 / 2026-12-24 UTC)
 
+- **`v0.7.1` release notes (2026-12-24 UTC):** Appended dated correction noting that the original notes omitted `CHANGELOG.md` `### Added` (because `scripts/generate_release_notes.py` only extracted `### Changed behaviour`), naming the four Windows Debug static libraries (`/MDd` in `lib/debug/`, `/MTd` in `lib/mt-debug/`), and explaining the `windows-x64` archive growth (`8540419` -> `17638588` B, `+106.53%`).
 - **`v0.5.1` release notes (2026-12-21 UTC):** Appended dated correction clarifying that refusing `send_to()` to a non-peer address on default connected `udp:` sockets is a new behaviour change in `v0.5.1` (`v0.4.0` `357eb23` `ethernet_provider.cpp:653-667` still sent to caller-supplied peers); `?accept_any_peer=1` / `"accept_any_peer": true` allows it.
 - **`v0.5.0` release notes:** Appended dated correction stating that `v0.5.0` native `udp:` sockets stopped calling `connect()` and accepted datagrams from any sender without announcing that behaviour change; `v0.5.1` restores default OS-kernel peer filtering with explicit `?accept_any_peer=1` / `"accept_any_peer": true` opt-in.
 - **`v0.4.0` release notes:** Appended dated correction clarifying Java JNI runtime matrix (Temurin `17.0.21.1+2`, `11.0.33.1+1`, and `8` `1.8.0_514-b01` x64 in `50534364088` job `155927982642`) and archive size growth vs `v0.3.1` (`windows-x64` `+2.2%`, `linux-x64` `+3.5%`, `macos-arm64` `+4.5%`).

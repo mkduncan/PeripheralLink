@@ -91,27 +91,38 @@ jobs:
             PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
 
   ci-gate:
-    name: Exact-Commit Green CI Gate
+    name: Exact-Commit or Same-Tree Green CI Gate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       ci_url: ${{ steps.gate.outputs.ci_url }}
+      ci_commit: ${{ steps.gate.outputs.ci_commit }}
     steps:
-      - name: Verify Exact-Commit Green CI Gate
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify Exact-Commit or Same-Tree Green Full CI Gate
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          RES=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request")][0] | "\(.conclusion // "")|\(.url // "")"')
-          CONC="${RES%%|*}"
-          CI_URL="${RES#*|}"
-          if [ "$CONC" != "success" ] || [ -z "$CI_URL" ]; then
-            echo "::error::Release gate blocked: latest non-PR ci.yml run for commit ${{ github.sha }} is '${CONC:-missing}' (expected 'success')"
+          python3 scripts/find_same_tree_ci_run.py \
+            --repo "${{ github.repository }}" \
+            --commit "${{ github.sha }}" \
+            --require-coverage-artifact \
+            --github-output /tmp/same-tree.out
+          cat /tmp/same-tree.out
+          FOUND="$(grep '^found=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_COMMIT="$(grep '^head_sha=' /tmp/same-tree.out | cut -d= -f2-)"
+          if [ "$FOUND" != "true" ] || [ -z "$CI_URL" ] || [ -z "$CI_COMMIT" ]; then
+            echo "::error::Release gate blocked: no successful full ci.yml run with live coverage artifact matches tree of ${{ github.sha }}"
             exit 1
           fi
           echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
-          echo "Verified green CI run: ${CI_URL}"
+          echo "ci_commit=${CI_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT})"
 
   build-package:
     name: Build & Package ${{ matrix.platform }}
@@ -792,6 +803,7 @@ jobs:
             --coverage-json /tmp/sdk-release-cov/coverage-summary.json \
             --tag "${GITHUB_REF_NAME}" \
             --commit "${GITHUB_SHA}" \
+            --ci-commit "${{ needs.ci-gate.outputs.ci_commit }}" \
             --ci-url "${CI_URL}" \
             --out /tmp/release-notes.md \
             --sdk-repo "${{ github.repository }}" \
