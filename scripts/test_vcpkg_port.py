@@ -110,7 +110,10 @@ def main() -> int:
     readme_path = Path(args.readme).resolve()
     cmake_txt, main_cpp = extract_readme_cpp_example(readme_path)
 
-    with tempfile.TemporaryDirectory(prefix="pl_vcpkg_test_") as td:
+    # On Windows a compiler process that outlives the build can still hold the folder; that is no fault of the port.
+    # mkdtemp instead of TemporaryDirectory(ignore_cleanup_errors=True), which needs Python 3.10.
+    td = tempfile.mkdtemp(prefix="pl_vcpkg_test_")
+    try:
         tmp = Path(td)
         if args.ports_archive:
             arc = Path(args.ports_archive).resolve()
@@ -157,15 +160,10 @@ def main() -> int:
             return 1
 
         bld_cmd = ["cmake", "--build", str(bld)]
-        bld_env = os.environ.copy()
         if os.name == "nt":
             bld_cmd.extend(["--config", "Release"])
-            # Prevent persistent MSBuild worker nodes from holding consumer/build open during temp cleanup.
-            bld_env["MSBUILDDISABLENODEREUSE"] = "1"
         bld_cmd.extend(["--parallel", "4"])
-        if os.name == "nt" and any(bld.glob("*.sln")):
-            bld_cmd.extend(["--", "/nr:false"])
-        r_bld = subprocess.run(bld_cmd, cwd=str(consumer), env=bld_env, text=True, capture_output=False)
+        r_bld = subprocess.run(bld_cmd, cwd=str(consumer), text=True, capture_output=False)
         if r_bld.returncode != 0:
             print(f"ERROR: cmake build failed (exit {r_bld.returncode})", file=sys.stderr)
             return 1
@@ -185,6 +183,9 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
     print("VCPKG_OVERLAY_PORT_OK readme_cpp_ok=true")
     return 0

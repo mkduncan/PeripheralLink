@@ -1,16 +1,21 @@
 package io.github.mkduncan.peripherallink;
 
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class PeripheralLink implements AutoCloseable {
+    private static final String EXTRACTION_PREFIX = "peripherallink-jni-";
     private static volatile boolean nativeLoaded = false;
     private long ctxHandle;
     private final AtomicInteger openChildren = new AtomicInteger(0);
@@ -61,13 +66,17 @@ public final class PeripheralLink implements AutoCloseable {
                 + " (call PeripheralLink.loadNativeLibrary(path) or use a jar containing this platform's native library)"
             );
         }
+        boolean windows = "windows".equals(os);
         try (InputStream res = in) {
-            Path tmpDir = Files.createTempDirectory("peripherallink-jni-");
+            if (windows) removeUnusedExtractions(libFile);
+            Path tmpDir = Files.createTempDirectory(EXTRACTION_PREFIX);
             Path libPath = tmpDir.resolve(libFile);
-            Files.copy(res, libPath, StandardCopyOption.REPLACE_EXISTING);
-            libPath.toFile().deleteOnExit();
-            tmpDir.toFile().deleteOnExit();
-            System.load(libPath.toAbsolutePath().toString());
+            try (FileInputStream inUse = extract(res, libPath)) {
+                System.load(libPath.toAbsolutePath().toString());
+            } finally {
+                // Windows keeps a loaded library in place; the next process removes it.
+                if (!windows) deleteExtraction(tmpDir, libFile);
+            }
             nativeLoaded = true;
         } catch (IOException ex) {
             UnsatisfiedLinkError err = new UnsatisfiedLinkError(
@@ -75,6 +84,43 @@ public final class PeripheralLink implements AutoCloseable {
             );
             err.initCause(ex);
             throw err;
+        }
+    }
+
+    /**
+     * Copies the library and returns a stream that is already open on it. On Windows, java.io streams do not
+     * share a file for deletion, so no other process can take it for a leftover before it is loaded.
+     */
+    private static FileInputStream extract(InputStream res, Path libPath) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(libPath.toFile())) {
+            FileInputStream inUse = new FileInputStream(libPath.toFile());
+            try {
+                byte[] buf = new byte[65536];
+                for (int n = res.read(buf); n >= 0; n = res.read(buf)) out.write(buf, 0, n);
+            } catch (IOException ex) {
+                inUse.close();
+                throw ex;
+            }
+            return inUse;
+        }
+    }
+
+    /** Deletes the library first: that fails while a process uses it, and then its folder stays too. */
+    private static void deleteExtraction(Path dir, String libFile) {
+        try {
+            Files.delete(dir.resolve(libFile));
+            Files.delete(dir);
+        } catch (IOException | SecurityException ignored) {
+            // In use, already gone, or not ours to delete.
+        }
+    }
+
+    private static void removeUnusedExtractions(String libFile) {
+        Path tmp = Paths.get(System.getProperty("java.io.tmpdir", "."));
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(tmp, EXTRACTION_PREFIX + "*")) {
+            for (Path dir : dirs) deleteExtraction(dir, libFile);
+        } catch (IOException | DirectoryIteratorException | SecurityException ignored) {
+            // Leftovers cost disk space only; loading must go on.
         }
     }
 

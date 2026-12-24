@@ -641,10 +641,15 @@ def test_udp_boundaries_and_second_sender(cli_exe: str, tmp: Path) -> None:
             primary.bind(("127.0.0.1", 0))
             other.bind(("127.0.0.1", 0))
 
-            # Exchange 1 locks onto primary
-            primary.sendto(pairs[0][0], ("127.0.0.1", port))
-            r1, _ = primary.recvfrom(65536)
-            assert r1 == pairs[0][1]
+            # A stray datagram before the first request must not take the client's place.
+            other.sendto(b"STRAY", ("127.0.0.1", port))
+            time.sleep(0.05)
+
+            # Exchange 1 locks onto primary; an exact repeat gets the same reply and does not count as exchange 2.
+            for _ in range(3):
+                primary.sendto(pairs[0][0], ("127.0.0.1", port))
+                r1, _ = primary.recvfrom(65536)
+                assert r1 == pairs[0][1], r1
 
             # Second sender sends bogus datagram AND exact copy of exchange 2; neither must be answered
             other.sendto(b"ROGUE", ("127.0.0.1", port))
@@ -675,7 +680,8 @@ def test_udp_boundaries_and_second_sender(cli_exe: str, tmp: Path) -> None:
         assert proc.returncode == 0, f"UDP bounds serve failed: {proc.returncode} {rest} {stderr}"
         done = parse_ndjson_lines(rest, expected_count=1)[0]
         assert done["ok"] is True and done["exchanges_served"] == len(pairs)
-        assert done["ignored_other_sender_datagrams"] == 2, f"unexpected ignored count: {done}"
+        assert done["ignored_other_sender_datagrams"] == 3, f"unexpected ignored count: {done}"
+        assert done["repeated_requests_answered"] == 2, f"unexpected repeat count: {done}"
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -683,29 +689,38 @@ def test_udp_boundaries_and_second_sender(cli_exe: str, tmp: Path) -> None:
 
 
 def test_udp_boundary_mismatch(cli_exe: str, tmp: Path) -> None:
-    pairs = [(b"AA", b"11"), (b"BB", b"22")]
+    pairs = [(b"AA", b"11"), (b"BB", b"22"), (b"CC", b"33")]
     rec = tmp / "udp_mismatch.jsonl"
     write_verified_pairs_recording(rec, pairs)
-    proc = subprocess.Popen(
-        [cli_exe, "--json", "--timeout", "5000", "serve", str(rec), "--udp", "127.0.0.1:0"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready = parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0]
-        port = ready["port"]
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
-            # Concatenate tx1 + tx2 into a single datagram; must fail boundary check at exchange 1.
-            cli.sendto(b"AABB", ("127.0.0.1", port))
-        rest, stderr = proc.communicate(timeout=5.0)
-        assert proc.returncode == 3, f"expected exit 3 on boundary mismatch, got {proc.returncode} {rest} {stderr}"
-        err = parse_ndjson_lines(rest, expected_count=1)[0]
-        assert err["ok"] is False and err.get("mismatch_exchange") == 1, err
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    # (requests that are answered, the datagram that joins two requests, exchange, byte offset, timeout in ms)
+    for answered, joined, exchange, offset, timeout_ms in (
+        (0, b"AABB", 1, 2, 700),  # no client yet: named once the time is up
+        (1, b"BBCC", 2, 2, 5000),
+    ):
+        proc = subprocess.Popen(
+            [cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), "--udp", "127.0.0.1:0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0]
+            port = ready["port"]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+                cli.settimeout(4.0)
+                for idx in range(answered):
+                    cli.sendto(pairs[idx][0], ("127.0.0.1", port))
+                    assert cli.recvfrom(65536)[0] == pairs[idx][1]
+                cli.sendto(joined, ("127.0.0.1", port))
+                rest, stderr = proc.communicate(timeout=5.0)
+            assert proc.returncode == 3, f"expected exit 3 on boundary mismatch, got {proc.returncode} {rest} {stderr}"
+            err = parse_ndjson_lines(rest, expected_count=1)[0]
+            assert err["ok"] is False and err.get("mismatch_exchange") == exchange, err
+            assert err.get("mismatch_byte_offset") == offset and err.get("actual_hex", "").lower() == joined.hex(), err
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def test_udp_arg_and_tamper_guards(cli_exe: str, rec_path: Path, tmp: Path) -> None:
@@ -784,7 +799,7 @@ def main() -> int:
             test_pty_stalled_client_timeout(cli_exe, tmp)
             print(
                 f"CLI_SERVE_OK tcp_exchanges={len(pairs)} nonsim_exchanges={len(nonsim_pairs)} "
-                f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true "
+                f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true udp_stray_first_ignored=true udp_repeat_answered=true "
                 f"pty_exchanges={len(pairs)} pty_slow_reply_ok=true stalled_timeout_ok=true "
                 "ndjson_ok=true tampered_refused=true mismatch_exchange=2"
             )
@@ -799,7 +814,7 @@ def main() -> int:
             parse_ndjson_lines(pr.stdout, expected_count=1)
             print(
                 f"CLI_SERVE_OK tcp_exchanges={len(pairs)} nonsim_exchanges={len(nonsim_pairs)} "
-                f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true "
+                f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true udp_stray_first_ignored=true udp_repeat_answered=true "
                 "pty_unsupported_exit4=true stalled_timeout_ok=true "
                 "ndjson_ok=true tampered_refused=true mismatch_exchange=2"
             )

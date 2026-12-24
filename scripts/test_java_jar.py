@@ -111,6 +111,30 @@ def main() -> int:
             )
             return 1
 
+        # Ten runs, the last four at the same time, and one more leave at most the library that Windows could not delete.
+        jni_tmp = tmp / "jni-tmp"
+        jni_tmp.mkdir()
+        app_cmd = [java_bin, f"-Djava.io.tmpdir={jni_tmp}", "-cp", f".{cp_sep}{iso_jar.name}", "StandaloneJarApp"]
+        for count in (1, 1, 1, 1, 1, 1, 4):
+            procs = [
+                subprocess.Popen(app_cmd, cwd=str(tmp), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(count)
+            ]
+            for proc in procs:
+                out, err = proc.communicate(timeout=60)
+                if proc.returncode != 0 or EXPECTED_ID not in out:
+                    print(
+                        f"ERROR: repeated StandaloneJarApp failed (rc={proc.returncode})\nSTDOUT: {out}\nSTDERR: {err}",
+                        file=sys.stderr,
+                    )
+                    return 1
+        subprocess.run(app_cmd, cwd=str(tmp), check=True, capture_output=True, timeout=60)
+        leftovers = sorted(p.name for p in jni_tmp.iterdir())
+        allowed = 1 if os.name == "nt" else 0
+        if len(leftovers) > allowed:
+            print(f"ERROR: the loader left {len(leftovers)} folders, expected at most {allowed}: {leftovers}", file=sys.stderr)
+            return 1
+
         test_cmd = [java_bin, "-cp", iso_jar.name, "io.github.mkduncan.peripherallink.PeripheralLinkJavaTest"]
         if args.rfc2217_plugin:
             test_cmd.extend(["--bundled", str(Path(args.rfc2217_plugin).resolve())])
@@ -185,7 +209,8 @@ def main() -> int:
 
     print(
         f"JAVA_JAR_STANDALONE_OK jar={jar_src.name} bytes={jar_src.stat().st_size} "
-        f"missing_native_rejected={str(missing_native_rejected).lower()}"
+        f"missing_native_rejected={str(missing_native_rejected).lower()} "
+        f"runs=11 leftover_folders={len(leftovers)}"
     )
     return 0
 

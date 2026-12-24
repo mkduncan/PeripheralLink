@@ -2610,9 +2610,64 @@ int main(int argc, char** argv) {
             bool has_peer = false;
             sockaddr_in locked_peer{};
             uint64_t ignored_other_sender = 0;
+            uint64_t repeated_requests = 0;
+            std::vector<uint8_t> unmatched_first;
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
             std::vector<uint8_t> dgram_buf(65536u);
+
+            enum class SendResult { Ok, TimedOut, Failed };
+            auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
+                while (true) {
+                    const int rem = remaining_ms();
+                    if (rem <= 0) return SendResult::TimedOut;
+#ifdef _WIN32
+                    const int wr = pl::win_compat::poll_socket_write(sock, rem);
+                    if (wr == 0) continue;
+                    if (wr < 0) return SendResult::Failed;
+                    const int sn = ::sendto(sock, reinterpret_cast<const char*>(reply.data()),
+                                            static_cast<int>(reply.size()), 0,
+                                            reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
+                    if (sn == SOCKET_ERROR) {
+                        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                        return SendResult::Failed;
+                    }
+#else
+                    struct pollfd wpfd{};
+                    wpfd.fd = sock;
+                    wpfd.events = POLLOUT;
+                    const int wr = ::poll(&wpfd, 1, rem);
+                    if (wr == 0) continue;
+                    if (wr < 0) {
+                        if (errno == EINTR) continue;
+                        return SendResult::Failed;
+                    }
+                    if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) return SendResult::Failed;
+                    const ssize_t sn = ::sendto(sock, reply.data(), reply.size(), 0,
+                                                reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
+                    if (sn < 0) {
+                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                        return SendResult::Failed;
+                    }
+#endif
+                    return static_cast<size_t>(sn) == reply.size() ? SendResult::Ok : SendResult::Failed;
+                }
+            };
+            auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
+                const bool timed_out = result == SendResult::TimedOut;
+                close_udp();
+                const std::string msg = (timed_out ? "Timed out sending recorded UDP reply at exchange "
+                                                   : "Failed to send recorded UDP reply at exchange ") +
+                                        std::to_string(exchange_idx);
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                err["transport"] = "udp"; err["endpoint"] = endpoint;
+                err["timed_out"] = timed_out;
+                err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                err["error"] = msg;
+                emit_serve_result(err, "ERROR: " + msg);
+                return 1;
+            };
 
             for (size_t idx = 0; idx < pairs.size(); ++idx) {
                 const size_t exchange_idx = idx + 1u;
@@ -2624,7 +2679,7 @@ int main(int argc, char** argv) {
                     const int wait_ms = remaining_ms();
                     if (wait_ms <= 0) {
                         close_udp();
-                        if (!has_peer) {
+                        if (!has_peer && ignored_other_sender == 0) {
                             pl::JsonValue err = pl::JsonValue::object();
                             err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                             err["transport"] = "udp"; err["endpoint"] = endpoint;
@@ -2634,15 +2689,20 @@ int main(int argc, char** argv) {
                             emit_serve_result(err, "ERROR: timed out waiting for UDP client datagram");
                             return 1;
                         }
+                        // Without a client, name the last datagram that did not match the first request.
+                        const size_t first_diff = static_cast<size_t>(
+                            std::mismatch(unmatched_first.begin(), unmatched_first.end(), expected.begin(), expected.end()).first -
+                            unmatched_first.begin());
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset 0 (timed out waiting for datagram)";
+                                                ", byte offset " + std::to_string(first_diff) +
+                                                " (timed out waiting for datagram)";
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = "udp"; err["endpoint"] = endpoint;
                         err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
-                        err["mismatch_byte_offset"] = static_cast<int64_t>(0);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
-                        err["actual_hex"] = "";
+                        err["actual_hex"] = bytes_to_hex_cli(unmatched_first);
                         err["timed_out"] = true;
                         err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                         err["error"] = msg;
@@ -2709,13 +2769,29 @@ int main(int argc, char** argv) {
                     }
                     int n = static_cast<int>(nr);
 #endif
+                    const auto datagram_is = [&](const std::vector<uint8_t>& payload) {
+                        return payload.size() == static_cast<size_t>(n) &&
+                               std::equal(payload.begin(), payload.end(), dgram_buf.begin());
+                    };
                     if (!has_peer) {
+                        // The client is the first sender whose datagram is the recording's first request.
+                        if (!datagram_is(expected)) {
+                            unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + n);
+                            ++ignored_other_sender;
+                            continue;
+                        }
                         locked_peer = src;
                         has_peer = true;
+                        unmatched_first.clear();
                     } else if (src.sin_addr.s_addr != locked_peer.sin_addr.s_addr ||
                                src.sin_port != locked_peer.sin_port) {
-                        // Lock to the first sender; ignore datagrams from any other sender without replying.
                         ++ignored_other_sender;
+                        continue;
+                    } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
+                        // The client asks again, for example because the reply was lost.
+                        const SendResult again = send_to_peer(pairs[idx - 1].second->payload);
+                        if (again != SendResult::Ok) return send_failed(again, idx);
+                        ++repeated_requests;
                         continue;
                     }
                     received_len = n;
@@ -2748,70 +2824,8 @@ int main(int argc, char** argv) {
                 }
                 tx_bytes += recv_sz;
 
-                bool sent_ok = false;
-                bool send_timed_out = false;
-                while (true) {
-                    int rem = remaining_ms();
-                    if (rem <= 0) {
-                        send_timed_out = true;
-                        break;
-                    }
-#ifdef _WIN32
-                    int wr = pl::win_compat::poll_socket_write(sock, rem);
-                    if (wr == 0) {
-                        if (remaining_ms() > 0) continue;
-                        send_timed_out = true;
-                        break;
-                    }
-                    if (wr < 0) break;
-                    int sn = ::sendto(sock, reinterpret_cast<const char*>(reply.data()),
-                                      static_cast<int>(reply.size()), 0,
-                                      reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
-                    if (sn == SOCKET_ERROR) {
-                        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
-                        break;
-                    }
-                    sent_ok = (static_cast<size_t>(sn) == reply.size());
-                    break;
-#else
-                    struct pollfd wpfd{};
-                    wpfd.fd = sock;
-                    wpfd.events = POLLOUT;
-                    int wr = ::poll(&wpfd, 1, rem);
-                    if (wr == 0) {
-                        if (remaining_ms() > 0) continue;
-                        send_timed_out = true;
-                        break;
-                    }
-                    if (wr < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) break;
-                    ssize_t sn = ::sendto(sock, reply.data(), reply.size(), 0,
-                                          reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
-                    if (sn < 0) {
-                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                        break;
-                    }
-                    sent_ok = (static_cast<size_t>(sn) == reply.size());
-                    break;
-#endif
-                }
-                if (!sent_ok) {
-                    close_udp();
-                    const std::string msg = send_timed_out
-                        ? ("Timed out sending recorded UDP reply at exchange " + std::to_string(exchange_idx))
-                        : ("Failed to send recorded UDP reply at exchange " + std::to_string(exchange_idx));
-                    pl::JsonValue err = pl::JsonValue::object();
-                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                    err["transport"] = "udp"; err["endpoint"] = endpoint;
-                    err["timed_out"] = send_timed_out;
-                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-                    err["error"] = msg;
-                    emit_serve_result(err, "ERROR: " + msg);
-                    return 1;
-                }
+                const SendResult sent = send_to_peer(reply);
+                if (sent != SendResult::Ok) return send_failed(sent, exchange_idx);
                 rx_bytes += reply.size();
             }
 
@@ -2827,6 +2841,7 @@ int main(int argc, char** argv) {
             out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
             out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
             out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+            out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
             out["entries_sha256"] = loaded->entries_sha256;
             out["payload_sha256"] = loaded->payload_sha256;
             emit_serve_result(out,

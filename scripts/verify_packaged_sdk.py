@@ -1716,7 +1716,7 @@ def verify_archive(
             mode_note = "tcp_and_pty=true pty_slow_reply_ok=true" if os.name == "posix" else "tcp=true pty_exit4=true"
             print(
                 f"PACKAGED_SERVE_RECORDING_OK platform={platform} {mode_note} "
-                "udp_boundaries_ok=true udp_second_sender_ignored=true "
+                "udp_boundaries_ok=true udp_second_sender_ignored=true udp_stray_first_ignored=true udp_repeat_answered=true "
                 "nonsim_ok=true ndjson_ok=true stalled_timeout_ok=true tampered_refused=true mismatch_exchange=2",
                 flush=True,
             )
@@ -2436,10 +2436,13 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
                 u_pri.bind(("127.0.0.1", 0))
                 u_sec.bind(("127.0.0.1", 0))
 
-                u_pri.sendto(udp_pairs[0][0], ("127.0.0.1", uport))
-                got_u1, _ = u_pri.recvfrom(65536)
-                if got_u1 != udp_pairs[0][1]:
-                    return [f"packaged serve udp: exchange 1 mismatch: {got_u1!r}"]
+                u_sec.sendto(b"STRAY", ("127.0.0.1", uport))
+                time.sleep(0.05)
+                for _attempt in range(2):  # the second time is a repeat, which gets the same reply
+                    u_pri.sendto(udp_pairs[0][0], ("127.0.0.1", uport))
+                    got_u1, _ = u_pri.recvfrom(65536)
+                    if got_u1 != udp_pairs[0][1]:
+                        return [f"packaged serve udp: exchange 1 mismatch: {got_u1!r}"]
 
                 u_sec.sendto(b"ROGUE", ("127.0.0.1", uport))
                 u_sec.sendto(udp_pairs[1][0], ("127.0.0.1", uport))
@@ -2469,7 +2472,8 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
                 or du_err
                 or du_objs is None
                 or du_objs[0].get("exchanges_served") != len(udp_pairs)
-                or du_objs[0].get("ignored_other_sender_datagrams") != 2
+                or du_objs[0].get("ignored_other_sender_datagrams") != 3
+                or du_objs[0].get("repeated_requests_answered") != 1
             ):
                 return [f"packaged serve udp: bad exit rc={p_u.returncode} err={du_err} out={rest_u!r} stderr={err_u!r}"]
         finally:
