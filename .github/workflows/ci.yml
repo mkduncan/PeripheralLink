@@ -57,6 +57,7 @@ jobs:
           python3 scripts/check_release_notes.py --self-test
           python3 scripts/generate_release_notes.py --self-test
           python3 scripts/find_same_tree_ci_run.py --self-test
+          python3 scripts/new_provider.py --self-test
           for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \

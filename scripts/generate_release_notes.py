@@ -329,17 +329,20 @@ def main() -> int:
     prev_sizes: dict[str, int] = {}
     for asset in prev_rel.get("assets", []):
         aname = str(asset.get("name") or "")
-        for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
+        for suffix in ("windows-x64.zip", "windows-x64-tools.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
             if aname.endswith(suffix):
                 prev_sizes[suffix] = int(asset["size"])
 
     size_parts: list[str] = []
     size_deltas: list[tuple[str, int, int]] = []
+    full_win_sz = 0
     for suffix in ("windows-x64.zip", "linux-x64.tar.gz", "macos-arm64.tar.gz"):
         matches = sorted(glob.glob(str(dist_dir / f"peripherallink-*-{suffix}")))
         if len(matches) != 1:
             raise RuntimeError(f"Expected 1 archive for {suffix} in {dist_dir}, got {matches}")
         new_sz = os.path.getsize(matches[0])
+        if suffix == "windows-x64.zip":
+            full_win_sz = new_sz
         plat_label = suffix.split(".")[0]
         if suffix in prev_sizes:
             old_sz = prev_sizes[suffix]
@@ -349,6 +352,19 @@ def main() -> int:
             size_deltas.append((plat_label, old_sz, new_sz))
         else:
             size_parts.append(f"`{plat_label}` `{new_sz}` B")
+
+    tools_matches = sorted(glob.glob(str(dist_dir / "peripherallink-*-windows-x64-tools.zip")))
+    if len(tools_matches) == 1:
+        t_sz = os.path.getsize(tools_matches[0])
+        if "windows-x64-tools.zip" in prev_sizes:
+            old_tz = prev_sizes["windows-x64-tools.zip"]
+            diff_tb = t_sz - old_tz
+            pct_t = (diff_tb / old_tz) * 100.0 if old_tz else 0.0
+            size_parts.append(f"`windows-x64-tools` `{old_tz}` -> `{t_sz}` B (`{diff_tb:+d}` B, `{pct_t:+.2f}%`)")
+            size_deltas.append(("windows-x64-tools", old_tz, t_sz))
+        else:
+            ratio = (t_sz / full_win_sz * 100.0) if full_win_sz else 0.0
+            size_parts.append(f"`windows-x64-tools` `{t_sz}` B (`{ratio:.2f}%` of `windows-x64`, new)")
 
     # 3. Dynamic pinned lab & plugin runs (zero hardcoded run IDs)
     lab_repo = vt["repo"]
@@ -514,7 +530,7 @@ def main() -> int:
         "- **Parallel, BLE GATT, macOS IOKit/CoreBluetooth/CoreWLAN, Windows BT:** **V1 (simulated)** only (Windows `wlanapi.dll` lists adapters only, `unverified`).\n"
         "- **Physical hardware (`V5`):** **untested / unverified** across all transports.\n\n"
         "### Packages, Integrity & Notes\n"
-        "- **Included Binaries & Packages:** `windows-x64` (Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libs, and static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas.\n"
+        "- **Included Binaries & Packages:** `windows-x64` (Release `/MD` and `/MT` plus Debug `/MDd` and `/MTd` static libs, and static `/MT` executables), `linux-x64` (static `libgcc`/`libstdc++` on `ubuntu-22.04`), and `macos-arm64` (`13.3+`) archives containing `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, static SDK & Contract libraries, public headers, profiles, and schemas; plus a smaller `windows-x64-tools` archive containing `pl-cli.exe`, `pl-mcp-server.exe`, `peripherallink_jni.dll`, `bindings/java/src/`, profiles, schemas, models, and metadata (no static libraries or headers).\n"
         "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-peripherallink.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
         "- **Honest Notes:** Windows 7-targeted builds are built for PE subsystem `6.01` with `/MT` and have never run on Windows 7. Driver release archives in `PeripheralLink-Virtualization` ship unsigned binaries only.\n"
         "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"

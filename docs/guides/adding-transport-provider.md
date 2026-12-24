@@ -32,16 +32,16 @@ Checklist of invariants verified by the Provider Conformance Kit:
 5. **Lifecycle & Cancellation:** Make `close()` idempotent, reject double `open()` with `PL_ERR_ALREADY_OPEN`, preserve 8-bit binary transparency (`0x00..0xFF`), and poll `PlCancelCheckFn` cooperatively on blocking waits.
 6. **Hardware-Free Test Mode:** Include a `virtual` / `sim-<scheme>:` mode so CI and users can test your provider at V1/V2 without physical hardware.
 
-## Step 3 — Build Out of Tree
+## Step 3 — Build Out of Tree Against an Unpacked SDK
 
 ```powershell
-cmake -S ..\PeripheralLink-Provider-My_bus -B ..\PeripheralLink-Provider-My_bus\build\msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build ..\PeripheralLink-Provider-My_bus\build\msvc-x64
+cmake -S ..\PeripheralLink-Provider-My_bus -B ..\PeripheralLink-Provider-My_bus\build -DCMAKE_PREFIX_PATH=<unpacked-sdk-dir>
+cmake --build ..\PeripheralLink-Provider-My_bus\build --config Release
 ```
 
 Verify exported symbols (Windows):
 ```powershell
-dumpbin /EXPORTS ..\PeripheralLink-Provider-My_bus\build\msvc-x64\pl_provider_my_bus.dll
+dumpbin /EXPORTS ..\PeripheralLink-Provider-My_bus\build\Release\pl_provider_my_bus.dll
 ```
 Only `pl_provider_v1_init` should be exported, and zero PeripheralLink libraries should appear in `/DEPENDENTS`.
 
@@ -64,4 +64,10 @@ java -cp build\java-classes io.github.mkduncan.peripherallink.PeripheralLinkJava
 
 ## Step 5 — Run the Provider Conformance Kit
 
-Run `pl::run_provider_conformance(registry, "<kind>", "<valid_sim_uri>", "<invalid_uri>")` in your test suite (see `tests/test_tier2_extensions.cpp` for the RFC 2217 conformance invocation). A conforming provider must achieve **0 failed** across all applicable checks.
+Run the packaged CLI conformance runner directly against your built plugin:
+
+```powershell
+pl-cli --plugin path\to\pl_provider_my_bus.dll --json verify
+```
+
+You can also pass an explicit test URI pair (`verify <valid_uri> <invalid_uri>`) or invoke `pl::run_provider_conformance(registry, "<kind>", "<valid_sim_uri>", "<invalid_uri>")` in C++ (see `tests/test_tier2_extensions.cpp` for the RFC 2217 conformance invocation). A conforming provider must achieve **0 failed** across all applicable checks (exit code `0`).

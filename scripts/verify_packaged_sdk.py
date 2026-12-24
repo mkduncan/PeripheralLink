@@ -61,6 +61,12 @@ REQUIRED_HEADERS = (
     "include/pl_contract/pl_contract_defs.h",
 )
 
+REQUIRED_SCRIPTS = (
+    "scripts/new_provider.py",
+)
+
+DEFAULT_MAX_TOOLS_BYTES = 5866666
+
 REQUIRED_META = (
     "LICENSE",
     "CHANGELOG.md",
@@ -1449,6 +1455,10 @@ def verify_archive(
             if not (extract_dir / rel).is_file():
                 errs.append(f"missing required header: {rel}")
 
+        for rel in REQUIRED_SCRIPTS:
+            if not (extract_dir / rel).is_file():
+                errs.append(f"missing required script: {rel}")
+
         for rel in REQUIRED_META:
             if not (extract_dir / rel).is_file():
                 errs.append(f"missing required metadata file: {rel}")
@@ -1709,8 +1719,249 @@ def verify_archive(
                 "nonsim_ok=true ndjson_ok=true stalled_timeout_ok=true tampered_refused=true mismatch_exchange=2",
                 flush=True,
             )
+        if errs:
+            return False, errs
+
+        # 15. Packaged plugin author's kit (new_provider.py -> build against unpacked SDK -> load -> verify -> planted violation fails)
+        kit_errs, kit_passed = _verify_packaged_plugin_kit(cli_path, extract_dir, platform)
+        errs.extend(kit_errs)
+        if not errs and emit_markers:
+            print(
+                f"PACKAGED_PLUGIN_KIT_OK platform={platform} provider=kitdemo "
+                f"passed={kit_passed} planted_violation_exit=3 failed_check=rejects_double_open",
+                flush=True,
+            )
 
     return len(errs) == 0, errs
+
+
+def _verify_packaged_plugin_kit(cli_path: Path, extract_dir: Path, platform: str) -> tuple[list[str], int]:
+    is_windows = platform.lower().startswith("windows")
+    if is_windows:
+        lib_name = "pl_provider_kitdemo.dll"
+    elif platform.lower().startswith("macos") or platform.lower().startswith("darwin"):
+        lib_name = "pl_provider_kitdemo.dylib"
+    else:
+        lib_name = "pl_provider_kitdemo.so"
+
+    gen_script = extract_dir / "scripts" / "new_provider.py"
+    if not gen_script.is_file():
+        return ["missing scripts/new_provider.py in unpacked archive"], 0
+
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_kit_") as td:
+        tmp = Path(td)
+        try:
+            gen = subprocess.run(
+                [sys.executable, str(gen_script), "kitdemo", "--scheme", "kitdemo", "--out-dir", str(tmp)],
+                cwd=str(tmp),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [f"plugin kit generator exception: {exc}"], 0
+        if gen.returncode != 0:
+            return [f"plugin kit generator failed rc={gen.returncode} stderr={gen.stderr.strip()!r}"], 0
+
+        proj_dir = tmp / "PeripheralLink-Provider-Kitdemo"
+        src_cpp = proj_dir / "src" / "kitdemo_provider.cpp"
+        bld_dir = tmp / "build"
+        if not src_cpp.is_file():
+            return [f"plugin kit generator did not produce {src_cpp}"], 0
+
+        def _build_kit(label: str) -> tuple[Path | None, str | None]:
+            try:
+                cfg = subprocess.run(
+                    ["cmake", "-S", str(proj_dir), "-B", str(bld_dir), f"-DCMAKE_PREFIX_PATH={extract_dir}"],
+                    cwd=str(tmp),
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+                if cfg.returncode != 0:
+                    return None, f"plugin kit {label} cmake configure failed rc={cfg.returncode} stderr={cfg.stderr.strip()!r} stdout={cfg.stdout.strip()!r}"
+                bld_cmd = ["cmake", "--build", str(bld_dir)]
+                if is_windows:
+                    bld_cmd.extend(["--config", "Release"])
+                bld_cmd.extend(["--parallel", "4"])
+                bld = subprocess.run(
+                    bld_cmd,
+                    cwd=str(tmp),
+                    text=True,
+                    capture_output=True,
+                    timeout=120,
+                )
+                if bld.returncode != 0:
+                    return None, f"plugin kit {label} build failed rc={bld.returncode} stderr={bld.stderr.strip()!r} stdout={bld.stdout.strip()!r}"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"plugin kit {label} build exception: {exc}"
+            cands = [bld_dir / "Release" / lib_name, bld_dir / lib_name]
+            lib_path = next((c for c in cands if c.is_file()), None)
+            if lib_path is None:
+                lib_path = next(bld_dir.rglob(lib_name), None)
+            if lib_path is None:
+                return None, f"plugin kit {label} built library {lib_name} not found under {bld_dir}"
+            return lib_path, None
+
+        lib_path, b_err = _build_kit("clean")
+        if b_err or lib_path is None:
+            return [b_err or "plugin kit clean build failed"], 0
+
+        try:
+            rc_l, j_l, detail_l = _run_cli_json(cli_path, extract_dir, ["--plugin", str(lib_path), "--json", "list"])
+            if rc_l != 0 or j_l is None:
+                return [f"plugin kit list failed: {detail_l}"], 0
+            provs = j_l.get("providers") if isinstance(j_l.get("providers"), list) else []
+            if not any(isinstance(p, dict) and p.get("transport_kind") == "kitdemo" for p in provs):
+                return [f"plugin kit list missing kitdemo provider: {j_l!r}"], 0
+
+            for uri in ("kitdemo:unit0", "sim-kitdemo:unit0"):
+                rc_s, j_s, detail_s = _run_cli_json(
+                    cli_path, extract_dir, ["--plugin", str(lib_path), "--json", "send", uri, "@ID?"]
+                )
+                if rc_s != 0 or j_s is None or j_s.get("ok") is not True or "PL-EXT-KITDEMO" not in str(j_s.get("reply", "")):
+                    return [f"plugin kit send {uri} failed: {detail_s}"], 0
+
+            rc_v, j_v, detail_v = _run_cli_json(cli_path, extract_dir, ["--plugin", str(lib_path), "--json", "verify"])
+            if rc_v != 0 or j_v is None or j_v.get("ok") is not True:
+                return [f"plugin kit verify failed: {detail_v}"], 0
+            suites = j_v.get("suites") if isinstance(j_v.get("suites"), list) else []
+            kit_suite = next((s for s in suites if isinstance(s, dict) and s.get("transport_kind") == "kitdemo"), None)
+            if kit_suite is None:
+                return [f"plugin kit verify missing kitdemo suite: {detail_v}"], 0
+            passed_cnt = int(kit_suite.get("passed", 0))
+            failed_cnt = int(kit_suite.get("failed", -1))
+            if failed_cnt != 0 or passed_cnt < 10:
+                return [f"plugin kit verify unexpected counts passed={passed_cnt} failed={failed_cnt}: {kit_suite!r}"], 0
+
+            # Plant contract violation: allow double open (remove PL_ERR_ALREADY_OPEN guard)
+            orig_txt = src_cpp.read_text(encoding="utf-8")
+            target = "if (inst->open) return PL_ERR_ALREADY_OPEN;"
+            if target not in orig_txt:
+                return [f"plugin kit planted-violation target not found in {src_cpp}"], 0
+            src_cpp.write_text(orig_txt.replace(target, "/* planted violation: allow double open */", 1), encoding="utf-8")
+
+            lib_bad, b_bad_err = _build_kit("planted-violation")
+            if b_bad_err or lib_bad is None:
+                return [b_bad_err or "plugin kit planted-violation rebuild failed"], 0
+
+            rc_b, j_b, detail_b = _run_cli_json(cli_path, extract_dir, ["--plugin", str(lib_bad), "--json", "verify"])
+            if rc_b != 3 or j_b is None or j_b.get("ok") is not False:
+                return [f"plugin kit planted violation expected exit 3 ok=false, got: {detail_b}"], 0
+            b_suites = j_b.get("suites") if isinstance(j_b.get("suites"), list) else []
+            b_suite = next((s for s in b_suites if isinstance(s, dict) and s.get("transport_kind") == "kitdemo"), None)
+            if b_suite is None or int(b_suite.get("failed", 0)) < 1:
+                return [f"plugin kit planted violation missing failed kitdemo suite: {detail_b}"], 0
+            b_checks = b_suite.get("checks") if isinstance(b_suite.get("checks"), list) else []
+            dbl = next((c for c in b_checks if isinstance(c, dict) and c.get("check") == "rejects_double_open"), None)
+            if dbl is None or dbl.get("passed") is not False:
+                return [f"plugin kit planted violation did not fail rejects_double_open: {b_suite!r}"], 0
+            return [], passed_cnt
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [f"plugin kit verification exception: {exc}"], 0
+
+
+def verify_tools_archive(
+    archive_path: Path,
+    platform: str,
+    max_bytes: int = DEFAULT_MAX_TOOLS_BYTES,
+    emit_markers: bool = False,
+) -> tuple[bool, list[str]]:
+    errs: list[str] = []
+    if not archive_path.is_file():
+        return False, [f"tools archive not found: {archive_path}"]
+    size_bytes = archive_path.stat().st_size
+    if size_bytes >= max_bytes:
+        return False, [f"tools archive size {size_bytes} B is not strictly under max_bytes={max_bytes} B"]
+
+    is_windows = platform.lower().startswith("windows")
+    cli_rel = "bin/pl-cli.exe" if is_windows else "bin/pl-cli"
+    mcp_rel = "bin/pl-mcp-server.exe" if is_windows else "bin/pl-mcp-server"
+    jni_rel = _jni_rel_for_platform(platform)
+
+    with tempfile.TemporaryDirectory(prefix="pl_tools_verify_") as tmp_str:
+        extract_dir = Path(tmp_str)
+        ext_errs = _extract_archive(archive_path, extract_dir)
+        if ext_errs:
+            return False, ext_errs
+
+        # Tools-only archive must not bundle static libs or headers
+        if (extract_dir / "lib").exists():
+            errs.append("tools archive must not contain lib/ directory")
+        if (extract_dir / "include").exists():
+            errs.append("tools archive must not contain include/ directory")
+
+        cli_path = extract_dir / cli_rel
+        mcp_path = extract_dir / mcp_rel
+        jni_path = extract_dir / jni_rel
+        if not cli_path.is_file():
+            errs.append(f"missing packaged CLI binary in tools archive: {cli_rel}")
+        if not mcp_path.is_file():
+            errs.append(f"missing packaged MCP server binary in tools archive: {mcp_rel}")
+        if not jni_path.is_file():
+            errs.append(f"missing packaged JNI library in tools archive: {jni_rel}")
+        for rel in REQUIRED_JAVA_SOURCES + REQUIRED_PROFILES + REQUIRED_JSON_FILES + REQUIRED_META:
+            if not (extract_dir / rel).is_file():
+                errs.append(f"missing required file in tools archive: {rel}")
+        if errs:
+            return False, errs
+
+        # Run CLI doctor across all 4 profiles, send, verify, record+replay, serve
+        for rel_prof in REQUIRED_PROFILES:
+            try:
+                rc, obj, detail = _run_cli_json(cli_path, extract_dir, ["--json", "--profile-file", rel_prof, "doctor"])
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, [f"tools archive doctor exception for {rel_prof}: {exc}"]
+            if rc != 0 or obj is None or obj.get("ok") is not True:
+                return False, [f"tools archive doctor failed for {rel_prof}: {detail}"]
+
+        ref_prof = "profiles/reference-label-printer.json"
+        for query, expected_sub in (("@ID?", "PL-REF-LP1"), ("@STAT?", "STATE=READY")):
+            try:
+                rc, obj, detail = _run_cli_json(
+                    cli_path, extract_dir, ["--json", "--profile-file", ref_prof, "send", "sim-tcp:192.0.2.10:9100", query]
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, [f"tools archive send {query} exception: {exc}"]
+            if rc != 0 or obj is None or obj.get("ok") is not True or expected_sub not in str(obj.get("reply", "")):
+                return False, [f"tools archive send {query} failed: {detail}"]
+
+        try:
+            rc_v, j_v, detail_v = _run_cli_json(cli_path, extract_dir, ["--json", "--profile-file", ref_prof, "verify"])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, [f"tools archive verify exception: {exc}"]
+        if rc_v != 0 or j_v is None or j_v.get("ok") is not True:
+            return False, [f"tools archive verify failed: {detail_v}"]
+
+        with tempfile.TemporaryDirectory(prefix="pl_tools_rec_") as rec_tmp:
+            rec_file = Path(rec_tmp) / "session.jsonl"
+            try:
+                rc1, j1, d1 = _run_cli_json(cli_path, extract_dir, ["--json", "record", str(rec_file), "sim-tcp:192.0.2.10:9100"])
+                rc2, j2, d2 = _run_cli_json(cli_path, extract_dir, ["--json", "replay", str(rec_file)])
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, [f"tools archive record/replay exception: {exc}"]
+            if rc1 != 0 or j1 is None or j1.get("ok") is not True or rc2 != 0 or j2 is None or j2.get("byte_exact") is not True:
+                return False, [f"tools archive record/replay failed: {d1} | {d2}"]
+
+        errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
+        if errs:
+            return False, errs
+
+        errs.extend(_verify_packaged_mcp(mcp_path, extract_dir))
+        if errs:
+            return False, errs
+
+        errs.extend(_verify_packaged_jni(extract_dir, jni_rel))
+        if errs:
+            return False, errs
+
+        if emit_markers:
+            print(
+                f"PACKAGED_TOOLS_ARCHIVE_OK platform={platform} bytes={size_bytes} "
+                f"max_bytes={max_bytes} cli_ok=true mcp_ok=true jni_ok=true",
+                flush=True,
+            )
+    return True, []
 
 
 def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -> list[str]:
@@ -2151,7 +2402,7 @@ def _populate_stage(
         if not is_windows:
             os.chmod(jni_dst, 0o755)
 
-    for rel in REQUIRED_PROFILES + REQUIRED_JAVA_SOURCES + (
+    for rel in REQUIRED_PROFILES + REQUIRED_JAVA_SOURCES + REQUIRED_SCRIPTS + (
         "schemas/device-profile.schema.json",
         "schemas/device-definition.schema.json",
         "schemas/fault-scenario.schema.json",
@@ -2329,7 +2580,20 @@ def run_self_test(
             print(f"SELF-TEST FAIL: missing-fault-schema check failed: ok={ok_fs} errs={errs_fs}", file=sys.stderr)
             return 1
 
-        # 8. When plugin_lib is supplied, plugin archive missing pl_provider_rfc2217 must FAIL
+        # 8. Missing scripts/new_provider.py must FAIL naming new_provider.py
+        miss_kit_stage = tmp / "missing_new_provider"
+        _populate_stage(miss_kit_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform, stage_prefix)
+        (miss_kit_stage / "scripts/new_provider.py").unlink()
+        miss_kit_arc = tmp / f"missing_new_provider{ext}"
+        _write_archive_from_stage(miss_kit_stage, miss_kit_arc, use_zip=use_zip)
+        ok_mk, errs_mk = verify_archive(
+            miss_kit_arc, platform, require_win_mt=False, plugin_archive=plugin_arc, require_plugin=req_plugin
+        )
+        if ok_mk or not any("new_provider.py" in e for e in errs_mk):
+            print(f"SELF-TEST FAIL: missing-new_provider check failed: ok={ok_mk} errs={errs_mk}", file=sys.stderr)
+            return 1
+
+        # 9. When plugin_lib is supplied, plugin archive missing pl_provider_rfc2217 must FAIL
         plugin_case = ""
         if plugin_arc is not None:
             empty_p_stage = tmp / "plugin_empty"
@@ -2345,10 +2609,64 @@ def run_self_test(
                 return 1
             plugin_case = ", missing_plugin=fail"
 
+        # 10. On Windows zip self-tests, verify tools-only archive checks (clean pass, oversized fail, missing mcp fail, unwanted lib/ fail)
+        tools_case = ""
+        if use_zip:
+            def _make_tools_stage(dest: Path) -> None:
+                dest.mkdir(parents=True, exist_ok=True)
+                for src, rel in (
+                    (cli_path, "bin/pl-cli.exe"),
+                    (mcp_path, "bin/pl-mcp-server.exe"),
+                    (jni_path, _jni_rel_for_platform(platform)),
+                ):
+                    dst = dest / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(src.read_bytes())
+                for rel in REQUIRED_PROFILES + REQUIRED_JAVA_SOURCES + REQUIRED_JSON_FILES + REQUIRED_META:
+                    dst = dest / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes((repo_root / rel).read_bytes())
+
+            t_clean_stage = tmp / "tools_clean"
+            _make_tools_stage(t_clean_stage)
+            t_clean_zip = tmp / "tools_clean.zip"
+            _write_archive_from_stage(t_clean_stage, t_clean_zip, use_zip=True)
+            ok_tc, errs_tc = verify_tools_archive(t_clean_zip, platform, max_bytes=DEFAULT_MAX_TOOLS_BYTES)
+            if not ok_tc:
+                print(f"SELF-TEST FAIL: clean tools archive failed: {errs_tc}", file=sys.stderr)
+                return 1
+
+            ok_to, errs_to = verify_tools_archive(t_clean_zip, platform, max_bytes=1024)
+            if ok_to or not any("max_bytes" in e for e in errs_to):
+                print(f"SELF-TEST FAIL: oversized tools archive check failed: ok={ok_to} errs={errs_to}", file=sys.stderr)
+                return 1
+
+            t_nomcp_stage = tmp / "tools_no_mcp"
+            _make_tools_stage(t_nomcp_stage)
+            (t_nomcp_stage / "bin/pl-mcp-server.exe").unlink()
+            t_nomcp_zip = tmp / "tools_no_mcp.zip"
+            _write_archive_from_stage(t_nomcp_stage, t_nomcp_zip, use_zip=True)
+            ok_tm, errs_tm = verify_tools_archive(t_nomcp_zip, platform, max_bytes=DEFAULT_MAX_TOOLS_BYTES)
+            if ok_tm or not any("pl-mcp-server" in e for e in errs_tm):
+                print(f"SELF-TEST FAIL: tools missing-mcp check failed: ok={ok_tm} errs={errs_tm}", file=sys.stderr)
+                return 1
+
+            t_lib_stage = tmp / "tools_with_lib"
+            _make_tools_stage(t_lib_stage)
+            (t_lib_stage / "lib").mkdir()
+            (t_lib_stage / "lib/peripherallink.lib").write_bytes(b"fake")
+            t_lib_zip = tmp / "tools_with_lib.zip"
+            _write_archive_from_stage(t_lib_stage, t_lib_zip, use_zip=True)
+            ok_tl, errs_tl = verify_tools_archive(t_lib_zip, platform, max_bytes=DEFAULT_MAX_TOOLS_BYTES)
+            if ok_tl or not any("lib/" in e for e in errs_tl):
+                print(f"SELF-TEST FAIL: tools unwanted-lib check failed: ok={ok_tl} errs={errs_tl}", file=sys.stderr)
+                return 1
+            tools_case = ", tools_clean=pass, tools_oversized=fail, tools_missing_mcp=fail, tools_lib=fail"
+
     print(
         "PACKAGED_ARCHIVE_SELF_TEST_OK "
         "(clean=pass, missing_profile=fail, corrupt_profile=fail, missing_mcp=fail, "
-        f"missing_jni=fail, missing_cmake_config=fail, missing_fault_schema=fail{plugin_case})"
+        f"missing_jni=fail, missing_cmake_config=fail, missing_fault_schema=fail, missing_new_provider=fail{plugin_case}{tools_case})"
     )
     return 0
 
@@ -2356,6 +2674,8 @@ def run_self_test(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify packaged PeripheralLink SDK release archive.")
     parser.add_argument("--archive", help="Path to .zip or .tar.gz release archive")
+    parser.add_argument("--tools-archive", help="Path to Windows tools-only .zip release archive")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_TOOLS_BYTES, help="Strict upper size bound for --tools-archive")
     parser.add_argument("--plugin-archive", help="Path to packaged RFC 2217 plugin .zip or .tar.gz archive")
     parser.add_argument("--platform", help="Target platform (e.g., windows-x64, linux-x64, macos-arm64)")
     parser.add_argument("--self-test", action="store_true", help="Run clean + planted-fault archive self-test")
@@ -2381,8 +2701,23 @@ def main() -> int:
             Path(args.plugin_lib) if args.plugin_lib else None,
         )
 
+    if args.tools_archive:
+        if not args.platform:
+            parser.error("--tools-archive requires --platform")
+        ok, errs = verify_tools_archive(
+            Path(args.tools_archive),
+            args.platform,
+            max_bytes=args.max_bytes,
+            emit_markers=True,
+        )
+        if not ok:
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        return 0
+
     if not args.archive or not args.platform or not args.plugin_archive:
-        parser.error("--archive, --plugin-archive, and --platform are required unless --self-test is passed")
+        parser.error("--archive, --plugin-archive, and --platform are required unless --self-test or --tools-archive is passed")
 
     ok, errs = verify_archive(
         Path(args.archive),
@@ -2403,7 +2738,7 @@ def main() -> int:
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
         "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
         "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true serve_recording_ok=true "
-        f"mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
+        f"plugin_kit_ok=true mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0
 

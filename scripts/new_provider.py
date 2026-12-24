@@ -24,7 +24,7 @@ from pathlib import Path
 CMAKE_TMPL = """cmake_minimum_required(VERSION 3.24)
 project(PeripheralLinkProvider_{NAME_CAP} VERSION 0.8.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -91,7 +91,7 @@ SRC_TMPL = """#include <algorithm>
 
 namespace {{
 
-static const char* const kSchemes[] = {{ "{SCHEME}", nullptr }};
+static const char* const kSchemes[] = {{ {SCHEMES_INIT} }};
 static const char* const kCaps[]    = {{ "device", "stream", nullptr }};
 static const char* kSchema =
     R"({{"type":"object","required":["endpoint"],"properties":{{"endpoint":{{"type":"string","minLength":1}}}}}})";
@@ -205,11 +205,14 @@ void process_line(ProviderInstance* inst, const std::string& line) {{
 
 int32_t p_parse_uri(void*, const char* uri, char* out_json_cfg, size_t* inout_len) {{
     if (!uri || !inout_len || has_ctrl_chars(uri)) return PL_ERR_INVALID_ARG;
-    const std::string scheme_prefix = "{SCHEME}:";
-    if (std::strncmp(uri, scheme_prefix.c_str(), scheme_prefix.size()) != 0) {{
-        return PL_ERR_INVALID_ARG;
+    const char* ep = nullptr;
+    for (size_t i = 0; kSchemes[i] != nullptr; ++i) {{
+        const std::string prefix = std::string(kSchemes[i]) + ":";
+        if (std::strncmp(uri, prefix.c_str(), prefix.size()) == 0) {{
+            ep = uri + prefix.size();
+            break;
+        }}
     }}
-    const char* ep = uri + scheme_prefix.size();
     if (!ep || *ep == '\\0') return PL_ERR_INVALID_ARG;
     const std::string json = "{{\\"endpoint\\":\\"" + json_escape(ep) + "\\"}}";
     if (json.size() + 1 > *inout_len || !out_json_cfg) {{
@@ -382,8 +385,12 @@ static const PlStreamVTableV1 kStreamVt = {{ &s_write, &s_read, &s_drain, &s_flu
 
 }} // namespace
 
-extern "C" PL_PLUGIN_EXPORT int32_t pl_provider_v1_init(const PlHostApiV1*, PlProviderDescriptorV1* out) {{
-    if (!out) return PL_ERR_INVALID_ARG;
+extern "C" PL_PLUGIN_EXPORT int32_t pl_provider_v1_init(const PlHostApiV1* host_api, PlProviderDescriptorV1* out) {{
+    if (!host_api || !out) return PL_ERR_INVALID_ARG;
+    if (host_api->struct_size < sizeof(PlHostApiV1) ||
+        host_api->abi_version != PL_EXTENSION_ABI_VERSION) {{
+        return PL_ERR_VERSION_MISMATCH;
+    }}
     std::memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(PlProviderDescriptorV1);
     out->abi_version = PL_EXTENSION_ABI_VERSION;
@@ -415,12 +422,16 @@ def generate_provider(name_raw: str, scheme_raw: str | None, out_dir: str) -> tu
         return 2, f"ERROR: invalid scheme '{scheme}' (must match [a-z][a-z0-9+.-]{{0,31}})"
     name_cap = name.capitalize()
     name_upper = name.upper()
+    if scheme.startswith("sim-"):
+        schemes_init = f'"{scheme}", nullptr'
+    else:
+        schemes_init = f'"{scheme}", "sim-{scheme}", nullptr'
     proj_dir = os.path.join(out_dir, f"PeripheralLink-Provider-{name_cap}")
     os.makedirs(os.path.join(proj_dir, "src"), exist_ok=True)
     with open(os.path.join(proj_dir, "CMakeLists.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(CMAKE_TMPL.format(NAME=name, NAME_CAP=name_cap))
     with open(os.path.join(proj_dir, "src", f"{name}_provider.cpp"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(SRC_TMPL.format(NAME=name, NAME_CAP=name_cap, NAME_UPPER=name_upper, SCHEME=scheme))
+        f.write(SRC_TMPL.format(NAME=name, NAME_CAP=name_cap, NAME_UPPER=name_upper, SCHEME=scheme, SCHEMES_INIT=schemes_init))
     return 0, proj_dir
 
 
@@ -440,6 +451,7 @@ def run_self_test() -> int:
         cmake_txt = cmake_p.read_text(encoding="utf-8")
         src_txt = src_p.read_text(encoding="utf-8")
         for needle in (
+            "set(CMAKE_CXX_STANDARD 17)",
             "find_package(PeripheralLink CONFIG REQUIRED)",
             "${PeripheralLink_DIR}/../../../include/pl/extension_abi.h",
             "add_library(pl_provider_sample SHARED src/sample_provider.cpp)",
@@ -451,6 +463,8 @@ def run_self_test() -> int:
             "#include <cstddef>",
             '#include "pl/extension_abi.h"',
             "PL_EXTENSION_ABI_VERSION",
+            "PL_ERR_VERSION_MISMATCH",
+            "sim-sample",
             "pl_provider_v1_init",
             "if (inst->open) return PL_ERR_ALREADY_OPEN;",
             "crc32_ieee",

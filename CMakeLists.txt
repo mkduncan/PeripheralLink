@@ -350,6 +350,7 @@ install(TARGETS peripherallink
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(PROGRAMS scripts/new_provider.py DESTINATION scripts)
 if(PL_BUILD_CLI)
     install(TARGETS pl-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

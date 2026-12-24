@@ -342,7 +342,7 @@ void print_usage() {
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP or POSIX PTY (NDJSON lines under --json)\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
-              << "  verify                       Run Provider Conformance Kit across registered providers\n"
+              << "  verify [uri] [bad_uri]       Run Provider Conformance Kit across registered & plugin providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
               << "Exit codes:\n"
               << "  0  OK\n"
@@ -1786,11 +1786,45 @@ int main(int argc, char** argv) {
         suites.push_back(r_wifi.to_json());
         if (!r_wifi.all_passed()) all_ok = false;
 
-        /* Also verify dynamically loaded --plugin providers (e.g., rfc2217) */
+        /* Also verify dynamically loaded --plugin providers (e.g., rfc2217 or custom kits) */
         if (registry.find_by_kind("rfc2217").has_value()) {
             auto r_rfc = pl::run_provider_conformance(registry, "rfc2217", "sim-rfc2217:192.0.2.10:2217@115200,8N1,none", "rfc2217:");
             suites.push_back(r_rfc.to_json());
             if (!r_rfc.all_passed()) all_ok = false;
+        }
+        for (const auto& p : registry.list_providers()) {
+            if (!p.dynamic_plugin || p.transport_kind == "rfc2217") continue;
+            if (p.uri_schemes.empty()) continue;
+            std::string valid_uri;
+            if (opt.positional.size() >= 2 && !opt.positional[1].empty()) {
+                valid_uri = opt.positional[1];
+            } else {
+                std::string scheme = p.uri_schemes[0];
+                for (const auto& s : p.uri_schemes) {
+                    if (s.rfind("sim-", 0) == 0) {
+                        scheme = s;
+                        break;
+                    }
+                }
+                valid_uri = scheme + ":conformance-test";
+            }
+            std::string invalid_uri;
+            if (opt.positional.size() >= 3) {
+                invalid_uri = opt.positional[2];
+            } else {
+                std::string bad_scheme = p.uri_schemes[0];
+                for (const auto& s : p.uri_schemes) {
+                    if (s.rfind("sim-", 0) != 0) {
+                        bad_scheme = s;
+                        break;
+                    }
+                }
+                invalid_uri = bad_scheme + ":";
+            }
+            bool expect_reply = std::find(p.capabilities.begin(), p.capabilities.end(), "stream") != p.capabilities.end();
+            auto r_dyn = pl::run_provider_conformance(registry, p.transport_kind, valid_uri, invalid_uri, expect_reply);
+            suites.push_back(r_dyn.to_json());
+            if (!r_dyn.all_passed()) all_ok = false;
         }
 
         out["ok"] = all_ok;
