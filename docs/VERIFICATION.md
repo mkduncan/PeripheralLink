@@ -150,6 +150,9 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #61 Draft (`476fb2d`)** | `work/sdk-item6-serve` | Att 1 `159225281446` `apt-get` 124; Att 2 `159233347102` OK | `ubuntu-24.04`, `windows-2025` | 2026-12-24 | 3/0/0 (1 retry) | Draft `serve` | https://github.com/mkduncan/PeripheralLink/actions/runs/51520901823 |
 | **PR #61 Full (`476fb2d`)** | `work/sdk-item6-serve` | Att 1 `159237710946` `apt-get` 124; Att 2 `159247574651` OK | Win, Linux, macOS | 2026-12-24 | 16/0/0 (1 retry) | Items 1 & 4 | https://github.com/mkduncan/PeripheralLink/actions/runs/51524817961 |
 | **`main` Push (`69e8394`)** | `main` (PR #61) | `hygiene` OK; 10 jobs skipped via `51524817961` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51528597384 |
+| **PR #64 (`808ad17`) - FAIL** | `work/sdk-item2-plugin-kit` | Att1 `159261820709` no runner; Att2 `159274562293` macOS step 11 shared `bld_dir` mtime skip | Win/Linux/macOS | 2026-12-24 | 15/1/0 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51532040379 |
+| **PR #64 Draft (`158b1b0`)** | `work/sdk-item2-plugin-kit` | `Hygiene`, `Linux Modern [tree=07bce9ec]`, `Win x64` | `ubuntu-24.04`, `windows-2025` | 2026-12-24 | 3/0/0 | Draft pass | https://github.com/mkduncan/PeripheralLink/actions/runs/51540613514 |
+| **PR #64 Full (`158b1b0`)** | `work/sdk-item2-plugin-kit` | `PACKAGED_ARCHIVE_SELF_TEST_OK` 3 OSes; Codex quota-limited on `158b1b0` 08:03Z, planner-audited | Win/Linux/macOS | 2026-12-24 | 16/0/0 | Items 2 & 3 | https://github.com/mkduncan/PeripheralLink/actions/runs/51542077530 |
 
 ### Branch Disposition
 
@@ -208,6 +211,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-item1-3-fixes` | `6454b31` | PR #60 (merged into `main` at `0ff0531`) | Merged & remote/local branch deleted; PR CI `51222606224` (`17/17`), `main` CI `51241264464` (`17/17`); Windows quad-CRT static libs, verbatim README commands, annotated-tag UTC date check, single `macos-15` job |
 | `work/sdk-pin-v0.6.0-v0.2.4` | `2b8df6d` | PR #62 (merged into `main` at `b6985bf`) | Merged & remote/local branch deleted; PR CI `51278722684` (`17/17`), `main` CI `51288429573` (`17/17`), dry-run `51305094858` Att 4 (`10/10`), tagged `v0.7.1` (`51326112798` Att 3, `10/10`, 6/6 digests verified) |
 | `work/sdk-item6-serve` | `476fb2d` | PR #61 (merged `69e8394`) | Merged & deleted; draft `51520901823` Att 2 (`3/3`), full `51524817961` Att 2 (`16/16`), `main` `51528597384` skip (`1/0/10`) |
+| `work/sdk-item2-plugin-kit` | `158b1b0` | PR #64 (merged `48f5903`) | Merged & deleted; draft `51540613514` (`3/3`), full `51542077530` (`16/16`); Codex 0 findings `808ad17`, quota limit `158b1b0`, planner-audited |
 
 ### Verified Release Asset Digests (`v0.7.1`)
 
