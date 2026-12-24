@@ -320,11 +320,15 @@ def main() -> int:
         print(f"CLI_UDP_BATCH_RECEIVE_OK count=5 sha256={j_tx['sha256'][:16]}...")
 
     # simulate / benchmark / verify / scenario
-    assert run_cli(cli_exe, ["--json", "simulate", "0", "10", "8.8.8.8"]).returncode == 2
-    assert run_cli(cli_exe, ["--json", "simulate", "0", "20", "127.0.0.1"]).returncode == 0
-    assert run_cli(cli_exe, ["--json", "benchmark", "5"]).returncode == 0
-    assert run_cli(cli_exe, ["--json", "verify"]).returncode == 0
-    assert run_cli(cli_exe, ["--json", "scenario", "run"]).returncode == 0
+    for exp_rc, s_args in (
+        (2, ["--json", "simulate", "0", "10", "8.8.8.8"]),
+        (0, ["--json", "simulate", "0", "20", "127.0.0.1"]),
+        (0, ["--json", "benchmark", "5"]),
+        (0, ["--json", "verify"]),
+        (0, ["--json", "scenario", "run"]),
+    ):
+        r_sub = run_cli(cli_exe, s_args)
+        assert r_sub.returncode == exp_rc, f"expected {exp_rc} for {s_args}, got {r_sub.returncode}: stdout={r_sub.stdout!r} stderr={r_sub.stderr!r}"
 
     # provision
     assert run_cli(cli_exe, ["provision", "ble:02:50:4C:00:00:01"]).returncode == 2
@@ -380,7 +384,7 @@ def main() -> int:
             "target_uri": "sim-tcp:192.0.2.10:9100",
             "profile_id": "pl-ref-lp1",
             "sim_seed": 42,
-            "sdk_version": "0.7.1",
+            "sdk_version": "0.8.0",
         }
         odd = tmp / "odd.jsonl"
         write_signed_jsonl(odd, hdr, [{

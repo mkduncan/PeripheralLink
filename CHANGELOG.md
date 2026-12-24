@@ -4,6 +4,11 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
+### Changed behaviour
+- **Plugin conformance verification (`src/cli/main.cpp`, `src/testing/conformance_kit.cpp`):** `pl-cli --plugin <lib> verify` now runs the conformance kit against dynamically loaded plugin providers, and `run_provider_conformance()` now enforces provider URI ownership (`valid_test_uri` and `invalid_test_uri` must resolve to the tested provider rather than a foreign provider).
+
 ### Added
 - **Plugin author's kit (`scripts/new_provider.py`, `CMakeLists.txt`, `src/cli/main.cpp`, `scripts/verify_packaged_sdk.py`, `docs/guides/adding-transport-provider.md`):** Release archives now ship `scripts/new_provider.py` alongside `include/pl/extension_abi.h` and `PeripheralLinkConfig.cmake`. Generated providers compile with C++17 (`find_package(PeripheralLink CONFIG REQUIRED)`), guard `PlHostApiV1` size and ABI version (`PL_ERR_VERSION_MISMATCH`), register both `<scheme>:` and `sim-<scheme>:`, and are verified by `pl-cli --plugin <lib> verify` (extended to run conformance on dynamically loaded plugins) plus a planted `PL_ERR_ALREADY_OPEN` violation check in `verify_packaged_sdk.py`.
 - **Small Windows tools-only archive (`.github/workflows/release.yml`, `scripts/verify_packaged_sdk.py`, `scripts/generate_release_notes.py`):** Windows releases now also package `peripherallink-<tag>-windows-x64-tools.zip` containing only `bin/pl-cli.exe`, `bin/pl-mcp-server.exe`, `bin/peripherallink_jni.dll`, `bindings/java/src/`, `profiles/`, `schemas/`, `models/`, `LICENSE`, `CHANGELOG.md`, and `siblings.lock` (no static libraries, headers, or `scripts/`), gated strictly under `5,866,666` bytes (`< 1/3` of `17.6 MB`) and verified on both `windows-2025` and `windows-2022`.
@@ -13,6 +18,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Fixed
 - **Dated `v0.7.1` release notes correction:** Appended a `2026-12-24 UTC` correction to published `v0.7.1` release notes documenting the four Windows Debug static libraries (`/MDd` and `/MTd`) omitted from the original notes and explaining why `peripherallink-v0.7.1-windows-x64.zip` doubled from `8540419` B to `17638588` B.
 - **Tagged `v0.6.0` citation in `README.md`:** Replaced pull-request run `51237339226` job `158277240417` with tagged `v0.6.0` (`be0fc71`) run `51249696008` job `158308519431`.
+
+### Changed
+- **Version bump (`0.7.1 -> 0.8.0`):** Bumped version across `CMakeLists.txt`, `pl_sdk_version()`, `src/core/registry.cpp`, MCP server, Studio GUI, built-in providers, `release/NOTICE.txt`, `SECURITY.md` (`0.8.x`), `docs/specs/build-and-release.md`, `README.md`, and tests, added `--no-upgrade` to Linux `apt-get install -y` in `.github/workflows/release.yml`, and fixed the remaining `README.md` line 236 PR-run citation to tagged `v0.6.0` (`51249696008` job `158308519431`).
 
 ## [0.7.1] - 2026-12-23
 
