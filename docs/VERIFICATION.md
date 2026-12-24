@@ -229,6 +229,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `item11-java-jar` | `e5b211b` | none | Rebased into PR #66 (`bab3b74`) and completed there; deleted |
 | `scratch/arm64` | `16802ba` | none | One job tried alone (`51661914386`) while finding the ARM64 failure of `51660412523`; deleted |
 | `work/sdk-further1-serve-faults` | `fafd4c0` | none | Replaced by a smaller `serve --fault` that acts only on replies and uses the existing fault injector; deleted unmerged |
+| `work/plugin-ci-budget-and-0.2.5-prep` | `65364d5` | `PeripheralLink-Provider-Rfc2217` PR #22 (merged `3f62c7b`) | Merged & deleted |
+| `work/lab-run-order` | `ce9b7c7` | `PeripheralLink-Virtualization` PR #62 (merged `3d2b698`) | Merged & deleted |
 
 ### Verified Release Asset Digests (`v0.8.0`)
 
