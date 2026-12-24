@@ -71,15 +71,42 @@ ConformanceSuiteReport run_provider_conformance(ProviderRegistry& registry,
                bad_uri ? "Failed to reject control chars" : "Properly rejected control chars");
     }
 
-    /* 4. Optional invalid URI rejected */
+    /* 4. Optional invalid URI rejected (must belong to this provider, not another) */
     if (!invalid_test_uri.empty()) {
-        auto bad_u = registry.parse_uri(invalid_test_uri);
-        record("rejects_malformed_uri", !bad_u.has_value(),
-               bad_u ? "Accepted malformed URI" : bad_u.error().message);
+        auto colon = invalid_test_uri.find(':');
+        if (colon != std::string_view::npos && colon > 0) {
+            auto scheme_owner = registry.find_by_scheme(invalid_test_uri.substr(0, colon));
+            if (scheme_owner && scheme_owner->transport_kind != transport_kind) {
+                record("rejects_malformed_uri", false,
+                       "Invalid URI scheme belongs to provider '" + scheme_owner->transport_kind +
+                           "', expected '" + std::string(transport_kind) + "'");
+            } else {
+                auto bad_u = registry.parse_uri(invalid_test_uri);
+                record("rejects_malformed_uri", !bad_u.has_value(),
+                       bad_u ? "Accepted malformed URI" : bad_u.error().message);
+            }
+        } else {
+            auto bad_u = registry.parse_uri(invalid_test_uri);
+            record("rejects_malformed_uri", !bad_u.has_value(),
+                   bad_u ? "Accepted malformed URI" : bad_u.error().message);
+        }
     }
 
-    /* 5. Valid URI parse + create + open/double-open/close/double-close lifecycle */
-    auto dev = registry.create_from_uri(valid_test_uri);
+    /* 5. Valid URI parse + provider ownership check + create + open/double-open/close/double-close lifecycle */
+    auto parsed = registry.parse_uri(valid_test_uri);
+    if (!parsed) {
+        record("create_from_valid_uri", false, parsed.error().message);
+        return rep;
+    }
+    if (parsed->first != transport_kind) {
+        record("uri_matches_provider", false,
+               "URI '" + std::string(valid_test_uri) + "' resolved to provider '" + parsed->first +
+                   "', expected '" + std::string(transport_kind) + "'");
+        return rep;
+    }
+    record("uri_matches_provider", true,
+           "URI '" + std::string(valid_test_uri) + "' resolved to '" + parsed->first + "'");
+    auto dev = registry.create_device(parsed->first, parsed->second);
     if (!dev) {
         record("create_from_valid_uri", false, dev.error().message);
         return rep;

@@ -1834,6 +1834,21 @@ def _verify_packaged_plugin_kit(cli_path: Path, extract_dir: Path, platform: str
             if failed_cnt != 0 or passed_cnt < 10:
                 return [f"plugin kit verify unexpected counts passed={passed_cnt} failed={failed_cnt}: {kit_suite!r}"], 0
 
+            # Foreign provider URI must be rejected instead of testing built-in ethernet under kitdemo
+            rc_f, j_f, detail_f = _run_cli_json(
+                cli_path, extract_dir, ["--plugin", str(lib_path), "--json", "verify", "sim-tcp:192.0.2.10:9100"]
+            )
+            if rc_f != 3 or j_f is None or j_f.get("ok") is not False:
+                return [f"plugin kit foreign-URI verify expected exit 3 ok=false, got: {detail_f}"], 0
+            f_suites = j_f.get("suites") if isinstance(j_f.get("suites"), list) else []
+            f_suite = next((s for s in f_suites if isinstance(s, dict) and s.get("transport_kind") == "kitdemo"), None)
+            if f_suite is None or int(f_suite.get("failed", 0)) < 1:
+                return [f"plugin kit foreign-URI verify missing failed kitdemo suite: {detail_f}"], 0
+            f_checks = f_suite.get("checks") if isinstance(f_suite.get("checks"), list) else []
+            uri_chk = next((c for c in f_checks if isinstance(c, dict) and c.get("check") == "uri_matches_provider"), None)
+            if uri_chk is None or uri_chk.get("passed") is not False:
+                return [f"plugin kit foreign-URI verify did not fail uri_matches_provider: {f_suite!r}"], 0
+
             # Plant contract violation: allow double open (remove PL_ERR_ALREADY_OPEN guard)
             orig_txt = src_cpp.read_text(encoding="utf-8")
             target = "if (inst->open) return PL_ERR_ALREADY_OPEN;"
