@@ -515,7 +515,7 @@ def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,PKG-RFC2217,0.7.1\r\n"
+        return "PL-REF-LP1,PKG-RFC2217,0.8.0\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val

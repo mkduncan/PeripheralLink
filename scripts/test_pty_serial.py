@@ -47,7 +47,7 @@ def start_pty_responder():
                 raw_line = bytes(buf[:idx]).rstrip(b"\r").decode("utf-8", errors="replace")
                 del buf[: idx + 1]
                 if raw_line == "@ID?":
-                    reply = "PL-REF-LP1,PTY-RESPONDER,0.7.1\r\n"
+                    reply = "PL-REF-LP1,PTY-RESPONDER,0.8.0\r\n"
                 elif raw_line.startswith("@SET media.darkness="):
                     val = raw_line.split("=", 1)[1].strip()
                     state["darkness"] = val
