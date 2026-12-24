@@ -386,6 +386,13 @@ jobs:
               --serve-dir out \
               --archive-name "peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" \
               --self-test
+            python3 PeripheralLink/scripts/package_vcpkg_ports.py \
+              --repo-root PeripheralLink \
+              --out "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz"
+            python3 PeripheralLink/scripts/test_vcpkg_port.py \
+              --ports-archive "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz" \
+              --readme PeripheralLink/README.md
+            rm -f "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz"
           fi
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
@@ -655,10 +662,40 @@ jobs:
           path: plugin-out/
           retention-days: 14
 
+  package-vcpkg-ports:
+    name: Package vcpkg Overlay Ports Archive
+    runs-on: ubuntu-24.04
+    needs: resolve-siblings
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Build Deterministic vcpkg Overlay Ports Tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="${TAG//[^A-Za-z0-9._-]/_}"
+          if [[ ! "$SAFE_TAG" =~ ^v[0-9] ]]; then
+            SAFE_TAG="dryrun-${GITHUB_SHA::7}"
+          fi
+          mkdir -p vcpkg-out
+          python3 PeripheralLink/scripts/package_vcpkg_ports.py --self-test
+          python3 PeripheralLink/scripts/test_vcpkg_port.py --self-test
+          python3 PeripheralLink/scripts/package_vcpkg_ports.py \
+            --repo-root PeripheralLink \
+            --out "vcpkg-out/peripherallink-${SAFE_TAG}-vcpkg-ports.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: vcpkg-out/
+          retention-days: 14
+
   verify-package:
     name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    needs: [resolve-siblings, build-package]
+    needs: [resolve-siblings, build-package, package-vcpkg-ports]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -684,6 +721,10 @@ jobs:
         with:
           name: rfc2217-test-pkg-${{ matrix.platform }}
           path: plugin-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: vcpkg-dl
       - name: Setup Temurin 17 for Packaged JNI Verification
         uses: actions/setup-java@v4
         with:
@@ -703,6 +744,11 @@ jobs:
           ARC_BASE="$(basename "${ARCHIVES[0]}")"
           python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE"
           python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE" --self-test
+          if [ "${{ matrix.runner }}" = "ubuntu-24.04" ]; then
+            VCPKG_ARCS=(vcpkg-dl/*.tar.gz)
+            test "${#VCPKG_ARCS[@]}" -eq 1
+            python3 repo-scripts/scripts/test_vcpkg_port.py --ports-archive "${VCPKG_ARCS[0]}" --readme repo-scripts/README.md
+          fi
       - name: Verify Unpacked Release Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -720,11 +766,16 @@ jobs:
           $arcBase = $archives[0].Name
           python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase
           python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase --self-test
+          if ("${{ matrix.runner }}" -eq "windows-2025") {
+            $vcpkgArcs = @(Get-ChildItem -Path "vcpkg-dl" -Filter "*.tar.gz")
+            if ($vcpkgArcs.Count -ne 1) { throw "Expected exactly 1 vcpkg ports tarball in vcpkg-dl, got $($vcpkgArcs.Count)" }
+            python repo-scripts/scripts/test_vcpkg_port.py --ports-archive $vcpkgArcs[0].FullName --readme repo-scripts/README.md
+          }
 
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
-    needs: [resolve-siblings, ci-gate, build-package, verify-package]
+    needs: [resolve-siblings, ci-gate, build-package, package-vcpkg-ports, verify-package]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -735,11 +786,16 @@ jobs:
           pattern: sdk-pkg-*
           path: staged-dl
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: staged-vcpkg
       - name: Generate Build-Derived SBOM, NOTICE.txt & SHA256SUMS.txt
         run: |
           set -euo pipefail
           mkdir -p dist meta
           find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          find staged-vcpkg -maxdepth 1 -type f -name '*.tar.gz' -exec mv {} dist/ \;
           find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
           python3 scripts/generate_release_sbom.py \
             --repo-root . \

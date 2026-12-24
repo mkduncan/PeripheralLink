@@ -59,6 +59,8 @@ jobs:
           python3 scripts/generate_release_notes.py --self-test
           python3 scripts/find_same_tree_ci_run.py --self-test
           python3 scripts/new_provider.py --self-test
+          python3 scripts/package_vcpkg_ports.py --self-test
+          python3 scripts/test_vcpkg_port.py --self-test
           for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
@@ -343,6 +345,15 @@ jobs:
           if ($out8 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out8 -notmatch 'java\.version=1\.8\.') {
             throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
           }
+      - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
         shell: pwsh
         working-directory: PeripheralLink
@@ -572,6 +583,13 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+      - name: Verify vcpkg Overlay Port & README C++ Example (Linux x64)
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         working-directory: PeripheralLink
         run: |
@@ -882,6 +900,12 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+      - name: Verify vcpkg Overlay Port & README C++ Example (macOS arm64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Self-Test Packaged Archive Verification Gate (macOS arm64)
         working-directory: PeripheralLink
         run: |
