@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import select
 import shutil
 import socket
 import struct
@@ -1696,8 +1697,409 @@ def verify_archive(
                 f"PACKAGED_VERIFY_NAMED_VIRTUAL_OK platform={platform} printers=2 fault_isolated=true removed_not_found=true",
                 flush=True,
             )
+        if errs:
+            return False, errs
+
+        # 14. Packaged pl-cli serve <recording> (TCP on all OSes, PTY on POSIX, NDJSON, non-sim, stalled timeout, tampered refusal, mismatch exchange)
+        errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
+        if not errs and emit_markers:
+            mode_note = "tcp_and_pty=true pty_slow_reply_ok=true" if os.name == "posix" else "tcp=true pty_exit4=true"
+            print(
+                f"PACKAGED_SERVE_RECORDING_OK platform={platform} {mode_note} "
+                "nonsim_ok=true ndjson_ok=true stalled_timeout_ok=true tampered_refused=true mismatch_exchange=2",
+                flush=True,
+            )
 
     return len(errs) == 0, errs
+
+
+def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -> list[str]:
+    errs: list[str] = []
+
+    def _parse_ndjson(raw: str, expected_count: int) -> tuple[list[dict] | None, str | None]:
+        lines = raw.splitlines()
+        if len(lines) != expected_count:
+            return None, f"expected {expected_count} NDJSON lines, got {len(lines)}: {raw!r}"
+        objs: list[dict] = []
+        for idx, line in enumerate(lines, start=1):
+            if not line.strip():
+                return None, f"empty NDJSON line {idx}"
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                return None, f"invalid JSON on NDJSON line {idx}: {exc}: {line!r}"
+            if not isinstance(obj, dict):
+                return None, f"NDJSON line {idx} is not an object: {line!r}"
+            objs.append(obj)
+        return objs, None
+
+    def _write_bulk_recording(path: Path, tx: bytes, rx: bytes) -> None:
+        hdr = {
+            "record_type": "pl_session_header",
+            "format_version": 1,
+            "target_uri": "tcp:127.0.0.1:9100",
+            "profile_id": "custom-bulk-test",
+            "sim_seed": 0,
+            "sdk_version": "0.8.0",
+        }
+        e_tx = {
+            "seq": 1,
+            "timestamp_ns": 1000,
+            "correlation_id": "stall-1",
+            "device_id": "custom-bulk",
+            "transport": "tcp:127.0.0.1:9100",
+            "direction": 0,
+            "summary": "tx",
+            "payload_hex": tx.hex(),
+            "redacted": False,
+        }
+        e_rx = {
+            "seq": 2,
+            "timestamp_ns": 2000,
+            "correlation_id": "stall-1",
+            "device_id": "custom-bulk",
+            "transport": "tcp:127.0.0.1:9100",
+            "direction": 1,
+            "summary": "rx",
+            "payload_hex": rx.hex(),
+            "redacted": False,
+        }
+        body = (
+            "\n".join(json.dumps(o, separators=(",", ":")) for o in (hdr, e_tx, e_rx)) + "\n"
+        ).encode("utf-8")
+        entries_sha = hashlib.sha256(body).hexdigest()
+        ph = hashlib.sha256()
+        for direction, payload in ((0, tx), (1, rx)):
+            ph.update(struct.pack(">BI", direction, len(payload)))
+            ph.update(payload)
+        ftr = {
+            "record_type": "pl_session_footer",
+            "entry_count": 2,
+            "entries_sha256": entries_sha,
+            "payload_sha256": ph.hexdigest(),
+        }
+        path.write_bytes(body + (json.dumps(ftr, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_fd_exact(fd: int, n: int, timeout_s: float = 5.0) -> bytes:
+        got = bytearray()
+        dl = time.monotonic() + timeout_s
+        while len(got) < n:
+            rem = dl - time.monotonic()
+            if rem <= 0:
+                break
+            rd, _, _ = select.select([fd], [], [], rem)
+            if not rd:
+                break
+            ch = os.read(fd, n - len(got))
+            if not ch:
+                break
+            got.extend(ch)
+        return bytes(got)
+
+    def _configure_raw_pty(fd: int) -> None:
+        import termios
+
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = (attrs[2] & ~termios.CSIZE) | termios.CS8 | termios.CLOCAL | termios.CREAD
+        attrs[3] = 0
+        attrs[6][termios.VMIN] = 1
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+    def _load_pairs(path: Path) -> list[tuple[bytes, bytes]]:
+        ls = path.read_text(encoding="utf-8").splitlines()
+        es = [json.loads(l) for l in ls[1:-1]]
+        out: list[tuple[bytes, bytes]] = []
+        for i in range(0, len(es), 2):
+            out.append((bytes.fromhex(es[i]["payload_hex"]), bytes.fromhex(es[i + 1]["payload_hex"])))
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="pl_pkg_serve_") as td:
+        tmp = Path(td)
+        # 0. Missing args under --json emits single-line NDJSON error (exit 2)
+        mres = subprocess.run(
+            [str(cli_path), "--json", "serve"], cwd=str(cwd), text=True, capture_output=True, timeout=10
+        )
+        m_objs, m_err = _parse_ndjson(mres.stdout, 1)
+        if mres.returncode != 2 or m_err or m_objs is None or m_objs[0].get("ok") is not False:
+            return [f"packaged serve: missing args check failed rc={mres.returncode} err={m_err} out={mres.stdout!r}"]
+
+        rec = tmp / "session.jsonl"
+        rc_r, j_r, detail_r = _run_cli_json(cli_path, cwd, ["--json", "record", str(rec), "sim-tcp:192.0.2.10:9100"])
+        if rc_r != 0 or j_r is None or j_r.get("ok") is not True:
+            return [f"packaged serve: record failed: {detail_r}"]
+        lines = rec.read_text(encoding="utf-8").splitlines()
+        pairs = _load_pairs(rec)
+        if len(pairs) != 6:
+            return [f"packaged serve: expected 6 pairs, got {len(pairs)}"]
+
+        # Record a non-simulator session from an independent Python TCP responder, then shut it down.
+        nonsim_map = {
+            b"?IDENT": b"CUSTOM-METER-V1 SN=TEST-9001\r\n",
+            b"?TEMP": b"TEMP=23.45C\r\n",
+            b"!MODE HIGH": b"OK MODE=HIGH\r\n",
+            b"?STATUS": b"STATUS=ONLINE MODE=HIGH\r\n",
+        }
+        nonsim_cmds = [b"?IDENT", b"?TEMP", b"!MODE HIGH", b"?STATUS"]
+        cmds_file = tmp / "nonsim_cmds.txt"
+        cmds_file.write_text("\n".join(c.decode("ascii") for c in nonsim_cmds) + "\n", encoding="utf-8", newline="\n")
+        ns_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ns_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ns_srv.bind(("127.0.0.1", 0))
+        ns_srv.listen(1)
+        ns_srv.settimeout(10.0)
+        ns_port = ns_srv.getsockname()[1]
+        ns_errs: list[BaseException] = []
+
+        def _ns_worker() -> None:
+            try:
+                conn, _ = ns_srv.accept()
+                with conn:
+                    conn.settimeout(5.0)
+                    buf = bytearray()
+                    while True:
+                        ch = conn.recv(1024)
+                        if not ch:
+                            break
+                        buf.extend(ch)
+                        while b"\n" in buf:
+                            idx = buf.index(b"\n")
+                            cmd_l = bytes(buf[:idx]).rstrip(b"\r")
+                            del buf[: idx + 1]
+                            conn.sendall(nonsim_map.get(cmd_l, b"ERR UNKNOWN\r\n"))
+            except BaseException as exc:
+                ns_errs.append(exc)
+            finally:
+                ns_srv.close()
+
+        ns_thr = threading.Thread(target=_ns_worker, daemon=True)
+        ns_thr.start()
+        ns_rec = tmp / "nonsim_session.jsonl"
+        try:
+            ns_res = subprocess.run(
+                [str(cli_path), "--json", "--timeout", "5000", "record", str(ns_rec),
+                 f"tcp:127.0.0.1:{ns_port}", "--commands", str(cmds_file)],
+                cwd=str(cwd), text=True, capture_output=True, timeout=20,
+            )
+        finally:
+            ns_thr.join(timeout=5.0)
+        if ns_res.returncode != 0 or ns_errs:
+            return [f"packaged serve: non-sim record failed rc={ns_res.returncode} errs={ns_errs} out={ns_res.stdout!r}"]
+        ns_pairs = _load_pairs(ns_rec)
+        exp_ns_pairs = [(c + b"\r\n", nonsim_map[c]) for c in nonsim_cmds]
+        if ns_pairs != exp_ns_pairs:
+            return [f"packaged serve: non-sim pairs mismatch got={ns_pairs!r} exp={exp_ns_pairs!r}"]
+
+        # 1. Tampered recording refused (exit 3) before port opens (single-line NDJSON, no ready)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            unused_port = probe.getsockname()[1]
+        t_lines = list(lines)
+        rx0 = json.loads(t_lines[2])
+        ph = rx0["payload_hex"]
+        rx0["payload_hex"] = ("0" if ph[0] != "0" else "1") + ph[1:]
+        t_lines[2] = json.dumps(rx0, separators=(",", ":"))
+        t_rec = tmp / "tampered.jsonl"
+        t_rec.write_text("\n".join(t_lines) + "\n", encoding="utf-8", newline="\n")
+        tres = subprocess.run(
+            [str(cli_path), "--json", "--timeout", "3000", "serve", str(t_rec), "--tcp", f"127.0.0.1:{unused_port}"],
+            cwd=str(cwd), text=True, capture_output=True, timeout=10,
+        )
+        t_objs, t_err = _parse_ndjson(tres.stdout, 1)
+        if tres.returncode != 3 or t_err or t_objs is None or t_objs[0].get("ok") is not False or t_objs[0].get("tampered") is not True or t_objs[0].get("event") == "ready":
+            return [f"packaged serve: tampered recording not refused properly: rc={tres.returncode} err={t_err} out={tres.stdout!r}"]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as chk:
+            chk.settimeout(0.5)
+            try:
+                chk.connect(("127.0.0.1", unused_port))
+                return ["packaged serve: port stayed open after tampered recording"]
+            except OSError:
+                pass
+
+        # 2. Non-loopback bind refused (exit 2, single-line NDJSON)
+        bres = subprocess.run(
+            [str(cli_path), "--json", "serve", str(rec), "--tcp", "0.0.0.0:0"],
+            cwd=str(cwd), text=True, capture_output=True, timeout=10,
+        )
+        b_objs, b_err = _parse_ndjson(bres.stdout, 1)
+        if bres.returncode != 2 or b_err or b_objs is None or b_objs[0].get("ok") is not False:
+            return [f"packaged serve: non-loopback bind not refused: rc={bres.returncode} err={b_err} out={bres.stdout!r}"]
+
+        # 3. TCP happy paths (simulator + non-simulator recordings) via independent Python socket client
+        for label, use_rec, use_pairs in (("sim", rec, pairs), ("nonsim", ns_rec, ns_pairs)):
+            proc = subprocess.Popen(
+                [str(cli_path), "--json", "--timeout", "10000", "serve", str(use_rec), "--tcp", "127.0.0.1:0"],
+                cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                rline = proc.stdout.readline() if proc.stdout else ""
+                r_objs, r_err = _parse_ndjson(rline, 1)
+                if r_err or r_objs is None:
+                    return [f"packaged serve tcp ({label}): bad ready NDJSON: {r_err}"]
+                port = int(r_objs[0]["port"])
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                    s.settimeout(5.0)
+                    for idx, (tx, exp_rx) in enumerate(use_pairs, start=1):
+                        s.sendall(tx)
+                        got = _recv_exact(s, len(exp_rx))
+                        if got != exp_rx:
+                            return [f"packaged serve tcp ({label}): byte mismatch at exchange {idx}"]
+                rest, stderr = proc.communicate(timeout=10)
+                d_objs, d_err = _parse_ndjson(rest, 1)
+                if proc.returncode != 0 or d_err or d_objs is None or d_objs[0].get("exchanges_served") != len(use_pairs):
+                    return [f"packaged serve tcp ({label}): bad exit rc={proc.returncode} err={d_err} out={rest!r} stderr={stderr!r}"]
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+        # 4. Unexpected request at exchange 2 -> exit 3 with mismatch_exchange == 2 (strict NDJSON)
+        proc2 = subprocess.Popen(
+            [str(cli_path), "--json", "--timeout", "5000", "serve", str(rec), "--tcp", "127.0.0.1:0"],
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rline2 = proc2.stdout.readline() if proc2.stdout else ""
+            r2_objs, r2_err = _parse_ndjson(rline2, 1)
+            if r2_err or r2_objs is None:
+                return [f"packaged serve mismatch: bad ready NDJSON: {r2_err}"]
+            port2 = int(r2_objs[0]["port"])
+            with socket.create_connection(("127.0.0.1", port2), timeout=5.0) as s:
+                s.settimeout(5.0)
+                s.sendall(pairs[0][0])
+                if _recv_exact(s, len(pairs[0][1])) != pairs[0][1]:
+                    return ["packaged serve mismatch test: exchange 1 reply mismatch"]
+                bad = bytearray(pairs[1][0])
+                bad[0] = ord("X") if bad[0] != ord("X") else ord("Y")
+                s.sendall(bytes(bad))
+            rest2, _ = proc2.communicate(timeout=10)
+            j2_objs, j2_err = _parse_ndjson(rest2, 1)
+            if proc2.returncode != 3 or j2_err or j2_objs is None or j2_objs[0].get("mismatch_exchange") != 2:
+                return [f"packaged serve mismatch test failed: rc={proc2.returncode} err={j2_err} out={rest2!r}"]
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+
+        # 5. Stalled TCP client stops reading -> server exits 1 within --timeout + 1s (6 MiB reply)
+        bulk_tx = b"?BULK\r\n"
+        bulk_tcp = tmp / "bulk_tcp.jsonl"
+        _write_bulk_recording(bulk_tcp, bulk_tx, b"B" * (6 * 1024 * 1024))
+        p_st = subprocess.Popen(
+            [str(cli_path), "--json", "--timeout", "2000", "serve", str(bulk_tcp), "--tcp", "127.0.0.1:0"],
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rs_line = p_st.stdout.readline() if p_st.stdout else ""
+            rs_objs, rs_err = _parse_ndjson(rs_line, 1)
+            if rs_err or rs_objs is None:
+                return [f"packaged serve stalled tcp: bad ready NDJSON: {rs_err}"]
+            t0 = time.monotonic()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                s.settimeout(5.0)
+                s.connect(("127.0.0.1", int(rs_objs[0]["port"])))
+                s.sendall(bulk_tx)
+                rest_st, err_st = p_st.communicate(timeout=6.0)
+                elapsed = time.monotonic() - t0
+            st_objs, st_jerr = _parse_ndjson(rest_st, 1)
+            if p_st.returncode != 1 or not (1.2 <= elapsed <= 3.0) or st_jerr or st_objs is None or st_objs[0].get("timed_out") is not True:
+                return [f"packaged serve stalled tcp failed: rc={p_st.returncode} elapsed={elapsed:.2f}s jerr={st_jerr} out={rest_st!r} stderr={err_st!r}"]
+        finally:
+            if p_st.poll() is None:
+                p_st.kill()
+                p_st.wait(timeout=5)
+
+        # 6. POSIX PTY happy path + non-sim slow 2.1s final reply + stalled PTY timeout (or exit 4 on Windows)
+        if os.name == "posix":
+            for label, use_rec, use_pairs, final_delay in (
+                ("sim", rec, pairs, 0.0),
+                ("nonsim_slow", ns_rec, ns_pairs, 2.1),
+            ):
+                p3 = subprocess.Popen(
+                    [str(cli_path), "--json", "--timeout", "10000", "serve", str(use_rec), "--pty"],
+                    cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    rline3 = p3.stdout.readline() if p3.stdout else ""
+                    r3_objs, r3_err = _parse_ndjson(rline3, 1)
+                    if r3_err or r3_objs is None:
+                        return [f"packaged serve pty ({label}): bad ready NDJSON: {r3_err}"]
+                    pty_path = r3_objs[0]["pty_path"]
+                    fd = os.open(pty_path, os.O_RDWR | os.O_NOCTTY)
+                    try:
+                        _configure_raw_pty(fd)
+                        for idx, (tx, exp_rx) in enumerate(use_pairs, start=1):
+                            mv = memoryview(tx)
+                            sent = 0
+                            while sent < len(tx):
+                                sent += os.write(fd, mv[sent:])
+                            if final_delay > 0.0 and idx == len(use_pairs):
+                                time.sleep(final_delay)
+                            got = _read_fd_exact(fd, len(exp_rx), timeout_s=5.0)
+                            if got != exp_rx:
+                                return [f"packaged serve pty ({label}): byte mismatch at exchange {idx} (delay={final_delay}s)"]
+                    finally:
+                        os.close(fd)
+                    rest3, err3 = p3.communicate(timeout=3.0)
+                    d3_objs, d3_err = _parse_ndjson(rest3, 1)
+                    if p3.returncode != 0 or d3_err or d3_objs is None or d3_objs[0].get("exchanges_served") != len(use_pairs):
+                        return [f"packaged serve pty ({label}): bad exit rc={p3.returncode} err={d3_err} out={rest3!r} stderr={err3!r}"]
+                finally:
+                    if p3.poll() is None:
+                        p3.kill()
+                        p3.wait(timeout=5)
+
+            bulk_pty = tmp / "bulk_pty.jsonl"
+            _write_bulk_recording(bulk_pty, bulk_tx, b"P" * (256 * 1024))
+            p_ps = subprocess.Popen(
+                [str(cli_path), "--json", "--timeout", "2000", "serve", str(bulk_pty), "--pty"],
+                cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                rp_line = p_ps.stdout.readline() if p_ps.stdout else ""
+                rp_objs, rp_err = _parse_ndjson(rp_line, 1)
+                if rp_err or rp_objs is None:
+                    return [f"packaged serve stalled pty: bad ready NDJSON: {rp_err}"]
+                t0 = time.monotonic()
+                fd = os.open(rp_objs[0]["pty_path"], os.O_RDWR | os.O_NOCTTY)
+                try:
+                    _configure_raw_pty(fd)
+                    mv = memoryview(bulk_tx)
+                    sent = 0
+                    while sent < len(bulk_tx):
+                        sent += os.write(fd, mv[sent:])
+                    rest_ps, err_ps = p_ps.communicate(timeout=6.0)
+                    elapsed_p = time.monotonic() - t0
+                finally:
+                    os.close(fd)
+                ps_objs, ps_jerr = _parse_ndjson(rest_ps, 1)
+                if p_ps.returncode != 1 or not (1.2 <= elapsed_p <= 3.0) or ps_jerr or ps_objs is None or ps_objs[0].get("timed_out") is not True:
+                    return [f"packaged serve stalled pty failed: rc={p_ps.returncode} elapsed={elapsed_p:.2f}s jerr={ps_jerr} out={rest_ps!r} stderr={err_ps!r}"]
+            finally:
+                if p_ps.poll() is None:
+                    p_ps.kill()
+                    p_ps.wait(timeout=5)
+        else:
+            pres = subprocess.run(
+                [str(cli_path), "--json", "serve", str(rec), "--pty"],
+                cwd=str(cwd), text=True, capture_output=True, timeout=10,
+            )
+            p_objs, p_err = _parse_ndjson(pres.stdout, 1)
+            if pres.returncode != 4 or p_err or p_objs is None or p_objs[0].get("ok") is not False:
+                return [f"packaged serve pty on Windows expected exit 4 NDJSON: rc={pres.returncode} err={p_err} out={pres.stdout!r}"]
+    return errs
 
 
 def _write_archive_from_stage(stage_dir: Path, archive_path: Path, use_zip: bool) -> None:
@@ -2000,7 +2402,7 @@ def main() -> int:
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
         "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
-        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true "
+        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true serve_recording_ok=true "
         f"mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0

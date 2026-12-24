@@ -342,12 +342,34 @@ def fetch_run_info(repo: str, run_id: str) -> tuple[bool, str, str]:
     return conc == "success", conc, head_sha
 
 
+def fetch_commit_tree_sha(repo: str, sha: str) -> str:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{repo}/git/commits/{sha}", "--jq", ".tree.sha"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return ""
+    return p.stdout.strip()
+
+
 def verify_run_commits(
     checks: list[tuple[str, str, str, str]],
     fetcher: Callable[[str, str], tuple[bool, str, str]],
     repos: list[str] | None = None,
+    tree_fetcher: Callable[[str, str], str] | None = None,
 ) -> list[str]:
     errs: list[str] = []
+    tree_cache: dict[tuple[str, str], str] = {}
+
+    def _get_tree(repo_name: str, commit_sha: str) -> str:
+        if tree_fetcher is None or not repo_name or not commit_sha:
+            return ""
+        k = (repo_name, commit_sha)
+        if k not in tree_cache:
+            tree_cache[k] = tree_fetcher(repo_name, commit_sha)
+        return tree_cache[k]
+
     for repo, rid, expected_hex, source in checks:
         resolved_repo = repo
         conc = "not_found"
@@ -367,6 +389,11 @@ def verify_run_commits(
             errs.append(f"cited run {label} ({source}) has no head_sha (status={conc})")
             continue
         if not head_sha.lower().startswith(expected_hex.lower()):
+            if tree_fetcher is not None and resolved_repo:
+                t_run = _get_tree(resolved_repo, head_sha)
+                t_exp = _get_tree(resolved_repo, expected_hex)
+                if t_run and t_exp and t_run == t_exp:
+                    continue
             errs.append(
                 f"cited run {label} ran on commit {head_sha}, "
                 f"not {expected_hex} ({source})"
@@ -429,7 +456,14 @@ def verify_file(
             primary_repo=primary_repo or (repos[0] if repos else None),
             expected_commit=expected_commit,
         )
-        errs.extend(verify_run_commits(commit_checks, cached_fetch, repos=repos or ([primary_repo] if primary_repo else [])))
+        errs.extend(
+            verify_run_commits(
+                commit_checks,
+                cached_fetch,
+                repos=repos or ([primary_repo] if primary_repo else []),
+                tree_fetcher=fetch_commit_tree_sha,
+            )
+        )
 
     if changelog_path is not None:
         cl_text = changelog_path.read_text(encoding="utf-8")
@@ -611,6 +645,27 @@ def run_self_test() -> int:
     assert len(nd_errs) == 1 and "2026-12-22" in nd_errs[0], nd_errs
     # Non-UTC tagger offset converts accurately to UTC day.
     assert parse_iso_to_utc_date("2026-12-22T20:30:00-05:00") == "2026-12-23"
+
+    # 11. Same-tree fallback in verify_run_commits: matching tree passes, different tree fails.
+    fake_trees = {
+        ("org/sdk", "1234567890abcdef1234567890abcdef12345678"): "tree_same_111",
+        ("org/sdk", "aaaaaaa"): "tree_same_111",
+        ("org/sdk", "bbbbbbb"): "tree_diff_222",
+    }
+    tf = lambda repo, sha: fake_trees.get((repo, sha), "")
+    same_tree_line = "- **CI (commit `aaaaaaa`):** https://github.com/org/sdk/actions/runs/50500000001\n"
+    assert not verify_run_commits(
+        extract_run_commit_checks(same_tree_line, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    ), "same-tree commit should pass"
+    diff_tree_line = "- **CI (commit `bbbbbbb`):** https://github.com/org/sdk/actions/runs/50500000001\n"
+    diff_tree_errs = verify_run_commits(
+        extract_run_commit_checks(diff_tree_line, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    )
+    assert len(diff_tree_errs) == 1 and "bbbbbbb" in diff_tree_errs[0], diff_tree_errs
 
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0
