@@ -1,4 +1,4 @@
-# Verification Ledger - `PeripheralLink` (`v0.7.1`)
+# Verification Ledger - `PeripheralLink` (`v0.9.0`)
 
 Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees using standard free GitHub-hosted runners and local host verification.
 
@@ -153,6 +153,11 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #64 (`808ad17`) - FAIL** | `work/sdk-item2-plugin-kit` | Att1 `159261820709` no runner; Att2 `159274562293` macOS step 11 shared `bld_dir` mtime skip | Win/Linux/macOS | 2026-12-24 | 15/1/0 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51532040379 |
 | **PR #64 Draft (`158b1b0`)** | `work/sdk-item2-plugin-kit` | `Hygiene`, `Linux Modern [tree=07bce9ec]`, `Win x64` | `ubuntu-24.04`, `windows-2025` | 2026-12-24 | 3/0/0 | Draft pass | https://github.com/mkduncan/PeripheralLink/actions/runs/51540613514 |
 | **PR #64 Full (`158b1b0`)** | `work/sdk-item2-plugin-kit` | `PACKAGED_ARCHIVE_SELF_TEST_OK` 3 OSes; Codex quota-limited on `158b1b0` 08:03Z, planner-audited | Win/Linux/macOS | 2026-12-24 | 16/0/0 | Items 2 & 3 | https://github.com/mkduncan/PeripheralLink/actions/runs/51542077530 |
+| **PR #65 Full (`272b55c`)** | `work/sdk-release-0.8.0` | `v0.8.0` gate; `83.45%` lines (`13564/16255`), `395` unit + `4` KVM | Win/Linux/macOS | 2026-12-24 | 16/0/0 | `v0.8.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/51547557320 |
+| **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
+| **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
+| **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
+| **Lab `v0.6.1` (`cdb7b20`)** | Lab `tag v0.6.1` (SDK `0c40ab1`) | PR #59 `24/24` (`51583610771`), dry `51589114263` (`7/7`), rel `6/0/1` | Win/Linux KVM | 2026-12-24 | 6/0/1 rel | Lab `v0.6.1` | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51592643365 |
 
 ### Branch Disposition
 
@@ -212,6 +217,19 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-pin-v0.6.0-v0.2.4` | `2b8df6d` | PR #62 (merged into `main` at `b6985bf`) | Merged & remote/local branch deleted; PR CI `51278722684` (`17/17`), `main` CI `51288429573` (`17/17`), dry-run `51305094858` Att 4 (`10/10`), tagged `v0.7.1` (`51326112798` Att 3, `10/10`, 6/6 digests verified) |
 | `work/sdk-item6-serve` | `476fb2d` | PR #61 (merged `69e8394`) | Merged & deleted; draft `51520901823` Att 2 (`3/3`), full `51524817961` Att 2 (`16/16`), `main` `51528597384` skip (`1/0/10`) |
 | `work/sdk-item2-plugin-kit` | `158b1b0` | PR #64 (merged `48f5903`) | Merged & deleted; draft `51540613514` (`3/3`), full `51542077530` (`16/16`); Codex 0 findings `808ad17`, quota limit `158b1b0`, planner-audited |
+| `work/sdk-release-0.8.0` | `272b55c` | PR #65 (merged `0c40ab1`) | Merged & deleted; full `51547557320` (`16/16`), `main` `51567703800` (`1/0/10`), dry `51567719718` Att3 (`10/10`), tagged `v0.8.0` (`51579546267`, `10/10`) |
+
+### Verified Release Asset Digests (`v0.8.0`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` (`1520` B) | `0131741906186f450328fe048568232b367473944ea149e79a15078871817a24` |
+| `peripherallink-v0.8.0-linux-x64.tar.gz` (`4998861` B) | `7795bbab64ff6f547c8bcd53243876c68f8a4f5e81ef048057156623d63047f8` |
+| `peripherallink-v0.8.0-macos-arm64.tar.gz` (`2385161` B) | `24e5542eb15f65e763a2176a48c9886b2e4864d58e5b5cdf1a5ec9f28a04d81c` |
+| `peripherallink-v0.8.0-windows-x64-tools.zip` (`1646639` B) | `c8111ea40660a8de0d783f1fbf6d5c429fcf455e47b365103c9e19ae0bbb95e0` |
+| `peripherallink-v0.8.0-windows-x64.zip` (`17682088` B) | `5bb43d446444a10c6cf8162cff5808c910c90a1ef21a9e896b4077d8d2dba9ac` |
+| `sbom-peripherallink.cdx.json` (`12257` B) | `68518d13f849379a2769d4fe1de00091d036610a18a8e25b879416cb8b8faf92` |
+| `SHA256SUMS.txt` (`598` B, *GitHub asset digest*) | `e166c07f901e4b29a48a005e6900c93522b291cbd7acd9448b08b02e5952f3cf` |
 
 ### Verified Release Asset Digests (`v0.7.1`)
 

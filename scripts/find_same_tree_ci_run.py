@@ -41,6 +41,7 @@ REQUIRED_FULL_JOB_PREFIXES = (
     "Windows Targeted for Win7 x64",
     "Windows Targeted for Win7 x86",
     "Linux Modern x86_64",
+    "Linux ARM64 (ubuntu-24.04-arm)",
     "Linux Legacy x86_64",
     "Linux Clang ASan",
     "Linux Clang libFuzzer",
@@ -53,7 +54,7 @@ REQUIRED_FULL_JOB_PREFIXES = (
     "Verify README Quickstart & Examples (linux-x64)",
 )
 
-MIN_FULL_JOBS = 14
+MIN_FULL_JOBS = 15
 
 
 def _gh_api_json(endpoint: str) -> dict:
@@ -234,6 +235,7 @@ def run_self_test() -> int:
         {"name": "Windows Targeted for Win7 x64 (/MT, PE 6.01; Never Run on Win7)", "conclusion": "success"},
         {"name": "Windows Targeted for Win7 x86 (/MT, SSE2, PE 6.01; Never Run on Win7)", "conclusion": "success"},
         {"name": "Linux Modern x86_64 (GCC)", "conclusion": "success"},
+        {"name": "Linux ARM64 (ubuntu-24.04-arm)", "conclusion": "success"},
         {"name": "Linux Legacy x86_64 (Static libgcc/libstdc++)", "conclusion": "success"},
         {"name": "Linux Clang ASan + Fatal UBSan", "conclusion": "success"},
         {"name": "Linux Clang libFuzzer (3x60s, ASan + Fatal UBSan)", "conclusion": "success"},

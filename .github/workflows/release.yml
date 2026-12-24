@@ -763,6 +763,28 @@ jobs:
             --native "linux-x64=native-stage/linux-x64/libperipherallink_jni.so" \
             --native "linux-arm64=native-stage/linux-arm64/libperipherallink_jni.so" \
             --native "macos-arm64=native-stage/macos-arm64/libperipherallink_jni.dylib"
+          python3 - "jar-out/peripherallink-${SAFE_TAG}.jar" <<'PY'
+          import sys, zipfile
+          jar_path = sys.argv[1]
+          checks = {
+              "META-INF/native/windows-x64/peripherallink_jni.dll": (b"MZ",),
+              "META-INF/native/linux-x64/libperipherallink_jni.so": (b"\x7fELF",),
+              "META-INF/native/linux-arm64/libperipherallink_jni.so": (b"\x7fELF",),
+              "META-INF/native/macos-arm64/libperipherallink_jni.dylib": (
+                  b"\xcf\xfa\xed\xfe",
+                  b"\xfe\xed\xfa\xcf",
+                  b"\xca\xfe\xba\xbe",
+              ),
+          }
+          with zipfile.ZipFile(jar_path, "r") as zf:
+              for name, magics in checks.items():
+                  data = zf.read(name)
+                  assert len(data) > 0, f"Empty native entry: {name}"
+                  assert any(data.startswith(m) for m in magics), (
+                      f"Invalid binary magic for {name}: {data[:4]!r}"
+                  )
+          print(f"ASSEMBLED_JAVA_JAR_4PLAT_OK jar={jar_path}")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: release-java-jar

@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 CMAKE_TMPL = """cmake_minimum_required(VERSION 3.24)
-project(PeripheralLinkProvider_{NAME_CAP} VERSION 0.8.0 LANGUAGES CXX)
+project(PeripheralLinkProvider_{NAME_CAP} VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -172,7 +172,7 @@ bool extract_endpoint(const char* json_cfg, std::string& out_ep) {{
 
 void process_line(ProviderInstance* inst, const std::string& line) {{
     if (line == "@ID?") {{
-        append_rx(inst, "PL-EXT-{NAME_UPPER} v0.8.0 READY\\r\\n");
+        append_rx(inst, "PL-EXT-{NAME_UPPER} v0.9.0 READY\\r\\n");
         return;
     }}
     if (line.rfind("@PUT ", 0) == 0) {{
@@ -397,7 +397,7 @@ extern "C" PL_PLUGIN_EXPORT int32_t pl_provider_v1_init(const PlHostApiV1* host_
     out->provider_id = "io.github.mkduncan.peripherallink.ext.{NAME}";
     out->transport_kind = "{NAME}";
     out->display_name = "{NAME_CAP} Custom Transport Provider";
-    out->version = "0.8.0";
+    out->version = "0.9.0";
     out->uri_schemes = kSchemes;
     out->capabilities = kCaps;
     out->config_schema_json = kSchema;

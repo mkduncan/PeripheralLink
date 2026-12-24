@@ -75,7 +75,7 @@ def write_verified_single_pair_recording(path: Path, tx: bytes, rx: bytes) -> No
         "target_uri": "tcp:127.0.0.1:9100",
         "profile_id": "custom-bulk-test",
         "sim_seed": 0,
-        "sdk_version": "0.8.0",
+        "sdk_version": "0.9.0",
     }
     e_tx = {
         "seq": 1,
