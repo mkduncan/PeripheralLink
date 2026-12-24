@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pl-cli serve --fault <name>` (`src/cli/main.cpp`, `scripts/test_cli_serve.py`):** a recorded device can misbehave, so that a client's error handling can be tested without the device. Over TCP, UDP, and PTY it can stay silent (`accept_never_reply`), answer late (`delayed_completion`), or send a corrupted, malformed, or truncated reply; over TCP and PTY it can send a reply in pieces (`partial_read`) or disappear (`surprise_removal`); over UDP it can lose replies (`packet_loss`). `--max-activations 1` shows a fault once. The final line reports each fault shown and whether every exchange was answered.
+
 ## [0.9.0] - 2026-12-25
 
 ### Changed behaviour
