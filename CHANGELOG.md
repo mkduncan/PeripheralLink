@@ -4,6 +4,12 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **UDP recording & serving (`src/cli/main.cpp`, `scripts/test_cli_serve.py`, `scripts/verify_packaged_sdk.py`):** Added `IDatagram` support to `pl-cli record` and `pl-cli replay`, plus `pl-cli serve <recording> --udp <host:port>` with strict datagram boundary preservation, first-sender locking (ignoring datagrams from any other sender without answering), and Windows `SIO_UDP_CONNRESET` handling.
+- **`vcpkg` overlay ports (`ports/peripherallink-contract/`, `ports/peripherallink/`, `scripts/package_vcpkg_ports.py`, `scripts/test_vcpkg_port.py`, `.github/workflows/{ci,release}.yml`):** Ships deterministic `peripherallink-<tag>-vcpkg-ports.tar.gz` overlay ports enabling `vcpkg install peripherallink --overlay-ports=...` followed by building the README C++ example with only `-DCMAKE_TOOLCHAIN_FILE=...`.
+- **Linux ARM64 release archive (`.github/workflows/release.yml`, `README.md`, `scripts/generate_release_notes.py`):** Builds and verifies `peripherallink-<tag>-linux-arm64.tar.gz` on `ubuntu-24.04-arm` and updates the README bash quickstart to select `linux-arm64` on `aarch64`/`arm64`.
+- **Standalone multi-platform Java JAR (`bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLink.java`, `scripts/build_java_jar.py`, `scripts/test_java_jar.py`, `scripts/generate_release_sbom.py`, `.github/workflows/{ci,release}.yml`):** Packages Java 8 bytecode with embedded native JNI libraries (`windows-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`) under `/META-INF/native/<os>-<arch>/` into `peripherallink-<tag>.jar`, auto-extracting on load so applications run with only that jar on `-cp`.
+
 ## [0.8.0] - 2026-12-24
 
 ### Changed behaviour

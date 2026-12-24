@@ -50,7 +50,7 @@ def main() -> int:
 
     archives = sorted(
         f for f in os.listdir(dist)
-        if os.path.isfile(os.path.join(dist, f)) and (f.endswith(".zip") or f.endswith(".tar.gz"))
+        if os.path.isfile(os.path.join(dist, f)) and (f.endswith(".zip") or f.endswith(".tar.gz") or f.endswith(".jar"))
     )
     if not archives:
         print("ERROR: no release archives found in dist dir", file=sys.stderr)

@@ -61,6 +61,7 @@ jobs:
           python3 scripts/new_provider.py --self-test
           python3 scripts/package_vcpkg_ports.py --self-test
           python3 scripts/test_vcpkg_port.py --self-test
+          python3 scripts/build_java_jar.py --self-test
           for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
@@ -284,6 +285,8 @@ jobs:
           if ($out17 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out17 -notmatch 'java\.version=17\.') {
             throw "Temurin 17 JNI check failed or wrong JVM version: $out17"
           }
+          python scripts/build_java_jar.py --repo-root . --out build/peripherallink-windows-x64.jar --native "windows-x64=$jniDll"
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar --repo-root . --self-test-missing-native
       - name: Self-Test Packaged Archive Verification Gate
         shell: pwsh
         working-directory: PeripheralLink
@@ -327,6 +330,7 @@ jobs:
           if ($out11 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out11 -notmatch 'java\.version=11\.') {
             throw "Temurin 11 JNI check failed or wrong JVM version: $out11"
           }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
       - name: Setup Temurin 8 for Java JNI Test
         uses: actions/setup-java@v4
         with:
@@ -345,6 +349,7 @@ jobs:
           if ($out8 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out8 -notmatch 'java\.version=1\.8\.') {
             throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
           }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
       - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
         if: github.event_name != 'pull_request' || !github.event.pull_request.draft
         shell: pwsh
@@ -583,6 +588,8 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-linux-x64.jar --native "linux-x64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-linux-x64.jar --repo-root . --self-test-missing-native
       - name: Verify vcpkg Overlay Port & README C++ Example (Linux x64)
         if: github.event_name != 'pull_request' || !github.event.pull_request.draft
         working-directory: PeripheralLink
@@ -900,6 +907,8 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
           echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-macos-arm64.jar --native "macos-arm64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-macos-arm64.jar --repo-root . --self-test-missing-native
       - name: Verify vcpkg Overlay Port & README C++ Example (macOS arm64)
         working-directory: PeripheralLink
         run: |

@@ -4,11 +4,15 @@ import java.nio.charset.StandardCharsets;
 
 public final class PeripheralLinkJavaTest {
     public static void main(String[] args) throws Exception {
-        if (args.length < 1) {
-            System.err.println("Usage: PeripheralLinkJavaTest <path-to-peripherallink_jni.dll> [optional-rfc2217-plugin.dll]");
-            System.exit(2);
+        String loadedFrom = "bundled_jar";
+        String pluginPath = null;
+        if (args.length >= 1 && "--bundled".equals(args[0])) {
+            if (args.length >= 2) pluginPath = args[1];
+        } else if (args.length >= 1) {
+            PeripheralLink.loadNativeLibrary(args[0]);
+            loadedFrom = "explicit_path";
+            if (args.length >= 2) pluginPath = args[1];
         }
-        PeripheralLink.loadNativeLibrary(args[0]);
         try (PeripheralLink pl = new PeripheralLink()) {
             if (pl.abiVersion() != 1) throw new AssertionError("Expected C ABI v1");
             String discovered = pl.discoverDevicesJson();
@@ -54,8 +58,8 @@ public final class PeripheralLinkJavaTest {
             }
 
             // 4. Optional dynamic out-of-tree RFC 2217 plugin test from Java!
-            if (args.length >= 2) {
-                pl.loadPlugin(args[1]);
+            if (pluginPath != null) {
+                pl.loadPlugin(pluginPath);
                 try (PeripheralLink.DeviceHandle rfc = pl.connect("sim-rfc2217:192.0.2.10:2217@115200,8N1,none", 1000);
                      PeripheralLink.SessionHandle rsess = rfc.openSession("pl-ref-lp1")) {
                     String rid = rsess.sendCommand("@ID?", true, 1000);
@@ -80,6 +84,7 @@ public final class PeripheralLinkJavaTest {
             String diag = pl.pollDiagnosticsJson(32);
             if (!diag.startsWith("[")) throw new AssertionError("Invalid diagnostics JSON");
             System.out.println("JAVA_JNI_8PLUS_TEST_PASSED (SDK=" + pl.sdkVersion() + ", ABI=v" + pl.abiVersion()
+                + ", loaded_from=" + loadedFrom
                 + ", java.version=" + System.getProperty("java.version")
                 + ", java.vendor=" + System.getProperty("java.vendor")
                 + ", os.arch=" + System.getProperty("os.arch") + ")");

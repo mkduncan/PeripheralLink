@@ -395,6 +395,15 @@ jobs:
               --ports-archive "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz" \
               --readme PeripheralLink/README.md
             rm -f "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz"
+            python3 PeripheralLink/scripts/build_java_jar.py \
+              --repo-root PeripheralLink \
+              --out "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar" \
+              --native "macos-arm64=${STAGE}/lib/libperipherallink_jni.dylib"
+            python3 PeripheralLink/scripts/test_java_jar.py \
+              --jar "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar" \
+              --repo-root PeripheralLink \
+              --self-test-missing-native
+            rm -f "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar"
           fi
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
@@ -694,10 +703,76 @@ jobs:
           path: vcpkg-out/
           retention-days: 14
 
+  assemble-java-jar:
+    name: Assemble Standalone Multi-Platform Java JAR
+    runs-on: ubuntu-24.04
+    needs: [resolve-siblings, build-package]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-pkg-*
+          path: pkg-all
+          merge-multiple: true
+      - name: Extract Platform JNI Libraries & Build Multi-Platform JAR
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="${TAG//[^A-Za-z0-9._-]/_}"
+          if [[ ! "$SAFE_TAG" =~ ^v[0-9] ]]; then
+            SAFE_TAG="dryrun-${GITHUB_SHA::7}"
+          fi
+          rm -rf native-stage jar-out
+          mkdir -p native-stage/windows-x64 native-stage/linux-x64 native-stage/linux-arm64 native-stage/macos-arm64 jar-out
+          WIN_ZIP="$(find pkg-all -name 'peripherallink-*-windows-x64.zip' | head -n1)"
+          LIN_TGZ="$(find pkg-all -name 'peripherallink-*-linux-x64.tar.gz' | head -n1)"
+          LIN_ARM_TGZ="$(find pkg-all -name 'peripherallink-*-linux-arm64.tar.gz' | head -n1)"
+          MAC_TGZ="$(find pkg-all -name 'peripherallink-*-macos-arm64.tar.gz' | head -n1)"
+          test -f "$WIN_ZIP" && test -f "$LIN_TGZ" && test -f "$LIN_ARM_TGZ" && test -f "$MAC_TGZ"
+          python3 - "$WIN_ZIP" "$LIN_TGZ" "$LIN_ARM_TGZ" "$MAC_TGZ" <<'PY'
+          import sys, tarfile, zipfile
+          from pathlib import Path
+          win_zip, lin_tgz, lin_arm_tgz, mac_tgz = sys.argv[1:5]
+          with zipfile.ZipFile(win_zip, "r") as zf:
+              matches = [n for n in zf.namelist() if n.endswith("peripherallink_jni.dll")]
+              assert len(matches) == 1, matches
+              Path("native-stage/windows-x64/peripherallink_jni.dll").write_bytes(zf.read(matches[0]))
+          for tgz, out_path, suffix in (
+              (lin_tgz, "native-stage/linux-x64/libperipherallink_jni.so", "libperipherallink_jni.so"),
+              (lin_arm_tgz, "native-stage/linux-arm64/libperipherallink_jni.so", "libperipherallink_jni.so"),
+              (mac_tgz, "native-stage/macos-arm64/libperipherallink_jni.dylib", "libperipherallink_jni.dylib"),
+          ):
+              with tarfile.open(tgz, "r:gz") as tf:
+                  matches = [m for m in tf.getmembers() if m.isfile() and m.name.endswith(suffix)]
+                  assert len(matches) == 1, [m.name for m in matches]
+                  Path(out_path).write_bytes(tf.extractfile(matches[0]).read())
+          print("EXTRACTED_JNI_LIBS_OK platforms=windows-x64,linux-x64,linux-arm64,macos-arm64")
+          PY
+          python3 PeripheralLink/scripts/build_java_jar.py \
+            --repo-root PeripheralLink \
+            --out "jar-out/peripherallink-${SAFE_TAG}.jar" \
+            --native "windows-x64=native-stage/windows-x64/peripherallink_jni.dll" \
+            --native "linux-x64=native-stage/linux-x64/libperipherallink_jni.so" \
+            --native "linux-arm64=native-stage/linux-arm64/libperipherallink_jni.so" \
+            --native "macos-arm64=native-stage/macos-arm64/libperipherallink_jni.dylib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-java-jar
+          path: jar-out/
+          retention-days: 14
+
   verify-package:
     name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    needs: [resolve-siblings, build-package, package-vcpkg-ports]
+    needs: [resolve-siblings, build-package, package-vcpkg-ports, assemble-java-jar]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -729,6 +804,10 @@ jobs:
         with:
           name: release-vcpkg-ports
           path: vcpkg-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-java-jar
+          path: jar-dl
       - name: Setup Temurin 17 for Packaged JNI Verification
         uses: actions/setup-java@v4
         with:
@@ -753,6 +832,9 @@ jobs:
             test "${#VCPKG_ARCS[@]}" -eq 1
             python3 repo-scripts/scripts/test_vcpkg_port.py --ports-archive "${VCPKG_ARCS[0]}" --readme repo-scripts/README.md
           fi
+          JARS=(jar-dl/*.jar)
+          test "${#JARS[@]}" -eq 1
+          python3 repo-scripts/scripts/test_java_jar.py --jar "${JARS[0]}" --repo-root repo-scripts --self-test-missing-native
       - name: Verify Unpacked Release Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -775,11 +857,14 @@ jobs:
             if ($vcpkgArcs.Count -ne 1) { throw "Expected exactly 1 vcpkg ports tarball in vcpkg-dl, got $($vcpkgArcs.Count)" }
             python repo-scripts/scripts/test_vcpkg_port.py --ports-archive $vcpkgArcs[0].FullName --readme repo-scripts/README.md
           }
+          $jars = @(Get-ChildItem -Path "jar-dl" -Filter "*.jar")
+          if ($jars.Count -ne 1) { throw "Expected exactly 1 .jar in jar-dl, got $($jars.Count)" }
+          python repo-scripts/scripts/test_java_jar.py --jar $jars[0].FullName --repo-root repo-scripts --self-test-missing-native
 
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
-    needs: [resolve-siblings, ci-gate, build-package, package-vcpkg-ports, verify-package]
+    needs: [resolve-siblings, ci-gate, build-package, package-vcpkg-ports, assemble-java-jar, verify-package]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -794,12 +879,17 @@ jobs:
         with:
           name: release-vcpkg-ports
           path: staged-vcpkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-java-jar
+          path: staged-jar
       - name: Generate Build-Derived SBOM, NOTICE.txt & SHA256SUMS.txt
         run: |
           set -euo pipefail
           mkdir -p dist meta
           find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
           find staged-vcpkg -maxdepth 1 -type f -name '*.tar.gz' -exec mv {} dist/ \;
+          find staged-jar -maxdepth 1 -type f -name '*.jar' -exec mv {} dist/ \;
           find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
           python3 scripts/generate_release_sbom.py \
             --repo-root . \
@@ -920,7 +1010,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/*.jar dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
             -R "${{ github.repository }}" \
             --prerelease \
             --verify-tag \
