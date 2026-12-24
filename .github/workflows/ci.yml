@@ -120,8 +120,15 @@ jobs:
             if [ "${{ github.event_name }}" = "pull_request" ]; then
               git fetch --no-tags origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
               CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
-            elif git rev-parse HEAD~1 >/dev/null 2>&1; then
-              CHANGED="$(git diff --name-only HEAD~1..HEAD || true)"
+            elif [ "${{ github.event_name }}" = "push" ]; then
+              BEFORE="${{ github.event.before }}"
+              AFTER="${{ github.event.after }}"
+              if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && \
+                 [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && \
+                 git cat-file -e "${BEFORE}^{commit}" 2>/dev/null && \
+                 git cat-file -e "${AFTER}^{commit}" 2>/dev/null; then
+                CHANGED="$(git diff --name-only "${BEFORE}..${AFTER}" || true)"
+              fi
             fi
             if [ -n "$CHANGED" ]; then
               NON_DOCS="$(echo "$CHANGED" | grep -Ev '(^|/)[^/]+\.md$|^docs/' || true)"
