@@ -683,10 +683,10 @@ jobs:
           cmake --build build-sdk-arm64 --parallel 4
           ctest --test-dir build-sdk-arm64 --output-on-failure
           ./build-sdk-arm64/test_native_udp
-          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_errors.py build-sdk-arm64/pl-cli PeripheralLink
-          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_fault.py build-sdk-arm64/pl-cli PeripheralLink
-          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_tcp_oracle.py build-sdk-arm64/pl-cli
-          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_record_replay.py build-sdk-arm64/pl-cli
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_errors.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_fault.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_tcp_oracle.py "$PWD/build-sdk-arm64/pl-cli"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_record_replay.py "$PWD/build-sdk-arm64/pl-cli"
           cmake --install build-sdk-arm64 --prefix "$STAGE"
           cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
           cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
