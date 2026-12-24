@@ -157,10 +157,15 @@ def main() -> int:
             return 1
 
         bld_cmd = ["cmake", "--build", str(bld)]
+        bld_env = os.environ.copy()
         if os.name == "nt":
             bld_cmd.extend(["--config", "Release"])
+            # Prevent persistent MSBuild worker nodes from holding consumer/build open during temp cleanup.
+            bld_env["MSBUILDDISABLENODEREUSE"] = "1"
         bld_cmd.extend(["--parallel", "4"])
-        r_bld = subprocess.run(bld_cmd, cwd=str(consumer), text=True, capture_output=False)
+        if os.name == "nt" and any(bld.glob("*.sln")):
+            bld_cmd.extend(["--", "/nr:false"])
+        r_bld = subprocess.run(bld_cmd, cwd=str(consumer), env=bld_env, text=True, capture_output=False)
         if r_bld.returncode != 0:
             print(f"ERROR: cmake build failed (exit {r_bld.returncode})", file=sys.stderr)
             return 1
