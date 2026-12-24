@@ -1716,6 +1716,7 @@ def verify_archive(
             mode_note = "tcp_and_pty=true pty_slow_reply_ok=true" if os.name == "posix" else "tcp=true pty_exit4=true"
             print(
                 f"PACKAGED_SERVE_RECORDING_OK platform={platform} {mode_note} "
+                "udp_boundaries_ok=true udp_second_sender_ignored=true "
                 "nonsim_ok=true ndjson_ok=true stalled_timeout_ok=true tampered_refused=true mismatch_exchange=2",
                 flush=True,
             )
@@ -2365,6 +2366,108 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             p_objs, p_err = _parse_ndjson(pres.stdout, 1)
             if pres.returncode != 4 or p_err or p_objs is None or p_objs[0].get("ok") is not False:
                 return [f"packaged serve pty on Windows expected exit 4 NDJSON: rc={pres.returncode} err={p_err} out={pres.stdout!r}"]
+
+        # UDP datagram boundary preservation & second-sender-unanswered test
+        udp_pairs = [
+            (b"START", b"OK1"),
+            (b"BIN\x00\r\n\xff", b"\x00\x01\r\n\xfe\xff"),
+            (b"A", b"111"),
+            (b"B", b"2222"),
+        ]
+        udp_rec = tmp / "pkg_udp.jsonl"
+        u_hdr = {
+            "record_type": "pl_session_header",
+            "format_version": 1,
+            "target_uri": "udp:127.0.0.1:9100",
+            "profile_id": "pkg-udp-test",
+            "sim_seed": 0,
+            "sdk_version": "0.9.0",
+        }
+        u_lines = [json.dumps(u_hdr, separators=(",", ":"))]
+        u_ph = hashlib.sha256()
+        u_seq = 0
+        for u_idx, (utx, urx) in enumerate(udp_pairs, start=1):
+            for u_dir, u_sum, u_pay in ((0, "tx", utx), (1, "rx", urx)):
+                u_seq += 1
+                u_lines.append(json.dumps({
+                    "seq": u_seq,
+                    "timestamp_ns": u_seq * 1000,
+                    "correlation_id": f"pkg-udp-{u_idx}",
+                    "device_id": "pkg-udp",
+                    "transport": "udp:127.0.0.1:9100",
+                    "direction": u_dir,
+                    "summary": u_sum,
+                    "payload_hex": u_pay.hex(),
+                    "redacted": False,
+                }, separators=(",", ":")))
+                u_ph.update(struct.pack(">BI", u_dir, len(u_pay)))
+                u_ph.update(u_pay)
+        u_body = ("\n".join(u_lines) + "\n").encode("utf-8")
+        u_ftr = {
+            "record_type": "pl_session_footer",
+            "entry_count": u_seq,
+            "entries_sha256": hashlib.sha256(u_body).hexdigest(),
+            "payload_sha256": u_ph.hexdigest(),
+        }
+        udp_rec.write_bytes(u_body + (json.dumps(u_ftr, separators=(",", ":")) + "\n").encode("utf-8"))
+
+        p_u = subprocess.Popen(
+            [str(cli_path), "--json", "--timeout", "8000", "serve", str(udp_rec), "--udp", "127.0.0.1:0"],
+            cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ru_line = p_u.stdout.readline() if p_u.stdout else ""
+            ru_objs, ru_err = _parse_ndjson(ru_line, 1)
+            if ru_err or ru_objs is None or ru_objs[0].get("transport") != "udp":
+                return [f"packaged serve udp: bad ready NDJSON: {ru_err} out={ru_line!r}"]
+            uport = ru_objs[0]["port"]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u_pri, \
+                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u_sec:
+                u_pri.settimeout(4.0)
+                u_sec.settimeout(0.35)
+                u_pri.bind(("127.0.0.1", 0))
+                u_sec.bind(("127.0.0.1", 0))
+
+                u_pri.sendto(udp_pairs[0][0], ("127.0.0.1", uport))
+                got_u1, _ = u_pri.recvfrom(65536)
+                if got_u1 != udp_pairs[0][1]:
+                    return [f"packaged serve udp: exchange 1 mismatch: {got_u1!r}"]
+
+                u_sec.sendto(b"ROGUE", ("127.0.0.1", uport))
+                u_sec.sendto(udp_pairs[1][0], ("127.0.0.1", uport))
+                for _attempt in range(2):
+                    try:
+                        bad_rep, _ = u_sec.recvfrom(65536)
+                        return [f"packaged serve udp: second sender unexpectedly answered with {bad_rep!r}"]
+                    except socket.timeout:
+                        pass
+
+                u_pri.sendto(udp_pairs[1][0], ("127.0.0.1", uport))
+                got_u2, _ = u_pri.recvfrom(65536)
+                if got_u2 != udp_pairs[1][1]:
+                    return [f"packaged serve udp: exchange 2 mismatch: {got_u2!r}"]
+
+                u_pri.sendto(udp_pairs[2][0], ("127.0.0.1", uport))
+                time.sleep(0.05)
+                u_pri.sendto(udp_pairs[3][0], ("127.0.0.1", uport))
+                got_u3, _ = u_pri.recvfrom(65536)
+                got_u4, _ = u_pri.recvfrom(65536)
+                if got_u3 != b"111" or got_u4 != b"2222":
+                    return [f"packaged serve udp: boundary mismatch got={got_u3!r}, {got_u4!r}"]
+            rest_u, err_u = p_u.communicate(timeout=5.0)
+            du_objs, du_err = _parse_ndjson(rest_u, 1)
+            if (
+                p_u.returncode != 0
+                or du_err
+                or du_objs is None
+                or du_objs[0].get("exchanges_served") != len(udp_pairs)
+                or du_objs[0].get("ignored_other_sender_datagrams") != 2
+            ):
+                return [f"packaged serve udp: bad exit rc={p_u.returncode} err={du_err} out={rest_u!r} stderr={err_u!r}"]
+        finally:
+            if p_u.poll() is None:
+                p_u.kill()
+                p_u.wait(timeout=5)
     return errs
 
 

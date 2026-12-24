@@ -110,6 +110,7 @@ struct CliOptions {
     uint32_t timeout_ms{2000};
     bool has_timeout{false};
     std::string serve_tcp_addr;
+    std::string serve_udp_addr;
     bool serve_pty{false};
     bool has_probe{false};
     std::string probe_cidr;
@@ -287,6 +288,9 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--tcp") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing host:port argument for --tcp"; break; }
             opt.serve_tcp_addr = argv[++i];
+        } else if (a == "--udp") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing host:port argument for --udp"; break; }
+            opt.serve_udp_addr = argv[++i];
         } else if (a == "--pty") {
             opt.serve_pty = true;
         } else if (a == "--probe") {
@@ -340,7 +344,7 @@ void print_usage() {
               << "  scenario run                 Execute multi-interface reference scenario\n"
               << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
-              << "  serve <file> --tcp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP or POSIX PTY (NDJSON lines under --json)\n"
+              << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify [uri] [bad_uri]       Run Provider Conformance Kit across registered & plugin providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
@@ -1952,11 +1956,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto* stream = (*dev)->as_stream();
-        if (!stream) {
+        auto* dgram = stream ? nullptr : (*dev)->as_datagram();
+        if (!stream && !dgram) {
             (void)(*dev)->close();
             pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "record"; err["error"] = "Target URI does not expose a stream interface";
-            print_result(err, opt.json_output, "ERROR: Target URI does not expose a stream interface");
+            err["ok"] = false; err["command"] = "record"; err["error"] = "Target URI does not expose a stream or datagram interface";
+            print_result(err, opt.json_output, "ERROR: Target URI does not expose a stream or datagram interface");
             return 1;
         }
 
@@ -1968,20 +1973,49 @@ int main(int argc, char** argv) {
             const std::string& c = cmds[i];
             std::string corr = "cli-rec-" + std::to_string(i + 1);
             std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(c.data()), c.size());
-            auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
-            if (!wr || *wr != c.size()) {
-                (void)(*dev)->close();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "record";
-                err["error"] = wr ? "Short write during record" : wr.error().message;
-                print_result(err, opt.json_output, "ERROR: write failed during record");
-                return 1;
-            }
-            tx_bytes += *wr;
-            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
-                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
+            std::vector<uint8_t> rx;
+            if (stream) {
+                auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
+                if (!wr || *wr != c.size()) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "record";
+                    err["error"] = wr ? "Short write during record" : wr.error().message;
+                    print_result(err, opt.json_output, "ERROR: write failed during record");
+                    return 1;
+                }
+                tx_bytes += *wr;
+                recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
+                                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
 
-            auto rx = read_reply_bytes(stream, opt.timeout_ms);
+                rx = read_reply_bytes(stream, opt.timeout_ms);
+            } else {
+                auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
+                if (!wr || *wr != c.size()) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "record";
+                    err["error"] = wr ? "Short datagram send during record" : wr.error().message;
+                    print_result(err, opt.json_output, "ERROR: datagram send failed during record");
+                    return 1;
+                }
+                tx_bytes += *wr;
+                recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
+                                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
+
+                std::vector<std::byte> rx_buf(65536u);
+                auto rr = dgram->recv_from(rx_buf, pl::Deadline::from_ms(opt.timeout_ms));
+                if (!rr || rr->first == 0) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "record";
+                    err["error"] = rr ? ("Empty datagram reply for command index " + std::to_string(i + 1)) : rr.error().message;
+                    print_result(err, opt.json_output, "ERROR: empty/failed datagram reply during record");
+                    return 1;
+                }
+                rx.resize(rr->first);
+                std::memcpy(rx.data(), rx_buf.data(), rr->first);
+            }
             if (rx.empty()) {
                 (void)(*dev)->close();
                 pl::JsonValue err = pl::JsonValue::object();
@@ -2102,11 +2136,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         auto* stream = (*dev)->as_stream();
-        if (!stream) {
+        auto* dgram = stream ? nullptr : (*dev)->as_datagram();
+        if (!stream && !dgram) {
             (void)(*dev)->close();
             pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "replay"; err["error"] = "Replay target URI lacks stream interface";
-            print_result(err, opt.json_output, "ERROR: replay target lacks stream interface");
+            err["ok"] = false; err["command"] = "replay"; err["error"] = "Replay target URI lacks stream or datagram interface";
+            print_result(err, opt.json_output, "ERROR: replay target lacks stream or datagram interface");
             return 1;
         }
 
@@ -2116,17 +2151,43 @@ int main(int argc, char** argv) {
         for (const auto& [tx_e, rx_e] : pairs) {
             ++exchange_idx;
             std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(tx_e->payload.data()), tx_e->payload.size());
-            auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
-            if (!wr || *wr != tx_e->payload.size()) {
-                (void)(*dev)->close();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "replay";
-                err["error"] = wr ? "Short write during replay" : wr.error().message;
-                print_result(err, opt.json_output, "ERROR: write failed during replay");
-                return 1;
+            std::vector<uint8_t> live_rx;
+            if (stream) {
+                auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
+                if (!wr || *wr != tx_e->payload.size()) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "replay";
+                    err["error"] = wr ? "Short write during replay" : wr.error().message;
+                    print_result(err, opt.json_output, "ERROR: write failed during replay");
+                    return 1;
+                }
+                tx_bytes += *wr;
+                live_rx = read_reply_bytes(stream, opt.timeout_ms);
+            } else {
+                auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
+                if (!wr || *wr != tx_e->payload.size()) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "replay";
+                    err["error"] = wr ? "Short datagram send during replay" : wr.error().message;
+                    print_result(err, opt.json_output, "ERROR: datagram send failed during replay");
+                    return 1;
+                }
+                tx_bytes += *wr;
+                std::vector<std::byte> rx_buf(65536u);
+                auto rr = dgram->recv_from(rx_buf, pl::Deadline::from_ms(opt.timeout_ms));
+                if (!rr) {
+                    (void)(*dev)->close();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "replay";
+                    err["error"] = rr.error().message;
+                    print_result(err, opt.json_output, "ERROR: datagram receive failed during replay");
+                    return 1;
+                }
+                live_rx.resize(rr->first);
+                if (rr->first > 0) std::memcpy(live_rx.data(), rx_buf.data(), rr->first);
             }
-            tx_bytes += *wr;
-            auto live_rx = read_reply_bytes(stream, opt.timeout_ms);
             rx_bytes += live_rx.size();
             if (live_rx != rx_e->payload) {
                 (void)(*dev)->close();
@@ -2188,7 +2249,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 err["command"] = "serve";
-                err["error"] = "Usage: pl-cli serve <recording> (--tcp <host:port> | --pty)";
+                err["error"] = "Usage: pl-cli serve <recording> (--tcp <host:port> | --udp <host:port> | --pty)";
                 emit_serve_result(err, "");
             } else {
                 print_usage();
@@ -2196,13 +2257,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         const bool use_tcp = !opt.serve_tcp_addr.empty();
+        const bool use_udp = !opt.serve_udp_addr.empty();
         const bool use_pty = opt.serve_pty;
-        if (use_tcp == use_pty) {
+        const int mode_count = (use_tcp ? 1 : 0) + (use_udp ? 1 : 0) + (use_pty ? 1 : 0);
+        if (mode_count != 1) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false;
             err["command"] = "serve";
-            err["error"] = "Specify exactly one of --tcp <host:port> or --pty";
-            emit_serve_result(err, "ERROR: specify exactly one of --tcp <host:port> or --pty");
+            err["error"] = "Specify exactly one of --tcp <host:port>, --udp <host:port>, or --pty";
+            emit_serve_result(err, "ERROR: specify exactly one of --tcp <host:port>, --udp <host:port>, or --pty");
             return 2;
         }
         const std::string& in_path = opt.positional[1];
@@ -2245,30 +2308,32 @@ int main(int argc, char** argv) {
         uint32_t bind_net_ip = 0;
         uint16_t bind_port = 0;
         std::string bind_host;
-        if (use_tcp) {
-            auto colon = opt.serve_tcp_addr.rfind(':');
-            if (colon == std::string::npos || colon == 0 || colon + 1 >= opt.serve_tcp_addr.size()) {
+        if (use_tcp || use_udp) {
+            const std::string& bind_addr = use_udp ? opt.serve_udp_addr : opt.serve_tcp_addr;
+            const std::string flag_name = use_udp ? "--udp" : "--tcp";
+            auto colon = bind_addr.rfind(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= bind_addr.size()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid --tcp address (expected IPv4 <host:port>)";
-                emit_serve_result(err, "ERROR: invalid --tcp address (expected IPv4 <host:port>)");
+                err["error"] = "Invalid " + flag_name + " address (expected IPv4 <host:port>)";
+                emit_serve_result(err, "ERROR: invalid " + flag_name + " address (expected IPv4 <host:port>)");
                 return 2;
             }
-            bind_host = opt.serve_tcp_addr.substr(0, colon);
+            bind_host = bind_addr.substr(0, colon);
             uint32_t parsed_port = 0;
-            if (!parse_u32_strict(opt.serve_tcp_addr.substr(colon + 1).c_str(), parsed_port) || parsed_port > 65535u) {
+            if (!parse_u32_strict(bind_addr.substr(colon + 1).c_str(), parsed_port) || parsed_port > 65535u) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid --tcp port (expected 0..65535)";
-                emit_serve_result(err, "ERROR: invalid --tcp port (expected 0..65535)");
+                err["error"] = "Invalid " + flag_name + " port (expected 0..65535)";
+                emit_serve_result(err, "ERROR: invalid " + flag_name + " port (expected 0..65535)");
                 return 2;
             }
             bind_port = static_cast<uint16_t>(parsed_port);
             if (!pl::win_compat::parse_ipv4(bind_host, &bind_net_ip)) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid --tcp IPv4 host (expected dotted-quad loopback or RFC 5737)";
-                emit_serve_result(err, "ERROR: invalid --tcp IPv4 host");
+                err["error"] = "Invalid " + flag_name + " IPv4 host (expected dotted-quad loopback or RFC 5737)";
+                emit_serve_result(err, "ERROR: invalid " + flag_name + " IPv4 host");
                 return 2;
             }
             uint8_t ipb[4] = {};
@@ -2285,13 +2350,24 @@ int main(int argc, char** argv) {
                 emit_serve_result(err, "ERROR: refusing to bind non-loopback, non-RFC5737 address: " + bind_host);
                 return 2;
             }
+            if (use_udp) {
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    if (pairs[i].first->payload.size() > 65507u || pairs[i].second->payload.size() > 65507u) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["error"] = "Recording exchange " + std::to_string(i + 1) + " exceeds maximum UDP payload size (65507 bytes)";
+                        emit_serve_result(err, "ERROR: recording payload exceeds maximum UDP datagram size (65507 bytes)");
+                        return 2;
+                    }
+                }
+            }
         }
 #ifdef _WIN32
         if (use_pty) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve";
-            err["error"] = "--pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows";
-            emit_serve_result(err, "ERROR: --pty is supported on POSIX (Linux/macOS) only; use --tcp on Windows");
+            err["error"] = "--pty is supported on POSIX (Linux/macOS) only; use --tcp or --udp on Windows";
+            emit_serve_result(err, "ERROR: --pty is supported on POSIX (Linux/macOS) only; use --tcp or --udp on Windows");
             return 4;
         }
 #endif
@@ -2311,7 +2387,7 @@ int main(int argc, char** argv) {
                 rdy["event"] = "ready";
                 rdy["transport"] = transport;
                 rdy["endpoint"] = endpoint;
-                if (transport == "tcp") {
+                if (transport == "tcp" || transport == "udp") {
                     rdy["host"] = bind_host;
                     rdy["port"] = static_cast<int64_t>(actual_port);
                 } else {
@@ -2434,6 +2510,331 @@ int main(int argc, char** argv) {
                               "Serve PASSED (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " reply bytes)");
             return 0;
         };
+
+        if (use_udp) {
+#ifdef _WIN32
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "WSAStartup failed";
+                emit_serve_result(err, "ERROR: WSAStartup failed");
+                return 1;
+            }
+            SOCKET sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (sock == INVALID_SOCKET) {
+                WSACleanup();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "UDP socket() failed";
+                emit_serve_result(err, "ERROR: UDP socket() failed");
+                return 1;
+            }
+            auto close_udp = [&]() { ::closesocket(sock); WSACleanup(); };
+            BOOL yes = TRUE;
+            ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+            DWORD bytes_returned = 0;
+            BOOL new_behavior = FALSE;
+            (void)::WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
+                             nullptr, 0, &bytes_returned, nullptr, nullptr);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
+            addr.sin_port = htons(bind_port);
+            if (::bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                int werr = WSAGetLastError();
+                close_udp();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "UDP bind() failed on " + opt.serve_udp_addr + " (wsa=" + std::to_string(werr) + ")";
+                emit_serve_result(err, "ERROR: UDP bind() failed on " + opt.serve_udp_addr);
+                return 1;
+            }
+            sockaddr_in bound{};
+            int blen = sizeof(bound);
+            uint16_t actual_port = bind_port;
+            if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+                actual_port = ntohs(bound.sin_port);
+            }
+            u_long nonblock = 1;
+            if (::ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
+                close_udp();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "ioctlsocket(FIONBIO) failed";
+                emit_serve_result(err, "ERROR: ioctlsocket(FIONBIO) failed");
+                return 1;
+            }
+#else
+            int sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (sock < 0) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "UDP socket() failed";
+                emit_serve_result(err, "ERROR: UDP socket() failed");
+                return 1;
+            }
+            auto close_udp = [&]() { ::close(sock); };
+            int yes = 1;
+            ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
+            addr.sin_port = htons(bind_port);
+            if (::bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+                int e = errno;
+                close_udp();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve";
+                err["error"] = "UDP bind() failed on " + opt.serve_udp_addr + " (errno=" + std::to_string(e) + ")";
+                emit_serve_result(err, "ERROR: UDP bind() failed on " + opt.serve_udp_addr);
+                return 1;
+            }
+            sockaddr_in bound{};
+            socklen_t blen = sizeof(bound);
+            uint16_t actual_port = bind_port;
+            if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+                actual_port = ntohs(bound.sin_port);
+            }
+            int sflags = ::fcntl(sock, F_GETFL, 0);
+            if (sflags < 0 || ::fcntl(sock, F_SETFL, sflags | O_NONBLOCK) != 0) {
+                close_udp();
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) failed";
+                emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) failed");
+                return 1;
+            }
+#endif
+            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
+            emit_ready("udp", endpoint, actual_port);
+
+            bool has_peer = false;
+            sockaddr_in locked_peer{};
+            uint64_t ignored_other_sender = 0;
+            size_t tx_bytes = 0;
+            size_t rx_bytes = 0;
+            std::vector<uint8_t> dgram_buf(65536u);
+
+            for (size_t idx = 0; idx < pairs.size(); ++idx) {
+                const size_t exchange_idx = idx + 1u;
+                const auto& expected = pairs[idx].first->payload;
+                const auto& reply = pairs[idx].second->payload;
+                int received_len = -1;
+
+                while (true) {
+                    const int wait_ms = remaining_ms();
+                    if (wait_ms <= 0) {
+                        close_udp();
+                        if (!has_peer) {
+                            pl::JsonValue err = pl::JsonValue::object();
+                            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                            err["transport"] = "udp"; err["endpoint"] = endpoint;
+                            err["timed_out"] = true;
+                            err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                            err["error"] = "Timed out waiting for UDP client datagram";
+                            emit_serve_result(err, "ERROR: timed out waiting for UDP client datagram");
+                            return 1;
+                        }
+                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                                ", byte offset 0 (timed out waiting for datagram)";
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = "udp"; err["endpoint"] = endpoint;
+                        err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(0);
+                        err["expected_hex"] = bytes_to_hex_cli(expected);
+                        err["actual_hex"] = "";
+                        err["timed_out"] = true;
+                        err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                        err["error"] = msg;
+                        emit_serve_result(err, "ERROR: " + msg);
+                        return 3;
+                    }
+#ifdef _WIN32
+                    int pr = pl::win_compat::poll_socket_read(sock, wait_ms);
+                    if (pr == 0) continue;
+                    if (pr < 0) {
+                        close_udp();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = "udp"; err["endpoint"] = endpoint;
+                        err["error"] = "UDP poll read error";
+                        emit_serve_result(err, "ERROR: UDP poll read error");
+                        return 1;
+                    }
+                    sockaddr_in src{};
+                    int srclen = sizeof(src);
+                    int n = ::recvfrom(sock, reinterpret_cast<char*>(dgram_buf.data()),
+                                       static_cast<int>(dgram_buf.size()), 0,
+                                       reinterpret_cast<sockaddr*>(&src), &srclen);
+                    if (n == SOCKET_ERROR) {
+                        int werr = WSAGetLastError();
+                        if (werr == WSAEWOULDBLOCK || werr == WSAECONNRESET) continue;
+                        close_udp();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = "udp"; err["endpoint"] = endpoint;
+                        err["error"] = "UDP recvfrom() failed (wsa=" + std::to_string(werr) + ")";
+                        emit_serve_result(err, "ERROR: UDP recvfrom() failed");
+                        return 1;
+                    }
+#else
+                    struct pollfd pfd{};
+                    pfd.fd = sock;
+                    pfd.events = POLLIN;
+                    int pr = ::poll(&pfd, 1, wait_ms);
+                    if (pr == 0) continue;
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        close_udp();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = "udp"; err["endpoint"] = endpoint;
+                        err["error"] = "UDP poll read error";
+                        emit_serve_result(err, "ERROR: UDP poll read error");
+                        return 1;
+                    }
+                    sockaddr_in src{};
+                    socklen_t srclen = sizeof(src);
+                    ssize_t nr = ::recvfrom(sock, dgram_buf.data(), dgram_buf.size(), 0,
+                                            reinterpret_cast<sockaddr*>(&src), &srclen);
+                    if (nr < 0) {
+                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                        close_udp();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = "udp"; err["endpoint"] = endpoint;
+                        err["error"] = "UDP recvfrom() failed (errno=" + std::to_string(errno) + ")";
+                        emit_serve_result(err, "ERROR: UDP recvfrom() failed");
+                        return 1;
+                    }
+                    int n = static_cast<int>(nr);
+#endif
+                    if (!has_peer) {
+                        locked_peer = src;
+                        has_peer = true;
+                    } else if (src.sin_addr.s_addr != locked_peer.sin_addr.s_addr ||
+                               src.sin_port != locked_peer.sin_port) {
+                        // Lock to the first sender; ignore datagrams from any other sender without replying.
+                        ++ignored_other_sender;
+                        continue;
+                    }
+                    received_len = n;
+                    break;
+                }
+
+                const size_t recv_sz = static_cast<size_t>(received_len);
+                if (recv_sz != expected.size() ||
+                    (recv_sz > 0 && std::memcmp(dgram_buf.data(), expected.data(), recv_sz) != 0)) {
+                    size_t first_diff = 0;
+                    const size_t min_len = std::min(recv_sz, expected.size());
+                    while (first_diff < min_len && dgram_buf[first_diff] == expected[first_diff]) {
+                        ++first_diff;
+                    }
+                    std::vector<uint8_t> actual(dgram_buf.begin(), dgram_buf.begin() + static_cast<ptrdiff_t>(recv_sz));
+                    const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                            ", byte offset " + std::to_string(first_diff);
+                    close_udp();
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = "udp"; err["endpoint"] = endpoint;
+                    err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                    err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
+                    err["expected_hex"] = bytes_to_hex_cli(expected);
+                    err["actual_hex"] = bytes_to_hex_cli(actual);
+                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 3;
+                }
+                tx_bytes += recv_sz;
+
+                bool sent_ok = false;
+                bool send_timed_out = false;
+                while (true) {
+                    int rem = remaining_ms();
+                    if (rem <= 0) {
+                        send_timed_out = true;
+                        break;
+                    }
+#ifdef _WIN32
+                    int wr = pl::win_compat::poll_socket_write(sock, rem);
+                    if (wr == 0) {
+                        if (remaining_ms() > 0) continue;
+                        send_timed_out = true;
+                        break;
+                    }
+                    if (wr < 0) break;
+                    int sn = ::sendto(sock, reinterpret_cast<const char*>(reply.data()),
+                                      static_cast<int>(reply.size()), 0,
+                                      reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
+                    if (sn == SOCKET_ERROR) {
+                        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                        break;
+                    }
+                    sent_ok = (static_cast<size_t>(sn) == reply.size());
+                    break;
+#else
+                    struct pollfd wpfd{};
+                    wpfd.fd = sock;
+                    wpfd.events = POLLOUT;
+                    int wr = ::poll(&wpfd, 1, rem);
+                    if (wr == 0) {
+                        if (remaining_ms() > 0) continue;
+                        send_timed_out = true;
+                        break;
+                    }
+                    if (wr < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) break;
+                    ssize_t sn = ::sendto(sock, reply.data(), reply.size(), 0,
+                                          reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
+                    if (sn < 0) {
+                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                        break;
+                    }
+                    sent_ok = (static_cast<size_t>(sn) == reply.size());
+                    break;
+#endif
+                }
+                if (!sent_ok) {
+                    close_udp();
+                    const std::string msg = send_timed_out
+                        ? ("Timed out sending recorded UDP reply at exchange " + std::to_string(exchange_idx))
+                        : ("Failed to send recorded UDP reply at exchange " + std::to_string(exchange_idx));
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = "udp"; err["endpoint"] = endpoint;
+                    err["timed_out"] = send_timed_out;
+                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 1;
+                }
+                rx_bytes += reply.size();
+            }
+
+            close_udp();
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "serve";
+            out["event"] = "done";
+            out["file"] = in_path;
+            out["transport"] = "udp";
+            out["endpoint"] = endpoint;
+            out["exchanges_served"] = static_cast<int64_t>(pairs.size());
+            out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
+            out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
+            out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+            out["entries_sha256"] = loaded->entries_sha256;
+            out["payload_sha256"] = loaded->payload_sha256;
+            emit_serve_result(out,
+                              "Serve PASSED (udp, " + std::to_string(pairs.size()) + " exchanges, " +
+                                  std::to_string(rx_bytes) + " reply bytes, ignored_other=" +
+                                  std::to_string(ignored_other_sender) + ")");
+            return 0;
+        }
 
         if (use_tcp) {
 #ifdef _WIN32
