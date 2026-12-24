@@ -1765,11 +1765,13 @@ def _verify_packaged_plugin_kit(cli_path: Path, extract_dir: Path, platform: str
 
         proj_dir = tmp / "PeripheralLink-Provider-Kitdemo"
         src_cpp = proj_dir / "src" / "kitdemo_provider.cpp"
-        bld_dir = tmp / "build"
         if not src_cpp.is_file():
             return [f"plugin kit generator did not produce {src_cpp}"], 0
 
         def _build_kit(label: str) -> tuple[Path | None, str | None]:
+            bld_dir = tmp / f"build-{label}"
+            if bld_dir.exists():
+                shutil.rmtree(bld_dir)
             try:
                 cfg = subprocess.run(
                     ["cmake", "-S", str(proj_dir), "-B", str(bld_dir), f"-DCMAKE_PREFIX_PATH={extract_dir}"],
@@ -1859,6 +1861,12 @@ def _verify_packaged_plugin_kit(cli_path: Path, extract_dir: Path, platform: str
             lib_bad, b_bad_err = _build_kit("planted-violation")
             if b_bad_err or lib_bad is None:
                 return [b_bad_err or "plugin kit planted-violation rebuild failed"], 0
+            if lib_bad.resolve() == lib_path.resolve():
+                return [f"plugin kit planted-violation library path reused clean build: {lib_bad}"], 0
+            sha_clean = hashlib.sha256(lib_path.read_bytes()).hexdigest()
+            sha_bad = hashlib.sha256(lib_bad.read_bytes()).hexdigest()
+            if sha_bad == sha_clean:
+                return [f"plugin kit planted-violation binary identical to clean build (sha256={sha_clean})"], 0
 
             rc_b, j_b, detail_b = _run_cli_json(cli_path, extract_dir, ["--plugin", str(lib_bad), "--json", "verify"])
             if rc_b != 3 or j_b is None or j_b.get("ok") is not False:
