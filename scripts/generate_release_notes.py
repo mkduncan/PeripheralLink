@@ -203,6 +203,19 @@ def format_regressions(
     return "; ".join(items) + "."
 
 
+def format_ci_commit_desc(sha: str, ci_sha: str, ci_event: str, *, short: bool = False) -> str:
+    if ci_event in ("pull_request", "pull_request_target"):
+        ref = sha[:7] if short else sha
+        return f"PR run testing commit `{ref}` tree"
+    if ci_sha.lower() == sha.lower():
+        if short:
+            return f"exact commit `{sha[:7]}`"
+        return f"exact `main` commit `{sha}`"
+    if short:
+        return f"commit `{ci_sha[:7]}`, tree identical to `main` `{sha[:7]}`"
+    return f"commit `{ci_sha}`, tree identical to `main` `{sha}`"
+
+
 def run_self_test() -> int:
     # 1. Regression reporter must flag coverage drops and archive growth, never claim "None detected".
     reg_txt = format_regressions(
@@ -251,6 +264,14 @@ def run_self_test() -> int:
     except RuntimeError as exc:
         assert "2026-12-23" in str(exc) and "2026-12-22" in str(exc), exc
 
+    # 3. CI commit description labels PR runs accurately vs exact and same-tree non-PR runs.
+    pr_desc = format_ci_commit_desc("a" * 40, "b" * 40, "pull_request")
+    assert pr_desc == f"PR run testing commit `{'a' * 40}` tree", pr_desc
+    pr_short = format_ci_commit_desc("a" * 40, "b" * 40, "pull_request", short=True)
+    assert pr_short == f"PR run testing commit `{'a' * 7}` tree", pr_short
+    assert format_ci_commit_desc("a" * 40, "a" * 40, "push") == f"exact `main` commit `{'a' * 40}`"
+    assert "tree identical to `main`" in format_ci_commit_desc("a" * 40, "b" * 40, "push")
+
     print("GENERATE_RELEASE_NOTES_SELF_TEST_OK")
     return 0
 
@@ -263,6 +284,7 @@ def main() -> int:
     ap.add_argument("--tag", help="Release tag (e.g. v0.7.0)")
     ap.add_argument("--commit", help="Full git commit SHA")
     ap.add_argument("--ci-commit", default=None, help="Commit SHA of the green CI run (defaults to --commit; used when a same-tree PR run stands in)")
+    ap.add_argument("--ci-event", default="", help="GitHub Actions event name of the green CI run (e.g. push, pull_request)")
     ap.add_argument("--ci-url", help="Exact-commit green CI run URL")
     ap.add_argument("--out", help="Output markdown path")
     ap.add_argument("--sdk-repo", default="mkduncan/PeripheralLink", help="GitHub SDK repo owner/name")
@@ -287,6 +309,7 @@ def main() -> int:
     tag = args.tag.strip()
     sha = args.commit.strip()
     ci_sha = args.ci_commit.strip() if args.ci_commit else sha
+    ci_event = args.ci_event.strip()
     ci_url = args.ci_url.strip()
     if not ci_url:
         raise RuntimeError("Missing --ci-url")
@@ -421,16 +444,8 @@ def main() -> int:
     added_text = extract_added(changelog_txt, target_ver_str)
     added_block = f"### Added\n{added_text}\n\n" if added_text else ""
 
-    cov_commit_desc = (
-        f"exact commit `{sha[:7]}`"
-        if ci_sha.lower() == sha.lower()
-        else f"commit `{ci_sha[:7]}`, tree identical to `main` `{sha[:7]}`"
-    )
-    ci_commit_desc = (
-        f"exact `main` commit `{sha}`"
-        if ci_sha.lower() == sha.lower()
-        else f"commit `{ci_sha}`, tree identical to `main` `{sha}`"
-    )
+    cov_commit_desc = format_ci_commit_desc(sha, ci_sha, ci_event, short=True)
+    ci_commit_desc = format_ci_commit_desc(sha, ci_sha, ci_event, short=False)
 
     cov_line = (
         f"- **Merged Coverage ({cov_commit_desc}, {ci_url}):** "

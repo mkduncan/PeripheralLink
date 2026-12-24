@@ -97,6 +97,7 @@ jobs:
     outputs:
       ci_url: ${{ steps.gate.outputs.ci_url }}
       ci_commit: ${{ steps.gate.outputs.ci_commit }}
+      ci_event: ${{ steps.gate.outputs.ci_event }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,13 +117,15 @@ jobs:
           FOUND="$(grep '^found=' /tmp/same-tree.out | cut -d= -f2-)"
           CI_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
           CI_COMMIT="$(grep '^head_sha=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_EVENT="$(grep '^event=' /tmp/same-tree.out | cut -d= -f2-)"
           if [ "$FOUND" != "true" ] || [ -z "$CI_URL" ] || [ -z "$CI_COMMIT" ]; then
             echo "::error::Release gate blocked: no successful full ci.yml run with live coverage artifact matches tree of ${{ github.sha }}"
             exit 1
           fi
           echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
           echo "ci_commit=${CI_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT})"
+          echo "ci_event=${CI_EVENT}" >> "$GITHUB_OUTPUT"
+          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT}, event ${CI_EVENT})"
 
   build-package:
     name: Build & Package ${{ matrix.platform }}
@@ -830,6 +833,7 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             --commit "${GITHUB_SHA}" \
             --ci-commit "${{ needs.ci-gate.outputs.ci_commit }}" \
+            --ci-event "${{ needs.ci-gate.outputs.ci_event }}" \
             --ci-url "${CI_URL}" \
             --out /tmp/release-notes.md \
             --sdk-repo "${{ github.repository }}" \
