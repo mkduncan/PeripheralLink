@@ -18,6 +18,8 @@ Download a prebuilt release archive, verify its SHA-256 checksum, unpack it, and
 PL_VERSION="${PL_VERSION:-0.8.0}"
 if [ "$(uname -s)" = "Darwin" ]; then
   PL_PLATFORM="macos-arm64"
+elif [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+  PL_PLATFORM="linux-arm64"
 else
   PL_PLATFORM="linux-x64"
 fi
