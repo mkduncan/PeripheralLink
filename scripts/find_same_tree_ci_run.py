@@ -203,13 +203,15 @@ def find_same_tree_run(
 
     if exact_runs_fetcher is not None:
         exact_runs = exact_runs_fetcher(repo, workflow, target_commit)
-        # The newest finished run on the commit itself decides: an older or same-tree success does not hide its failure.
+        # The run on the commit itself that started last decides: an older or same-tree success does not hide its
+        # failure. A re-run keeps its ID and gets a new start time.
         own_runs = [
             r
             for r in exact_runs
             if str(r.get("event") or "") not in PR_EVENTS and str(r.get("id") or "") != str(current_run_id)
         ]
-        if own_runs and max(own_runs, key=lambda r: int(r["id"])).get("conclusion") != "success":
+        latest = max(own_runs, key=lambda r: (str(r.get("run_started_at") or ""), int(r["id"])), default=None)
+        if latest is not None and latest.get("conclusion") != "success":
             return None, target_tree
         found = _check_runs(exact_runs)
         if found is not None:
@@ -493,14 +495,19 @@ def run_self_test() -> int:
         )
         assert m12 is None, f"expected the run of fork {fork} rejected, got {m12}"
 
-    # 13. The newest finished run on the commit itself decides
-    def own(rid: int, conclusion: str) -> dict:
-        return {"id": rid, "event": "push", "conclusion": conclusion, "head_sha": "main_sha", "html_url": ""}
+    # 13. The run on the commit itself that started last decides
+    def own(rid: int, conclusion: str, hour: int = 10) -> dict:
+        return {
+            "id": rid, "event": "push", "conclusion": conclusion, "head_sha": "main_sha", "html_url": "",
+            "run_started_at": f"2026-01-01T{hour}:00:00Z",
+        }
 
     for label, runs, expected in (
         ("later failure", [own(802, "failure"), own(801, "success")], None),
         ("later cancellation", [own(803, "cancelled"), own(801, "success")], None),
         ("later success", [own(804, "success"), own(802, "failure")], "804"),
+        ("older run repeated later, green", [own(802, "failure"), own(801, "success", 11)], "801"),
+        ("older run repeated later, red", [own(802, "success"), own(801, "failure", 11)], None),
         ("own failure, same tree elsewhere", [own(805, "failure")], None),
         ("no run on the commit, same tree elsewhere", [], "101"),
     ):
