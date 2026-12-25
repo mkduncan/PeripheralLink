@@ -2994,12 +2994,13 @@ int main(int argc, char** argv) {
             }
 
             // The last reply can be lost too: answer that request again until the client has been quiet for a second.
+            // If a fault held the reply back, the client has nothing yet and may ask again up to the deadline.
             constexpr std::chrono::milliseconds kFinalRepeatWindow{1000};
             auto quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
             while (true) {
                 const auto quiet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                           quiet_at - std::chrono::steady_clock::now()).count();
-                const int wait_ms = std::min(remaining_ms(), static_cast<int>(quiet_ms));
+                const int wait_ms = answered.back() ? std::min(remaining_ms(), static_cast<int>(quiet_ms)) : remaining_ms();
                 if (wait_ms <= 0) break;
                 sockaddr_in src{};
                 const RecvResult got = receive_datagram(wait_ms, src);

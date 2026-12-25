@@ -915,6 +915,18 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
 
         done = run(["--fault", "packet_loss", "--max-activations", "1"], gives_up, complete=False, served=2, shown=["packet_loss"])
         assert done["repeated_requests_answered"] == 0, done
+
+        # The last reply can be lost too. The client may wait longer than a second before it asks again.
+        last = tmp / "faults-udp-last.jsonl"
+        write_verified_pairs_recording(last, FAULT_PAIRS[:1])
+
+        def last_lost_once(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1, wait_s=2.0) == []
+            assert b"".join(c.ask(FAULT_PAIRS[0][0], len(replies[0]))) == replies[0]
+
+        rc, done = run_with_faults(cli_exe, last, "udp", ["--fault", "packet_loss", "--max-activations", "1"], last_lost_once)
+        assert rc == 0 and done["complete"] is True and done["exchanges_served"] == 1, (rc, done)
+        assert done["repeated_requests_answered"] == 1, done
         refused = "partial_read"
     else:
         def pieces(c: FaultClient) -> None:
