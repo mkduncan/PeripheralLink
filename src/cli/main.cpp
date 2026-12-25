@@ -377,7 +377,10 @@ void print_usage() {
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "                               The PTY is raw as with record --proxy\n"
               << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
-              << "                               until Ctrl+C or for <n> clients; --timeout then limits how long a client is silent\n"
+              << "                               until Ctrl+C or for <n> clients; --timeout then limits each wait for more of a\n"
+              << "                               request, or for the client to take more of a reply, not the whole session.\n"
+              << "                               What the system has buffered counts as taken: if a client reads a large\n"
+              << "                               reply slowly, --timeout has to be longer than the reading takes\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
               << "                               delayed_completion, malformed_frame, truncated_reply; over TCP and PTY also\n"
               << "                               partial_read and surprise_removal, over UDP packet_loss (tune them with\n"
@@ -2810,11 +2813,13 @@ int main(int argc, char** argv) {
             faults.injector.add_rule(std::move(rule));
         }
 
-        // One client: the time limits the whole session. With --loop it starts again with every client and every
-        // answered request, so it limits how long a client is silent.
+        // One client: the time limits the whole session. With --loop it starts again with every client, every exchange,
+        // and whatever part of a request arrives or of a reply the client takes, so it limits each wait for the next part.
+        // What the system has buffered of a reply counts as taken.
         auto deadline_end = Clock::now() + std::chrono::milliseconds(serve_timeout_ms);
         auto renew_deadline = [&]() {
             if (opt.loop) deadline_end = Clock::now() + std::chrono::milliseconds(serve_timeout_ms);
+            return deadline_end;
         };
         auto remaining_ms = [&]() -> int {
             auto now = Clock::now();
@@ -3023,6 +3028,7 @@ int main(int argc, char** argv) {
                             return emit_mismatch(err, msg);
                         }
                     }
+                    renew_deadline();
                 }
                 tx_bytes += received.size();
 
@@ -3364,7 +3370,7 @@ int main(int argc, char** argv) {
                 const int rc = serve_exchanges(
                     [&](uint8_t* buf, size_t max_len, Clock::time_point until) { return receive_some(cli, buf, max_len, until); },
                     [&](const uint8_t* data, size_t len) -> bool {
-                        const Sent sent = send_all(cli, data, len, deadline_end);
+                        const Sent sent = send_all(cli, data, len, deadline_end, renew_deadline);
                         write_timed_out = sent == Sent::TimedOut;
                         return sent == Sent::All;
                     },
@@ -3473,6 +3479,7 @@ int main(int argc, char** argv) {
                         const ssize_t n = ::write(mfd, data + off, len - off);
                         if (n > 0) {
                             off += static_cast<size_t>(n);
+                            renew_deadline();
                         } else if (n == 0 || !try_again(errno)) {
                             client_left = true;
                             break;

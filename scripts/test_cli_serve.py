@@ -28,6 +28,9 @@ Verifies:
    is refused before a port opens.
 10. Serves twenty clients one after another with `--loop` over TCP, UDP, and
     (POSIX) PTY, and goes on after a client that fails, leaves, or saw a fault.
+    A client that sends a request in pieces (TCP, POSIX PTY) or reads a long
+    reply slowly (POSIX PTY) is served as long as each pause is shorter than
+    `--timeout`.
 """
 from __future__ import annotations
 
@@ -1021,6 +1024,111 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
 
+# A client that goes on for three times the limit, with pauses of a tenth of it.
+SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES = 1500, 0.15, 32
+
+
+def test_request_in_pieces(cli_exe: str, tmp: Path, transport: str) -> None:
+    """With `--loop`, `--timeout` limits each pause within a request, not how long the request takes."""
+    timeout_ms, gap_s, pieces = SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES
+    request, reply = bytes(range(256)) * 2, b"STORED\r\n"
+    rec = tmp / f"loop-pieces-{transport}.jsonl"
+    write_verified_pairs_recording(rec, [(request, reply), (b"BYE\r\n", b"CLOSED\r\n")])
+    size = len(request) // pieces
+
+    def send(client: FaultClient, data: bytes) -> None:
+        if transport == "pty":
+            assert os.write(client.fd, data) == len(data)
+        else:
+            client.sock.sendall(data)
+
+    def ask_all(client: FaultClient, first: bytes) -> None:
+        assert b"".join(client.ask(first, len(reply), wait_s=5.0)) == reply, transport
+        assert b"".join(client.ask(b"BYE\r\n", 8, wait_s=5.0)) == b"CLOSED\r\n", transport
+
+    with LoopServer(cli_exe, rec, transport, "--count", "4", timeout_ms=timeout_ms) as server:
+        # A request that takes three times the limit, in pieces with short gaps. The next client is served too.
+        steady = FaultClient(server.ready)
+        began = time.monotonic()
+        for n in range(pieces - 1):
+            send(steady, request[n * size:(n + 1) * size])
+            time.sleep(gap_s)
+        assert time.monotonic() - began >= 3 * timeout_ms / 1000
+        ask_all(steady, request[(pieces - 1) * size:])
+        steady.close()
+        quick = FaultClient(server.ready)
+        ask_all(quick, request)
+        quick.close()
+        assert [(l["client"], l["ok"]) for l in (server.next_line(), server.next_line())] == [(1, True), (2, True)], transport
+        # A client that stops in the middle of the request is reported once it has been silent for the limit.
+        stopped = FaultClient(server.ready)
+        for n in range(5):
+            time.sleep(gap_s if n else 0)
+            send(stopped, request[n * size:(n + 1) * size])
+        silent_since = time.monotonic()
+        failed = server.next_line()
+        silent_s = time.monotonic() - silent_since
+        stopped.close()
+        assert failed["ok"] is False and failed["timed_out"] is True, (transport, failed)
+        assert (failed["mismatch_exchange"], failed["mismatch_byte_offset"]) == (1, 5 * size), (transport, failed)
+        assert timeout_ms / 1000 - 0.2 <= silent_s <= timeout_ms / 1000 + 2.0, (transport, silent_s)
+        time.sleep(0.2)
+        last = FaultClient(server.ready)
+        ask_all(last, request)
+        last.close()
+        rc, lines, summary = server.finish()
+        assert rc == 3 and [(l["client"], l["ok"]) for l in lines] == [(4, True)], (transport, rc, lines)
+        assert summary["clients_complete"] == 3, (transport, summary)
+
+    # Without --loop the limit is one for the whole session, however steadily the client sends.
+    where = ["--pty"] if transport == "pty" else ["--tcp", "127.0.0.1:0"]
+    proc = subprocess.Popen([cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), *where],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        steady = FaultClient(parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0])
+        for n in range(pieces):
+            if proc.poll() is not None:
+                break
+            try:
+                send(steady, request[n * size:(n + 1) * size])
+            except OSError:
+                break  # the device has just gone
+            time.sleep(gap_s)
+        rest, stderr = proc.communicate(timeout=5)
+        steady.close()
+        ended = parse_ndjson_lines(rest, expected_count=1)[0]
+        assert proc.returncode == 3 and ended["timed_out"] is True, (transport, proc.returncode, ended, stderr)
+        assert ended["mismatch_exchange"] == 1 and ended["mismatch_byte_offset"] < len(request), (transport, ended)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_terminal_reply_read_slowly(cli_exe: str, tmp: Path) -> None:
+    """With `--loop`, a long reply that a terminal client reads slowly arrives whole: a terminal buffers only a few KB of it."""
+    long_reply = bytes(range(256)) * 800
+    rec = tmp / "loop-slow-pty.jsonl"
+    write_verified_pairs_recording(rec, [(b"DUMP", long_reply), (b"BYE", b"ok")])
+    with LoopServer(cli_exe, rec, "pty", "--count", "1", timeout_ms=SLOW_TIMEOUT_MS) as server:
+        slow = FaultClient(server.ready)
+        assert slow.ask(b"DUMP", 0) == []
+        began = time.monotonic()
+        got = bytearray()
+        while len(got) < len(long_reply):
+            piece = read_fd_exact(slow.fd, min(len(long_reply) // SLOW_PIECES, len(long_reply) - len(got)))
+            if not piece:
+                break
+            got += piece
+            time.sleep(SLOW_GAP_S)
+        assert bytes(got) == long_reply, (len(got), len(long_reply))
+        assert time.monotonic() - began >= 3 * SLOW_TIMEOUT_MS / 1000
+        assert b"".join(slow.ask(b"BYE", 2, wait_s=5.0)) == b"ok"
+        slow.close()
+        rc, lines, summary = server.finish()
+        assert rc == 0 and summary["clients_complete"] == 1, (rc, lines, summary)
+
+
 def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
     pairs = [
         (b"ID?\r\n", b"LOOP-DEVICE\r\n"),
@@ -1277,9 +1385,12 @@ def main() -> int:
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:
             test_serve_loop(cli_exe, tmp, transport)
+            if transport != "udp":
+                test_request_in_pieces(cli_exe, tmp, transport)
         faults_ok += f" loop_clients={LOOP_CLIENTS} loop_transports={','.join(fault_transports)}"
         if os.name == "posix":
             test_terminal_clients_at_once(cli_exe, tmp)
+            test_terminal_reply_read_slowly(cli_exe, tmp)
             test_pty_happy_and_slow_final_reply(cli_exe, rec_path, pairs, final_delay_s=0.0)
             test_pty_happy_and_slow_final_reply(cli_exe, nonsim_rec, nonsim_pairs, final_delay_s=2.1)
             test_pty_stalled_client_timeout(cli_exe, tmp)

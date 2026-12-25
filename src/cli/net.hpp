@@ -347,7 +347,8 @@ inline void reset_on_close(socket_t s) {
 
 enum class Sent { All, TimedOut, Failed };
 
-[[nodiscard]] inline Sent send_all(socket_t s, const uint8_t* data, size_t size, Clock::time_point until) {
+/* Sends everything. Whenever the other side has taken more, progressed() gives the new time limit. */
+[[nodiscard]] inline Sent send_all(socket_t s, const uint8_t* data, size_t size, Clock::time_point until, auto&& progressed) {
 #ifdef MSG_NOSIGNAL
     constexpr int kFlags = MSG_NOSIGNAL;
 #else
@@ -359,6 +360,7 @@ enum class Sent { All, TimedOut, Failed };
         const auto n = ::send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(std::min<size_t>(size - off, 65536u)), kFlags);
         if (n > 0) {
             off += static_cast<size_t>(n);
+            until = progressed();
         } else if (n == 0 || !try_again(socket_error())) {
             return Sent::Failed;
         }
