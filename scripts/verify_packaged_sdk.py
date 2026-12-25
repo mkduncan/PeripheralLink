@@ -13,7 +13,8 @@ Verify an unpacked PeripheralLink SDK release archive by running the packaged
   7. UDP `--peer` non-peer refusal (exit 2, 0 bytes leaked) + `?accept_any_peer=1` opt-in
   8. RFC 2217 record & replay using unpacked plugin archive (`--plugin-archive`)
   9. `serve --loop`: twenty clients one after another over TCP, UDP, and (POSIX) PTY
- 10. Packaged `pl-mcp-server`, Java JNI, and standalone C++/C `find_package` consumers
+ 10. `record --proxy`: an independent program and device exchange 1,000 requests unchanged, and `serve` then answers the program
+ 11. Packaged `pl-mcp-server`, Java JNI, and standalone C++/C `find_package` consumers
 
 Also provides `--self-test` to confirm clean archives pass while missing or
 corrupt archives fail.
@@ -39,6 +40,7 @@ import time
 import zipfile
 from pathlib import Path
 
+import test_cli_record_proxy
 import test_cli_serve
 
 REQUIRED_PROFILES = (
@@ -1726,7 +1728,7 @@ def verify_archive(
         if errs:
             return False, errs
 
-        errs.extend(_verify_packaged_serve_loop(cli_path, platform))
+        errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
         if errs:
             return False, errs
 
@@ -1976,7 +1978,7 @@ def verify_tools_archive(
 
         errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
         if not errs:
-            errs.extend(_verify_packaged_serve_loop(cli_path, platform))
+            errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
         if errs:
             return False, errs
 
@@ -2492,8 +2494,8 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
     return errs
 
 
-def _verify_packaged_serve_loop(cli_path: Path, platform: str) -> list[str]:
-    """The packaged `serve --loop` answers twenty clients in turn, run from a directory outside any checkout."""
+def _verify_packaged_serve_loop_and_proxy(cli_path: Path, platform: str) -> list[str]:
+    """Runs the acceptance tests of `serve --loop` and `record --proxy` with the packaged CLI, outside any checkout."""
     transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
     start_dir = os.getcwd()
     with tempfile.TemporaryDirectory(prefix="pl_pkg_loop_") as td:
@@ -2501,13 +2503,19 @@ def _verify_packaged_serve_loop(cli_path: Path, platform: str) -> list[str]:
         try:
             for transport in transports:
                 test_cli_serve.test_serve_loop(str(cli_path), Path(td), transport)
+                test_cli_record_proxy.test_unchanged_and_served(str(cli_path), Path(td), transport)
         except (AssertionError, OSError, subprocess.TimeoutExpired) as exc:
-            return [f"packaged serve --loop: {exc!r}"]
+            return [f"packaged serve --loop or record --proxy: {exc!r}"]
         finally:
             os.chdir(start_dir)
     print(
         f"PACKAGED_SERVE_LOOP_OK platform={platform} transports={','.join(transports)} "
         f"clients_in_turn={test_cli_serve.LOOP_CLIENTS} every_reply=true",
+        flush=True,
+    )
+    print(
+        f"PACKAGED_RECORD_PROXY_OK platform={platform} transports={','.join(transports)} "
+        f"requests={test_cli_record_proxy.REQUESTS} unchanged=true served_same_program=true",
         flush=True,
     )
     return []
@@ -2897,7 +2905,7 @@ def main() -> int:
         f"PACKAGED_ARCHIVE_VERIFY_OK platform={args.platform} "
         "profiles=4 simulator_ok=true tcp_oracle_ok=true cli_tcp_roundtrip_ok=true "
         "record_replay_ok=true faults_23_ok=true replay_mismatch_ok=true "
-        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true serve_recording_ok=true serve_loop_ok=true "
+        "udp_peer_refusal_ok=true rfc2217_record_replay_ok=true named_virtual_ok=true serve_recording_ok=true serve_loop_ok=true record_proxy_ok=true "
         f"plugin_kit_ok=true mcp_tools_list_ok=true jni_load_ok=true cmake_cpp_ok=true cmake_c_ok=true{win_extra}"
     )
     return 0
