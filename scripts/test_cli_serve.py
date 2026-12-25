@@ -966,6 +966,7 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
 
 
 LOOP_CLIENTS = 20
+SHORT_CLIENTS = 300
 
 
 class LoopServer:
@@ -1003,6 +1004,21 @@ class LoopServer:
         lines = parse_ndjson_lines(rest)
         assert lines[-1]["event"] == "loop_done", (lines[-1], stderr)
         return self.proc.returncode, lines[:-1], lines[-1]
+
+
+def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
+    """A terminal client keeps its request when it comes while the device still clears up after the one before it."""
+    request, reply = b"ID?\r\n", b"LOOP-DEVICE\r\n"
+    rec = tmp / "loop-short.jsonl"
+    write_verified_pairs_recording(rec, [(request, reply)])
+    with LoopServer(cli_exe, rec, "pty", "--count", str(SHORT_CLIENTS)) as server:
+        for n in range(1, SHORT_CLIENTS + 1):  # macOS once lost one request in fifty
+            client = FaultClient(server.ready)
+            got = b"".join(client.ask(request, len(reply), wait_s=5.0))
+            client.close()
+            assert got == reply, (n, got)
+        rc, _, summary = server.finish()
+        assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
 
 def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
@@ -1263,6 +1279,7 @@ def main() -> int:
             test_serve_loop(cli_exe, tmp, transport)
         faults_ok += f" loop_clients={LOOP_CLIENTS} loop_transports={','.join(fault_transports)}"
         if os.name == "posix":
+            test_terminal_clients_at_once(cli_exe, tmp)
             test_pty_happy_and_slow_final_reply(cli_exe, rec_path, pairs, final_delay_s=0.0)
             test_pty_happy_and_slow_final_reply(cli_exe, nonsim_rec, nonsim_pairs, final_delay_s=2.1)
             test_pty_stalled_client_timeout(cli_exe, tmp)
