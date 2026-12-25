@@ -1094,6 +1094,19 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         rc, lines, summary = server.finish()
         assert rc == 1 and lines[0]["timed_out"] is True and summary["clients_complete"] == 0, (transport, rc, lines, summary)
 
+    if transport == "tcp":
+        # Results that nobody reads do not pile up without limit. Each of these has 100 KB of hexadecimal text.
+        big = tmp / "loop-big.jsonl"
+        write_verified_pairs_recording(big, [(b"X" * 50_000, b"ok")])
+        with LoopServer(cli_exe, big, transport, "--count", "30") as server:
+            for _ in range(30):
+                client = FaultClient(server.ready)
+                assert client.ask(b"?", 1) == []
+                client.close()
+            rc, lines, summary = server.finish()
+            assert rc == 3 and summary["clients"] == 30 and 0 < len(lines) < 30, (rc, len(lines), summary)
+            assert [l["client"] for l in lines] == list(range(1, len(lines) + 1)), "the first results are kept"
+            assert len(lines) + summary["results_dropped"] == 30, (len(lines), summary)
     if transport == "udp":
         # A client that starts again on the same port gets the recording from the start.
         with LoopServer(cli_exe, rec, transport, "--count", "2") as server:
