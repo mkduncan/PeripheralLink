@@ -466,16 +466,27 @@ public:
             std::lock_guard lk(mu_);
             done_ = true;
         }
-        changed_.notify_one();
+        changed_.notify_all();
         if (thread_.joinable()) thread_.join();
+    }
+
+    /* Waits until all is printed. False if nobody has read for two seconds: the thread then hangs in its write. */
+    [[nodiscard]] bool finish() {
+        std::unique_lock lk(mu_);
+        while (printed_ < accepted_) {
+            const size_t before = printed_;
+            if (!changed_.wait_for(lk, std::chrono::seconds(2), [&] { return printed_ != before; })) return false;
+        }
+        return true;
     }
 
     void print(std::string line) {
         {
             std::lock_guard lk(mu_);
             lines_.push_back(std::move(line));
+            ++accepted_;
         }
-        changed_.notify_one();
+        changed_.notify_all();
         if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
     }
 
@@ -490,12 +501,16 @@ private:
             lk.unlock();
             std::cout << line << "\n" << std::flush;
             lk.lock();
+            ++printed_;
+            changed_.notify_all();
         }
     }
 
     std::mutex mu_;
     std::condition_variable changed_;
     std::deque<std::string> lines_;
+    size_t accepted_{0};
+    size_t printed_{0};
     bool done_{false};
     std::thread thread_;
 };
@@ -2591,8 +2606,8 @@ int main(int argc, char** argv) {
         };
 
         auto wait_before_reply = [&](uint32_t delay_ms) {
-            const int wait_ms = static_cast<int>(std::min<int64_t>(delay_ms, remaining_ms()));
-            if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            const auto until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(delay_ms));
+            while (!stop_requested() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(wait_slice_ms(until)));
         };
 
         size_t clients_complete = 0;
@@ -2665,6 +2680,8 @@ int main(int argc, char** argv) {
             if (faults.active()) out["faults_shown"] = static_cast<int64_t>(faults_shown);
             emit_serve_result(out, "Serve ENDED (" + serve_transport + ", " + std::to_string(clients) + " clients, " +
                                        std::to_string(clients_complete) + " got every reply)");
+            // A write into a full pipe cannot be interrupted. The rest of the output is lost, the exit code is not.
+            if (!loop_results.finish()) std::_Exit(worst);
             return worst;
         };
         auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {

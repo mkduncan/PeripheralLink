@@ -156,21 +156,23 @@ inline void set_option(socket_t s, int level, int name, const T& value) {
 
 enum class Ready { Yes, No, Error };
 
-/* Waits until the socket can be read (or written), the time is up, or Ctrl+C is pressed. */
-[[nodiscard]] inline Ready wait_socket(socket_t s, bool to_write, Clock::time_point until) {
-    while (!stop_requested()) {
-        const int slice_ms = wait_slice_ms(until);
+/* Looks once whether the socket can be read (or written), for at most the given time. */
+[[nodiscard]] inline Ready poll_socket(socket_t s, bool to_write, int wait_ms) {
 #ifdef _WIN32
-        const int r = to_write ? pl::win_compat::poll_socket_write(s, slice_ms) : pl::win_compat::poll_socket_read(s, slice_ms);
-        if (r < 0) return Ready::Error;
-        if (r > 0) return Ready::Yes;
+    const int r = to_write ? pl::win_compat::poll_socket_write(s, wait_ms) : pl::win_compat::poll_socket_read(s, wait_ms);
+    return r < 0 ? Ready::Error : r > 0 ? Ready::Yes : Ready::No;
 #else
-        struct pollfd pfd{s, static_cast<short>(to_write ? POLLOUT : POLLIN), 0};
-        const int r = ::poll(&pfd, 1, slice_ms);
-        if (r < 0 && errno != EINTR) return Ready::Error;
-        if (r > 0) return to_write && !(pfd.revents & POLLOUT) ? Ready::Error : Ready::Yes;
+    struct pollfd pfd{s, static_cast<short>(to_write ? POLLOUT : POLLIN), 0};
+    const int r = ::poll(&pfd, 1, wait_ms);
+    if (r <= 0) return r == 0 || errno == EINTR ? Ready::No : Ready::Error;
+    return to_write && !(pfd.revents & POLLOUT) ? Ready::Error : Ready::Yes;
 #endif
-        if (Clock::now() >= until) return Ready::No;
+}
+
+/* Waits until the socket can be read (or written). No means that the time is up, even if it could be, or that Ctrl+C was pressed. */
+[[nodiscard]] inline Ready wait_socket(socket_t s, bool to_write, Clock::time_point until) {
+    while (!stop_requested() && Clock::now() < until) {
+        if (const Ready ready = poll_socket(s, to_write, wait_slice_ms(until)); ready != Ready::No) return ready;
     }
     return Ready::No;
 }

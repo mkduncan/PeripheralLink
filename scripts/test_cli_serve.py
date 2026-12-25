@@ -1040,6 +1040,12 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             (n, "done", len(pairs)) for n in range(1, LOOP_CLIENTS + 1)
         ], (transport, lines)
 
+    # It also ends when nobody reads what it prints.
+    with LoopServer(cli_exe, rec, transport, "--count", str(LOOP_CLIENTS)) as server:
+        for _ in range(LOOP_CLIENTS):
+            session(server)
+        assert server.proc.wait(timeout=15) == 0, transport
+
     # The device waits for its next client longer than a client may be silent. Ctrl+C ends it.
     with LoopServer(cli_exe, rec, transport, timeout_ms=400) as server:
         for n in (1, 2):
@@ -1078,6 +1084,15 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         rc, lines, summary = server.finish()
         assert rc == 0 and summary["faults_shown"] == 1, (transport, rc, summary)
         assert [(l["client"], l["complete"], len(l["fault_activations"])) for l in lines] == [(1, False, 1), (2, True, 0)], (transport, lines)
+
+    # A reply that is late by more than the time limit is not sent.
+    late = ("--count", "1", "--fault", "delayed_completion", "--delay-ms", "5000")
+    with LoopServer(cli_exe, rec, transport, *late, timeout_ms=600) as server:
+        client = FaultClient(server.ready)
+        assert client.ask(pairs[0][0], 1, wait_s=3.0 if transport != "udp" else 1.5) == [], transport
+        client.close()
+        rc, lines, summary = server.finish()
+        assert rc == 1 and lines[0]["timed_out"] is True and summary["clients_complete"] == 0, (transport, rc, lines, summary)
 
     if transport == "udp":
         # A client that starts again on the same port gets the recording from the start.
