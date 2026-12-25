@@ -1,0 +1,45 @@
+name: Proof (temporary, not for main)
+
+on:
+  push:
+    branches: [ 'proof/pty-next-client' ]
+
+permissions:
+  contents: read
+
+jobs:
+  pty-next-client:
+    name: Terminal clients without a pause (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - name: Before the repair
+        uses: actions/checkout@v4
+        with:
+          ref: db3987b79f39ef284cd6e2c075e23a8e03049fe5
+          path: before
+      - name: With the repair
+        uses: actions/checkout@v4
+        with:
+          ref: 946ed1d1c34223733cb8ed6f4c375351509ea2fa
+          path: after
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: 8bb74238532795fb55e602a442074c77f0585664
+          path: PeripheralLink-Contract
+      - name: Build both versions of pl-cli
+        run: |
+          set -euo pipefail
+          sw_vers
+          for v in before after; do
+            git -C "$v" log -1 --format="$v: %H %s"
+            cmake -S "$v" -B "build-$v" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+              -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > "$v.log" 2>&1 || { tail -30 "$v.log"; exit 1; }
+            cmake --build "build-$v" --parallel 4 --target pl-cli >> "$v.log" 2>&1 || { tail -40 "$v.log"; exit 1; }
+          done
+      - name: Let clients follow each other
+        run: python3 -u proof/proof/pty_next_client.py after/scripts 1000 4 before="$PWD/build-before/pl-cli" after="$PWD/build-after/pl-cli"
