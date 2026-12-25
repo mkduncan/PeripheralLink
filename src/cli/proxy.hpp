@@ -276,7 +276,7 @@ struct ProxyEnd {
  * expected to speak next: at the device after a request, otherwise at the program. So a question and its answer pass
  * without delay, and neither side can block the other for more than a few milliseconds.
  */
-inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& log, uint32_t idle_timeout_ms) {
+inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& log, uint32_t timeout_ms, uint32_t idle_timeout_ms) {
     constexpr uint32_t kWaitMs = 5;
     constexpr size_t kMaxQueued = 256u * 1024u;
     constexpr std::chrono::seconds kLastWords{1};
@@ -304,6 +304,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     bool device_open = true;
     bool last_was_device = false;
     auto last_traffic = Clock::now();
+    auto last_moved = last_traffic;
     auto looked_at_device = last_traffic;
 
     while (!stop_requested()) {
@@ -338,6 +339,11 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
             if (!device_open) return {"device", ""};
             if (!program_open && quiet >= kLastWords) return {"program", ""};
             if (idle_timeout_ms > 0 && quiet >= std::chrono::milliseconds(idle_timeout_ms)) return {"idle", ""};
+        } else if (const uint32_t limit = program_open && device_open ? idle_timeout_ms : timeout_ms;
+                   limit > 0 && Clock::now() - last_moved >= std::chrono::milliseconds(limit)) {
+            // Data is left over for a side that has stopped reading. It may never read again.
+            return {!program_open ? "program" : !device_open ? "device" : "idle",
+                    to_device.parts.empty() ? "The program stopped reading the device's data" : "The device stopped reading the program's data"};
         }
         if (log.full()) return {"full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)"};
 
@@ -382,6 +388,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 next = Next::Program;
             }
         }
+        if (moved) last_moved = Clock::now();
         // Simulated devices answer at once that they have nothing.
         if (!moved && Clock::now() - pass_began < std::chrono::milliseconds(1)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

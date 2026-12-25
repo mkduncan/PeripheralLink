@@ -375,6 +375,35 @@ def test_both_directions_at_once(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
+    """--idle-timeout-ms also ends a recording in which one side stays connected and no longer reads."""
+    data = bytes(32 * 1024 * 1024)  # more than all socket buffers on the way hold
+
+    def push(channel: Channel) -> None:
+        try:
+            channel.send(data)
+        except OSError:
+            pass  # the recording has ended
+
+    for silent in ("device", "program"):
+        rec = tmp / f"stalled-{silent}.jsonl"
+        over = threading.Event()
+        device = Device("tcp", push if silent == "program" else lambda _channel: over.wait(60))
+        try:
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0", "--idle-timeout-ms", "1000") as proxy:
+                channel = open_channel(proxy.ready)
+                if silent == "device":
+                    threading.Thread(target=push, args=(channel,), daemon=True).start()
+                rc, done = proxy.finish()
+            assert rc == 1 and done["ended_by"] == "idle", (silent, rc, done)
+            assert done["error"].startswith(f"The {silent} stopped reading"), (silent, done)
+            assert 0 < done["tx_bytes"] + done["rx_bytes"] < len(data) and rec.exists(), (silent, done)
+        finally:
+            over.set()
+            channel.close()
+            device.close()
+
+
 def test_ctrl_c_and_credentials(cli_exe: str, tmp: Path) -> None:
     login = frame(b"password=example")
     for keep in (False, True):
@@ -435,6 +464,7 @@ def main() -> int:
         test_free_conversation(cli_exe, tmp)
         test_udp_replies(cli_exe, tmp)
         test_both_directions_at_once(cli_exe, tmp)
+        test_side_that_stops_reading(cli_exe, tmp)
         test_ctrl_c_and_credentials(cli_exe, tmp)
         test_refusals(cli_exe, tmp)
     print(f"CLI_RECORD_PROXY_OK transports={','.join(transports)} requests={REQUESTS} unchanged=true served_same_program=true replayed=true")

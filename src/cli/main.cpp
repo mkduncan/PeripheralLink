@@ -2351,7 +2351,7 @@ int main(int argc, char** argv) {
             }
 
             ProxyLog log(recorder, rv.is_named ? rv.name : uri, uri, device.keeps_datagrams());
-            const ProxyEnd end = run_proxy(*program, device, log, opt.idle_timeout_ms);
+            const ProxyEnd end = run_proxy(*program, device, log, opt.timeout_ms, opt.idle_timeout_ms);
             log.finish_turn();
             if (end.by != "program") program->finish();
             (void)(*dev)->close();
