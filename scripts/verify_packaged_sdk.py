@@ -520,7 +520,7 @@ def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,PKG-RFC2217,0.9.0\r\n"
+        return "PL-REF-LP1,PKG-RFC2217,0.10.0\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val
@@ -2026,7 +2026,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "tcp:127.0.0.1:9100",
             "profile_id": "custom-bulk-test",
             "sim_seed": 0,
-            "sdk_version": "0.9.0",
+            "sdk_version": "0.10.0",
         }
         e_tx = {
             "seq": 1,
@@ -2400,7 +2400,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "udp:127.0.0.1:9100",
             "profile_id": "pkg-udp-test",
             "sim_seed": 0,
-            "sdk_version": "0.9.0",
+            "sdk_version": "0.10.0",
         }
         u_lines = [json.dumps(u_hdr, separators=(",", ":"))]
         u_ph = hashlib.sha256()

@@ -63,7 +63,7 @@ def _handle_command(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,REAL-RECORD-REPLAY,0.9.0\r\n"
+        return "PL-REF-LP1,REAL-RECORD-REPLAY,0.10.0\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val

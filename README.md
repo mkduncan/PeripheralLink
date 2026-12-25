@@ -1,8 +1,8 @@
-# PeripheralLink (`v0.9.0`)
+# PeripheralLink (`v0.10.0`)
 
 **Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
 
-> **Status:** Pre-1.0 engineering preview (`v0.9.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
+> **Status:** Pre-1.0 engineering preview (`v0.10.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
 > **USB Test Identifiers:** Virtual USB profiles and models use [pid.codes](https://pid.codes/1209/0001/) private test IDs (`VID 0x1209`, `PID 0x0001`-`0x000F`). These are **for private testing only, are not unique, and must not be redistributed on physical hardware**.
 
 ---
@@ -15,7 +15,7 @@ Download a prebuilt release archive, verify its SHA-256 checksum, unpack it, and
 
 <!-- pl-quickstart:bash -->
 ```bash
-PL_VERSION="${PL_VERSION:-0.9.0}"
+PL_VERSION="${PL_VERSION:-0.10.0}"
 if [ "$(uname -s)" = "Darwin" ]; then
   PL_PLATFORM="macos-arm64"
 elif [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
@@ -45,7 +45,7 @@ tar -xzf "${PL_ARCHIVE}" -C pl-sdk
 
 <!-- pl-quickstart:powershell -->
 ```powershell
-$ver = "0.9.0"
+$ver = "0.10.0"
 $baseUrl = if ($env:PL_RELEASE_URL) { $env:PL_RELEASE_URL } else { "https://github.com/mkduncan/PeripheralLink/releases/download/v$ver" }
 $archive = if ($env:PL_ARCHIVE_NAME) { $env:PL_ARCHIVE_NAME } else { "peripherallink-v$ver-windows-x64.zip" }
 
@@ -73,18 +73,40 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 - **vcpkg** (C++ and C, built from source with your own compiler and settings):
 
   ```bash
-  curl -fsSLO https://github.com/mkduncan/PeripheralLink/releases/download/v0.9.0/peripherallink-v0.9.0-vcpkg-ports.tar.gz
+  curl -fsSLO https://github.com/mkduncan/PeripheralLink/releases/download/v0.10.0/peripherallink-v0.10.0-vcpkg-ports.tar.gz
   mkdir overlay-ports
-  tar -xzf peripherallink-v0.9.0-vcpkg-ports.tar.gz -C overlay-ports
+  tar -xzf peripherallink-v0.10.0-vcpkg-ports.tar.gz -C overlay-ports
   vcpkg install peripherallink --overlay-ports=overlay-ports
   ```
 
   The C++ example below then builds without any other setting.
-- **Java**: one file, `peripherallink-v0.9.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
+- **Java**: one file, `peripherallink-v0.10.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
+
+### A Recorded Device in Place of the Real One
+
+Record what your own program and its device say to each other. The program connects to `127.0.0.1:9200` instead of the device; every byte passes on unchanged:
+
+```bash
+pl-cli record session.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
+```
+
+From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
+
+```bash
+pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop
+```
+
+To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
+
+```bash
+pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
+```
+
+Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port.
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
-On Windows, the full archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting; a smaller tools-only archive (`peripherallink-v0.9.0-windows-x64-tools.zip`, `< 5.87 MB`) ships only `pl-cli.exe`, `pl-mcp-server.exe`, and the Java JNI library (`peripherallink_jni.dll` + Java sources). On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring). If you use `vcpkg`, download `peripherallink-v0.9.0-vcpkg-ports.tar.gz`, unpack it, run `vcpkg install peripherallink --overlay-ports=<dir>`, and configure the C++ project below with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake`.
+On Windows, the full archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting; a smaller tools-only archive (`peripherallink-v0.10.0-windows-x64-tools.zip`, `< 5.87 MB`) ships only `pl-cli.exe`, `pl-mcp-server.exe`, and the Java JNI library (`peripherallink_jni.dll` + Java sources). On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring). If you use `vcpkg`, download `peripherallink-v0.10.0-vcpkg-ports.tar.gz`, unpack it, run `vcpkg install peripherallink --overlay-ports=<dir>`, and configure the C++ project below with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake`.
 
 `CMakeLists.txt`:
 <!-- pl-example:cpp-cmake -->
@@ -197,7 +219,7 @@ if (Test-Path .\build\Release\pl_c_consumer.exe) { .\build\Release\pl_c_consumer
 
 ### Java Example (JNI)
 
-For zero-config usage without extracting platform libraries manually, download the standalone multi-platform jar `peripherallink-v0.9.0.jar` (embeds `windows-x64`, `linux-x64`, `linux-arm64`, and `macos-arm64` native libraries under `META-INF/native/<os>-<arch>/`), omit `PeripheralLink.loadNativeLibrary(...)`, and run with only `-cp peripherallink-v0.9.0.jar`. The example below uses the native library unpacked from a platform archive:
+For zero-config usage without extracting platform libraries manually, download the standalone multi-platform jar `peripherallink-v0.10.0.jar` (embeds `windows-x64`, `linux-x64`, `linux-arm64`, and `macos-arm64` native libraries under `META-INF/native/<os>-<arch>/`), omit `PeripheralLink.loadNativeLibrary(...)`, and run with only `-cp peripherallink-v0.10.0.jar`. The example below uses the native library unpacked from a platform archive:
 
 `QuickstartJava.java`:
 <!-- pl-example:java-src -->
@@ -266,7 +288,7 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 | **Bluetooth** (`bt:`, `ble:`) | Native Linux Classic RFCOMM/L2CAP over `AF_BLUETOOTH` (`HCIGETDEVINFO`, non-blocking timeouts, `std::stop_token` cancellation); simulated Classic SPP and BLE `IGattAttribute` + BLE Wi-Fi Provisioning Service (`7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3`) | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V3 (Linux RFCOMM/L2CAP over `hci_vhci` in KVM CI)** / **V1 (Win/macOS & BLE simulated)** | Native Classic RFCOMM and L2CAP sockets pass in KVM against `hci_vhci` + `btvirt` (reported as `V3`, `unverified` otherwise). Native BLE GATT, SDP, and Windows/macOS Bluetooth remain simulated (`V1`). |
 | **Wi-Fi** (`wifi:`) | Native Linux `nl80211` over `AF_NETLINK` (discovery, status, scan; association refused by default; opt-in `allow_explicit_associate` via ephemeral `wpa_supplicant`); SDK UDP `bind_interface` (`SO_BINDTODEVICE` on Linux); native Windows `wlanapi.dll` enumeration only | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V4 (Linux `nl80211` + SDK UDP over `mac80211_hwsim` in KVM CI)** / **V1 (Win/macOS simulated)** | Passes in KVM against `mac80211_hwsim` (`V4`, `unverified` otherwise). Native Windows `wlanapi` lists adapters only (`unverified`); macOS CoreWLAN remains unimplemented. |
 | **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.4` (`0d43bb2`, `51254430301`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`. |
-| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location & SHA-256 verification, `record --proxy` for another program's traffic with its device (after `0.9.0`), `serve <recording>` over loopback/RFC 5737 TCP, UDP, and POSIX PTY, with `--loop` for one client after another and `--fault <name>` for a device that stays silent, answers late or wrongly, or disappears (both after `0.9.0`), `--plugin <lib> verify`, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), plugin author's kit (`scripts/new_provider.py`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS) plus standalone multi-platform `peripherallink-<tag>.jar` (zero-config `-cp`), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`/`arm64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives (plus `peripherallink-v0.9.0-windows-x64-tools.zip` under `5.87 MB` for Windows tools only, `peripherallink-v0.9.0-linux-arm64.tar.gz`, `peripherallink-v0.9.0-vcpkg-ports.tar.gz` for `vcpkg install peripherallink --overlay-ports=...`, and `peripherallink-v0.9.0.jar`) and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`. |
+| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location & SHA-256 verification, `record --proxy` for another program's traffic with its device, `serve <recording>` over loopback/RFC 5737 TCP, UDP, and POSIX PTY, with `--loop` for one client after another and `--fault <name>` for a device that stays silent, answers late or wrongly, or disappears, `--plugin <lib> verify`, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), plugin author's kit (`scripts/new_provider.py`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS) plus standalone multi-platform `peripherallink-<tag>.jar` (zero-config `-cp`), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`/`arm64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives (plus `peripherallink-v0.10.0-windows-x64-tools.zip` under `5.87 MB` for Windows tools only, `peripherallink-v0.10.0-linux-arm64.tar.gz`, `peripherallink-v0.10.0-vcpkg-ports.tar.gz` for `vcpkg install peripherallink --overlay-ports=...`, and `peripherallink-v0.10.0.jar`) and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`. |
 
 See [`inventory/interface-inventory.csv`](inventory/interface-inventory.csv), [`inventory/interface-inventory.json`](inventory/interface-inventory.json), [`verification/traceability-matrix.md`](verification/traceability-matrix.md), and [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for the complete item-by-item breakdown.
 

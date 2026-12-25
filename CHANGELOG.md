@@ -4,6 +4,8 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
 ### Changed behaviour
 - **`pl-cli serve` and `pl-cli replay` accept every recorded conversation (`src/cli/main.cpp`):** an exchange is now a request and all that the device sent before the next one. A recording may begin with data from the device, hold a request without a reply, or several reply datagrams to one request; such files were refused before with "Expected alternating Tx/Rx pairs". `serve --udp` refuses a recording that begins with data from the device, because it has no address to send it to, and `serve --pty --loop` refuses it because nothing tells when the next client is there.
 - **`pl-cli replay` reads a reply to its recorded end (`src/cli/main.cpp`):** it stopped at the first line end, after 100 ms of silence, or when `--timeout` had passed since the request, and then reported a mismatch for a correct reply that holds a line end, pauses, or takes long. `--timeout` now limits each pause. A reply that differs is reported as before. If the recording ends with a request without a reply, `replay` waits for `--timeout` and reports a reply that comes.
@@ -16,6 +18,10 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **`TrafficRecorder::record` takes an optional timestamp (`include/pl/recorder.hpp`).**
 - **`pl-cli serve --fault <name>` (`src/cli/main.cpp`, `scripts/test_cli_serve.py`):** a recorded device can misbehave, so that a client's error handling can be tested without the device. Over TCP, UDP, and PTY it can stay silent (`accept_never_reply`), answer late (`delayed_completion`), or send a corrupted, malformed, or truncated reply; over TCP and PTY it can send a reply in pieces (`partial_read`) or disappear (`surprise_removal`); over UDP it can lose replies (`packet_loss`). `--max-activations 1` shows a fault once. The final line reports each fault shown and whether every exchange was answered.
 - **`pl-cli serve --loop` (`src/cli/main.cpp`, `src/cli/net.hpp`, `scripts/test_cli_serve.py`, `scripts/verify_packaged_sdk.py`):** a recorded device answers one client after another, each from the start of the recording, until Ctrl+C or for `--count <n>` clients. TCP clients that come early wait for their turn. A UDP client gives way to the next one when it is done or has been quiet for a second. A client that sends an unknown request or leaves too early is reported, and the next one is served; the exit code is `0` only if no client failed. The device goes on answering, and ends when told to, even if nobody reads what it prints; of the unread results it keeps 1 MiB and counts the rest as `results_dropped`. `--timeout` limits how long a client may be silent, not how long the device waits for one. With `--fault <name> --max-activations 1` the first client meets the fault and the next one does not; `surprise_removal` over `--pty` is refused, because a removed port does not come back under the same name.
+
+### Changed
+- **Version bump & `v0.9.0` baselines:** Bumped version `0.9.0 -> 0.10.0` across `CMakeLists.txt`, `pl_sdk_version()`, `src/core/registry.cpp`, MCP server, Studio GUI, built-in providers, the vcpkg port, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.10.x`), `docs/specs/build-and-release.md`, `README.md`, and tests; updated the CI check of published release notes and the ABI compatibility baseline to `v0.9.0`.
+- **`README.md`:** Shows how to record a program with its device and let the recording take the device's place.
 
 ## [0.9.0] - 2026-12-25
 

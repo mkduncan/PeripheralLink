@@ -203,14 +203,14 @@ def run_self_test() -> int:
         natives = parse_native_specs([f"linux-x64={fake_linux}", f"windows-x64={fake_win}"])
         jar1 = tmp / "a.jar"
         jar2 = tmp / "b.jar"
-        build_jar(repo_root, jar1, natives, version="0.9.0", javac=javac_bin)
-        build_jar(repo_root, jar2, natives, version="0.9.0", javac=javac_bin)
+        build_jar(repo_root, jar1, natives, version="0.10.0", javac=javac_bin)
+        build_jar(repo_root, jar2, natives, version="0.10.0", javac=javac_bin)
         assert jar1.read_bytes() == jar2.read_bytes(), "JAR build is not byte-for-byte deterministic"
         with zipfile.ZipFile(jar1, "r") as zf:
             names = zf.namelist()
             assert names[0] == "META-INF/MANIFEST.MF", names[:3]
             mf = zf.read("META-INF/MANIFEST.MF").decode("utf-8")
-            assert "Implementation-Version: 0.9.0" in mf, mf
+            assert "Implementation-Version: 0.10.0" in mf, mf
             assert "Automatic-Module-Name: io.github.mkduncan.peripherallink" in mf, mf
             assert "META-INF/LICENSE" in names
             assert "META-INF/native/linux-x64/libperipherallink_jni.so" in names
