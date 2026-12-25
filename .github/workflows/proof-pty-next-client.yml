@@ -19,12 +19,12 @@ jobs:
       - name: Before the repair
         uses: actions/checkout@v4
         with:
-          ref: db3987b79f39ef284cd6e2c075e23a8e03049fe5
+          ref: ae0ae7dc3e32067fd6bfaaa98a1eb8abfb1394a1
           path: before
       - name: With the repair
         uses: actions/checkout@v4
         with:
-          ref: ae0ae7dc3e32067fd6bfaaa98a1eb8abfb1394a1
+          ref: 3d98047685637bb02edf1aa27aac1e4c8abd1a4b
           path: after
       - uses: actions/checkout@v4
         with:
@@ -41,23 +41,26 @@ jobs:
               -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > "$v.log" 2>&1 || { tail -30 "$v.log"; exit 1; }
             cmake --build "build-$v" --parallel 4 --target pl-cli >> "$v.log" 2>&1 || { tail -40 "$v.log"; exit 1; }
           done
-      - name: The new check, five times with each version
+      - name: The checks of the terminal mode, three times with each version
         run: |
           set -uo pipefail
-          for v in before after before after before after before after before after; do
+          for v in before after before after before after; do
             PYTHONPATH=after/scripts python3 - "$v" <<'PY' || exit 1
           import sys, tempfile, time
           from pathlib import Path
-          import test_cli_serve as t
-          began, name = time.monotonic(), sys.argv[1]
-          try:
-              t.test_terminal_clients_at_once(str(Path(f"build-{name}/pl-cli").resolve()), Path(tempfile.mkdtemp()))
-              result = "passed"
-          except AssertionError as e:
-              result = f"FAILED {str(e)[:80]}"
-          print(f"CHECK {name}: {result} seconds={time.monotonic() - began:.1f}", flush=True)
-          if name == "after" and result != "passed":
-              sys.exit(1)
+          import test_cli_record_proxy as t
+          name, bad = sys.argv[1], False
+          for check in (t.test_free_conversation, t.test_terminal_program_that_only_listens, t.test_terminal_modes):
+              began = time.monotonic()
+              try:
+                  check(str(Path(f"build-{name}/pl-cli").resolve()), Path(tempfile.mkdtemp()))
+                  result = "passed"
+              except Exception as e:
+                  result, bad = f"FAILED {type(e).__name__} {str(e)[:300]}", True
+              print(f"CHECK {name}: {check.__name__}: {result} seconds={time.monotonic() - began:.1f}", flush=True)
+          sys.stdout.flush()
+          import os
+          os._exit(1 if bad and name == "after" else 0)
           PY
           done
       - name: The complete command tests with the repair
