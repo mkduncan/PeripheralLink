@@ -133,7 +133,7 @@ def find_same_tree_run(
     if exact_runs_fetcher is None and use_default_exact:
         exact_runs_fetcher = lambda r, wf, sha: list(
             _gh_api_json(
-                f"repos/{r}/actions/workflows/{wf}/runs?head_sha={sha}&status=success&per_page=30"
+                f"repos/{r}/actions/workflows/{wf}/runs?head_sha={sha}&status=completed&per_page=30"
             ).get("workflow_runs", [])
         )
     if page_fetcher is None and runs_fetcher is None:
@@ -167,6 +167,9 @@ def find_same_tree_run(
                 continue
             event = str(run.get("event") or "")
             if event in PR_EVENTS:
+                # A fork may edit the workflow and name its jobs as it likes, so only this repository's branches count.
+                if str((run.get("head_repository") or {}).get("full_name") or "").lower() != repo.lower():
+                    continue
                 jobs = jobs_fetcher(repo, int(rid))
                 recorded = extract_recorded_trees(jobs)
                 if recorded != {target_tree}:
@@ -199,7 +202,18 @@ def find_same_tree_run(
         return None
 
     if exact_runs_fetcher is not None:
-        found = _check_runs(exact_runs_fetcher(repo, workflow, target_commit))
+        exact_runs = exact_runs_fetcher(repo, workflow, target_commit)
+        # The run on the commit itself that started last decides: an older or same-tree success does not hide its
+        # failure. A re-run keeps its ID and gets a new start time.
+        own_runs = [
+            r
+            for r in exact_runs
+            if str(r.get("event") or "") not in PR_EVENTS and str(r.get("id") or "") != str(current_run_id)
+        ]
+        latest = max(own_runs, key=lambda r: (str(r.get("run_started_at") or ""), int(r["id"])), default=None)
+        if latest is not None and latest.get("conclusion") != "success":
+            return None, target_tree
+        found = _check_runs(exact_runs)
         if found is not None:
             return found, target_tree
 
@@ -394,6 +408,7 @@ def run_self_test() -> int:
     ]
     pr_behind_run = {
         "id": 701, "event": "pull_request", "conclusion": "success",
+        "head_repository": {"full_name": "o/r"},
         "head_sha": "pr_behind", "html_url": "https://example/701",
     }
     m8_ok, _ = find_same_tree_run(
@@ -419,6 +434,7 @@ def run_self_test() -> int:
     # 9. pull_request run with NO [tree=...] tag rejected even when tree(head_sha) == target_tree
     pr_untagged_run = {
         "id": 702, "event": "pull_request", "conclusion": "success",
+        "head_repository": {"full_name": "o/r"},
         "head_sha": "main_merge", "html_url": "https://example/702",
     }
     m9, _ = find_same_tree_run(
@@ -466,6 +482,47 @@ def run_self_test() -> int:
         artifacts_fetcher=af_live,
     )
     assert m11 is None, f"expected conflicting tree tags rejected, got {m11}"
+
+    # 12. A run of a fork's pull request is rejected, also when the fork has been deleted
+    for fork in ({"full_name": "stranger/r"}, None):
+        m12, _ = find_same_tree_run(
+            "o/r", "main_merge",
+            require_coverage_artifact=True,
+            tree_fetcher=pr_tf,
+            runs_fetcher=lambda _r, _w, fk=fork: [dict(pr_behind_run, head_repository=fk)],
+            jobs_fetcher=lambda _r, _id: pr_merge_jobs,
+            artifacts_fetcher=af_live,
+        )
+        assert m12 is None, f"expected the run of fork {fork} rejected, got {m12}"
+
+    # 13. The run on the commit itself that started last decides
+    def own(rid: int, conclusion: str, hour: int = 10) -> dict:
+        return {
+            "id": rid, "event": "push", "conclusion": conclusion, "head_sha": "main_sha", "html_url": "",
+            "run_started_at": f"2026-01-01T{hour}:00:00Z",
+        }
+
+    for label, runs, expected in (
+        ("later failure", [own(802, "failure"), own(801, "success")], None),
+        ("later cancellation", [own(803, "cancelled"), own(801, "success")], None),
+        ("later success", [own(804, "success"), own(802, "failure")], "804"),
+        ("older run repeated later, green", [own(802, "failure"), own(801, "success", 11)], "801"),
+        ("older run repeated later, red", [own(802, "success"), own(801, "failure", 11)], None),
+        ("own failure, same tree elsewhere", [own(805, "failure")], None),
+        ("no run on the commit, same tree elsewhere", [], "101"),
+    ):
+        m13, _ = find_same_tree_run(
+            "o/r", "main_sha",
+            require_coverage_artifact=True,
+            tree_fetcher=tf,
+            exact_runs_fetcher=lambda _r, _w, _s, rs=runs: rs,
+            page_fetcher=lambda _r, _w, _p: [
+                {"id": 101, "conclusion": "success", "head_sha": "pr_full_sha", "html_url": ""}
+            ],
+            jobs_fetcher=lambda _r, _id: full_jobs,
+            artifacts_fetcher=af_live,
+        )
+        assert (m13 or {}).get("id") == expected, f"{label}: expected {expected}, got {m13}"
 
     print("FIND_SAME_TREE_CI_RUN_SELF_TEST_OK")
     return 0

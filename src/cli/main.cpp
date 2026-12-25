@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -75,6 +76,7 @@ struct CliOptions {
     std::string fault_state_path;
     std::string virtual_state_path;
     std::string fault_file_path;
+    std::vector<std::string> serve_faults;
     std::string target_device{"*"};
     std::string target_transport{"*"};
     std::string rule_id;
@@ -179,6 +181,9 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--virtual-state") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --virtual-state"; break; }
             opt.virtual_state_path = argv[++i];
+        } else if (a == "--fault") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --fault"; break; }
+            opt.serve_faults.emplace_back(argv[++i]);
         } else if (a == "--fault-file") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --fault-file"; break; }
             opt.fault_file_path = argv[++i];
@@ -345,6 +350,10 @@ void print_usage() {
               << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
+              << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
+              << "                               delayed_completion, malformed_frame, truncated_reply; over TCP and PTY also\n"
+              << "                               partial_read and surprise_removal, over UDP packet_loss (tune them with\n"
+              << "                               --delay-ms, --limit-bytes, --max-activations, --probability-ppm)\n"
               << "  benchmark [iters]            Run reproducible request/response latency benchmark\n"
               << "  verify [uri] [bad_uri]       Run Provider Conformance Kit across registered & plugin providers\n"
               << "  doctor                       Check host capabilities, profiles, and diagnostics\n\n"
@@ -540,6 +549,71 @@ static pl::JsonValue activations_to_json(const pl::FaultInjector& fi) {
     }
     return arr;
 }
+
+/* What `serve --fault <name>` shows the client. Every fault acts on the reply to a request of the recording. */
+struct ServeFaults {
+    enum class Answer { Send, NoReply, Disconnect };
+    struct Delivery {
+        uint32_t delay_ms{0};
+        size_t piece_bytes{0}; /* 0: the reply in one piece */
+    };
+
+    pl::FaultInjector injector;
+    bool silent{false};
+
+    static bool supports(std::string_view transport, pl::FaultKind kind) {
+        switch (kind) {
+            case pl::FaultKind::AcceptNeverReply:
+            case pl::FaultKind::ByteCorruption:
+            case pl::FaultKind::DelayedCompletion:
+            case pl::FaultKind::MalformedFrame:
+            case pl::FaultKind::TruncatedReply:
+                return true;
+            case pl::FaultKind::PacketLoss:
+                return transport == "udp";
+            case pl::FaultKind::PartialRead:
+            case pl::FaultKind::SurpriseRemoval:
+                return transport != "udp";
+            default:
+                return false;
+        }
+    }
+
+    [[nodiscard]] bool active() const { return !injector.rules().empty(); }
+    [[nodiscard]] bool shown() const { return !injector.activations().empty(); }
+
+    /* Turns the recorded reply into what the client gets. */
+    Answer answer(std::string_view transport, std::vector<uint8_t>& reply, Delivery& delivery) {
+        pl::FaultRule rule;
+        const auto fires = [&](pl::FaultKind kind) {
+            return injector.check_and_fire(kind, "*", transport, 0, &rule, "serve");
+        };
+        if (silent) return Answer::NoReply;
+        if (fires(pl::FaultKind::SurpriseRemoval)) return Answer::Disconnect;
+        if (fires(pl::FaultKind::AcceptNeverReply)) {
+            silent = true;
+            return Answer::NoReply;
+        }
+        if (fires(pl::FaultKind::PacketLoss)) return Answer::NoReply;
+        if (fires(pl::FaultKind::DelayedCompletion)) delivery.delay_ms = rule.delay_ms > 0 ? rule.delay_ms : 100u;
+        if (fires(pl::FaultKind::MalformedFrame)) {
+            static constexpr std::string_view kBadFrame = "MALFORMED_FRAME:BAD_CRC\r\n";
+            reply.assign(kBadFrame.begin(), kBadFrame.end());
+        }
+        if (!reply.empty() && fires(pl::FaultKind::ByteCorruption)) {
+            const auto text = std::find_if(reply.begin(), reply.end(), [](uint8_t b) { return b != '\r' && b != '\n'; });
+            *(text != reply.end() ? text : reply.begin()) ^= 0x01u;
+        }
+        if (!reply.empty() && fires(pl::FaultKind::TruncatedReply)) {
+            const size_t keep = rule.limit_bytes > 0 ? rule.limit_bytes : reply.size() / 2u;
+            reply.resize(std::min(keep, reply.size() - 1u));
+        }
+        if (fires(pl::FaultKind::PartialRead)) {
+            delivery.piece_bytes = rule.limit_bytes > 0 ? rule.limit_bytes : std::max<size_t>(1u, reply.size() / 16u);
+        }
+        return Answer::Send;
+    }
+};
 
 static bool read_text_file(const std::string& path, std::string& out) {
     std::ifstream f(path, std::ios::binary);
@@ -2372,6 +2446,36 @@ int main(int argc, char** argv) {
         }
 #endif
 
+        const std::string serve_transport = use_udp ? "udp" : (use_tcp ? "tcp" : "pty");
+        ServeFaults faults;
+        for (const std::string& name : opt.serve_faults) {
+            const ScenarioSpec* spec = find_scenario_by_name(name);
+            if (!spec || !ServeFaults::supports(serve_transport, spec->kind)) {
+                std::string msg = spec ? "Fault '" + name + "' cannot be shown over " + serve_transport
+                                       : "Unknown fault '" + name + "'";
+                msg += "; choose from:";
+                for (const auto& s : kScenarios) {
+                    if (ServeFaults::supports(serve_transport, s.kind)) msg += " " + std::string(s.name);
+                }
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                if (spec) err["error_code"] = "UNSUPPORTED";
+                err["error"] = msg;
+                emit_serve_result(err, "ERROR: " + msg);
+                return spec ? 4 : 2;
+            }
+            pl::FaultRule rule;
+            rule.rule_id = name;
+            rule.target_device = "*";
+            rule.target_transport = "*";
+            rule.kind = spec->kind;
+            if (opt.has_probability_ppm) rule.probability_ppm = opt.probability_ppm;
+            if (opt.has_delay_ms) rule.delay_ms = opt.delay_ms;
+            if (opt.has_limit_bytes) rule.limit_bytes = opt.limit_bytes;
+            if (opt.has_max_activations) rule.max_activations = opt.max_activations;
+            faults.injector.add_rule(std::move(rule));
+        }
+
         auto deadline_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(serve_timeout_ms);
         auto remaining_ms = [&]() -> int {
             auto now = std::chrono::steady_clock::now();
@@ -2401,19 +2505,62 @@ int main(int argc, char** argv) {
             }
         };
 
+        auto wait_before_reply = [&](uint32_t delay_ms) {
+            const int wait_ms = static_cast<int>(std::min<int64_t>(delay_ms, remaining_ms()));
+            if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        };
+
+        /* Once the client has seen a fault it may leave at any point; that ends the session without an error. */
+        auto emit_done = [&](pl::JsonValue& out, const std::string& endpoint, size_t served, size_t tx_bytes, size_t rx_bytes) -> int {
+            out["ok"] = true;
+            out["command"] = "serve";
+            out["event"] = "done";
+            out["file"] = in_path;
+            out["transport"] = serve_transport;
+            out["endpoint"] = endpoint;
+            out["exchanges_served"] = static_cast<int64_t>(served);
+            out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
+            out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
+            out["entries_sha256"] = loaded->entries_sha256;
+            out["payload_sha256"] = loaded->payload_sha256;
+            std::string summary = "Serve PASSED (" + serve_transport + ", " + std::to_string(served) + " exchanges, " +
+                                  std::to_string(rx_bytes) + " reply bytes)";
+            if (faults.active()) {
+                const auto shown = activations_to_json(faults.injector);
+                summary = "Serve ENDED (" + serve_transport + ", " + std::to_string(served) + " of " +
+                          std::to_string(pairs.size()) + " exchanges answered, " +
+                          std::to_string(faults.injector.activations().size()) + " faults shown)";
+                out["complete"] = served == pairs.size();
+                out["fault_activations"] = shown;
+            }
+            emit_serve_result(out, summary);
+            return 0;
+        };
+        auto emit_mismatch = [&](pl::JsonValue& err, const std::string& msg) -> int {
+            if (faults.active()) err["fault_activations"] = activations_to_json(faults.injector);
+            emit_serve_result(err, "ERROR: " + msg);
+            return 3;
+        };
+
         bool write_timed_out = false;
+        bool device_removed = false;
         auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
+            auto finish = [&](size_t served) {
+                pl::JsonValue out = pl::JsonValue::object();
+                return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
+            };
             for (size_t idx = 0; idx < pairs.size(); ++idx) {
                 const size_t exchange_idx = idx + 1u;
                 const auto& expected = pairs[idx].first->payload;
-                const auto& reply = pairs[idx].second->payload;
+                std::vector<uint8_t> reply = pairs[idx].second->payload;
                 std::vector<uint8_t> received;
                 received.reserve(expected.size());
 
                 while (received.size() < expected.size()) {
                     const int wait_ms = remaining_ms();
+                    if (wait_ms <= 0 && faults.shown()) return finish(idx);
                     if (wait_ms <= 0) {
                         const size_t off = received.size();
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
@@ -2433,6 +2580,7 @@ int main(int argc, char** argv) {
                     uint8_t buf[1024];
                     const size_t want = std::min<size_t>(sizeof(buf), expected.size() - received.size());
                     const int n = read_some(buf, want, wait_ms);
+                    if (n <= 0 && faults.shown()) return finish(idx);
                     if (n <= 0) {
                         const size_t off = received.size();
                         const bool timed_out = (remaining_ms() <= 0);
@@ -2472,14 +2620,34 @@ int main(int argc, char** argv) {
                             err["expected_hex"] = bytes_to_hex_cli(expected);
                             err["actual_hex"] = bytes_to_hex_cli(received);
                             err["error"] = msg;
-                            emit_serve_result(err, "ERROR: " + msg);
-                            return 3;
+                            return emit_mismatch(err, msg);
                         }
                     }
                 }
                 tx_bytes += received.size();
-                if (!write_all(reply.data(), reply.size())) {
+
+                ServeFaults::Delivery delivery;
+                const auto action = faults.answer(transport, reply, delivery);
+                if (action == ServeFaults::Answer::Disconnect) {
+                    device_removed = true;
+                    return finish(idx);
+                }
+                if (action == ServeFaults::Answer::NoReply) {
+                    // The device keeps listening and says nothing until the client gives up.
+                    uint8_t ignored[256];
+                    while (read_some(ignored, sizeof(ignored), remaining_ms()) > 0) {}
+                    return finish(idx);
+                }
+                wait_before_reply(delivery.delay_ms);
+                const size_t piece = delivery.piece_bytes > 0 ? delivery.piece_bytes : reply.size();
+                bool written = true;
+                for (size_t off = 0; written && off < reply.size(); off += piece) {
+                    if (off > 0) wait_before_reply(5);
+                    written = write_all(reply.data() + off, std::min(piece, reply.size() - off));
+                }
+                if (!written) {
                     const bool timed_out = write_timed_out || (remaining_ms() <= 0);
+                    if (!timed_out && faults.shown()) return finish(idx);
                     const std::string msg = timed_out
                         ? ("Timed out writing recorded reply at exchange " + std::to_string(exchange_idx))
                         : ("Failed to write recorded reply at exchange " + std::to_string(exchange_idx));
@@ -2493,22 +2661,7 @@ int main(int argc, char** argv) {
                 }
                 rx_bytes += reply.size();
             }
-
-            pl::JsonValue out = pl::JsonValue::object();
-            out["ok"] = true;
-            out["command"] = "serve";
-            out["event"] = "done";
-            out["file"] = in_path;
-            out["transport"] = transport;
-            out["endpoint"] = endpoint;
-            out["exchanges_served"] = static_cast<int64_t>(pairs.size());
-            out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
-            out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
-            out["entries_sha256"] = loaded->entries_sha256;
-            out["payload_sha256"] = loaded->payload_sha256;
-            emit_serve_result(out,
-                              "Serve PASSED (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " reply bytes)");
-            return 0;
+            return finish(pairs.size());
         };
 
         if (use_udp) {
@@ -2614,6 +2767,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> unmatched_first;
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
+            std::vector<bool> answered(pairs.size()); // exchanges whose reply has been sent
             std::vector<uint8_t> dgram_buf(65536u);
 
             enum class RecvResult { Datagram, Nothing, PollFailed, RecvFailed };
@@ -2662,7 +2816,7 @@ int main(int argc, char** argv) {
                 return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
             };
 
-            enum class SendResult { Ok, TimedOut, Failed };
+            enum class SendResult { Ok, NotSent, TimedOut, Failed };
             auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
                 while (true) {
                     const int rem = remaining_ms();
@@ -2699,6 +2853,26 @@ int main(int argc, char** argv) {
                     return static_cast<size_t>(sn) == reply.size() ? SendResult::Ok : SendResult::Failed;
                 }
             };
+            auto answer_exchange = [&](size_t idx) -> SendResult {
+                std::vector<uint8_t> reply = pairs[idx].second->payload;
+                ServeFaults::Delivery delivery;
+                if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) return SendResult::NotSent;
+                wait_before_reply(delivery.delay_ms);
+                const SendResult sent = send_to_peer(reply);
+                if (sent == SendResult::Ok && !answered[idx]) {
+                    answered[idx] = true;
+                    rx_bytes += reply.size();
+                }
+                return sent;
+            };
+            auto finish = [&]() {
+                close_udp();
+                pl::JsonValue out = pl::JsonValue::object();
+                out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
+                return emit_done(out, endpoint, static_cast<size_t>(std::count(answered.begin(), answered.end(), true)),
+                                 tx_bytes, rx_bytes);
+            };
             auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
                 const bool timed_out = result == SendResult::TimedOut;
                 close_udp();
@@ -2718,10 +2892,10 @@ int main(int argc, char** argv) {
             for (size_t idx = 0; idx < pairs.size(); ++idx) {
                 const size_t exchange_idx = idx + 1u;
                 const auto& expected = pairs[idx].first->payload;
-                const auto& reply = pairs[idx].second->payload;
 
                 while (true) {
                     const int wait_ms = remaining_ms();
+                    if (wait_ms <= 0 && faults.shown()) return finish();
                     if (wait_ms <= 0) {
                         close_udp();
                         if (!has_peer && ignored_other_sender == 0) {
@@ -2782,9 +2956,9 @@ int main(int argc, char** argv) {
                         continue;
                     } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
                         // The client asks again, for example because the reply was lost.
-                        const SendResult again = send_to_peer(pairs[idx - 1].second->payload);
-                        if (again != SendResult::Ok) return send_failed(again, idx);
-                        ++repeated_requests;
+                        const SendResult again = answer_exchange(idx - 1);
+                        if (again == SendResult::TimedOut || again == SendResult::Failed) return send_failed(again, idx);
+                        if (again == SendResult::Ok) ++repeated_requests;
                         continue;
                     }
                     break;
@@ -2811,23 +2985,22 @@ int main(int argc, char** argv) {
                     err["actual_hex"] = bytes_to_hex_cli(actual);
                     err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                     err["error"] = msg;
-                    emit_serve_result(err, "ERROR: " + msg);
-                    return 3;
+                    return emit_mismatch(err, msg);
                 }
                 tx_bytes += recv_sz;
 
-                const SendResult sent = send_to_peer(reply);
-                if (sent != SendResult::Ok) return send_failed(sent, exchange_idx);
-                rx_bytes += reply.size();
+                const SendResult sent = answer_exchange(idx);
+                if (sent == SendResult::TimedOut || sent == SendResult::Failed) return send_failed(sent, exchange_idx);
             }
 
             // The last reply can be lost too: answer that request again until the client has been quiet for a second.
+            // If a fault held the reply back, the client has nothing yet and may ask again up to the deadline.
             constexpr std::chrono::milliseconds kFinalRepeatWindow{1000};
             auto quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
             while (true) {
                 const auto quiet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                           quiet_at - std::chrono::steady_clock::now()).count();
-                const int wait_ms = std::min(remaining_ms(), static_cast<int>(quiet_ms));
+                const int wait_ms = answered.back() ? std::min(remaining_ms(), static_cast<int>(quiet_ms)) : remaining_ms();
                 if (wait_ms <= 0) break;
                 sockaddr_in src{};
                 const RecvResult got = receive_datagram(wait_ms, src);
@@ -2836,32 +3009,14 @@ int main(int argc, char** argv) {
                 if (!from_peer(src)) {
                     ++ignored_other_sender;
                 } else if (datagram_is(pairs.back().first->payload)) {
-                    if (send_to_peer(pairs.back().second->payload) != SendResult::Ok) break;
-                    ++repeated_requests;
+                    const SendResult again = answer_exchange(pairs.size() - 1u);
+                    if (again == SendResult::TimedOut || again == SendResult::Failed) break;
+                    if (again == SendResult::Ok) ++repeated_requests;
                     quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
                 }
             }
 
-            close_udp();
-            pl::JsonValue out = pl::JsonValue::object();
-            out["ok"] = true;
-            out["command"] = "serve";
-            out["event"] = "done";
-            out["file"] = in_path;
-            out["transport"] = "udp";
-            out["endpoint"] = endpoint;
-            out["exchanges_served"] = static_cast<int64_t>(pairs.size());
-            out["tx_bytes_received"] = static_cast<int64_t>(tx_bytes);
-            out["rx_bytes_sent"] = static_cast<int64_t>(rx_bytes);
-            out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-            out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
-            out["entries_sha256"] = loaded->entries_sha256;
-            out["payload_sha256"] = loaded->payload_sha256;
-            emit_serve_result(out,
-                              "Serve PASSED (udp, " + std::to_string(pairs.size()) + " exchanges, " +
-                                  std::to_string(rx_bytes) + " reply bytes, ignored_other=" +
-                                  std::to_string(ignored_other_sender) + ")");
-            return 0;
+            return finish();
         }
 
         if (use_tcp) {
@@ -2926,6 +3081,10 @@ int main(int argc, char** argv) {
                 emit_serve_result(err, "ERROR: accept() failed");
                 return 1;
             }
+            if (faults.active()) {
+                // The pieces of a partial read leave at once.
+                (void)::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
+            }
             u_long nonblock = 1;
             if (::ioctlsocket(cli, FIONBIO, &nonblock) != 0) {
                 ::closesocket(cli);
@@ -2979,7 +3138,10 @@ int main(int argc, char** argv) {
                     return true;
                 },
                 "tcp", endpoint);
-            if (rc == 0) {
+            if (device_removed) {
+                const linger reset{1, 0};
+                (void)::setsockopt(cli, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
+            } else if (rc == 0) {
                 ::shutdown(cli, SD_SEND);
                 const int drain_ms = std::min(150, std::max(0, remaining_ms()));
                 if (drain_ms > 0 && pl::win_compat::poll_socket_read(cli, drain_ms) > 0) {
@@ -3042,6 +3204,10 @@ int main(int argc, char** argv) {
                 err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
                 emit_serve_result(err, "ERROR: accept() failed");
                 return 1;
+            }
+            if (faults.active()) {
+                // The pieces of a partial read leave at once.
+                (void)::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
             }
             int cflags = ::fcntl(cli, F_GETFL, 0);
             if (cflags < 0 || ::fcntl(cli, F_SETFL, cflags | O_NONBLOCK) != 0) {
@@ -3118,7 +3284,10 @@ int main(int argc, char** argv) {
                     return true;
                 },
                 "tcp", endpoint);
-            if (rc == 0) {
+            if (device_removed) {
+                const struct linger reset{1, 0};
+                (void)::setsockopt(cli, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+            } else if (rc == 0) {
                 ::shutdown(cli, SHUT_WR);
                 const int drain_ms = std::min(150, std::max(0, remaining_ms()));
                 if (drain_ms > 0) {
@@ -3250,7 +3419,7 @@ int main(int argc, char** argv) {
             "pty", slave_path);
         // Keep the PTY master open until the client closes the slave (or the session deadline
         // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
-        if (rc == 0) {
+        if (rc == 0 && !device_removed) {
             while (remaining_ms() > 0) {
                 const int slice = std::min(remaining_ms(), 100);
                 struct pollfd pfd{};

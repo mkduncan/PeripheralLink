@@ -23,6 +23,9 @@ Verifies:
    opening any TCP port (no `ready` event; unbound probe port stays refused).
 8. Refuses non-loopback / non-RFC5737 bind addresses (exit `2`) and missing
    arguments (exit `2`, single-line NDJSON).
+9. Checks from the client's side what every `--fault` does over TCP, UDP, and
+   (POSIX) PTY, how the server ends, and that a fault the transport cannot show
+   is refused before a port opens.
 """
 from __future__ import annotations
 
@@ -766,6 +769,199 @@ def test_udp_arg_and_tamper_guards(cli_exe: str, rec_path: Path, tmp: Path) -> N
     parse_ndjson_lines(r_dup.stdout, expected_count=1)
 
 
+FAULT_PAIRS = [
+    (b"Q1\r\n", b"ANSWER-ONE-0123456789\r\n"),
+    (b"Q2\r\n", b"ANSWER-TWO\r\n"),
+    (b"Q3\r\n", b"ANSWER-THREE\r\n"),
+]
+
+
+class FaultClient:
+    """A client of `serve` that reports exactly what arrives: the pieces of a reply, silence, or a lost connection."""
+
+    def __init__(self, ready: dict) -> None:
+        self.transport = ready["transport"]
+        self.lost = False
+        if self.transport == "pty":
+            self.fd = os.open(ready["pty_path"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            _configure_raw_pty(self.fd)
+        else:
+            kind = socket.SOCK_STREAM if self.transport == "tcp" else socket.SOCK_DGRAM
+            self.sock = socket.socket(socket.AF_INET, kind)
+            self.sock.connect(("127.0.0.1", ready["port"]))
+
+    def ask(self, request: bytes, expected_len: int, wait_s: float = 0.4) -> list[bytes]:
+        """Send a request and collect the pieces of the reply until it is complete, silent for `wait_s`, or cut off."""
+        pieces: list[bytes] = []
+        try:
+            if self.transport == "pty":
+                os.write(self.fd, request)
+            else:
+                self.sock.send(request)
+            while sum(map(len, pieces)) < expected_len:
+                if self.transport == "pty":
+                    if not select.select([self.fd], [], [], wait_s)[0]:
+                        break
+                    piece = os.read(self.fd, 65536)
+                else:
+                    self.sock.settimeout(wait_s)
+                    piece = self.sock.recv(65536)
+                if not piece:
+                    self.lost = True
+                    break
+                pieces.append(piece)
+        except (TimeoutError, socket.timeout):
+            pass
+        except OSError:
+            self.lost = True
+        return pieces
+
+    def close(self) -> None:
+        if self.transport == "pty":
+            os.close(self.fd)
+        else:
+            self.sock.close()
+
+
+def run_with_faults(cli_exe: str, rec: Path, transport: str, options: list[str], session, timeout_ms: int = 8000) -> tuple[int, dict]:
+    """Serve `rec` with fault options, run `session(client)`, and return the server's exit code and final line."""
+    where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
+    proc = subprocess.Popen(
+        [cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), *where, *options],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        client = FaultClient(parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0])
+        try:
+            session(client)
+        finally:
+            client.close()
+        rest, _ = proc.communicate(timeout=timeout_ms / 1000 + 5)
+        return proc.returncode, parse_ndjson_lines(rest, expected_count=1)[0]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
+    rec = tmp / f"faults-{transport}.jsonl"
+    write_verified_pairs_recording(rec, FAULT_PAIRS)
+    replies = [rx for _, rx in FAULT_PAIRS]
+    checked: set[str] = set()
+
+    def run(options: list[str], session, *, complete: bool, served: int, shown: list[str], timeout_ms: int = 8000) -> dict:
+        rc, done = run_with_faults(cli_exe, rec, transport, options, session, timeout_ms)
+        assert rc == 0 and done["ok"] is True and done["event"] == "done", (transport, options, rc, done)
+        assert done["complete"] is complete and done["exchanges_served"] == served, (transport, options, done)
+        assert [a["rule_id"] for a in done["fault_activations"]] == shown, (transport, options, done)
+        checked.update(shown)
+        return done
+
+    def expect(client: FaultClient, wanted: list[bytes]) -> None:
+        for (request, _), reply in zip(FAULT_PAIRS, wanted):
+            got = b"".join(client.ask(request, max(1, len(reply))))
+            assert got == reply, (transport, request, got, reply)
+        assert not client.lost
+
+    # Replies with other content.
+    corrupted = [b"@" + r[1:] for r in replies]
+    run(["--fault", "byte_corruption"], lambda c: expect(c, corrupted), complete=True, served=3, shown=["byte_corruption"] * 3)
+    malformed = [b"MALFORMED_FRAME:BAD_CRC\r\n", *replies[1:]]
+    run(["--fault", "malformed_frame", "--max-activations", "1"], lambda c: expect(c, malformed),
+        complete=True, served=3, shown=["malformed_frame"])
+
+    def truncated(c: FaultClient) -> None:
+        assert b"".join(c.ask(FAULT_PAIRS[0][0], len(replies[0]))) == b"ANSW", transport
+        assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1], transport
+        assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2], transport
+
+    run(["--fault", "truncated_reply", "--limit-bytes", "4", "--max-activations", "1"], truncated,
+        complete=True, served=3, shown=["truncated_reply"])
+
+    # A late reply, together with a second fault.
+    def late(c: FaultClient) -> None:
+        for (request, _), reply in zip(FAULT_PAIRS, corrupted):
+            t0 = time.monotonic()
+            assert b"".join(c.ask(request, len(reply), wait_s=5.0)) == reply
+            assert time.monotonic() - t0 >= 0.28, transport
+
+    run(["--fault", "delayed_completion", "--fault", "byte_corruption", "--delay-ms", "300"], late,
+        complete=True, served=3, shown=["delayed_completion", "byte_corruption"] * 3)
+
+    # Silence: the connection stays open, and no later request is answered either.
+    def silent(c: FaultClient) -> None:
+        assert c.ask(FAULT_PAIRS[0][0], 1) == [] and not c.lost, transport
+        assert c.ask(FAULT_PAIRS[1][0], 1) == [] and not c.lost, transport
+
+    run(["--fault", "accept_never_reply"], silent, complete=False, served=0, shown=["accept_never_reply"], timeout_ms=2500)
+
+    if transport == "udp":
+        # A lost reply comes when the client asks again.
+        def lost_once(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1) == []
+            expect(c, replies)
+
+        done = run(["--fault", "packet_loss", "--max-activations", "1"], lost_once, complete=True, served=3, shown=["packet_loss"])
+        assert done["repeated_requests_answered"] == 1, done
+
+        # A client that does not ask again never gets that reply, and it does not count as answered.
+        def gives_up(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1) == []
+            assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1]
+            assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2]
+
+        done = run(["--fault", "packet_loss", "--max-activations", "1"], gives_up, complete=False, served=2, shown=["packet_loss"])
+        assert done["repeated_requests_answered"] == 0, done
+
+        # The last reply can be lost too. The client may wait longer than a second before it asks again.
+        last = tmp / "faults-udp-last.jsonl"
+        write_verified_pairs_recording(last, FAULT_PAIRS[:1])
+
+        def last_lost_once(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1, wait_s=2.0) == []
+            assert b"".join(c.ask(FAULT_PAIRS[0][0], len(replies[0]))) == replies[0]
+
+        rc, done = run_with_faults(cli_exe, last, "udp", ["--fault", "packet_loss", "--max-activations", "1"], last_lost_once)
+        assert rc == 0 and done["complete"] is True and done["exchanges_served"] == 1, (rc, done)
+        assert done["repeated_requests_answered"] == 1, done
+        refused = "partial_read"
+    else:
+        def pieces(c: FaultClient) -> None:
+            got = c.ask(FAULT_PAIRS[0][0], len(replies[0]), wait_s=5.0)
+            assert b"".join(got) == replies[0] and len(got) >= 2, (transport, got)
+            assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1]
+            assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2]
+
+        run(["--fault", "partial_read", "--limit-bytes", "5", "--max-activations", "1"], pieces,
+            complete=True, served=3, shown=["partial_read"])
+
+        def removed(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1, wait_s=5.0) == [] and c.lost, transport
+
+        run(["--fault", "surprise_removal"], removed, complete=False, served=0, shown=["surprise_removal"])
+
+        # A request that is not in the recording is an error, also after a fault.
+        def unknown(c: FaultClient) -> None:
+            c.ask(FAULT_PAIRS[0][0], len(replies[0]))
+            c.ask(b"RESET\r\n", 1)
+
+        rc, err = run_with_faults(cli_exe, rec, transport, ["--fault", "byte_corruption"], unknown)
+        assert rc == 3 and err["mismatch_exchange"] == 2, (transport, rc, err)
+        assert [a["rule_id"] for a in err["fault_activations"]] == ["byte_corruption"], err
+        refused = "packet_loss"
+
+    where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
+    for name, code in ((refused, 4), ("usb_stall", 4), ("no_such_fault", 2)):
+        r = subprocess.run([cli_exe, "--json", "serve", str(rec), *where, "--fault", name], text=True, capture_output=True, timeout=10)
+        assert r.returncode == code, (transport, name, r.returncode, r.stdout)
+        err = parse_ndjson_lines(r.stdout, expected_count=1)[0]
+        assert err["ok"] is False and name in err["error"] and "byte_corruption" in err["error"], err
+    return len(checked)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_serve.py <path-to-pl-cli>", file=sys.stderr)
@@ -799,6 +995,8 @@ def main() -> int:
         test_udp_boundaries_and_second_sender(cli_exe, tmp)
         test_udp_boundary_mismatch(cli_exe, tmp)
         test_udp_arg_and_tamper_guards(cli_exe, nonsim_udp_rec, tmp)
+        fault_transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
+        faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         if os.name == "posix":
             test_pty_happy_and_slow_final_reply(cli_exe, rec_path, pairs, final_delay_s=0.0)
             test_pty_happy_and_slow_final_reply(cli_exe, nonsim_rec, nonsim_pairs, final_delay_s=2.1)
@@ -807,7 +1005,7 @@ def main() -> int:
                 f"CLI_SERVE_OK tcp_exchanges={len(pairs)} nonsim_exchanges={len(nonsim_pairs)} "
                 f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true udp_stray_first_ignored=true udp_repeat_answered=true "
                 f"pty_exchanges={len(pairs)} pty_slow_reply_ok=true stalled_timeout_ok=true "
-                "ndjson_ok=true tampered_refused=true mismatch_exchange=2"
+                f"ndjson_ok=true tampered_refused=true mismatch_exchange=2 {faults_ok}"
             )
         else:
             pr = subprocess.run(
@@ -822,7 +1020,7 @@ def main() -> int:
                 f"CLI_SERVE_OK tcp_exchanges={len(pairs)} nonsim_exchanges={len(nonsim_pairs)} "
                 f"udp_nonsim_exchanges={len(nonsim_udp_pairs)} udp_boundaries_ok=true udp_second_sender_ignored=true udp_stray_first_ignored=true udp_repeat_answered=true "
                 "pty_unsupported_exit4=true stalled_timeout_ok=true "
-                "ndjson_ok=true tampered_refused=true mismatch_exchange=2"
+                f"ndjson_ok=true tampered_refused=true mismatch_exchange=2 {faults_ok}"
             )
     return 0
 
