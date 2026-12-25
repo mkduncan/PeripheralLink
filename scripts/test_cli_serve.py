@@ -1133,6 +1133,15 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             session(server)
             rc, lines, summary = server.finish()
             assert rc == 0 and lines[0]["complete"] is True, (rc, lines, summary)
+        # Neither is it if the next client opens the port while the reply is still held back.
+        with LoopServer(cli_exe, rec, transport, "--count", "2", *late) as server:
+            hasty = FaultClient(server.ready)
+            assert b"".join(hasty.ask(pairs[0][0], 1, wait_s=0.1)) == b""
+            hasty.close()
+            time.sleep(0.1)
+            session(server)
+            rc, lines, summary = server.finish()
+            assert rc == 0 and [(l["client"], l["complete"]) for l in lines] == [(1, False), (2, True)], (rc, lines, summary)
 
 
 def main() -> int:

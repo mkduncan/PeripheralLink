@@ -2813,9 +2813,18 @@ int main(int argc, char** argv) {
             }
         };
 
-        auto wait_before_reply = [&](uint32_t delay_ms) {
+        /* Holds a reply back. client_left(ms) waits that long, or less if the client leaves. False if it has left. */
+        auto wait_before_reply = [&](uint32_t delay_ms, auto&& client_left) {
             const auto until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(delay_ms));
-            while (!stop_requested() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(wait_slice_ms(until)));
+            while (!stop_requested() && Clock::now() < until) {
+                if (client_left(wait_slice_ms(until))) return false;
+            }
+            return true;
+        };
+        /* A late reply over a socket cannot reach another client, so nothing needs to be watched. */
+        auto only_wait = [](int wait_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            return false;
         };
 
         size_t clients_complete = 0;
@@ -2893,7 +2902,7 @@ int main(int argc, char** argv) {
             if (!loop_results.finish()) std::_Exit(worst);
             return worst;
         };
-        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {
+        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
             auto finish = [&](size_t served) {
@@ -2992,11 +3001,11 @@ int main(int argc, char** argv) {
                     while (read_some(ignored, sizeof(ignored), deadline_end) > 0) {}
                     return finish(idx);
                 }
-                wait_before_reply(delivery.delay_ms);
+                if (!wait_before_reply(delivery.delay_ms, client_left)) return finish(idx);
                 const size_t piece = delivery.piece_bytes > 0 ? delivery.piece_bytes : reply.size();
                 bool written = true;
                 for (size_t off = 0; written && off < reply.size(); off += piece) {
-                    if (off > 0) wait_before_reply(5);
+                    if (off > 0 && !wait_before_reply(5, client_left)) return finish(idx);
                     written = write_all(reply.data() + off, std::min(piece, reply.size() - off));
                 }
                 if (!written) {
@@ -3094,7 +3103,7 @@ int main(int argc, char** argv) {
                             all_sent = false;
                             continue;
                         }
-                        wait_before_reply(delivery.delay_ms);
+                        (void)wait_before_reply(delivery.delay_ms, only_wait);
                         if (const SendResult sent = send_to_peer(reply); sent != SendResult::Ok) return sent;
                         bytes += reply.size();
                     }
@@ -3319,7 +3328,7 @@ int main(int argc, char** argv) {
                         write_timed_out = sent == Sent::TimedOut;
                         return sent == Sent::All;
                     },
-                    "tcp", endpoint);
+                    only_wait, "tcp", endpoint);
                 if (device_removed) {
                     reset_on_close(cli);
                 } else if (rc == 0) {
@@ -3343,7 +3352,15 @@ int main(int argc, char** argv) {
         }
         emit_ready("pty", slave_path, 0);
 
-        bool unread_replies = false; // of a client that has gone
+        bool unread_replies = false;
+        // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
+        const auto forget_unread_replies = [&]() {
+            if (!opt.loop || !std::exchange(unread_replies, false)) return;
+            if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
+                (void)::tcflush(slave, TCIFLUSH);
+                ::close(slave);
+            }
+        };
         return serve_clients(slave_path, [&](bool last) -> int {
             const int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
@@ -3361,20 +3378,17 @@ int main(int argc, char** argv) {
                                 unread_replies = true;
                                 return static_cast<int>(n);
                             }
+                            const bool closed = n == 0 || errno == EIO;
+                            if (closed && !nobody_yet) forget_unread_replies();
                             if (n == 0 && !(opt.loop && nobody_yet)) return 0;
-                            if (n < 0 && !try_again(errno) && !(errno == EIO && nobody_yet)) return -1;
+                            if (n < 0 && !try_again(errno) && !(closed && nobody_yet)) return -1;
                         } else if (r > 0 && !nobody_yet) {
+                            forget_unread_replies();
                             return 0;
                         }
                         if (r > 0 && nobody_yet) {
                             // The port is closed. On Linux it also looks closed before the first client opens it.
-                            // What the last client did not read is lost, as on a real port.
-                            if (std::exchange(unread_replies, false)) {
-                                if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
-                                    (void)::tcflush(slave, TCIFLUSH);
-                                    ::close(slave);
-                                }
-                            }
+                            forget_unread_replies();
                             std::this_thread::sleep_for(std::chrono::milliseconds(5));
                         }
                         if (!(opt.loop && nobody_yet) && Clock::now() >= until) return -1;
@@ -3400,6 +3414,16 @@ int main(int argc, char** argv) {
                         }
                     }
                     return true;
+                },
+                [&](int wait_ms) {
+                    struct pollfd pfd{mfd, POLLHUP, 0};
+                    const int r = ::poll(&pfd, 1, wait_ms);
+                    if (r > 0 && client_here && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                        forget_unread_replies();
+                        return true;
+                    }
+                    if (r > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    return false;
                 },
                 "pty", slave_path);
             // Keep the PTY master open until the client closes the slave (or the session deadline
