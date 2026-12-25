@@ -11,14 +11,21 @@ Verify `pl-cli record` and `pl-cli replay`:
    - truncated footer line
    - appended trailing line after footer
    - forged valid footer hashes with mutated Rx payload_hex (caught by live replay mismatch)
+5. Keeps every entry of a long session, and reads a reply with a line end and a
+   pause in it to its recorded end.
 """
 import hashlib
 import json
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
+
+from test_cli_serve import write_verified_pairs_recording
 
 
 def compute_hashes(raw_lines):
@@ -40,6 +47,44 @@ def run_cli(cli_exe, args):
         capture_output=True,
         timeout=20,
     )
+
+
+def check_long_recording(cli_exe: str, tmp: Path) -> None:
+    """600 commands make 1,200 entries. The first of them must still be there."""
+    commands = [f"@SET media.darkness={n % 30}" for n in range(599)] + ["@ID?"]
+    cmd_file = tmp / "long_cmds.txt"
+    cmd_file.write_text("\n".join(commands) + "\n", encoding="utf-8")
+    rec = tmp / "long.jsonl"
+    r = run_cli(cli_exe, ["--json", "--commands", str(cmd_file), "record", str(rec), "sim-tcp:192.0.2.10:9100"])
+    assert r.returncode == 0, f"{r.returncode} {r.stdout} {r.stderr}"
+    entries = [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
+    sent = [bytes.fromhex(e["payload_hex"]).decode().strip() for e in entries if e["direction"] == 0]
+    assert json.loads(r.stdout)["entries"] == len(entries) == 1200, f"{len(entries)} of 1200 entries kept"
+    assert sent == commands, "the recording does not hold every command"
+
+
+def check_reply_in_parts(cli_exe: str, tmp: Path) -> None:
+    """The device sends the recorded reply, with a line end in the middle and a pause after it."""
+    rec = tmp / "parts.jsonl"
+    write_verified_pairs_recording(rec, [(b"STATUS\n", b"line 1\nline 2"), (b"BYE\n", b"end")])
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+
+        def device() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(100)
+                conn.sendall(b"line 1\n")
+                time.sleep(0.3)
+                conn.sendall(b"line 2")
+                conn.recv(100)
+                conn.sendall(b"end")
+                conn.recv(100)
+
+        threading.Thread(target=device, daemon=True).start()
+        r = run_cli(cli_exe, ["--json", "replay", str(rec), f"tcp:127.0.0.1:{server.getsockname()[1]}"])
+    assert r.returncode == 0 and json.loads(r.stdout)["byte_exact"] is True, f"{r.returncode} {r.stdout}"
 
 
 def main() -> int:
@@ -189,7 +234,15 @@ def main() -> int:
         assert run_cli(cli_exe, ["--json", "--commands", str(empty_cmd), "record", str(tmp / "e.jsonl"), transports[0]]).returncode == 2
         assert run_cli(cli_exe, ["--json", "--commands", str(tmp / "missing_cmds.txt"), "record", str(tmp / "m.jsonl"), transports[0]]).returncode == 2
 
-    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4)")
+        failures = []
+        for check in (check_long_recording, check_reply_in_parts):
+            try:
+                check(cli_exe, tmp)
+            except AssertionError as exc:
+                failures.append(f"{check.__name__}: {exc}")
+        assert not failures, "\n".join(failures)
+
+    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4, long_recording=1200, reply_in_parts=ok)")
     return 0
 
 
