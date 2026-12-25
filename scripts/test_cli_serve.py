@@ -906,6 +906,15 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
 
         done = run(["--fault", "packet_loss", "--max-activations", "1"], lost_once, complete=True, served=3, shown=["packet_loss"])
         assert done["repeated_requests_answered"] == 1, done
+
+        # A client that does not ask again never gets that reply, and it does not count as answered.
+        def gives_up(c: FaultClient) -> None:
+            assert c.ask(FAULT_PAIRS[0][0], 1) == []
+            assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1]
+            assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2]
+
+        done = run(["--fault", "packet_loss", "--max-activations", "1"], gives_up, complete=False, served=2, shown=["packet_loss"])
+        assert done["repeated_requests_answered"] == 0, done
         refused = "partial_read"
     else:
         def pieces(c: FaultClient) -> None:

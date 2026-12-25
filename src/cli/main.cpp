@@ -2767,7 +2767,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> unmatched_first;
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
-            size_t answered = 0; // exchanges whose reply has been sent
+            std::vector<bool> answered(pairs.size()); // exchanges whose reply has been sent
             std::vector<uint8_t> dgram_buf(65536u);
 
             enum class RecvResult { Datagram, Nothing, PollFailed, RecvFailed };
@@ -2859,8 +2859,8 @@ int main(int argc, char** argv) {
                 if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) return SendResult::NotSent;
                 wait_before_reply(delivery.delay_ms);
                 const SendResult sent = send_to_peer(reply);
-                if (sent == SendResult::Ok && idx >= answered) {
-                    answered = idx + 1u;
+                if (sent == SendResult::Ok && !answered[idx]) {
+                    answered[idx] = true;
                     rx_bytes += reply.size();
                 }
                 return sent;
@@ -2870,7 +2870,8 @@ int main(int argc, char** argv) {
                 pl::JsonValue out = pl::JsonValue::object();
                 out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                 out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
-                return emit_done(out, endpoint, answered, tx_bytes, rx_bytes);
+                return emit_done(out, endpoint, static_cast<size_t>(std::count(answered.begin(), answered.end(), true)),
+                                 tx_bytes, rx_bytes);
             };
             auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
                 const bool timed_out = result == SendResult::TimedOut;
