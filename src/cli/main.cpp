@@ -370,8 +370,12 @@ void print_usage() {
               << "                               credentials are redacted unless [--keep-credentials]. When one side has left, the\n"
               << "                               other one has --timeout (2000 ms) to take and answer the rest. What the device says\n"
               << "                               before the program is there waits in the system's buffers (a few KB on a serial port)\n"
+              << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
+              << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
+              << "                               what such a program sends before that has CR LF in place of LF\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
+              << "                               The PTY is raw as with record --proxy\n"
               << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
               << "                               until Ctrl+C or for <n> clients; --timeout then limits how long a client is silent\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
@@ -2357,7 +2361,7 @@ int main(int argc, char** argv) {
                 program = std::move(udp);
             } else {
 #ifndef _WIN32
-                program = std::make_unique<PtyProgramPort>(std::move(port));
+                program = std::make_unique<PtyProgramPort>(std::move(port), endpoint);
 #endif
             }
 
@@ -3388,6 +3392,7 @@ int main(int argc, char** argv) {
         }
         emit_ready("pty", slave_path, 0);
 
+        RawPort raw_port{slave_path};
         bool unread_replies = false;
         // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
         const auto forget_unread_replies = [&]() {
@@ -3413,8 +3418,12 @@ int main(int argc, char** argv) {
                     while (!stop_requested()) {
                         // With --loop the next client may come at any time. Nothing tells when it opens the port, only its first bytes do.
                         const bool nobody_yet = !client_here;
+                        (void)raw_port.look(mfd);
+                        int slice_ms = wait_slice_ms(opt.loop && nobody_yet ? Clock::time_point::max() : until);
+                        // Only a look tells that a client has opened the port.
+                        if (RawPort::kOpeningResetsMode && nobody_yet) slice_ms = std::min(slice_ms, 5);
                         struct pollfd pfd{mfd, POLLIN, 0};
-                        const int r = ::poll(&pfd, 1, wait_slice_ms(opt.loop && nobody_yet ? Clock::time_point::max() : until));
+                        const int r = ::poll(&pfd, 1, slice_ms);
                         if (r < 0 && errno != EINTR) return -1;
                         if (r > 0 && (pfd.revents & POLLIN)) {
                             const ssize_t n = ::read(mfd, buf, max_len);
@@ -3456,6 +3465,10 @@ int main(int argc, char** argv) {
                         if (!(pfd.revents & POLLOUT)) {
                             client_left = true;
                             break;
+                        }
+                        if (raw_port.look(mfd) != RawPort::State::Raw) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            continue;
                         }
                         const ssize_t n = ::write(mfd, data + off, len - off);
                         if (n > 0) {

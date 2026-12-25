@@ -102,7 +102,7 @@ To test how the program copes with a fault, let the first client meet a device t
 pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
 ```
 
-Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port.
+Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF.
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
