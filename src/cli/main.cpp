@@ -480,9 +480,15 @@ public:
         return true;
     }
 
-    void print(std::string line) {
+    /* While nobody reads, the results of clients are kept up to a limit; after that they are only counted. */
+    void print(std::string line, bool may_drop) {
         {
             std::lock_guard lk(mu_);
+            if (may_drop && waiting_bytes_ + line.size() > kMaxWaitingBytes) {
+                ++dropped_;
+                return;
+            }
+            waiting_bytes_ += line.size();
             lines_.push_back(std::move(line));
             ++accepted_;
         }
@@ -490,7 +496,14 @@ public:
         if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
     }
 
+    [[nodiscard]] size_t dropped() {
+        std::lock_guard lk(mu_);
+        return dropped_;
+    }
+
 private:
+    static constexpr size_t kMaxWaitingBytes = 1024u * 1024u;
+
     void run() {
         std::unique_lock lk(mu_);
         while (true) {
@@ -501,6 +514,7 @@ private:
             lk.unlock();
             std::cout << line << "\n" << std::flush;
             lk.lock();
+            waiting_bytes_ -= line.size();
             ++printed_;
             changed_.notify_all();
         }
@@ -509,6 +523,8 @@ private:
     std::mutex mu_;
     std::condition_variable changed_;
     std::deque<std::string> lines_;
+    size_t waiting_bytes_{0};
+    size_t dropped_{0};
     size_t accepted_{0};
     size_t printed_{0};
     bool done_{false};
@@ -2397,7 +2413,7 @@ int main(int argc, char** argv) {
             }
             if (opt.json_output) line = j.dump(-1);
             if (opt.loop) {
-                loop_results.print(std::move(line));
+                loop_results.print(std::move(line), client_no > 0);
             } else {
                 std::cout << line << "\n" << std::flush;
             }
@@ -2678,6 +2694,7 @@ int main(int argc, char** argv) {
             out["clients"] = static_cast<int64_t>(clients);
             out["clients_complete"] = static_cast<int64_t>(clients_complete);
             if (faults.active()) out["faults_shown"] = static_cast<int64_t>(faults_shown);
+            if (const size_t dropped = loop_results.dropped(); dropped > 0) out["results_dropped"] = static_cast<int64_t>(dropped);
             emit_serve_result(out, "Serve ENDED (" + serve_transport + ", " + std::to_string(clients) + " clients, " +
                                        std::to_string(clients_complete) + " got every reply)");
             // A write into a full pipe cannot be interrupted. The rest of the output is lost, the exit code is not.
