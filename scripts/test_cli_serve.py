@@ -1094,7 +1094,53 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         rc, lines, summary = server.finish()
         assert rc == 1 and lines[0]["timed_out"] is True and summary["clients_complete"] == 0, (transport, rc, lines, summary)
 
+    # The reader of the results leaves: the device goes on answering and ends as told.
+    with LoopServer(cli_exe, rec, transport, "--count", "3") as server:
+        server.proc.stdout.close()
+        server.proc.stdout = None
+        for _ in range(3):
+            session(server)
+        assert server.proc.wait(timeout=15) == 0, transport
+
+    if transport != "udp":
+        # A client that stops reading in the middle of a long reply, and one that leaves there. Both have sent their
+        # next request already; it is not the first one of the client after them.
+        long_reply = b"x" * (6 * 1024 * 1024 if transport == "tcp" else 200_000)
+        long_rec = tmp / f"loop-long-{transport}.jsonl"
+        write_verified_pairs_recording(long_rec, [(b"DUMP", long_reply), (b"BYE", b"ok")])
+        for leaves in (False, True):
+            with LoopServer(cli_exe, long_rec, transport, "--count", "2", timeout_ms=2000) as server:
+                stuck = FaultClient(server.ready)
+                if transport == "tcp":
+                    stuck.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    stuck.sock.sendall(b"DUMPBYE")
+                else:
+                    os.write(stuck.fd, b"DUMPBYE")
+                if leaves:
+                    time.sleep(0.3)
+                    stuck.close()
+                failed = server.next_line()
+                assert failed["ok"] is False and failed.get("timed_out", False) is not leaves, (transport, leaves, failed)
+                if not leaves:
+                    stuck.close()
+                    time.sleep(0.2)
+                client = FaultClient(server.ready)
+                assert b"".join(client.ask(b"DUMP", len(long_reply), wait_s=1.5)) == long_reply, (transport, leaves)
+                assert b"".join(client.ask(b"BYE", 2)) == b"ok", (transport, leaves)
+                client.close()
+                rc, lines, summary = server.finish()
+                assert rc == 1 and [(l["client"], l["ok"]) for l in lines] == [(2, True)], (transport, leaves, rc, lines, summary)
+
     if transport == "tcp":
+        # A client that connects and says nothing holds the next one up for no longer than its time.
+        with LoopServer(cli_exe, rec, transport, "--count", "2", timeout_ms=600) as server:
+            silent = FaultClient(server.ready)
+            session(server)
+            silent.close()
+            rc, lines, summary = server.finish()
+            assert rc == 3 and [(l["client"], l["ok"], l.get("timed_out", False)) for l in lines] == [
+                (1, False, True), (2, True, False)
+            ], (rc, lines, summary)
         # Results that nobody reads do not pile up without limit. Each of these has 100 KB of hexadecimal text.
         big = tmp / "loop-big.jsonl"
         write_verified_pairs_recording(big, [(b"X" * 50_000, b"ok")])
@@ -1108,6 +1154,21 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             assert [l["client"] for l in lines] == list(range(1, len(lines) + 1)), "the first results are kept"
             assert len(lines) + summary["results_dropped"] == 30, (len(lines), summary)
     if transport == "udp":
+        # A client that waits for a late reply is not quiet: it keeps its place, although another one has asked.
+        with LoopServer(cli_exe, rec, transport, "--count", "2", "--fault", "delayed_completion", "--delay-ms", "1300", "--max-activations", "1") as server:
+            patient, hasty = FaultClient(server.ready), FaultClient(server.ready)
+            patient.sock.send(pairs[0][0])
+            time.sleep(0.3)
+            assert hasty.ask(pairs[0][0], 1, wait_s=0.1) == []
+            hasty.close()
+            patient.sock.settimeout(5)
+            assert patient.sock.recv(65536) == pairs[0][1]
+            for request, reply in pairs[1:]:
+                assert b"".join(patient.ask(request, len(reply), wait_s=5.0)) == reply
+            patient.close()
+            session(server, first_wait_s=0.3, tries=10)
+            rc, lines, summary = server.finish()
+            assert rc == 0 and [(l["client"], l["complete"]) for l in lines] == [(1, True), (2, True)], (rc, lines, summary)
         # A client that starts again on the same port gets the recording from the start.
         with LoopServer(cli_exe, rec, transport, "--count", "2") as server:
             client = FaultClient(server.ready)
@@ -1142,6 +1203,25 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             session(server)
             rc, lines, summary = server.finish()
             assert rc == 0 and [(l["client"], l["complete"]) for l in lines] == [(1, False), (2, True)], (rc, lines, summary)
+        # Requests that a client leaves behind without an answer are not the first ones of the next client: when it
+        # leaves during a held-back reply, when it sent something unknown, and when it did not read a long reply.
+        with LoopServer(cli_exe, rec, transport, "--count", "2", *late) as server:
+            hasty = FaultClient(server.ready)
+            assert hasty.ask(pairs[0][0] + pairs[1][0], 1, wait_s=0.1) == []
+            hasty.close()
+            assert server.next_line()["complete"] is False
+            session(server)
+            rc, lines, summary = server.finish()
+            assert rc == 0 and [(l["client"], l["complete"]) for l in lines] == [(2, True)], (rc, lines, summary)
+        with LoopServer(cli_exe, rec, transport, "--count", "2") as server:
+            wrong = FaultClient(server.ready)
+            assert wrong.ask(b"WHO?" * 250, 1, wait_s=0.3) == []
+            wrong.close()
+            failed = server.next_line()
+            assert failed["mismatch_exchange"] == 1 and len(failed["actual_hex"]) == 512, failed
+            session(server)
+            rc, lines, summary = server.finish()
+            assert rc == 3 and [(l["client"], l["ok"]) for l in lines] == [(2, True)], (rc, lines, summary)
 
 
 def main() -> int:
