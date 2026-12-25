@@ -2871,6 +2871,10 @@ int main(int argc, char** argv) {
         auto serve_clients = [&](const std::string& endpoint, auto&& serve_client) -> int {
             if (!opt.loop) return serve_client(true);
             finish_on_ctrl_c();
+#ifndef _WIN32
+            // Whoever reads the results may leave before the device does.
+            (void)std::signal(SIGPIPE, SIG_IGN);
+#endif
             int worst = 0;
             size_t clients = 0;
             while (!stop_requested() && !server_failed && (!opt.has_count || clients < opt.count_opt)) {
@@ -2964,12 +2968,15 @@ int main(int argc, char** argv) {
                     for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
                         if (received[k] != expected[k]) {
                             // Best-effort brief drain so error message shows full unexpected frame.
-                            while (received.size() < 256u && remaining_ms() > 0) {
+                            // A terminal hands what is left of it to the next client, so with --loop it is read to its end.
+                            const bool read_all = opt.loop && transport == "pty";
+                            while ((read_all || received.size() < 256u) && remaining_ms() > 0) {
                                 uint8_t extra[64];
+                                const size_t room = 256u - std::min<size_t>(received.size(), 256u);
                                 const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
-                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), drain_until);
+                                int en = read_some(extra, read_all ? sizeof(extra) : std::min(sizeof(extra), room), drain_until);
                                 if (en <= 0) break;
-                                received.insert(received.end(), extra, extra + en);
+                                received.insert(received.end(), extra, extra + std::min(static_cast<size_t>(en), room));
                             }
                             const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
                                                     ", byte offset " + std::to_string(k);
@@ -3009,7 +3016,7 @@ int main(int argc, char** argv) {
                     written = write_all(reply.data() + off, std::min(piece, reply.size() - off));
                 }
                 if (!written) {
-                    const bool timed_out = write_timed_out || (remaining_ms() <= 0);
+                    const bool timed_out = !stop_requested() && (write_timed_out || remaining_ms() <= 0);
                     if (!timed_out && faults.shown()) return finish(idx);
                     const std::string msg = timed_out
                         ? ("Timed out writing recorded reply at exchange " + std::to_string(exchange_idx))
@@ -3122,7 +3129,7 @@ int main(int argc, char** argv) {
                                      tx_bytes, rx_bytes);
                 };
                 auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
-                    const bool timed_out = result == SendResult::TimedOut;
+                    const bool timed_out = !stop_requested() && result == SendResult::TimedOut;
                     const std::string msg = (timed_out ? "Timed out sending recorded UDP reply at exchange "
                                                        : "Failed to send recorded UDP reply at exchange ") +
                                             std::to_string(exchange_idx);
@@ -3216,8 +3223,8 @@ int main(int argc, char** argv) {
                             continue;
                         } else if (idx > 0 && !datagram_is(expected) && datagram_is(exchanges[idx - 1].request)) {
                             // The client asks again, for example because the reply was lost.
-                            last_heard = Clock::now();
                             const SendResult again = answer_exchange(idx - 1);
+                            last_heard = Clock::now();
                             if (again == SendResult::TimedOut || again == SendResult::Failed) return send_failed(again, idx);
                             if (again == SendResult::Ok) ++repeated_requests;
                             continue;
@@ -3254,6 +3261,7 @@ int main(int argc, char** argv) {
                     tx_bytes += recv_sz;
 
                     const SendResult sent = answer_exchange(idx);
+                    last_heard = Clock::now(); // a client that waits for a late reply is not quiet
                     if (sent == SendResult::TimedOut || sent == SendResult::Failed) return send_failed(sent, exchange_idx);
                 }
 
@@ -3356,10 +3364,17 @@ int main(int argc, char** argv) {
         // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
         const auto forget_unread_replies = [&]() {
             if (!opt.loop || !std::exchange(unread_replies, false)) return;
+            (void)::tcflush(mfd, TCOFLUSH); // Linux: also what the terminal has not taken over yet
             if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
                 (void)::tcflush(slave, TCIFLUSH);
                 ::close(slave);
             }
+        };
+        // Neither must the requests that it sent and that were not answered.
+        const auto forget_unanswered_requests = [&]() {
+            uint8_t ignored[256];
+            // More than a terminal holds, so a client that never stops sending does not keep the device here.
+            for (int i = 0; opt.loop && i < 256 && ::read(mfd, ignored, sizeof(ignored)) > 0; ++i) {}
         };
         return serve_clients(slave_path, [&](bool last) -> int {
             const int rc = serve_exchanges(
@@ -3396,29 +3411,39 @@ int main(int argc, char** argv) {
                     return -1;
                 },
                 [&](const uint8_t* data, size_t len) -> bool {
-                    for (size_t off = 0; off < len;) {
+                    size_t off = 0;
+                    bool client_left = false;
+                    while (off < len) {
                         if (remaining_ms() <= 0) {
                             write_timed_out = true;
-                            return false;
+                            break;
                         }
                         struct pollfd pfd{mfd, POLLOUT, 0};
                         const int r = ::poll(&pfd, 1, wait_slice_ms(deadline_end));
-                        if (r < 0 && errno != EINTR) return false;
+                        if (r < 0 && errno != EINTR) break;
                         if (r <= 0) continue;
-                        if (!(pfd.revents & POLLOUT)) return false;
+                        if (!(pfd.revents & POLLOUT)) {
+                            client_left = true;
+                            break;
+                        }
                         const ssize_t n = ::write(mfd, data + off, len - off);
                         if (n > 0) {
                             off += static_cast<size_t>(n);
                         } else if (n == 0 || !try_again(errno)) {
-                            return false;
+                            client_left = true;
+                            break;
                         }
                     }
-                    return true;
+                    if (off == len) return true;
+                    forget_unanswered_requests();
+                    if (client_left) forget_unread_replies();
+                    return false;
                 },
                 [&](int wait_ms) {
                     struct pollfd pfd{mfd, POLLHUP, 0};
                     const int r = ::poll(&pfd, 1, wait_ms);
                     if (r > 0 && client_here && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                        forget_unanswered_requests();
                         forget_unread_replies();
                         return true;
                     }
