@@ -3392,7 +3392,10 @@ int main(int argc, char** argv) {
         // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
         const auto forget_unread_replies = [&]() {
             if (!opt.loop || !std::exchange(unread_replies, false)) return;
-            (void)::tcflush(mfd, TCOFLUSH); // Linux: also what the terminal has not taken over yet
+#ifdef __linux__
+            // Also what the terminal has not taken over yet. Elsewhere this would drop what the next client has already sent.
+            (void)::tcflush(mfd, TCOFLUSH);
+#endif
             if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
                 (void)::tcflush(slave, TCIFLUSH);
                 ::close(slave);
