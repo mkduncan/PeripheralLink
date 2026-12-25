@@ -367,7 +367,9 @@ void print_usage() {
               << "        <file> <uri|name> --proxy (--tcp <host:port> | --udp <host:port> | --pty)\n"
               << "                               Record another program's traffic with the device: the program opens this port in its\n"
               << "                               place. Ends when one side closes, on Ctrl+C, or after [--idle-timeout-ms <ms>];\n"
-              << "                               credentials are redacted unless [--keep-credentials]\n"
+              << "                               credentials are redacted unless [--keep-credentials]. When one side has left, the\n"
+              << "                               other one has --timeout (2000 ms) to take and answer the rest. What the device says\n"
+              << "                               before the program is there waits in the system's buffers (a few KB on a serial port)\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
@@ -446,24 +448,30 @@ static void append_u32_be(std::vector<uint8_t>& dst, uint32_t v) {
     dst.push_back(static_cast<uint8_t>(v & 0xFFu));
 }
 
-/* Reads until a line ends or the device is silent. If the reply is known, reads on as long as what came is its beginning. */
+/*
+ * Reads until a line ends or the device is silent. A known reply is read to its end as long as what comes is its
+ * beginning; the time then counts from the last bytes, because a long reply over a slow line takes longer than that.
+ */
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr) {
     std::vector<uint8_t> out;
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
+    const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
+    auto end = std::chrono::steady_clock::now() + limit;
+    bool as_known = known != nullptr;
     uint8_t chunk[512];
     while (std::chrono::steady_clock::now() < end) {
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
         auto rr = stream->read(rx_span, pl::Deadline::from_ms(100));
-        const bool incomplete = known && out.size() < known->size() && std::equal(out.begin(), out.end(), known->begin());
         if (!rr) {
-            if (!out.empty() && !(incomplete && rr.error().code == pl::ErrorCode::Timeout)) break;
-            if (rr.error().code == pl::ErrorCode::Timeout) continue;
+            if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || (as_known && out.size() < known->size()))) continue;
             break;
         }
         if (*rr == 0) continue;
+        const auto before = static_cast<ptrdiff_t>(out.size());
         out.insert(out.end(), chunk, chunk + *rr);
-        if (known && out.size() <= known->size() && std::equal(out.begin(), out.end(), known->begin())) {
+        as_known = as_known && out.size() <= known->size() && std::equal(out.begin() + before, out.end(), known->begin() + before);
+        if (as_known) {
             if (out.size() == known->size()) break;
+            end = std::chrono::steady_clock::now() + limit;
             continue;
         }
         if (std::find(out.begin(), out.end(), static_cast<uint8_t>('\n')) != out.end()) {
@@ -553,7 +561,7 @@ private:
 struct RecordedExchange {
     std::vector<uint8_t> request; // empty if the device spoke first
     std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
-    uint64_t reply_seq{0};
+    uint64_t last_seq{0}; // of its last entry
 };
 
 /* Over a stream, pieces that follow each other in the same direction belong together. */
@@ -572,11 +580,11 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
             out.emplace_back();
         }
         RecordedExchange& ex = out.back();
+        ex.last_seq = e.seq;
         if (request) {
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
-            ex.reply_seq = e.seq;
         } else {
             ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
         }
@@ -2333,13 +2341,16 @@ int main(int argc, char** argv) {
 
             std::unique_ptr<ProgramPort> program;
             const UdpProgramPort* udp_program = nullptr;
+            const TcpProgramPort* tcp_program = nullptr;
             if (proxy_tcp) {
                 Socket client;
                 const auto until = opt.has_idle_timeout_ms ? Clock::now() + std::chrono::milliseconds(opt.idle_timeout_ms) : Clock::time_point::max();
                 const Ready came = accept_client(port, until, client);
                 if (came != Ready::Yes) return fail_empty(came == Ready::No ? "No program connected" : "accept() failed (" + socket_error_text() + ")");
                 port.close();
-                program = std::make_unique<TcpProgramPort>(std::move(client));
+                auto tcp = std::make_unique<TcpProgramPort>(std::move(client));
+                tcp_program = tcp.get();
+                program = std::move(tcp);
             } else if (proxy_udp) {
                 auto udp = std::make_unique<UdpProgramPort>(std::move(port));
                 udp_program = udp.get();
@@ -2373,9 +2384,16 @@ int main(int argc, char** argv) {
             if (udp_program) out["ignored_other_sender_datagrams"] = static_cast<int64_t>(udp_program->ignored_other_sender());
             std::string summary = "Recorded " + std::to_string(log.requests()) + " requests (" + std::to_string(log.tx_bytes()) + " bytes to the device, " +
                                   std::to_string(log.rx_bytes()) + " back) to " + out_path + " (ended by " + std::string(end.by) + ")";
+            std::string warning;
             if (redacted > 0) {
-                const std::string warning = std::to_string(redacted) + " entries held credentials and were redacted: `serve` will not recognise "
-                                            "or repeat them. Record with --keep-credentials to keep them in the file.";
+                warning = std::to_string(redacted) + " entries held credentials and were redacted: `serve` will not recognise "
+                          "or repeat them. Record with --keep-credentials to keep them in the file.";
+            }
+            if (tcp_program && tcp_program->was_reset()) {
+                if (!warning.empty()) warning += " ";
+                warning += "The program closed its port without reading all that the device sent; what it sent last itself may be missing.";
+            }
+            if (!warning.empty()) {
                 out["warning"] = warning;
                 summary += "\nWARNING: " + warning;
             }
@@ -2564,7 +2582,11 @@ int main(int argc, char** argv) {
                 }
             }
             tx_bytes += tx.size();
-            for (const auto& reply : ex.replies) {
+            auto expected = ex.replies;
+            // A reply that the recording does not hold shows up in front of the next one. After the last request nothing follows.
+            const bool silence = expected.empty() && exchange_idx == exchanges.size();
+            if (silence) expected.emplace_back();
+            for (const auto& reply : expected) {
                 std::vector<uint8_t> live_rx;
                 if (stream) {
                     live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
@@ -2576,6 +2598,7 @@ int main(int argc, char** argv) {
                 } else {
                     live_rx.resize(65536u);
                     auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
+                    if (!rr && silence && rr.error().code == pl::ErrorCode::Timeout) break;
                     if (!rr) {
                         (void)(*dev)->close();
                         pl::JsonValue err = pl::JsonValue::object();
@@ -2596,7 +2619,7 @@ int main(int argc, char** argv) {
                 }
                 const std::string detail = "exchange " + std::to_string(exchange_idx) +
                                            ", byte offset " + std::to_string(first_diff_offset) +
-                                           " (seq " + std::to_string(ex.reply_seq) + ")";
+                                           " (seq " + std::to_string(ex.last_seq) + ")";
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 err["command"] = "replay";
@@ -2605,7 +2628,7 @@ int main(int argc, char** argv) {
                 err["byte_exact"] = false;
                 err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
                 err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff_offset);
-                err["mismatch_seq"] = static_cast<int64_t>(ex.reply_seq);
+                err["mismatch_seq"] = static_cast<int64_t>(ex.last_seq);
                 err["expected_hex"] = bytes_to_hex_cli(reply);
                 err["actual_hex"] = bytes_to_hex_cli(live_rx);
                 err["error"] = "Replay byte mismatch at " + detail;

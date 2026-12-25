@@ -12,7 +12,8 @@ Verify `pl-cli record` and `pl-cli replay`:
    - appended trailing line after footer
    - forged valid footer hashes with mutated Rx payload_hex (caught by live replay mismatch)
 5. Keeps every entry of a long session, and reads a reply with a line end and a
-   pause in it to its recorded end.
+   pause in it to its recorded end, however long it takes.
+6. Notices a reply to a last request that has none in the recording.
 """
 import hashlib
 import json
@@ -85,6 +86,67 @@ def check_reply_in_parts(cli_exe: str, tmp: Path) -> None:
         threading.Thread(target=device, daemon=True).start()
         r = run_cli(cli_exe, ["--json", "replay", str(rec), f"tcp:127.0.0.1:{server.getsockname()[1]}"])
     assert r.returncode == 0 and json.loads(r.stdout)["byte_exact"] is True, f"{r.returncode} {r.stdout}"
+
+
+def check_slow_reply(cli_exe: str, tmp: Path) -> None:
+    """The recorded reply takes longer than --timeout, but no pause in it does."""
+    rec = tmp / "slow.jsonl"
+    pieces = [bytes([65 + n]) * 100 for n in range(6)]
+    write_verified_pairs_recording(rec, [(b"DUMP", b"".join(pieces))])
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+
+        def device() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(100)
+                for piece in pieces:
+                    time.sleep(0.3)
+                    conn.sendall(piece)
+                conn.recv(100)
+
+        threading.Thread(target=device, daemon=True).start()
+        r = run_cli(cli_exe, ["--json", "--timeout", "900", "replay", str(rec), f"tcp:127.0.0.1:{server.getsockname()[1]}"])
+    assert r.returncode == 0 and json.loads(r.stdout)["byte_exact"] is True, f"{r.returncode} {r.stdout}"
+
+
+def check_last_request_without_reply(cli_exe: str, tmp: Path) -> None:
+    """The recording ends with a request that got no reply. A device that answers it is not the recorded one."""
+    rec = tmp / "silence.jsonl"
+    for scheme, kind in (("tcp", socket.SOCK_STREAM), ("udp", socket.SOCK_DGRAM)):
+        write_verified_pairs_recording(rec, [(b"ID?", b"DEVICE"), (b"NOTE", b"")])
+        lines = rec.read_text(encoding="utf-8").splitlines()
+        del lines[-2]
+        entries_sha, payload_sha = compute_hashes(lines)
+        lines[-1] = json.dumps({**json.loads(lines[-1]), "entry_count": 3, "entries_sha256": entries_sha, "payload_sha256": payload_sha})
+        rec.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+        for answers in (False, True):
+            with socket.socket(socket.AF_INET, kind) as server:
+                server.bind(("127.0.0.1", 0))
+                if scheme == "tcp":
+                    server.listen(1)
+
+                def device() -> None:
+                    conn = server.accept()[0] if scheme == "tcp" else server
+                    for reply in (b"DEVICE", b"what?" if answers else b""):
+                        _, peer = conn.recvfrom(100)
+                        if reply:
+                            conn.sendall(reply) if scheme == "tcp" else conn.sendto(reply, peer)
+                    if scheme == "tcp":
+                        conn.recv(100)
+                        conn.close()
+
+                thread = threading.Thread(target=device, daemon=True)
+                thread.start()
+                r = run_cli(cli_exe, ["--json", "--timeout", "700", "replay", str(rec), f"{scheme}:127.0.0.1:{server.getsockname()[1]}"])
+                thread.join(timeout=5)
+            j = json.loads(r.stdout)
+            if answers:
+                assert r.returncode == 3 and j["byte_exact"] is False, f"{scheme}: the unrecorded reply went unnoticed: {j}"
+                assert (j["mismatch_exchange"], j["mismatch_seq"], j["actual_hex"]) == (2, 3, b"what?".hex()), j
+            else:
+                assert r.returncode == 0 and j["exchanges_replayed"] == 2, f"{scheme}: {r.returncode} {j}"
 
 
 def main() -> int:
@@ -235,14 +297,14 @@ def main() -> int:
         assert run_cli(cli_exe, ["--json", "--commands", str(tmp / "missing_cmds.txt"), "record", str(tmp / "m.jsonl"), transports[0]]).returncode == 2
 
         failures = []
-        for check in (check_long_recording, check_reply_in_parts):
+        for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply):
             try:
                 check(cli_exe, tmp)
             except AssertionError as exc:
                 failures.append(f"{check.__name__}: {exc}")
         assert not failures, "\n".join(failures)
 
-    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4, long_recording=1200, reply_in_parts=ok)")
+    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4, long_recording=1200, reply_in_parts=ok, slow_reply=ok, unrecorded_reply=noticed)")
     return 0
 
 

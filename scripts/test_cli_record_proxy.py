@@ -14,6 +14,8 @@ here are plain Python sockets and terminals; neither knows of the proxy.
 4. Ctrl+C saves the recording. Credentials are redacted with a warning, and
    kept with `--keep-credentials`.
 5. Wrong options, and a session without traffic, fail and leave no file.
+6. A side that leaves, stops reading, or answers late: what it sent before
+   still arrives, and what the other side did not get is reported.
 """
 from __future__ import annotations
 
@@ -31,6 +33,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+if os.name == "posix":
+    import fcntl
+    import termios
 
 from test_cli_serve import _configure_raw_pty, parse_ndjson_lines
 
@@ -375,15 +381,35 @@ def test_both_directions_at_once(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def send_until_closed(channel: Channel, data: bytes) -> None:
+    try:
+        channel.send(data)
+    except OSError:
+        pass  # the recording has ended
+
+
 def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
     """--idle-timeout-ms also ends a recording in which one side stays connected and no longer reads."""
     data = bytes(32 * 1024 * 1024)  # more than all socket buffers on the way hold
 
     def push(channel: Channel) -> None:
-        try:
-            channel.send(data)
-        except OSError:
-            pass  # the recording has ended
+        send_until_closed(channel, data)
+
+    # The same with Ctrl+C: the recording holds more than the device got, so it is no success.
+    over = threading.Event()
+    device = Device("tcp", lambda _channel: over.wait(60))
+    try:
+        with Cli(cli_exe, "record", str(tmp / "stopped.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            threading.Thread(target=push, args=(channel,), daemon=True).start()
+            time.sleep(1.5)
+            proxy.press_ctrl_c()
+            rc, done = proxy.finish()
+        assert rc == 1 and done["ended_by"] == "ctrl_c" and "did not reach the device" in done["error"], (rc, done)
+    finally:
+        over.set()
+        channel.close()
+        device.close()
 
     for silent in ("device", "program"):
         rec = tmp / f"stalled-{silent}.jsonl"
@@ -396,12 +422,195 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
                     threading.Thread(target=push, args=(channel,), daemon=True).start()
                 rc, done = proxy.finish()
             assert rc == 1 and done["ended_by"] == "idle", (silent, rc, done)
-            assert done["error"].startswith(f"The {silent} stopped reading"), (silent, done)
+            assert done["error"].startswith(f"The {silent} did not read"), (silent, done)
             assert 0 < done["tx_bytes"] + done["rx_bytes"] < len(data) and rec.exists(), (silent, done)
         finally:
             over.set()
             channel.close()
             device.close()
+
+
+def wait_until_sent(sock: socket.socket) -> bool:
+    """Waits until the system has handed over all that was sent. False where nothing tells (Windows)."""
+    if sys.platform == "win32":
+        return False
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        if sys.platform == "darwin":
+            left = sock.getsockopt(socket.SOL_SOCKET, 0x1024)  # SO_NWRITE
+        else:
+            left = struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))[0]
+        if left == 0:
+            return True
+        time.sleep(0.005)
+    raise TimeoutError("the program's data was not taken")
+
+
+def test_program_sends_and_leaves(cli_exe: str, tmp: Path, transport: str) -> None:
+    """Like a firmware upload: a slow device answers every block, and the program closes after its last byte without reading."""
+    rec = tmp / f"upload-{transport}.jsonl"
+    data = random.Random(2).randbytes(1024 * 1024)
+    got = bytearray()
+    answers = []
+
+    def slow(channel: Channel) -> None:
+        while block := channel.recv(16384):
+            got.extend(block)
+            answers.append(b"block %d\n" % len(answers))
+            channel.send(answers[-1])
+            time.sleep(0.005)
+
+    device = Device("tcp", slow)
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(data)
+            all_taken = transport == "pty" or wait_until_sent(channel.sock)
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "program", (rc, done)
+        sent = b"".join(p for d, p in recorded(rec) if d == 0)
+        assert hashlib.sha256(sent).digest() == hashlib.sha256(got).digest(), (len(sent), len(got))
+        assert data.startswith(sent) and (len(sent) == len(data) or not all_taken), (len(sent), len(data))
+        replies = b"".join(p for d, p in recorded(rec) if d == 1)
+        assert replies == b"".join(answers), (len(answers), replies[-20:])  # also those after the program has left
+        assert ("may be missing" in done.get("warning", "")) is (transport == "tcp"), done
+    finally:
+        device.close()
+
+
+def test_device_leaves(cli_exe: str, tmp: Path) -> None:
+    """What the device sent before it left reaches the program. What the device did not take is reported."""
+    # The device sends much and closes. The program reads it later.
+    rec = tmp / "device-leaves.jsonl"
+    data = random.Random(3).randbytes(3 * 1024 * 1024)
+    device = Device("tcp", lambda channel: channel.send(data))
+    try:
+        with Cli(cli_exe, "--timeout", "8000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            time.sleep(0.5)
+            assert channel.recv_exact(len(data)) == data and channel.recv(1) == b""
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "device" and done["rx_bytes"] == len(data), (rc, done)
+    finally:
+        device.close()
+
+    # The device answers and closes while the program is still sending.
+    def refuse(channel: Channel) -> None:
+        channel.recv_exact(65536)
+        channel.send(b"full")
+
+    rec = tmp / "device-refuses.jsonl"
+    device = Device("tcp", refuse)
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            push = threading.Thread(target=send_until_closed, args=(channel, bytes(32 * 1024 * 1024)), daemon=True)
+            push.start()
+            rc, done = proxy.finish()
+            push.join(timeout=20)
+            channel.close()
+        assert rc == 1 and done["ended_by"] == "device" and "did not reach the device" in done["error"], (rc, done)
+        if os.name == "posix":  # on Windows a reset also takes the answer with it
+            assert [p for d, p in recorded(rec) if d == 1] == [b"full"], recorded(rec)[-1][1][:20]
+    finally:
+        device.close()
+
+    # A serial device is unplugged.
+    if os.name == "posix":
+        def answer_once(channel: Channel) -> None:
+            channel.send(answer(channel.recv_frame()))
+            time.sleep(0.3)
+            channel.close()
+
+        rec = tmp / "unplugged.jsonl"
+        request = frame(b"hello")
+        device = Device("pty", answer_once)
+        try:
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+                channel = open_channel(proxy.ready)
+                channel.send(request)
+                assert channel.recv_frame() == answer(request)
+                rc, done = proxy.finish()
+                channel.close()
+            assert done["ended_by"] == "device" and recorded(rec) == [(0, request), (1, answer(request))], (rc, done)
+        finally:
+            device.close()
+
+
+def test_late_answer(cli_exe: str, tmp: Path) -> None:
+    """The program says that it is done sending. The answer to its last request still reaches it."""
+    rec = tmp / "late.jsonl"
+
+    def late(channel: Channel) -> None:
+        assert channel.recv_exact(6) == b"STATUS"
+        time.sleep(1.5)  # longer than the pause that ends a finished session
+        channel.send(b"ready")
+
+    device = Device("tcp", late)
+    try:
+        with Cli(cli_exe, "--timeout", "8000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(b"STATUS")
+            channel.sock.shutdown(socket.SHUT_WR)
+            assert channel.recv_exact(5) == b"ready"
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and recorded(rec) == [(0, b"STATUS"), (1, b"ready")], (rc, done)
+    finally:
+        device.close()
+
+
+def test_program_without_traffic(cli_exe: str, tmp: Path) -> None:
+    rec = tmp / "nothing.jsonl"
+    device = Device("tcp")
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            open_channel(proxy.ready).close()
+            rc, done = proxy.finish()
+        assert rc == 1 and "no traffic" in done["error"] and not rec.exists(), (rc, done)
+    finally:
+        device.close()
+
+
+def test_terminal_program_that_only_listens(cli_exe: str, tmp: Path) -> None:
+    """A scale or a GPS receiver speaks first. What it says before the program is there is kept for the program."""
+    rec = tmp / "listener.jsonl"
+    over = threading.Event()
+
+    def speak(channel: Channel) -> None:
+        channel.send(b"1.250 kg\r\n")
+        over.wait(60)
+
+    device = Device("tcp", speak)
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--pty") as proxy:
+            time.sleep(0.5)
+            channel = open_channel(proxy.ready)
+            assert channel.recv_exact(10) == b"1.250 kg\r\n"
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "program" and recorded(rec) == [(1, b"1.250 kg\r\n")], (rc, done)
+    finally:
+        over.set()
+        device.close()
+
+    # A tool that opens the port only to set it up is not the program.
+    device = Device("tcp")
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--pty") as proxy:
+            open_channel(proxy.ready).close()
+            time.sleep(0.2)
+            request = frame(b"hello")
+            channel = open_channel(proxy.ready)
+            channel.send(request)
+            assert channel.recv_frame() == answer(request)
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and recorded(rec) == [(0, request), (1, answer(request))], (rc, done)
+    finally:
+        device.close()
 
 
 def test_ctrl_c_and_credentials(cli_exe: str, tmp: Path) -> None:
@@ -423,6 +632,22 @@ def test_ctrl_c_and_credentials(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and done["ended_by"] == "ctrl_c" and done["entries"] == 2, (rc, done)
         assert done["redacted_entries"] == (0 if keep else 1) and ("warning" in done) is not keep, done
         assert (recorded(rec)[0][1] == login) is keep, keep
+
+    # Whatever the recording waits for at that moment, Ctrl+C is not an error of the device.
+    for n in range(10):
+        device = Device("tcp")
+        try:
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+                channel = open_channel(proxy.ready)
+                channel.send(login)
+                assert channel.recv_frame() == answer(login)
+                time.sleep(0.02 + n * 0.0013)
+                proxy.press_ctrl_c()
+                rc, done = proxy.finish()
+                channel.close()
+        finally:
+            device.close()
+        assert rc == 0 and done["ended_by"] == "ctrl_c" and "error" not in done, (n, rc, done)
 
 
 def test_refusals(cli_exe: str, tmp: Path) -> None:
@@ -465,6 +690,14 @@ def main() -> int:
         test_udp_replies(cli_exe, tmp)
         test_both_directions_at_once(cli_exe, tmp)
         test_side_that_stops_reading(cli_exe, tmp)
+        for transport in transports:
+            if transport != "udp":  # nothing tells that a UDP program has left
+                test_program_sends_and_leaves(cli_exe, tmp, transport)
+        test_device_leaves(cli_exe, tmp)
+        test_late_answer(cli_exe, tmp)
+        test_program_without_traffic(cli_exe, tmp)
+        if os.name == "posix":
+            test_terminal_program_that_only_listens(cli_exe, tmp)
         test_ctrl_c_and_credentials(cli_exe, tmp)
         test_refusals(cli_exe, tmp)
     print(f"CLI_RECORD_PROXY_OK transports={','.join(transports)} requests={REQUESTS} unchanged=true served_same_program=true replayed=true")

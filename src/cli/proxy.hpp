@@ -30,9 +30,11 @@ class ProgramPort {
 public:
     virtual ~ProgramPort() = default;
     virtual ReadResult read(std::span<uint8_t> buf, int wait_ms) = 0;
-    /* Returns how much could be written at once, or -1 if the program is gone. */
+    /* Returns how much could be written at once, or -1 if the program takes nothing more. */
     virtual int write(std::span<const uint8_t> data) = 0;
-    /* False as long as nothing tells where to send the device's data. */
+    /* Why it takes nothing more, if it has not simply left. */
+    [[nodiscard]] virtual std::string write_error() const { return {}; }
+    /* False as long as the program is not there. What the device says meanwhile waits in the system's buffers. */
     [[nodiscard]] virtual bool reachable() const { return true; }
     /* Nothing more will come. Gives the program a moment to read what it has been sent. */
     virtual void finish() {}
@@ -46,7 +48,9 @@ public:
         if (poll_socket(s_, false, wait_ms) != Ready::Yes) return {ReadResult::Nothing};
         const auto n = ::recv(s_, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
         if (n > 0) return {ReadResult::Data, static_cast<size_t>(n)};
-        return {n < 0 && try_again(socket_error()) ? ReadResult::Nothing : ReadResult::Closed};
+        if (n < 0 && try_again(socket_error())) return {ReadResult::Nothing};
+        reset_ = reset_ || n < 0;
+        return {ReadResult::Closed};
     }
 
     int write(std::span<const uint8_t> data) override {
@@ -56,8 +60,13 @@ public:
         const auto n = ::send(s_, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), 0);
 #endif
         if (n >= 0) return static_cast<int>(n);
-        return try_again(socket_error()) ? 0 : -1;
+        if (try_again(socket_error())) return 0;
+        reset_ = true;
+        return -1;
     }
+
+    /* The program closed its port without reading all. The system may then drop what the program sent last. */
+    [[nodiscard]] bool was_reset() const noexcept { return reset_; }
 
     void finish() override {
         finish_sending(s_);
@@ -68,6 +77,7 @@ public:
 
 private:
     Socket s_;
+    bool reset_{false};
 };
 
 /* The program is the first sender. Datagrams from others are counted, not passed on. */
@@ -98,9 +108,13 @@ public:
     int write(std::span<const uint8_t> data) override {
         const auto n = ::sendto(s_, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), 0,
                                 reinterpret_cast<const sockaddr*>(&peer_), sizeof(peer_));
-        // A datagram that cannot be sent is lost, as on any network.
-        return n < 0 && !try_again(socket_error()) && !other_side_gone(socket_error()) ? -1 : static_cast<int>(data.size());
+        // A datagram that finds no room or no program is lost, as on any network.
+        if (n >= 0 || try_again(socket_error()) || other_side_gone(socket_error())) return static_cast<int>(data.size());
+        write_error_ = "A datagram of " + std::to_string(data.size()) + " bytes could not be sent to the program (" + socket_error_text() + ")";
+        return -1;
     }
+
+    [[nodiscard]] std::string write_error() const override { return write_error_; }
 
     [[nodiscard]] bool reachable() const override { return has_peer_; }
     [[nodiscard]] uint64_t ignored_other_sender() const noexcept { return ignored_other_sender_; }
@@ -110,6 +124,7 @@ private:
     sockaddr_in peer_{};
     bool has_peer_{false};
     uint64_t ignored_other_sender_{0};
+    std::string write_error_;
 };
 
 #ifndef _WIN32
@@ -119,26 +134,34 @@ public:
 
     ReadResult read(std::span<uint8_t> buf, int wait_ms) override {
         struct pollfd pfd{master_, POLLIN, 0};
-        if (::poll(&pfd, 1, wait_ms) <= 0) return {ReadResult::Nothing};
+        const int r = ::poll(&pfd, 1, wait_ms);
+        // Without a program the port looks closed. Once it does not, the program is there, even if it only listens.
+        if (r == 0) program_here_ = true;
+        if (r <= 0) return {ReadResult::Nothing};
         if (pfd.revents & POLLIN) {
             const ssize_t n = ::read(master_, buf.data(), buf.size());
             if (n > 0) {
-                program_here_ = true;
+                program_here_ = had_traffic_ = true;
                 return {ReadResult::Data, static_cast<size_t>(n)};
             }
             if (n < 0 && try_again(errno)) return {ReadResult::Nothing};
         }
-        if (program_here_) return {ReadResult::Closed};
-        // On Linux the port looks closed until the program opens it.
+        program_here_ = false;
+        if (had_traffic_) return {ReadResult::Closed};
+        // Nobody yet, or a tool that opened the port only to set it up.
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return {ReadResult::Nothing};
     }
 
     int write(std::span<const uint8_t> data) override {
+        if (had_traffic_ && !program_here_) return -1; // the system would keep it for whoever opens the port next
         const ssize_t n = ::write(master_, data.data(), data.size());
+        if (n > 0) had_traffic_ = true;
         if (n >= 0) return static_cast<int>(n);
         return try_again(errno) ? 0 : -1;
     }
+
+    [[nodiscard]] bool reachable() const override { return program_here_ || had_traffic_; }
 
     void finish() override {
         std::vector<uint8_t> ignored(256);
@@ -149,6 +172,7 @@ public:
 private:
     Socket master_;
     bool program_here_{false};
+    bool had_traffic_{false};
 };
 #endif
 
@@ -198,6 +222,8 @@ public:
         if (stream_ && can_repeat_write_ && r.error().code == ErrorCode::Timeout) return 0;
         hung_up_ = r.error().code == ErrorCode::Disconnected;
         error_ = r.error().message;
+        // On a very slow line, 256 bytes can take longer than that.
+        if (r.error().code == ErrorCode::Timeout) error_ += " (--timeout " + std::to_string(timeout_ms_) + ")";
         return -1;
     }
 
@@ -263,7 +289,7 @@ private:
     size_t rx_bytes_{0};
 };
 
-/* Why a session ended. An error message means that the recording holds less than the program and the device had to say. */
+/* Why a session ended. With an error message, not all that the recording holds has reached the other side. */
 struct ProxyEnd {
     std::string_view by;
     std::string error;
@@ -275,12 +301,16 @@ struct ProxyEnd {
  * One thread serves both sides, because a provider lets no write in while a read waits. It waits at the side that is
  * expected to speak next: at the device after a request, otherwise at the program. So a question and its answer pass
  * without delay, and neither side can block the other for more than a few milliseconds.
+ *
+ * A side that takes nothing more may still have sent something before it left. That is read to its end and passed on.
  */
 inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& log, uint32_t timeout_ms, uint32_t idle_timeout_ms) {
     constexpr uint32_t kWaitMs = 5;
     constexpr size_t kMaxQueued = 256u * 1024u;
-    constexpr std::chrono::seconds kLastWords{1};
+    constexpr std::chrono::milliseconds kLastWords{1000};
     constexpr std::chrono::milliseconds kLookAtDevice{50};
+    const std::chrono::milliseconds timeout{timeout_ms};
+    const std::chrono::milliseconds idle_timeout{idle_timeout_ms};
 
     struct Queue {
         std::deque<std::vector<uint8_t>> parts; // a part is a datagram, or a piece of a stream
@@ -300,54 +330,75 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     Queue to_program;
     std::vector<uint8_t> buf(65536u);
     enum class Next { Program, DeviceReply, DeviceMore } next = Next::Program;
-    bool program_open = true;
+    bool program_open = true; // more may come from it
+    bool program_listens = true;
     bool device_open = true;
+    bool device_listens = true;
     bool last_was_device = false;
-    auto last_traffic = Clock::now();
-    auto last_moved = last_traffic;
-    auto looked_at_device = last_traffic;
+    bool moved = false;
+    auto last_moved = Clock::now();
+    auto looked_at_device = last_moved;
+    const auto something_moved = [&]() {
+        moved = true;
+        last_moved = Clock::now();
+    };
+    /* What the program has sent is in the recording. If the device did not get all of it, the session was no success. */
+    const auto end = [&](std::string_view by, std::string error = {}) -> ProxyEnd {
+        if (error.empty() && !to_device.parts.empty()) {
+            error = "The last " + std::to_string(to_device.bytes) + " bytes or more that the program sent did not reach the device";
+        }
+        return {by, std::move(error)};
+    };
 
     while (!stop_requested()) {
         const auto pass_began = Clock::now();
-        bool moved = false;
+        moved = false;
         bool device_busy = false;
 
-        if (!to_device.parts.empty()) {
+        if (device_listens && !to_device.parts.empty()) {
             const int n = device.write(to_device.parts.front());
-            if (n < 0 && !device.hung_up()) return {"device", "The device did not take the program's data: " + device.error()};
+            if (n < 0 && stop_requested()) break; // Ctrl+C interrupts a provider's wait, which it reports as a failure
+            if (n < 0 && !device.hung_up()) return end("device", "The device did not take the program's data: " + device.error());
             device_busy = n == 0 && !to_device.parts.front().empty();
             if (n < 0) {
-                device_open = false;
-                to_device = {};
+                device_listens = false;
+                something_moved();
             } else if (!device_busy) {
                 to_device.sent(static_cast<size_t>(n));
-                moved = true;
+                something_moved();
             }
         }
         if (!to_program.parts.empty()) {
             const int n = program.write(to_program.parts.front());
-            if (n < 0) return {"program", ""};
-            if (n > 0 || to_program.parts.front().empty()) {
+            if (n < 0) {
+                if (std::string error = program.write_error(); !error.empty()) return end("program", std::move(error));
+                program_listens = false;
+                to_program = {};
+                something_moved();
+            } else if (n > 0 || to_program.parts.front().empty()) {
                 to_program.sent(static_cast<size_t>(n));
-                moved = true;
+                something_moved();
             }
         }
 
-        const bool all_sent = to_device.parts.empty() && to_program.parts.empty();
+        const bool all_sent = (!device_listens || to_device.parts.empty()) && to_program.parts.empty();
+        const bool both_here = program_open && program_listens && device_open && device_listens;
+        const auto quiet = Clock::now() - last_moved;
         if (all_sent) {
-            const auto quiet = Clock::now() - last_traffic;
-            if (!device_open) return {"device", ""};
-            if (!program_open && quiet >= kLastWords) return {"program", ""};
-            if (idle_timeout_ms > 0 && quiet >= std::chrono::milliseconds(idle_timeout_ms)) return {"idle", ""};
-        } else if (const uint32_t limit = program_open && device_open ? idle_timeout_ms : timeout_ms;
-                   limit > 0 && Clock::now() - last_moved >= std::chrono::milliseconds(limit)) {
-            // Data is left over for a side that has stopped reading. It may never read again.
-            return {!program_open ? "program" : !device_open ? "device" : "idle",
-                    to_device.parts.empty() ? "The program stopped reading the device's data" : "The device stopped reading the program's data"};
+            if (!device_open || (!device_listens && quiet >= kLastWords)) return end("device");
+            // The device has time to answer the last request, whether the program still listens or not.
+            const bool unanswered = log.requests() > 0 && !last_was_device;
+            if (!program_open && quiet >= (unanswered ? std::max(timeout, kLastWords) : kLastWords)) return end("program");
+            if (idle_timeout_ms > 0 && quiet >= idle_timeout) return end("idle");
+        } else if (const auto limit = both_here ? idle_timeout : timeout; limit.count() > 0 && quiet >= limit) {
+            // Something is left over for a side that is there and does not read. It may never read again.
+            return end(both_here ? "idle" : device_open && device_listens ? "program" : "device",
+                       (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
+                           std::to_string(limit.count()) + " ms (" + (both_here ? "--idle-timeout-ms" : "--timeout") + ")");
         }
-        if (log.full()) return {"full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)"};
+        if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
 
-        if (program_open && device_open && to_device.bytes < kMaxQueued) {
+        if (program_open && device_listens && to_device.bytes < kMaxQueued) {
             const bool wait = all_sent && next == Next::Program;
             const ReadResult r = program.read(buf, wait ? static_cast<int>(kWaitMs) : 0);
             if (r.state == ReadResult::Data) {
@@ -355,46 +406,44 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 to_device.push(std::span(buf).first(r.size));
                 next = Next::DeviceReply;
                 last_was_device = false;
-                last_traffic = Clock::now();
-                moved = true;
+                something_moved();
             } else if (r.state == ReadResult::Closed) {
                 program_open = false;
-                last_traffic = Clock::now();
+                something_moved();
             } else if (r.state == ReadResult::Failed) {
-                return {"program", "Reading from the program failed (" + socket_error_text() + ")"};
+                return end("program", "Reading from the program failed (" + socket_error_text() + ")");
             }
         }
 
         // An empty look at the device costs up to 16 ms on Windows, so a program that sends much is not held up by one.
-        const bool look = to_device.parts.empty() ? next != Next::Program || !moved
-                                                  : device_busy || Clock::now() - looked_at_device >= kLookAtDevice;
+        const bool look = !device_listens || (to_device.parts.empty() ? next != Next::Program || !moved
+                                                                      : device_busy || Clock::now() - looked_at_device >= kLookAtDevice);
         if (device_open && look && program.reachable() && to_program.bytes < kMaxQueued) {
             const ReadResult r = device.read(buf, next != Next::Program && all_sent ? kWaitMs : 1u);
             looked_at_device = Clock::now();
             if (r.state == ReadResult::Data) {
                 log.add(RecordDirection::Rx, std::span(buf).first(r.size));
-                to_program.push(std::span(buf).first(r.size));
+                if (program_listens) to_program.push(std::span(buf).first(r.size));
                 // Two in a row, or a full buffer: more is on its way.
                 next = last_was_device || r.size == buf.size() ? Next::DeviceMore : Next::Program;
                 last_was_device = true;
-                last_traffic = Clock::now();
-                moved = true;
+                something_moved();
             } else if (r.state == ReadResult::Closed) {
-                device_open = false;
-                to_device = {};
+                device_open = device_listens = false;
+                something_moved();
             } else if (r.state == ReadResult::Failed) {
-                return {"device", "Reading from the device failed: " + device.error()};
+                if (stop_requested()) break;
+                return end("device", "Reading from the device failed: " + device.error());
             } else if (next == Next::DeviceMore) {
                 next = Next::Program;
             }
         }
-        if (moved) last_moved = Clock::now();
         // Simulated devices answer at once that they have nothing.
         if (!moved && Clock::now() - pass_began < std::chrono::milliseconds(1)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-    return {"ctrl_c", ""};
+    return end("ctrl_c");
 }
 
 } // namespace pl::cli
