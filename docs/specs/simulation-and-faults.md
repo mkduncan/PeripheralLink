@@ -212,5 +212,5 @@ All exported PCAPNG and btsnoop files MUST validate cleanly when parsed by indep
    - HTTP `Authorization:`, `Cookie:`, `Set-Cookie:`, and form password fields
    - SNMP community strings when `redact_community == true`
    - Replaced with `[REDACTED]` (JSONL) or fixed-length `0x2A` (`*`) padding preserving packet framing (PCAPNG/btsnoop) with `redacted: true` flag set.
-4. **Bounded Retention:** Recorder enforces `max_file_bytes` (default `16 MiB`), `max_rotated_files` (default `5`), and `max_total_bytes` (default `80 MiB`). Rotation deletes the oldest segment atomically; disk usage NEVER grows unbounded.
+4. **Bounded Retention:** Recorder enforces `max_file_bytes` (default `16 MiB`), `max_rotated_files` (default `5`), and `max_total_bytes` (default `80 MiB`). Rotation deletes the oldest segment atomically; disk usage NEVER grows unbounded. `pl-cli record --proxy` ends a recording at 64 MiB of traffic and saves it.
 5. **Filtering & Partial Replay:** Replay CLI/API supports filtering by `time_window_ns`, `device_id`, `transport_kind`, `correlation_id`, or `record_type`, replaying captured stimulus streams against V1/V2 targets and diffing observed responses against recorded expectations.
