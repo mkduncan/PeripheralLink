@@ -2393,6 +2393,11 @@ int main(int argc, char** argv) {
                 if (!warning.empty()) warning += " ";
                 warning += "The program closed its port without reading all that the device sent; what it sent last itself may be missing.";
             }
+            if (end.device_still_sends) {
+                if (!warning.empty()) warning += " ";
+                warning += "The device was still sending when the recording ended. If it was still busy with the program's data, "
+                           "record again with a longer --timeout than " + std::to_string(opt.timeout_ms) + " ms.";
+            }
             if (!warning.empty()) {
                 out["warning"] = warning;
                 summary += "\nWARNING: " + warning;

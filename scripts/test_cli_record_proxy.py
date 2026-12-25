@@ -479,6 +479,108 @@ def test_program_sends_and_leaves(cli_exe: str, tmp: Path, transport: str) -> No
         device.close()
 
 
+def test_device_that_talks_by_itself(cli_exe: str, tmp: Path, transport: str, half_close: bool = False) -> None:
+    """A GPS receiver or a scale never falls silent. The recording ends all the same after the program has left."""
+    rec = tmp / f"talker-{transport}-{half_close}.jsonl"
+    said = []
+
+    def talk(channel: Channel) -> None:
+        while True:
+            if select.select([channel.sock], [], [], 0.05)[0]:
+                if not (request := channel.recv(100)):
+                    return
+                said.append(b"got " + request)
+            else:
+                said.append(b"%06d kg\r\n" % len(said))
+            channel.send(said[-1])
+
+    device = Device("tcp", talk)
+    try:
+        with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(b"UNIT?\r\n")
+            seen = b""
+            while b"got UNIT?\r\n" not in seen or not seen.endswith(b"kg\r\n"):
+                seen += channel.recv(100)
+            left = time.monotonic()
+            if half_close:
+                channel.sock.shutdown(socket.SHUT_WR)
+                while more := channel.recv(100):
+                    seen += more
+                    assert time.monotonic() - left < 20, "the recording goes on"
+            else:
+                channel.close()
+            rc, done = proxy.finish()
+            took = time.monotonic() - left
+        assert rc == 0 and done["ended_by"] == "program" and took < 1.5 + 3, (rc, done, took)
+        assert "still sending" in done["warning"], done
+        entries = recorded(rec)
+        assert [p for d, p in entries if d == 0] == [b"UNIT?\r\n"], entries[:5]
+        replies = b"".join(p for d, p in entries if d == 1)
+        assert replies.startswith(seen) and b"".join(said).startswith(replies), (len(seen), len(replies), len(said))
+        if half_close:
+            channel.close()
+            assert seen == replies, (len(seen), len(replies))  # it was still listening
+    finally:
+        device.close()
+
+
+def test_device_that_talks_and_does_not_read(cli_exe: str, tmp: Path) -> None:
+    """The program gives up on a device that takes nothing more. What the device goes on saying does not keep the recording open."""
+    rec = tmp / "deaf-talker.jsonl"
+
+    def talk(channel: Channel) -> None:
+        while True:
+            channel.send(b"1.250 kg\r\n")
+            time.sleep(0.05)
+
+    device = Device("tcp", talk)
+    try:
+        with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.sock.settimeout(3)
+            send_until_closed(channel, bytes(32 * 1024 * 1024))  # more than all socket buffers on the way hold
+            time.sleep(1.5)  # Windows takes all of it from the program at once, long before the device is stuck
+            left = time.monotonic()
+            channel.close()
+            rc, done = proxy.finish()
+            took = time.monotonic() - left
+        assert rc == 1 and done["ended_by"] == "program" and took < 1.5 + 3, (rc, done, took)
+        assert done["error"].startswith("The device did not read the program's data for 1500 ms"), done
+    finally:
+        device.close()
+
+
+def test_slow_device_is_not_cut_off(cli_exe: str, tmp: Path) -> None:
+    """The system has taken the program's last bytes at once. The device needs longer than a second to work through them."""
+    rec = tmp / "slow.jsonl"
+    data = random.Random(4).randbytes(24 * 8192)
+    got = bytearray()
+
+    def slow(channel: Channel) -> None:
+        while block := channel.recv(8192):
+            time.sleep(0.1)
+            got.extend(block)
+            channel.send(b"ok")
+
+    device = Device("tcp", slow)
+    try:
+        with Cli(cli_exe, "--timeout", "8000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(data)
+            channel.sock.shutdown(socket.SHUT_WR)
+            replies = b""
+            while more := channel.recv(100):
+                replies += more
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "program" and "warning" not in done, (rc, done)
+        assert bytes(got) == data and len(replies) >= 2 * 24, (len(got), len(replies))
+        assert b"".join(p for d, p in recorded(rec) if d == 1) == replies, (rc, done)
+    finally:
+        device.close()
+
+
 def test_device_leaves(cli_exe: str, tmp: Path) -> None:
     """What the device sent before it left reaches the program. What the device did not take is reported."""
     # The device sends much and closes. The program reads it later.
@@ -693,6 +795,10 @@ def main() -> int:
         for transport in transports:
             if transport != "udp":  # nothing tells that a UDP program has left
                 test_program_sends_and_leaves(cli_exe, tmp, transport)
+                test_device_that_talks_by_itself(cli_exe, tmp, transport)
+        test_device_that_talks_by_itself(cli_exe, tmp, "tcp", half_close=True)
+        test_device_that_talks_and_does_not_read(cli_exe, tmp)
+        test_slow_device_is_not_cut_off(cli_exe, tmp)
         test_device_leaves(cli_exe, tmp)
         test_late_answer(cli_exe, tmp)
         test_program_without_traffic(cli_exe, tmp)

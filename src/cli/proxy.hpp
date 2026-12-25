@@ -293,6 +293,7 @@ private:
 struct ProxyEnd {
     std::string_view by;
     std::string error;
+    bool device_still_sends{false}; // it did not fall silent after one side had left
 };
 
 /*
@@ -336,7 +337,10 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     bool device_listens = true;
     bool last_was_device = false;
     bool moved = false;
+    bool enough = false; // one side has left, and what the device says is no longer waited for
+    bool device_still_sends = false;
     auto last_moved = Clock::now();
+    auto rest_since = last_moved; // when a side left, or when the device last took data
     auto looked_at_device = last_moved;
     const auto something_moved = [&]() {
         moved = true;
@@ -347,7 +351,11 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         if (error.empty() && !to_device.parts.empty()) {
             error = "The last " + std::to_string(to_device.bytes) + " bytes or more that the program sent did not reach the device";
         }
-        return {by, std::move(error)};
+        return {by, std::move(error), device_still_sends};
+    };
+    const auto not_read = [&](std::chrono::milliseconds limit, const char* option) {
+        return (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
+               std::to_string(limit.count()) + " ms (" + option + ")";
     };
 
     while (!stop_requested()) {
@@ -363,9 +371,11 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
             if (n < 0) {
                 device_listens = false;
                 something_moved();
+                rest_since = last_moved;
             } else if (!device_busy) {
                 to_device.sent(static_cast<size_t>(n));
                 something_moved();
+                rest_since = last_moved;
             }
         }
         if (!to_program.parts.empty()) {
@@ -375,26 +385,34 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 program_listens = false;
                 to_program = {};
                 something_moved();
+                rest_since = last_moved;
             } else if (n > 0 || to_program.parts.front().empty()) {
                 to_program.sent(static_cast<size_t>(n));
                 something_moved();
             }
         }
 
-        const bool all_sent = (!device_listens || to_device.parts.empty()) && to_program.parts.empty();
+        const auto now = Clock::now();
         const bool both_here = program_open && program_listens && device_open && device_listens;
-        const auto quiet = Clock::now() - last_moved;
+        const bool device_has_all = !device_listens || to_device.parts.empty();
+        const auto quiet = now - last_moved;
+        const auto waited = now - rest_since;
+        if (!enough && device_has_all && (!program_open || !device_listens)) {
+            // Time for the answer to the last request, or for what the device still says to data that the system has taken
+            // for it. A device that talks by itself never falls silent, so that time has an end.
+            const bool answered = !device_listens || log.requests() == 0 || last_was_device;
+            device_still_sends = waited >= std::max(timeout, kLastWords) && quiet < kLastWords;
+            enough = device_still_sends || quiet >= (answered ? kLastWords : std::max(timeout, kLastWords));
+        }
+        const bool all_sent = device_has_all && to_program.parts.empty();
         if (all_sent) {
-            if (!device_open || (!device_listens && quiet >= kLastWords)) return end("device");
-            // The device has time to answer the last request, whether the program still listens or not.
-            const bool unanswered = log.requests() > 0 && !last_was_device;
-            if (!program_open && quiet >= (unanswered ? std::max(timeout, kLastWords) : kLastWords)) return end("program");
+            if (!device_open || enough) return end(device_open && device_listens ? "program" : "device");
             if (idle_timeout_ms > 0 && quiet >= idle_timeout) return end("idle");
-        } else if (const auto limit = both_here ? idle_timeout : timeout; limit.count() > 0 && quiet >= limit) {
+        } else if (both_here) {
             // Something is left over for a side that is there and does not read. It may never read again.
-            return end(both_here ? "idle" : device_open && device_listens ? "program" : "device",
-                       (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
-                           std::to_string(limit.count()) + " ms (" + (both_here ? "--idle-timeout-ms" : "--timeout") + ")");
+            if (idle_timeout_ms > 0 && quiet >= idle_timeout) return end("idle", not_read(idle_timeout, "--idle-timeout-ms"));
+        } else if ((device_has_all ? quiet : waited) >= timeout) {
+            return end(device_open && device_listens ? "program" : "device", not_read(timeout, "--timeout"));
         }
         if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
 
@@ -410,6 +428,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
             } else if (r.state == ReadResult::Closed) {
                 program_open = false;
                 something_moved();
+                rest_since = last_moved;
             } else if (r.state == ReadResult::Failed) {
                 return end("program", "Reading from the program failed (" + socket_error_text() + ")");
             }
@@ -418,7 +437,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         // An empty look at the device costs up to 16 ms on Windows, so a program that sends much is not held up by one.
         const bool look = !device_listens || (to_device.parts.empty() ? next != Next::Program || !moved
                                                                       : device_busy || Clock::now() - looked_at_device >= kLookAtDevice);
-        if (device_open && look && program.reachable() && to_program.bytes < kMaxQueued) {
+        if (device_open && !enough && look && program.reachable() && to_program.bytes < kMaxQueued) {
             const ReadResult r = device.read(buf, next != Next::Program && all_sent ? kWaitMs : 1u);
             looked_at_device = Clock::now();
             if (r.state == ReadResult::Data) {
