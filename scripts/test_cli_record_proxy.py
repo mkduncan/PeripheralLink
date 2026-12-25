@@ -38,9 +38,11 @@ if os.name == "posix":
     import fcntl
     import termios
 
-from test_cli_serve import _configure_raw_pty, parse_ndjson_lines
+from test_cli_serve import LoopServer, _configure_raw_pty, parse_ndjson_lines, write_verified_pairs_recording
 
 REQUESTS = 1000
+# A terminal in its default mode changes these, takes them out, or acts upon them.
+CONTROL = bytes([0x0D, 0x0A, 0x03, 0x04, 0x11, 0x13, 0x7F])
 
 
 def frame(body: bytes) -> bytes:
@@ -317,6 +319,9 @@ def test_free_conversation(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and done["exchanges_served"] == 3, (transport, rc, done)
     r = subprocess.run([cli_exe, "--json", "serve", str(rec), "--udp", "127.0.0.1:0"], text=True, capture_output=True, timeout=10)
     assert r.returncode == 3 and "client has to speak first" in json.loads(r.stdout)["error"], (r.returncode, r.stdout)
+    if os.name == "posix":
+        r = subprocess.run([cli_exe, "--json", "serve", str(rec), "--pty", "--loop"], text=True, capture_output=True, timeout=10)
+        assert r.returncode == 4 and "nothing tells when the next client is there" in json.loads(r.stdout)["error"], (r.returncode, r.stdout)
 
 
 def test_udp_replies(cli_exe: str, tmp: Path) -> None:
@@ -715,6 +720,60 @@ def test_terminal_program_that_only_listens(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_terminal_modes(cli_exe: str, tmp: Path) -> None:
+    """Every byte passes, whether the program sets the mode of the port at once, late, or never. macOS resets it at every opening."""
+    greeting, request, reply = b"HI" + CONTROL, b"?" + CONTROL, b"=" + CONTROL * 2
+
+    def program(ready: dict, sets_mode: str, greeted: bool) -> None:
+        channel = Channel(fd=os.open(ready["pty_path"], os.O_RDWR | os.O_NOCTTY))
+        if sets_mode != "at once":
+            time.sleep(0.1)
+        if sets_mode != "never":
+            _configure_raw_pty(channel.fd)
+        if greeted:
+            got = channel.recv_exact(len(greeting))
+            assert got == greeting, (sets_mode, got)
+        channel.send(request)
+        got = channel.recv_exact(len(reply))
+        assert got == reply, (sets_mode, got)
+        channel.close()
+
+    for sets_mode in ("at once", "late", "never"):
+        rec = tmp / "modes.jsonl"
+        heard = bytearray()
+
+        def speak_first(channel: Channel) -> None:
+            channel.send(greeting)
+            while piece := channel.recv(100):
+                heard.extend(piece)
+                if heard.endswith(request):
+                    channel.send(reply)
+
+        device = Device("tcp", speak_first)
+        try:
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--pty") as proxy:
+                program(proxy.ready, sets_mode, greeted=True)
+                rc, done = proxy.finish()
+            assert rc == 0 and bytes(heard) == request, (sets_mode, rc, done, bytes(heard))
+            assert recorded(rec) == [(1, greeting), (0, request), (1, reply)], (sets_mode, recorded(rec))
+        finally:
+            device.close()
+        with Cli(cli_exe, "serve", str(rec), "--pty") as served:
+            program(served.ready, sets_mode, greeted=True)
+            rc, done = served.finish()
+        assert rc == 0 and done["exchanges_served"] == 2, (sets_mode, rc, done)
+
+    # With --loop every client opens the port anew.
+    rec = tmp / "modes-loop.jsonl"
+    write_verified_pairs_recording(rec, [(request, reply)])
+    order = ("at once", "never", "late", "never", "at once", "late")
+    with LoopServer(cli_exe, rec, "pty", "--count", str(len(order))) as server:
+        for sets_mode in order:
+            program(server.ready, sets_mode, greeted=False)
+        rc, lines, summary = server.finish()
+        assert rc == 0 and summary["clients_complete"] == len(order), (rc, lines, summary)
+
+
 def test_ctrl_c_and_credentials(cli_exe: str, tmp: Path) -> None:
     login = frame(b"password=example")
     for keep in (False, True):
@@ -804,6 +863,7 @@ def main() -> int:
         test_program_without_traffic(cli_exe, tmp)
         if os.name == "posix":
             test_terminal_program_that_only_listens(cli_exe, tmp)
+            test_terminal_modes(cli_exe, tmp)
         test_ctrl_c_and_credentials(cli_exe, tmp)
         test_refusals(cli_exe, tmp)
     print(f"CLI_RECORD_PROXY_OK transports={','.join(transports)} requests={REQUESTS} unchanged=true served_same_program=true replayed=true")

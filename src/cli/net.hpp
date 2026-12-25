@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -224,6 +225,16 @@ enum class Ready { Yes, No, Error };
 }
 
 #ifndef _WIN32
+/* Every byte passes on as it is, and nothing is echoed. */
+inline void make_raw(struct termios& tio) {
+    tio.c_iflag = 0;
+    tio.c_oflag = 0;
+    tio.c_cflag = (tio.c_cflag & ~static_cast<tcflag_t>(CSIZE)) | CS8 | CLOCAL | CREAD;
+    tio.c_lflag = 0;
+    tio.c_cc[VMIN] = 1;
+    tio.c_cc[VTIME] = 0;
+}
+
 /* Opens the non-blocking master side of a raw pseudo terminal, and names the port that a program opens. */
 [[nodiscard]] inline Socket open_pty(std::string& port_path, std::string& error) {
     Socket master{::posix_openpt(O_RDWR | O_NOCTTY)};
@@ -237,12 +248,7 @@ enum class Ready { Yes, No, Error };
     port_path = name;
     struct termios tio{};
     if (::tcgetattr(master, &tio) == 0) {
-        tio.c_iflag = 0;
-        tio.c_oflag = 0;
-        tio.c_cflag = (tio.c_cflag & ~static_cast<tcflag_t>(CSIZE)) | CS8 | CLOCAL | CREAD;
-        tio.c_lflag = 0;
-        tio.c_cc[VMIN] = 1;
-        tio.c_cc[VTIME] = 0;
+        make_raw(tio);
         (void)::tcsetattr(master, TCSANOW, &tio);
     }
     if (!set_nonblocking(master)) {
@@ -251,6 +257,51 @@ enum class Ready { Yes, No, Error };
     }
     return master;
 }
+
+/*
+ * Keeps the port of a pseudo terminal raw. On Linux it stays as open_pty() has made it. macOS sets its default mode
+ * whenever a program opens the port: it changes line ends, takes control characters out, and echoes what the device
+ * says as if the program had said it. A program that sets a mode itself does so at once and is left alone.
+ */
+class RawPort {
+public:
+#ifdef __APPLE__
+    static constexpr bool kOpeningResetsMode = true;
+#else
+    static constexpr bool kOpeningResetsMode = false;
+#endif
+    enum class State { NeverOpened, NotRaw, Raw };
+
+    explicit RawPort(std::string port_path) : port_path_(std::move(port_path)) {}
+
+    /* To be called every few milliseconds, and before a write, which has to wait until the port is raw. */
+    State look([[maybe_unused]] socket_t master) {
+#ifdef __APPLE__
+        struct termios tio{};
+        if (::tcgetattr(master, &tio) != 0) return State::NeverOpened;
+        if (!(tio.c_lflag & ECHO)) {
+            not_raw_since_.reset();
+            return State::Raw;
+        }
+        if (!not_raw_since_) not_raw_since_ = Clock::now();
+        if (Clock::now() - *not_raw_since_ < std::chrono::milliseconds(2)) return State::NotRaw;
+        not_raw_since_.reset();
+        // Through the port, because setting the mode from this side would drop what the program has already sent.
+        const int port = ::open(port_path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (port < 0) return State::Raw; // the program keeps the port to itself, with the mode that it has chosen
+        if (::tcgetattr(port, &tio) == 0 && (tio.c_lflag & ECHO)) {
+            make_raw(tio);
+            (void)::tcsetattr(port, TCSANOW, &tio);
+        }
+        ::close(port);
+#endif
+        return State::Raw;
+    }
+
+private:
+    [[maybe_unused]] std::string port_path_;
+    [[maybe_unused]] std::optional<Clock::time_point> not_raw_since_;
+};
 #endif
 
 /* Waits for the next client of a listening socket. */

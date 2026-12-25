@@ -130,13 +130,14 @@ private:
 #ifndef _WIN32
 class PtyProgramPort final : public ProgramPort {
 public:
-    explicit PtyProgramPort(Socket master) : master_(std::move(master)) {}
+    PtyProgramPort(Socket master, std::string port_path) : master_(std::move(master)), raw_port_(std::move(port_path)) {}
 
     ReadResult read(std::span<uint8_t> buf, int wait_ms) override {
         struct pollfd pfd{master_, POLLIN, 0};
         const int r = ::poll(&pfd, 1, wait_ms);
+        const RawPort::State port = raw_port_.look(master_);
         // Without a program the port looks closed. Once it does not, the program is there, even if it only listens.
-        if (r == 0) program_here_ = true;
+        if (r == 0) program_here_ = port != RawPort::State::NeverOpened;
         if (r <= 0) return {ReadResult::Nothing};
         if (pfd.revents & POLLIN) {
             const ssize_t n = ::read(master_, buf.data(), buf.size());
@@ -155,6 +156,7 @@ public:
 
     int write(std::span<const uint8_t> data) override {
         if (had_traffic_ && !program_here_) return -1; // the system would keep it for whoever opens the port next
+        if (raw_port_.look(master_) != RawPort::State::Raw) return 0;
         const ssize_t n = ::write(master_, data.data(), data.size());
         if (n > 0) had_traffic_ = true;
         if (n >= 0) return static_cast<int>(n);
@@ -171,6 +173,7 @@ public:
 
 private:
     Socket master_;
+    RawPort raw_port_;
     bool program_here_{false};
     bool had_traffic_{false};
 };
