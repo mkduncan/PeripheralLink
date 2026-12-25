@@ -2,12 +2,15 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -53,6 +56,8 @@
 #include "pl/session.hpp"
 #include "pl/simulator.hpp"
 #include "pl/tcp_server.hpp"
+
+#include "net.hpp"
 
 /*
  * PeripheralLink CLI (`pl-cli`).
@@ -114,6 +119,7 @@ struct CliOptions {
     std::string serve_tcp_addr;
     std::string serve_udp_addr;
     bool serve_pty{false};
+    bool loop{false};
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -298,6 +304,8 @@ CliOptions parse_args(int argc, char** argv) {
             opt.serve_udp_addr = argv[++i];
         } else if (a == "--pty") {
             opt.serve_pty = true;
+        } else if (a == "--loop") {
+            opt.loop = true;
         } else if (a == "--probe") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing CIDR argument for --probe"; break; }
             opt.has_probe = true;
@@ -350,6 +358,8 @@ void print_usage() {
               << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
+              << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
+              << "                               until Ctrl+C or for <n> clients; --timeout then limits how long a client is silent\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
               << "                               delayed_completion, malformed_frame, truncated_reply; over TCP and PTY also\n"
               << "                               partial_read and surprise_removal, over UDP packet_loss (tune them with\n"
@@ -444,6 +454,51 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms) 
     }
     return out;
 }
+
+/*
+ * Prints lines from a thread of its own. A test that starts `serve --loop` and does not read what it prints fills
+ * the pipe between them after a few clients; the device must go on answering all the same.
+ */
+class LinePrinter {
+public:
+    ~LinePrinter() {
+        {
+            std::lock_guard lk(mu_);
+            done_ = true;
+        }
+        changed_.notify_one();
+        if (thread_.joinable()) thread_.join();
+    }
+
+    void print(std::string line) {
+        {
+            std::lock_guard lk(mu_);
+            lines_.push_back(std::move(line));
+        }
+        changed_.notify_one();
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+    }
+
+private:
+    void run() {
+        std::unique_lock lk(mu_);
+        while (true) {
+            changed_.wait(lk, [this] { return done_ || !lines_.empty(); });
+            if (lines_.empty()) return;
+            const std::string line = std::move(lines_.front());
+            lines_.pop_front();
+            lk.unlock();
+            std::cout << line << "\n" << std::flush;
+            lk.lock();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable changed_;
+    std::deque<std::string> lines_;
+    bool done_{false};
+    std::thread thread_;
+};
 
 struct ScenarioSpec {
     const char* name;
@@ -560,6 +615,12 @@ struct ServeFaults {
 
     pl::FaultInjector injector;
     bool silent{false};
+
+    /* The next client meets a device that answers again. Limits on the number of faults go on counting. */
+    void begin_client() {
+        silent = false;
+        injector.clear_activations();
+    }
 
     static bool supports(std::string_view transport, pl::FaultKind kind) {
         switch (kind) {
@@ -1180,6 +1241,7 @@ static bool parse_fault_rule_from_json_obj(const pl::JsonValue& obj,
 } // namespace
 
 int main(int argc, char** argv) {
+    using namespace pl::cli;
     CliOptions opt = parse_args(argc, argv);
     if (opt.parse_error) {
         pl::JsonValue err = pl::JsonValue::object();
@@ -2310,11 +2372,19 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve") {
-        auto emit_serve_result = [&](const pl::JsonValue& j, std::string_view human_summary) {
-            if (opt.json_output) {
-                std::cout << j.dump(-1) << "\n" << std::flush;
+        size_t client_no = 0; // the client being served, with --loop
+        LinePrinter loop_results;
+        auto emit_serve_result = [&](pl::JsonValue j, std::string_view human_summary) {
+            std::string line(human_summary);
+            if (client_no > 0) {
+                j["client"] = static_cast<int64_t>(client_no);
+                line = "Client " + std::to_string(client_no) + ": " + line;
+            }
+            if (opt.json_output) line = j.dump(-1);
+            if (opt.loop) {
+                loop_results.print(std::move(line));
             } else {
-                std::cout << human_summary << "\n" << std::flush;
+                std::cout << line << "\n" << std::flush;
             }
         };
 
@@ -2323,7 +2393,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 err["command"] = "serve";
-                err["error"] = "Usage: pl-cli serve <recording> (--tcp <host:port> | --udp <host:port> | --pty)";
+                err["error"] = "Usage: pl-cli serve <recording> (--tcp <host:port> | --udp <host:port> | --pty) [--loop [--count <n>]]";
                 emit_serve_result(err, "");
             } else {
                 print_usage();
@@ -2464,6 +2534,15 @@ int main(int argc, char** argv) {
                 emit_serve_result(err, "ERROR: " + msg);
                 return spec ? 4 : 2;
             }
+            if (opt.loop && use_pty && spec->kind == pl::FaultKind::SurpriseRemoval) {
+                const std::string msg = "Fault 'surprise_removal' cannot be shown over pty with --loop: a removed port does not come back under the same name";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                err["error_code"] = "UNSUPPORTED";
+                err["error"] = msg;
+                emit_serve_result(err, "ERROR: " + msg);
+                return 4;
+            }
             pl::FaultRule rule;
             rule.rule_id = name;
             rule.target_device = "*";
@@ -2476,10 +2555,15 @@ int main(int argc, char** argv) {
             faults.injector.add_rule(std::move(rule));
         }
 
-        auto deadline_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(serve_timeout_ms);
+        // One client: the time limits the whole session. With --loop it starts again with every client and every
+        // answered request, so it limits how long a client is silent.
+        auto deadline_end = Clock::now() + std::chrono::milliseconds(serve_timeout_ms);
+        auto renew_deadline = [&]() {
+            if (opt.loop) deadline_end = Clock::now() + std::chrono::milliseconds(serve_timeout_ms);
+        };
         auto remaining_ms = [&]() -> int {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= deadline_end) return 0;
+            auto now = Clock::now();
+            if (now >= deadline_end || stop_requested()) return 0;
             return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline_end - now).count());
         };
 
@@ -2498,10 +2582,11 @@ int main(int argc, char** argv) {
                     rdy["pty_path"] = endpoint;
                 }
                 rdy["exchanges"] = static_cast<int64_t>(pairs.size());
+                if (opt.loop) rdy["loop"] = true;
                 std::cout << rdy.dump(-1) << "\n" << std::flush;
             } else {
                 std::cout << "SERVE_READY " << transport << "=" << endpoint
-                          << " exchanges=" << pairs.size() << "\n" << std::flush;
+                          << " exchanges=" << pairs.size() << (opt.loop ? " loop=on" : "") << "\n" << std::flush;
             }
         };
 
@@ -2510,6 +2595,8 @@ int main(int argc, char** argv) {
             if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
         };
 
+        size_t clients_complete = 0;
+        size_t faults_shown = 0;
         /* Once the client has seen a fault it may leave at any point; that ends the session without an error. */
         auto emit_done = [&](pl::JsonValue& out, const std::string& endpoint, size_t served, size_t tx_bytes, size_t rx_bytes) -> int {
             out["ok"] = true;
@@ -2534,6 +2621,7 @@ int main(int argc, char** argv) {
                 out["fault_activations"] = shown;
             }
             emit_serve_result(out, summary);
+            if (served == pairs.size()) ++clients_complete;
             return 0;
         };
         auto emit_mismatch = [&](pl::JsonValue& err, const std::string& msg) -> int {
@@ -2544,6 +2632,41 @@ int main(int argc, char** argv) {
 
         bool write_timed_out = false;
         bool device_removed = false;
+        bool client_here = false;
+        bool server_failed = false; // no other client can be served
+        constexpr int kNoClient = -1;
+        /* Calls serve_client(last) for the one client, or with --loop for one after another. */
+        auto serve_clients = [&](const std::string& endpoint, auto&& serve_client) -> int {
+            if (!opt.loop) return serve_client(true);
+            finish_on_ctrl_c();
+            int worst = 0;
+            size_t clients = 0;
+            while (!stop_requested() && !server_failed && (!opt.has_count || clients < opt.count_opt)) {
+                write_timed_out = device_removed = client_here = false;
+                faults.begin_client();
+                renew_deadline();
+                client_no = clients + 1u;
+                const int rc = serve_client(opt.has_count && client_no == opt.count_opt);
+                client_no = 0;
+                if (rc == kNoClient) break;
+                ++clients;
+                faults_shown += faults.injector.activations().size();
+                worst = std::max(worst, rc);
+            }
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = worst == 0;
+            out["command"] = "serve";
+            out["event"] = "loop_done";
+            out["file"] = in_path;
+            out["transport"] = serve_transport;
+            out["endpoint"] = endpoint;
+            out["clients"] = static_cast<int64_t>(clients);
+            out["clients_complete"] = static_cast<int64_t>(clients_complete);
+            if (faults.active()) out["faults_shown"] = static_cast<int64_t>(faults_shown);
+            emit_serve_result(out, "Serve ENDED (" + serve_transport + ", " + std::to_string(clients) + " clients, " +
+                                       std::to_string(clients_complete) + " got every reply)");
+            return worst;
+        };
         auto serve_exchanges = [&](auto&& read_some, auto&& write_all, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
@@ -2552,6 +2675,7 @@ int main(int argc, char** argv) {
                 return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
             };
             for (size_t idx = 0; idx < pairs.size(); ++idx) {
+                renew_deadline();
                 const size_t exchange_idx = idx + 1u;
                 const auto& expected = pairs[idx].first->payload;
                 std::vector<uint8_t> reply = pairs[idx].second->payload;
@@ -2560,11 +2684,13 @@ int main(int argc, char** argv) {
 
                 while (received.size() < expected.size()) {
                     const int wait_ms = remaining_ms();
+                    if (!client_here && stop_requested()) return kNoClient;
                     if (wait_ms <= 0 && faults.shown()) return finish(idx);
                     if (wait_ms <= 0) {
                         const size_t off = received.size();
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset " + std::to_string(off) + " (timed out waiting for request)";
+                                                ", byte offset " + std::to_string(off) +
+                                                (stop_requested() ? " (stopped)" : " (timed out waiting for request)");
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = transport; err["endpoint"] = endpoint;
@@ -2572,21 +2698,22 @@ int main(int argc, char** argv) {
                         err["mismatch_byte_offset"] = static_cast<int64_t>(off);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(received);
-                        err["timed_out"] = true;
+                        if (!stop_requested()) err["timed_out"] = true;
                         err["error"] = msg;
                         emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
                     uint8_t buf[1024];
                     const size_t want = std::min<size_t>(sizeof(buf), expected.size() - received.size());
-                    const int n = read_some(buf, want, wait_ms);
+                    const int n = read_some(buf, want, deadline_end);
+                    if (n <= 0 && !client_here && stop_requested()) return kNoClient;
                     if (n <= 0 && faults.shown()) return finish(idx);
                     if (n <= 0) {
                         const size_t off = received.size();
-                        const bool timed_out = (remaining_ms() <= 0);
+                        const bool timed_out = remaining_ms() <= 0 && !stop_requested();
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
                                                 ", byte offset " + std::to_string(off) +
-                                                (n == 0 ? " (client closed early)" : " (read error/timeout)");
+                                                (n == 0 ? " (client closed early)" : stop_requested() ? " (stopped)" : " (read error/timeout)");
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = transport; err["endpoint"] = endpoint;
@@ -2605,8 +2732,8 @@ int main(int argc, char** argv) {
                             // Best-effort brief drain so error message shows full unexpected frame.
                             while (received.size() < 256u && remaining_ms() > 0) {
                                 uint8_t extra[64];
-                                const int drain_ms = std::min(30, std::max(1, remaining_ms()));
-                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), drain_ms);
+                                const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
+                                int en = read_some(extra, std::min<size_t>(sizeof(extra), 256u - received.size()), drain_until);
                                 if (en <= 0) break;
                                 received.insert(received.end(), extra, extra + en);
                             }
@@ -2635,7 +2762,7 @@ int main(int argc, char** argv) {
                 if (action == ServeFaults::Answer::NoReply) {
                     // The device keeps listening and says nothing until the client gives up.
                     uint8_t ignored[256];
-                    while (read_some(ignored, sizeof(ignored), remaining_ms()) > 0) {}
+                    while (read_some(ignored, sizeof(ignored), deadline_end) > 0) {}
                     return finish(idx);
                 }
                 wait_before_reply(delivery.delay_ms);
@@ -2665,644 +2792,308 @@ int main(int argc, char** argv) {
         };
 
         if (use_udp) {
-#ifdef _WIN32
-            WSADATA wsa{};
-            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "WSAStartup failed";
-                emit_serve_result(err, "ERROR: WSAStartup failed");
-                return 1;
-            }
-            SOCKET sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            if (sock == INVALID_SOCKET) {
-                WSACleanup();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "UDP socket() failed";
-                emit_serve_result(err, "ERROR: UDP socket() failed");
-                return 1;
-            }
-            auto close_udp = [&]() { ::closesocket(sock); WSACleanup(); };
-            BOOL yes = TRUE;
-            ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
-#ifndef SIO_UDP_CONNRESET
-#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
-#endif
-            DWORD bytes_returned = 0;
-            BOOL new_behavior = FALSE;
-            (void)::WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
-                             nullptr, 0, &bytes_returned, nullptr, nullptr);
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
-            addr.sin_port = htons(bind_port);
-            if (::bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-                int werr = WSAGetLastError();
-                close_udp();
+            uint16_t actual_port = bind_port;
+            std::string open_error;
+            const Socket sock = open_server(SOCK_DGRAM, bind_net_ip, actual_port, 0, open_error);
+            if (!sock.is_open()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
-                err["error"] = "UDP bind() failed on " + opt.serve_udp_addr + " (wsa=" + std::to_string(werr) + ")";
-                emit_serve_result(err, "ERROR: UDP bind() failed on " + opt.serve_udp_addr);
+                err["error"] = open_error + " on " + opt.serve_udp_addr;
+                emit_serve_result(err, "ERROR: " + open_error + " on " + opt.serve_udp_addr);
                 return 1;
             }
-            sockaddr_in bound{};
-            int blen = sizeof(bound);
-            uint16_t actual_port = bind_port;
-            if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
-                actual_port = ntohs(bound.sin_port);
-            }
-            u_long nonblock = 1;
-            if (::ioctlsocket(sock, FIONBIO, &nonblock) != 0) {
-                close_udp();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "ioctlsocket(FIONBIO) failed";
-                emit_serve_result(err, "ERROR: ioctlsocket(FIONBIO) failed");
-                return 1;
-            }
-#else
-            int sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            if (sock < 0) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "UDP socket() failed";
-                emit_serve_result(err, "ERROR: UDP socket() failed");
-                return 1;
-            }
-            auto close_udp = [&]() { ::close(sock); };
-            int yes = 1;
-            ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
-            addr.sin_port = htons(bind_port);
-            if (::bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-                int e = errno;
-                close_udp();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "UDP bind() failed on " + opt.serve_udp_addr + " (errno=" + std::to_string(e) + ")";
-                emit_serve_result(err, "ERROR: UDP bind() failed on " + opt.serve_udp_addr);
-                return 1;
-            }
-            sockaddr_in bound{};
-            socklen_t blen = sizeof(bound);
-            uint16_t actual_port = bind_port;
-            if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
-                actual_port = ntohs(bound.sin_port);
-            }
-            int sflags = ::fcntl(sock, F_GETFL, 0);
-            if (sflags < 0 || ::fcntl(sock, F_SETFL, sflags | O_NONBLOCK) != 0) {
-                close_udp();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) failed";
-                emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) failed");
-                return 1;
-            }
-#endif
             const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
             emit_ready("udp", endpoint, actual_port);
 
-            bool has_peer = false;
-            sockaddr_in locked_peer{};
-            uint64_t ignored_other_sender = 0;
-            uint64_t repeated_requests = 0;
-            std::vector<uint8_t> unmatched_first;
-            size_t tx_bytes = 0;
-            size_t rx_bytes = 0;
-            std::vector<bool> answered(pairs.size()); // exchanges whose reply has been sent
+            // The last datagram that came. With --loop it can end one client's session and begin the next one's.
             std::vector<uint8_t> dgram_buf(65536u);
+            int dgram_len = 0;
+            sockaddr_in src{};
+            bool next_client_called = false;
 
             enum class RecvResult { Datagram, Nothing, PollFailed, RecvFailed };
             std::string recv_error;
-            int dgram_len = 0; // of the datagram in dgram_buf
-            auto receive_datagram = [&](int wait_ms, sockaddr_in& src) -> RecvResult {
-#ifdef _WIN32
-                const int pr = pl::win_compat::poll_socket_read(sock, wait_ms);
-                if (pr == 0) return RecvResult::Nothing;
-                if (pr < 0) return RecvResult::PollFailed;
-                int srclen = sizeof(src);
-                const int n = ::recvfrom(sock, reinterpret_cast<char*>(dgram_buf.data()),
-                                         static_cast<int>(dgram_buf.size()), 0,
-                                         reinterpret_cast<sockaddr*>(&src), &srclen);
-                if (n == SOCKET_ERROR) {
-                    const int werr = WSAGetLastError();
-                    if (werr == WSAEWOULDBLOCK || werr == WSAECONNRESET) return RecvResult::Nothing;
-                    recv_error = "wsa=" + std::to_string(werr);
-                    return RecvResult::RecvFailed;
-                }
-                dgram_len = n;
-#else
-                struct pollfd pfd{};
-                pfd.fd = sock;
-                pfd.events = POLLIN;
-                const int pr = ::poll(&pfd, 1, wait_ms);
-                if (pr == 0 || (pr < 0 && errno == EINTR)) return RecvResult::Nothing;
-                if (pr < 0) return RecvResult::PollFailed;
+            auto receive_datagram = [&](Clock::time_point until) -> RecvResult {
+                const Ready ready = wait_socket(sock, false, until);
+                if (ready != Ready::Yes) return ready == Ready::No ? RecvResult::Nothing : RecvResult::PollFailed;
                 socklen_t srclen = sizeof(src);
-                const ssize_t n = ::recvfrom(sock, dgram_buf.data(), dgram_buf.size(), 0,
-                                             reinterpret_cast<sockaddr*>(&src), &srclen);
+                const auto n = ::recvfrom(sock, reinterpret_cast<char*>(dgram_buf.data()),
+                                          static_cast<int>(dgram_buf.size()), 0, reinterpret_cast<sockaddr*>(&src), &srclen);
                 if (n < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return RecvResult::Nothing;
-                    recv_error = "errno=" + std::to_string(errno);
+                    if (const int error = socket_error(); try_again(error) || other_side_gone(error)) return RecvResult::Nothing;
+                    recv_error = socket_error_text();
                     return RecvResult::RecvFailed;
                 }
                 dgram_len = static_cast<int>(n);
-#endif
                 return RecvResult::Datagram;
             };
             const auto datagram_is = [&](const std::vector<uint8_t>& payload) {
                 return payload.size() == static_cast<size_t>(dgram_len) &&
                        std::equal(payload.begin(), payload.end(), dgram_buf.begin());
             };
-            const auto from_peer = [&](const sockaddr_in& src) {
-                return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
-            };
+            constexpr std::chrono::milliseconds kQuiet{1000};
 
-            enum class SendResult { Ok, NotSent, TimedOut, Failed };
-            auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
-                while (true) {
-                    const int rem = remaining_ms();
-                    if (rem <= 0) return SendResult::TimedOut;
-#ifdef _WIN32
-                    const int wr = pl::win_compat::poll_socket_write(sock, rem);
-                    if (wr == 0) continue;
-                    if (wr < 0) return SendResult::Failed;
-                    const int sn = ::sendto(sock, reinterpret_cast<const char*>(reply.data()),
-                                            static_cast<int>(reply.size()), 0,
-                                            reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
-                    if (sn == SOCKET_ERROR) {
-                        if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
-                        return SendResult::Failed;
-                    }
-#else
-                    struct pollfd wpfd{};
-                    wpfd.fd = sock;
-                    wpfd.events = POLLOUT;
-                    const int wr = ::poll(&wpfd, 1, rem);
-                    if (wr == 0) continue;
-                    if (wr < 0) {
-                        if (errno == EINTR) continue;
-                        return SendResult::Failed;
-                    }
-                    if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) return SendResult::Failed;
-                    const ssize_t sn = ::sendto(sock, reply.data(), reply.size(), 0,
-                                                reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
-                    if (sn < 0) {
-                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                        return SendResult::Failed;
-                    }
-#endif
-                    return static_cast<size_t>(sn) == reply.size() ? SendResult::Ok : SendResult::Failed;
-                }
-            };
-            auto answer_exchange = [&](size_t idx) -> SendResult {
-                std::vector<uint8_t> reply = pairs[idx].second->payload;
-                ServeFaults::Delivery delivery;
-                if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) return SendResult::NotSent;
-                wait_before_reply(delivery.delay_ms);
-                const SendResult sent = send_to_peer(reply);
-                if (sent == SendResult::Ok && !answered[idx]) {
-                    answered[idx] = true;
-                    rx_bytes += reply.size();
-                }
-                return sent;
-            };
-            auto finish = [&]() {
-                close_udp();
-                pl::JsonValue out = pl::JsonValue::object();
-                out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-                out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
-                return emit_done(out, endpoint, static_cast<size_t>(std::count(answered.begin(), answered.end(), true)),
-                                 tx_bytes, rx_bytes);
-            };
-            auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
-                const bool timed_out = result == SendResult::TimedOut;
-                close_udp();
-                const std::string msg = (timed_out ? "Timed out sending recorded UDP reply at exchange "
-                                                   : "Failed to send recorded UDP reply at exchange ") +
-                                        std::to_string(exchange_idx);
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                err["transport"] = "udp"; err["endpoint"] = endpoint;
-                err["timed_out"] = timed_out;
-                err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-                err["error"] = msg;
-                emit_serve_result(err, "ERROR: " + msg);
-                return 1;
-            };
+            return serve_clients(endpoint, [&](bool last) -> int {
+                sockaddr_in locked_peer{};
+                auto last_heard = Clock::now();
+                uint64_t ignored_other_sender = 0;
+                uint64_t repeated_requests = 0;
+                std::vector<uint8_t> unmatched_first;
+                size_t tx_bytes = 0;
+                size_t rx_bytes = 0;
+                std::vector<bool> answered(pairs.size()); // exchanges whose reply has been sent
+                const auto from_peer = [&]() {
+                    return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
+                };
+                const auto starts_next_client = [&]() { return !last && datagram_is(pairs.front().first->payload); };
 
-            for (size_t idx = 0; idx < pairs.size(); ++idx) {
-                const size_t exchange_idx = idx + 1u;
-                const auto& expected = pairs[idx].first->payload;
+                enum class SendResult { Ok, NotSent, TimedOut, Failed };
+                auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
+                    while (true) {
+                        const Ready ready = wait_socket(sock, true, deadline_end);
+                        if (ready != Ready::Yes) return ready == Ready::No ? SendResult::TimedOut : SendResult::Failed;
+                        const auto sn = ::sendto(sock, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                                                 reinterpret_cast<const sockaddr*>(&locked_peer), sizeof(locked_peer));
+                        if (sn < 0 && try_again(socket_error())) continue;
+                        return sn >= 0 && static_cast<size_t>(sn) == reply.size() ? SendResult::Ok : SendResult::Failed;
+                    }
+                };
+                auto answer_exchange = [&](size_t idx) -> SendResult {
+                    std::vector<uint8_t> reply = pairs[idx].second->payload;
+                    ServeFaults::Delivery delivery;
+                    if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) return SendResult::NotSent;
+                    wait_before_reply(delivery.delay_ms);
+                    const SendResult sent = send_to_peer(reply);
+                    if (sent == SendResult::Ok && !answered[idx]) {
+                        answered[idx] = true;
+                        rx_bytes += reply.size();
+                    }
+                    return sent;
+                };
+                auto finish = [&]() {
+                    pl::JsonValue out = pl::JsonValue::object();
+                    out["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                    out["repeated_requests_answered"] = static_cast<int64_t>(repeated_requests);
+                    return emit_done(out, endpoint, static_cast<size_t>(std::count(answered.begin(), answered.end(), true)),
+                                     tx_bytes, rx_bytes);
+                };
+                auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
+                    const bool timed_out = result == SendResult::TimedOut;
+                    const std::string msg = (timed_out ? "Timed out sending recorded UDP reply at exchange "
+                                                       : "Failed to send recorded UDP reply at exchange ") +
+                                            std::to_string(exchange_idx);
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = "udp"; err["endpoint"] = endpoint;
+                    err["timed_out"] = timed_out;
+                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 1;
+                };
 
-                while (true) {
-                    const int wait_ms = remaining_ms();
-                    if (wait_ms <= 0 && faults.shown()) return finish();
-                    if (wait_ms <= 0) {
-                        close_udp();
-                        if (!has_peer && ignored_other_sender == 0) {
+                // The request did not come. Names the datagram that came instead, if there was one.
+                auto no_request = [&](size_t idx, const std::string& why, bool timed_out) -> int {
+                    const auto& expected = pairs[idx].first->payload;
+                    const size_t first_diff = static_cast<size_t>(
+                        std::mismatch(unmatched_first.begin(), unmatched_first.end(), expected.begin(), expected.end()).first -
+                        unmatched_first.begin());
+                    const std::string msg = "Unexpected request at exchange " + std::to_string(idx + 1u) +
+                                            ", byte offset " + std::to_string(first_diff) + " (" + why + ")";
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = "udp"; err["endpoint"] = endpoint;
+                    err["mismatch_exchange"] = static_cast<int64_t>(idx + 1u);
+                    err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
+                    err["expected_hex"] = bytes_to_hex_cli(expected);
+                    err["actual_hex"] = bytes_to_hex_cli(unmatched_first);
+                    if (timed_out) err["timed_out"] = true;
+                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 3;
+                };
+
+                for (size_t idx = 0; idx < pairs.size(); ++idx) {
+                    renew_deadline();
+                    const size_t exchange_idx = idx + 1u;
+                    const auto& expected = pairs[idx].first->payload;
+
+                    while (true) {
+                        // With --loop the next client may come at any time.
+                        const bool nobody_yet = !client_here && ignored_other_sender == 0;
+                        if (nobody_yet && stop_requested()) return kNoClient;
+                        const auto until = opt.loop && nobody_yet ? Clock::time_point::max() : deadline_end;
+                        if (stop_requested() || Clock::now() >= until) {
+                            if (faults.shown()) return finish();
+                            if (nobody_yet) {
+                                pl::JsonValue err = pl::JsonValue::object();
+                                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                                err["transport"] = "udp"; err["endpoint"] = endpoint;
+                                err["timed_out"] = true;
+                                err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                                err["error"] = "Timed out waiting for UDP client datagram";
+                                emit_serve_result(err, "ERROR: timed out waiting for UDP client datagram");
+                                return 1;
+                            }
+                            return no_request(idx, stop_requested() ? "stopped" : "timed out waiting for datagram", !stop_requested());
+                        }
+                        const RecvResult got = std::exchange(next_client_called, false) ? RecvResult::Datagram : receive_datagram(until);
+                        if (got == RecvResult::Nothing) continue;
+                        if (got != RecvResult::Datagram) {
+                            server_failed = true;
+                            const std::string msg = got == RecvResult::PollFailed ? "UDP poll read error" : "UDP recvfrom() failed";
                             pl::JsonValue err = pl::JsonValue::object();
                             err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                             err["transport"] = "udp"; err["endpoint"] = endpoint;
-                            err["timed_out"] = true;
-                            err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-                            err["error"] = "Timed out waiting for UDP client datagram";
-                            emit_serve_result(err, "ERROR: timed out waiting for UDP client datagram");
+                            err["error"] = msg + (got == RecvResult::PollFailed ? "" : " (" + recv_error + ")");
+                            emit_serve_result(err, "ERROR: " + msg);
                             return 1;
                         }
-                        // Without a client, name the last datagram that did not match the first request.
-                        const size_t first_diff = static_cast<size_t>(
-                            std::mismatch(unmatched_first.begin(), unmatched_first.end(), expected.begin(), expected.end()).first -
-                            unmatched_first.begin());
+                        if (!client_here) {
+                            // The client is the first sender whose datagram is the recording's first request.
+                            if (nobody_yet) renew_deadline();
+                            if (!datagram_is(expected)) {
+                                unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + dgram_len);
+                                ++ignored_other_sender;
+                                continue;
+                            }
+                            renew_deadline();
+                            locked_peer = src;
+                            client_here = true;
+                            unmatched_first.clear();
+                        } else if (!from_peer()) {
+                            // A client that has been quiet for a second gives way to the next one.
+                            if (starts_next_client() && Clock::now() - last_heard >= kQuiet) {
+                                next_client_called = true;
+                                return faults.shown() ? finish() : no_request(idx, "another client began", false);
+                            }
+                            ++ignored_other_sender;
+                            continue;
+                        } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
+                            // The client asks again, for example because the reply was lost.
+                            last_heard = Clock::now();
+                            const SendResult again = answer_exchange(idx - 1);
+                            if (again == SendResult::TimedOut || again == SendResult::Failed) return send_failed(again, idx);
+                            if (again == SendResult::Ok) ++repeated_requests;
+                            continue;
+                        }
+                        last_heard = Clock::now();
+                        break;
+                    }
+
+                    const size_t recv_sz = static_cast<size_t>(dgram_len);
+                    if (recv_sz != expected.size() ||
+                        (recv_sz > 0 && std::memcmp(dgram_buf.data(), expected.data(), recv_sz) != 0)) {
+                        size_t first_diff = 0;
+                        const size_t min_len = std::min(recv_sz, expected.size());
+                        while (first_diff < min_len && dgram_buf[first_diff] == expected[first_diff]) {
+                            ++first_diff;
+                        }
+                        std::vector<uint8_t> actual(dgram_buf.begin(), dgram_buf.begin() + static_cast<ptrdiff_t>(recv_sz));
                         const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset " + std::to_string(first_diff) +
-                                                " (timed out waiting for datagram)";
+                                                ", byte offset " + std::to_string(first_diff);
+                        // The client may have started again from the beginning.
+                        next_client_called = starts_next_client();
+                        if (next_client_called && faults.shown()) return finish();
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = "udp"; err["endpoint"] = endpoint;
                         err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
                         err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
-                        err["actual_hex"] = bytes_to_hex_cli(unmatched_first);
-                        err["timed_out"] = true;
+                        err["actual_hex"] = bytes_to_hex_cli(actual);
                         err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                         err["error"] = msg;
-                        emit_serve_result(err, "ERROR: " + msg);
-                        return 3;
+                        return emit_mismatch(err, msg);
                     }
-                    sockaddr_in src{};
-                    const RecvResult got = receive_datagram(wait_ms, src);
+                    tx_bytes += recv_sz;
+
+                    const SendResult sent = answer_exchange(idx);
+                    if (sent == SendResult::TimedOut || sent == SendResult::Failed) return send_failed(sent, exchange_idx);
+                }
+
+                // The last reply can be lost too: answer that request again until the client has been quiet for a second.
+                // If a fault held the reply back, the client has nothing yet and may ask again up to the deadline.
+                // The first request of the next client also shows that this one is done.
+                auto quiet_at = Clock::now() + kQuiet;
+                while (true) {
+                    const auto until = answered.back() ? std::min(quiet_at, deadline_end) : deadline_end;
+                    if (stop_requested() || Clock::now() >= until) break;
+                    const RecvResult got = receive_datagram(until);
                     if (got == RecvResult::Nothing) continue;
-                    if (got != RecvResult::Datagram) {
-                        close_udp();
-                        const std::string msg = got == RecvResult::PollFailed ? "UDP poll read error" : "UDP recvfrom() failed";
-                        pl::JsonValue err = pl::JsonValue::object();
-                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                        err["transport"] = "udp"; err["endpoint"] = endpoint;
-                        err["error"] = msg + (got == RecvResult::PollFailed ? "" : " (" + recv_error + ")");
-                        emit_serve_result(err, "ERROR: " + msg);
-                        return 1;
+                    if (got != RecvResult::Datagram) break;
+                    const bool repeated = from_peer() && datagram_is(pairs.back().first->payload);
+                    if (!repeated && starts_next_client()) {
+                        next_client_called = true;
+                        break;
                     }
-                    if (!has_peer) {
-                        // The client is the first sender whose datagram is the recording's first request.
-                        if (!datagram_is(expected)) {
-                            unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + dgram_len);
-                            ++ignored_other_sender;
-                            continue;
-                        }
-                        locked_peer = src;
-                        has_peer = true;
-                        unmatched_first.clear();
-                    } else if (!from_peer(src)) {
-                        ++ignored_other_sender;
-                        continue;
-                    } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
-                        // The client asks again, for example because the reply was lost.
-                        const SendResult again = answer_exchange(idx - 1);
-                        if (again == SendResult::TimedOut || again == SendResult::Failed) return send_failed(again, idx);
+                    if (repeated) {
+                        const SendResult again = answer_exchange(pairs.size() - 1u);
+                        if (again == SendResult::TimedOut || again == SendResult::Failed) break;
                         if (again == SendResult::Ok) ++repeated_requests;
-                        continue;
+                        quiet_at = Clock::now() + kQuiet;
+                    } else if (!from_peer()) {
+                        ++ignored_other_sender;
                     }
-                    break;
                 }
 
-                const size_t recv_sz = static_cast<size_t>(dgram_len);
-                if (recv_sz != expected.size() ||
-                    (recv_sz > 0 && std::memcmp(dgram_buf.data(), expected.data(), recv_sz) != 0)) {
-                    size_t first_diff = 0;
-                    const size_t min_len = std::min(recv_sz, expected.size());
-                    while (first_diff < min_len && dgram_buf[first_diff] == expected[first_diff]) {
-                        ++first_diff;
-                    }
-                    std::vector<uint8_t> actual(dgram_buf.begin(), dgram_buf.begin() + static_cast<ptrdiff_t>(recv_sz));
-                    const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                            ", byte offset " + std::to_string(first_diff);
-                    close_udp();
-                    pl::JsonValue err = pl::JsonValue::object();
-                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                    err["transport"] = "udp"; err["endpoint"] = endpoint;
-                    err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
-                    err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
-                    err["expected_hex"] = bytes_to_hex_cli(expected);
-                    err["actual_hex"] = bytes_to_hex_cli(actual);
-                    err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
-                    err["error"] = msg;
-                    return emit_mismatch(err, msg);
-                }
-                tx_bytes += recv_sz;
-
-                const SendResult sent = answer_exchange(idx);
-                if (sent == SendResult::TimedOut || sent == SendResult::Failed) return send_failed(sent, exchange_idx);
-            }
-
-            // The last reply can be lost too: answer that request again until the client has been quiet for a second.
-            // If a fault held the reply back, the client has nothing yet and may ask again up to the deadline.
-            constexpr std::chrono::milliseconds kFinalRepeatWindow{1000};
-            auto quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
-            while (true) {
-                const auto quiet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          quiet_at - std::chrono::steady_clock::now()).count();
-                const int wait_ms = answered.back() ? std::min(remaining_ms(), static_cast<int>(quiet_ms)) : remaining_ms();
-                if (wait_ms <= 0) break;
-                sockaddr_in src{};
-                const RecvResult got = receive_datagram(wait_ms, src);
-                if (got == RecvResult::Nothing) continue;
-                if (got != RecvResult::Datagram) break;
-                if (!from_peer(src)) {
-                    ++ignored_other_sender;
-                } else if (datagram_is(pairs.back().first->payload)) {
-                    const SendResult again = answer_exchange(pairs.size() - 1u);
-                    if (again == SendResult::TimedOut || again == SendResult::Failed) break;
-                    if (again == SendResult::Ok) ++repeated_requests;
-                    quiet_at = std::chrono::steady_clock::now() + kFinalRepeatWindow;
-                }
-            }
-
-            return finish();
+                return finish();
+            });
         }
 
         if (use_tcp) {
-#ifdef _WIN32
-            WSADATA wsa{};
-            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "WSAStartup failed";
-                emit_serve_result(err, "ERROR: WSAStartup failed");
-                return 1;
-            }
-            SOCKET srv = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (srv == INVALID_SOCKET) {
-                WSACleanup();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
-                emit_serve_result(err, "ERROR: socket() failed");
-                return 1;
-            }
-            BOOL yes = TRUE;
-            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
-            addr.sin_port = htons(bind_port);
-            if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 1) != 0) {
-                int werr = WSAGetLastError();
-                ::closesocket(srv);
-                WSACleanup();
+            uint16_t actual_port = bind_port;
+            std::string open_error;
+            // With --loop the clients that come while another one is served wait for their turn.
+            Socket srv = open_server(SOCK_STREAM, bind_net_ip, actual_port, opt.loop ? SOMAXCONN : 1, open_error);
+            if (!srv.is_open()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
-                err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (wsa=" + std::to_string(werr) + ")";
-                emit_serve_result(err, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
+                err["error"] = open_error + " on " + opt.serve_tcp_addr;
+                emit_serve_result(err, "ERROR: " + open_error + " on " + opt.serve_tcp_addr);
                 return 1;
-            }
-            sockaddr_in bound{};
-            int blen = sizeof(bound);
-            uint16_t actual_port = bind_port;
-            if (::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
-                actual_port = ntohs(bound.sin_port);
             }
             const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
             emit_ready("tcp", endpoint, actual_port);
 
-            int pr = pl::win_compat::poll_socket_read(srv, remaining_ms());
-            if (pr <= 0) {
-                ::closesocket(srv);
-                WSACleanup();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
-                err["timed_out"] = (pr == 0 || remaining_ms() <= 0);
-                err["error"] = "Timed out waiting for TCP client connection";
-                emit_serve_result(err, "ERROR: timed out waiting for TCP client connection");
-                return 1;
-            }
-            SOCKET cli = ::accept(srv, nullptr, nullptr);
-            ::closesocket(srv);
-            if (cli == INVALID_SOCKET) {
-                WSACleanup();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
-                emit_serve_result(err, "ERROR: accept() failed");
-                return 1;
-            }
-            if (faults.active()) {
+            return serve_clients(endpoint, [&](bool last) -> int {
+                Socket cli;
+                const Ready came = accept_client(srv, opt.loop ? Clock::time_point::max() : deadline_end, cli);
+                if (came == Ready::No && stop_requested()) return kNoClient;
+                if (came != Ready::Yes) {
+                    server_failed = true;
+                    const std::string msg = came == Ready::No ? "Timed out waiting for TCP client connection" : "accept() failed";
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
+                    if (came == Ready::No) err["timed_out"] = true;
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 1;
+                }
+                if (last) srv.close();
+                client_here = true;
+                renew_deadline();
                 // The pieces of a partial read leave at once.
-                (void)::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof(yes));
-            }
-            u_long nonblock = 1;
-            if (::ioctlsocket(cli, FIONBIO, &nonblock) != 0) {
-                ::closesocket(cli);
-                WSACleanup();
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "ioctlsocket(FIONBIO) failed";
-                emit_serve_result(err, "ERROR: ioctlsocket(FIONBIO) failed");
-                return 1;
-            }
-            int rc = serve_exchanges(
-                [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
-                    auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-                    while (true) {
-                        auto now = std::chrono::steady_clock::now();
-                        if (now >= end_t) return -1;
-                        int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
-                        if (slice <= 0) slice = 1;
-                        int r = pl::win_compat::poll_socket_read(cli, slice);
-                        if (r <= 0) return -1;
-                        int n = ::recv(cli, reinterpret_cast<char*>(buf), static_cast<int>(max_len), 0);
-                        if (n == SOCKET_ERROR) {
-                            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
-                            return -1;
-                        }
-                        return n;
-                    }
-                },
-                [&](const uint8_t* data, size_t len) -> bool {
-                    size_t off = 0;
-                    while (off < len) {
-                        int rem = remaining_ms();
-                        if (rem <= 0) { write_timed_out = true; return false; }
-                        int r = pl::win_compat::poll_socket_write(cli, rem);
-                        if (r == 0) {
-                            if (remaining_ms() > 0) continue;
-                            write_timed_out = true;
-                            return false;
-                        }
-                        if (r < 0) return false;
-                        const int chunk = static_cast<int>(std::min<size_t>(len - off, 65536u));
-                        int n = ::send(cli, reinterpret_cast<const char*>(data + off), chunk, 0);
-                        if (n > 0) {
-                            off += static_cast<size_t>(n);
-                            continue;
-                        }
-                        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
-                            continue;
-                        }
-                        return false;
-                    }
-                    return true;
-                },
-                "tcp", endpoint);
-            if (device_removed) {
-                const linger reset{1, 0};
-                (void)::setsockopt(cli, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
-            } else if (rc == 0) {
-                ::shutdown(cli, SD_SEND);
-                const int drain_ms = std::min(150, std::max(0, remaining_ms()));
-                if (drain_ms > 0 && pl::win_compat::poll_socket_read(cli, drain_ms) > 0) {
+                if (faults.active()) set_option(cli, IPPROTO_TCP, TCP_NODELAY, int{1});
+
+                const int rc = serve_exchanges(
+                    [&](uint8_t* buf, size_t max_len, Clock::time_point until) { return receive_some(cli, buf, max_len, until); },
+                    [&](const uint8_t* data, size_t len) -> bool {
+                        const Sent sent = send_all(cli, data, len, deadline_end);
+                        write_timed_out = sent == Sent::TimedOut;
+                        return sent == Sent::All;
+                    },
+                    "tcp", endpoint);
+                if (device_removed) {
+                    reset_on_close(cli);
+                } else if (rc == 0) {
+                    finish_sending(cli);
                     uint8_t drain[64];
-                    (void)::recv(cli, reinterpret_cast<char*>(drain), sizeof(drain), 0);
+                    (void)receive_some(cli, drain, sizeof(drain), std::min(deadline_end, Clock::now() + std::chrono::milliseconds(150)));
                 }
-            }
-            ::closesocket(cli);
-            WSACleanup();
-            return rc;
-#else
-            int srv = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (srv < 0) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "socket() failed";
-                emit_serve_result(err, "ERROR: socket() failed");
-                return 1;
-            }
-            int yes = 1;
-            ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            std::memcpy(&addr.sin_addr.s_addr, &bind_net_ip, 4);
-            addr.sin_port = htons(bind_port);
-            if (::bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv, 1) != 0) {
-                int e = errno;
-                ::close(srv);
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "bind/listen failed on " + opt.serve_tcp_addr + " (errno=" + std::to_string(e) + ")";
-                emit_serve_result(err, "ERROR: bind/listen failed on " + opt.serve_tcp_addr);
-                return 1;
-            }
-            sockaddr_in bound{};
-            socklen_t blen = sizeof(bound);
-            uint16_t actual_port = bind_port;
-            if (::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
-                actual_port = ntohs(bound.sin_port);
-            }
-            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
-            emit_ready("tcp", endpoint, actual_port);
-
-            struct pollfd pfd{};
-            pfd.fd = srv;
-            pfd.events = POLLIN;
-            int pr = ::poll(&pfd, 1, remaining_ms());
-            if (pr <= 0) {
-                ::close(srv);
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["endpoint"] = endpoint;
-                err["timed_out"] = (pr == 0 || remaining_ms() <= 0);
-                err["error"] = "Timed out waiting for TCP client connection";
-                emit_serve_result(err, "ERROR: timed out waiting for TCP client connection");
-                return 1;
-            }
-            int cli = ::accept(srv, nullptr, nullptr);
-            ::close(srv);
-            if (cli < 0) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "accept() failed";
-                emit_serve_result(err, "ERROR: accept() failed");
-                return 1;
-            }
-            if (faults.active()) {
-                // The pieces of a partial read leave at once.
-                (void)::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-            }
-            int cflags = ::fcntl(cli, F_GETFL, 0);
-            if (cflags < 0 || ::fcntl(cli, F_SETFL, cflags | O_NONBLOCK) != 0) {
-                ::close(cli);
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) failed";
-                emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) failed");
-                return 1;
-            }
-#ifdef SO_NOSIGPIPE
-            int no_sigpipe = 1;
-            (void)::setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
-#endif
-            int rc = serve_exchanges(
-                [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
-                    auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-                    while (true) {
-                        auto now = std::chrono::steady_clock::now();
-                        if (now >= end_t) return -1;
-                        int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
-                        if (slice <= 0) slice = 1;
-                        struct pollfd cpfd{};
-                        cpfd.fd = cli;
-                        cpfd.events = POLLIN;
-                        int r = ::poll(&cpfd, 1, slice);
-                        if (r < 0) {
-                            if (errno == EINTR) continue;
-                            return -1;
-                        }
-                        if (r == 0) return -1;
-                        ssize_t n = ::recv(cli, buf, max_len, 0);
-                        if (n < 0) {
-                            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                            return -1;
-                        }
-                        return static_cast<int>(n);
-                    }
-                },
-                [&](const uint8_t* data, size_t len) -> bool {
-                    size_t off = 0;
-                    while (off < len) {
-                        int rem = remaining_ms();
-                        if (rem <= 0) { write_timed_out = true; return false; }
-                        struct pollfd wpfd{};
-                        wpfd.fd = cli;
-                        wpfd.events = POLLOUT;
-                        int r = ::poll(&wpfd, 1, rem);
-                        if (r < 0) {
-                            if (errno == EINTR) continue;
-                            return false;
-                        }
-                        if (r == 0) {
-                            if (remaining_ms() > 0) continue;
-                            write_timed_out = true;
-                            return false;
-                        }
-                        if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLOUT)) {
-                            return false;
-                        }
-#ifdef MSG_NOSIGNAL
-                        ssize_t n = ::send(cli, data + off, len - off, MSG_NOSIGNAL);
-#else
-                        ssize_t n = ::send(cli, data + off, len - off, 0);
-#endif
-                        if (n > 0) {
-                            off += static_cast<size_t>(n);
-                            continue;
-                        }
-                        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-                            continue;
-                        }
-                        return false;
-                    }
-                    return true;
-                },
-                "tcp", endpoint);
-            if (device_removed) {
-                const struct linger reset{1, 0};
-                (void)::setsockopt(cli, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
-            } else if (rc == 0) {
-                ::shutdown(cli, SHUT_WR);
-                const int drain_ms = std::min(150, std::max(0, remaining_ms()));
-                if (drain_ms > 0) {
-                    struct pollfd dpfd{};
-                    dpfd.fd = cli;
-                    dpfd.events = POLLIN;
-                    if (::poll(&dpfd, 1, drain_ms) > 0) {
-                        uint8_t drain[64];
-                        (void)::recv(cli, drain, sizeof(drain), 0);
-                    }
-                }
-            }
-            ::close(cli);
-            return rc;
-#endif
+                return rc;
+            });
         }
 
 #ifndef _WIN32
@@ -3343,105 +3134,93 @@ int main(int argc, char** argv) {
         }
         emit_ready("pty", slave_path, 0);
 
-        bool got_any_data = false;
-        int rc = serve_exchanges(
-            [&](uint8_t* buf, size_t max_len, int wait_ms) -> int {
-                auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-                while (true) {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now >= end_t) return -1;
-                    int slice = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end_t - now).count());
-                    if (slice <= 0) slice = 1;
+        bool unread_replies = false; // of a client that has gone
+        const int result = serve_clients(slave_path, [&](bool last) -> int {
+            const int rc = serve_exchanges(
+                [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
+                    while (!stop_requested()) {
+                        // With --loop the next client may come at any time. Nothing tells when it opens the port, only its first bytes do.
+                        const bool nobody_yet = !client_here;
+                        struct pollfd pfd{mfd, POLLIN, 0};
+                        const int r = ::poll(&pfd, 1, wait_slice_ms(opt.loop && nobody_yet ? Clock::time_point::max() : until));
+                        if (r < 0 && errno != EINTR) return -1;
+                        if (r > 0 && (pfd.revents & POLLIN)) {
+                            const ssize_t n = ::read(mfd, buf, max_len);
+                            if (n > 0) {
+                                if (nobody_yet) renew_deadline();
+                                client_here = true;
+                                unread_replies = true;
+                                return static_cast<int>(n);
+                            }
+                            if (n == 0 && !(opt.loop && nobody_yet)) return 0;
+                            if (n < 0 && !try_again(errno) && !(errno == EIO && nobody_yet)) return -1;
+                        } else if (r > 0 && !nobody_yet) {
+                            return 0;
+                        }
+                        if (r > 0 && nobody_yet) {
+                            // The port is closed. On Linux it also looks closed before the first client opens it.
+                            // What the last client did not read is lost, as on a real port.
+                            if (std::exchange(unread_replies, false)) {
+                                if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
+                                    (void)::tcflush(slave, TCIFLUSH);
+                                    ::close(slave);
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                        if (!(opt.loop && nobody_yet) && Clock::now() >= until) return -1;
+                    }
+                    return -1;
+                },
+                [&](const uint8_t* data, size_t len) -> bool {
+                    for (size_t off = 0; off < len;) {
+                        if (remaining_ms() <= 0) {
+                            write_timed_out = true;
+                            return false;
+                        }
+                        struct pollfd pfd{mfd, POLLOUT, 0};
+                        const int r = ::poll(&pfd, 1, wait_slice_ms(deadline_end));
+                        if (r < 0 && errno != EINTR) return false;
+                        if (r <= 0) continue;
+                        if (!(pfd.revents & POLLOUT)) return false;
+                        const ssize_t n = ::write(mfd, data + off, len - off);
+                        if (n > 0) {
+                            off += static_cast<size_t>(n);
+                        } else if (n == 0 || !try_again(errno)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+                "pty", slave_path);
+            // Keep the PTY master open until the client closes the slave (or the session deadline
+            // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
+            // With --loop it stays open for the next client anyway.
+            if (last && rc == 0 && !device_removed) {
+                while (remaining_ms() > 0) {
+                    const int slice = std::min(remaining_ms(), 100);
                     struct pollfd pfd{};
                     pfd.fd = mfd;
                     pfd.events = POLLIN;
                     int r = ::poll(&pfd, 1, slice);
                     if (r < 0) {
                         if (errno == EINTR) continue;
-                        return -1;
+                        break;
                     }
-                    if (r == 0) return -1;
+                    if (r == 0) continue;
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
                     if (pfd.revents & POLLIN) {
-                        ssize_t n = ::read(mfd, buf, max_len);
-                        if (n > 0) {
-                            got_any_data = true;
-                            return static_cast<int>(n);
-                        }
-                        if (n == 0) return 0;
-                        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                        if (errno == EIO && !got_any_data) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                            continue;
-                        }
-                        return -1;
+                        uint8_t extra[64];
+                        ssize_t rn = ::read(mfd, extra, sizeof(extra));
+                        if (rn == 0) break;
+                        if (rn < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
                     }
-                    if ((pfd.revents & (POLLHUP | POLLERR)) && !got_any_data) {
-                        // On Linux, master reports POLLHUP until a slave opens the PTY.
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        continue;
-                    }
-                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 0;
-                }
-            },
-            [&](const uint8_t* data, size_t len) -> bool {
-                size_t off = 0;
-                while (off < len) {
-                    int rem = remaining_ms();
-                    if (rem <= 0) { write_timed_out = true; return false; }
-                    struct pollfd wpfd{};
-                    wpfd.fd = mfd;
-                    wpfd.events = POLLOUT;
-                    int r = ::poll(&wpfd, 1, rem);
-                    if (r < 0) {
-                        if (errno == EINTR) continue;
-                        return false;
-                    }
-                    if (r == 0) {
-                        if (remaining_ms() > 0) continue;
-                        write_timed_out = true;
-                        return false;
-                    }
-                    if ((wpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(wpfd.revents & POLLOUT)) {
-                        return false;
-                    }
-                    ssize_t n = ::write(mfd, data + off, len - off);
-                    if (n > 0) {
-                        off += static_cast<size_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        continue;
-                    }
-                    return false;
-                }
-                return true;
-            },
-            "pty", slave_path);
-        // Keep the PTY master open until the client closes the slave (or the session deadline
-        // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
-        if (rc == 0 && !device_removed) {
-            while (remaining_ms() > 0) {
-                const int slice = std::min(remaining_ms(), 100);
-                struct pollfd pfd{};
-                pfd.fd = mfd;
-                pfd.events = POLLIN;
-                int r = ::poll(&pfd, 1, slice);
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    break;
-                }
-                if (r == 0) continue;
-                if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
-                if (pfd.revents & POLLIN) {
-                    uint8_t extra[64];
-                    ssize_t rn = ::read(mfd, extra, sizeof(extra));
-                    if (rn == 0) break;
-                    if (rn < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
                 }
             }
-        }
+            return rc;
+        });
         ::close(mfd);
-        return rc;
+        return result;
 #endif
         return 1;
     }

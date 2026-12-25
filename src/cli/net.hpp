@@ -1,0 +1,284 @@
+#pragma once
+
+/*
+ * What the CLI's own servers need from the system: Ctrl+C, and sockets with one
+ * interface over Winsock and POSIX. Every wait ends early when Ctrl+C is pressed.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+
+#ifdef _WIN32
+#include "pl/win_compat.hpp"
+#include <ws2tcpip.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace pl::cli {
+
+using Clock = std::chrono::steady_clock;
+
+inline std::atomic<bool> g_stop_requested{false};
+[[nodiscard]] inline bool stop_requested() noexcept { return g_stop_requested.load(); }
+
+/* From now on the first Ctrl+C asks the command to finish. A second one ends the process as usual. */
+inline void finish_on_ctrl_c() {
+#ifdef _WIN32
+    ::SetConsoleCtrlHandler(
+        [](DWORD event) -> BOOL {
+            if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+            return g_stop_requested.exchange(true) ? FALSE : TRUE;
+        },
+        TRUE);
+#else
+    struct sigaction action{};
+    action.sa_handler = [](int) { g_stop_requested.store(true); };
+    action.sa_flags = SA_RESETHAND;
+    (void)::sigaction(SIGINT, &action, nullptr);
+    (void)::sigaction(SIGTERM, &action, nullptr);
+#endif
+}
+
+#ifdef _WIN32
+using socket_t = SOCKET;
+inline constexpr socket_t kNoSocket = INVALID_SOCKET;
+#else
+using socket_t = int;
+inline constexpr socket_t kNoSocket = -1;
+#endif
+
+[[nodiscard]] inline bool start_sockets() {
+#ifdef _WIN32
+    static const bool started = [] {
+        WSADATA wsa{};
+        return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    return started;
+#else
+    return true;
+#endif
+}
+
+/* A socket that closes itself. */
+class Socket {
+public:
+    explicit Socket(socket_t s = kNoSocket) noexcept : s_(s) {}
+    Socket(Socket&& other) noexcept : s_(std::exchange(other.s_, kNoSocket)) {}
+    Socket& operator=(Socket&& other) noexcept {
+        std::swap(s_, other.s_);
+        return *this;
+    }
+    ~Socket() { close(); }
+
+    void close() noexcept {
+        if (s_ == kNoSocket) return;
+#ifdef _WIN32
+        (void)::closesocket(s_);
+#else
+        (void)::close(s_);
+#endif
+        s_ = kNoSocket;
+    }
+    [[nodiscard]] bool is_open() const noexcept { return s_ != kNoSocket; }
+    operator socket_t() const noexcept { return s_; }
+
+private:
+    socket_t s_;
+};
+
+[[nodiscard]] inline int socket_error() {
+#ifdef _WIN32
+    return ::WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+[[nodiscard]] inline std::string socket_error_text() {
+#ifdef _WIN32
+    return "wsa=" + std::to_string(socket_error());
+#else
+    return "errno=" + std::to_string(socket_error());
+#endif
+}
+
+/* The call would have had to wait, or was interrupted: try again. */
+[[nodiscard]] inline bool try_again(int error) {
+#ifdef _WIN32
+    return error == WSAEWOULDBLOCK || error == WSAEINTR;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+#endif
+}
+
+/* The other side is gone. On a listening or a datagram socket that says nothing about the next client. */
+[[nodiscard]] inline bool other_side_gone(int error) {
+#ifdef _WIN32
+    return error == WSAECONNRESET;
+#else
+    return error == ECONNABORTED || error == ECONNREFUSED;
+#endif
+}
+
+[[nodiscard]] inline bool set_nonblocking(socket_t s) {
+#ifdef _WIN32
+    u_long on = 1;
+    return ::ioctlsocket(s, FIONBIO, &on) == 0;
+#else
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    return flags >= 0 && ::fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+template <typename T>
+inline void set_option(socket_t s, int level, int name, const T& value) {
+    (void)::setsockopt(s, level, name, reinterpret_cast<const char*>(&value), static_cast<socklen_t>(sizeof(value)));
+}
+
+/* The time left for one wait, in slices short enough to notice Ctrl+C. */
+[[nodiscard]] inline int wait_slice_ms(Clock::time_point until) {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
+    return static_cast<int>(std::clamp<int64_t>(left, 0, 100));
+}
+
+enum class Ready { Yes, No, Error };
+
+/* Waits until the socket can be read (or written), the time is up, or Ctrl+C is pressed. */
+[[nodiscard]] inline Ready wait_socket(socket_t s, bool to_write, Clock::time_point until) {
+    while (!stop_requested()) {
+        const int slice_ms = wait_slice_ms(until);
+#ifdef _WIN32
+        const int r = to_write ? pl::win_compat::poll_socket_write(s, slice_ms) : pl::win_compat::poll_socket_read(s, slice_ms);
+        if (r < 0) return Ready::Error;
+        if (r > 0) return Ready::Yes;
+#else
+        struct pollfd pfd{s, static_cast<short>(to_write ? POLLOUT : POLLIN), 0};
+        const int r = ::poll(&pfd, 1, slice_ms);
+        if (r < 0 && errno != EINTR) return Ready::Error;
+        if (r > 0) return to_write && !(pfd.revents & POLLOUT) ? Ready::Error : Ready::Yes;
+#endif
+        if (Clock::now() >= until) return Ready::No;
+    }
+    return Ready::No;
+}
+
+/* Opens a non-blocking server socket. A TCP socket with a backlog also listens. Port 0 becomes the port it got. */
+[[nodiscard]] inline Socket open_server(int type, uint32_t net_ip, uint16_t& port, int backlog, std::string& error) {
+    if (!start_sockets()) {
+        error = "WSAStartup failed";
+        return Socket{};
+    }
+    Socket s{::socket(AF_INET, type, 0)};
+    if (!s.is_open()) {
+        error = type == SOCK_DGRAM ? "UDP socket() failed" : "socket() failed";
+        return s;
+    }
+    set_option(s, SOL_SOCKET, SO_REUSEADDR, int{1});
+#ifdef _WIN32
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+    if (type == SOCK_DGRAM) {
+        // A client that has gone must not make the next receive fail.
+        DWORD bytes_returned = 0;
+        BOOL report_reset = FALSE;
+        (void)::WSAIoctl(s, SIO_UDP_CONNRESET, &report_reset, sizeof(report_reset), nullptr, 0, &bytes_returned, nullptr, nullptr);
+    }
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = net_ip;
+    addr.sin_port = htons(port);
+    if (::bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        (type == SOCK_STREAM && ::listen(s, backlog) != 0)) {
+        error = std::string(type == SOCK_DGRAM ? "UDP bind() failed" : "bind/listen failed") + " (" + socket_error_text() + ")";
+        s.close();
+        return s;
+    }
+    if (!set_nonblocking(s)) {
+        error = "Cannot make the socket non-blocking (" + socket_error_text() + ")";
+        s.close();
+        return s;
+    }
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0) port = ntohs(bound.sin_port);
+    return s;
+}
+
+/* Waits for the next client of a listening socket. */
+[[nodiscard]] inline Ready accept_client(socket_t listener, Clock::time_point until, Socket& client) {
+    while (true) {
+        const Ready ready = wait_socket(listener, false, until);
+        if (ready != Ready::Yes) return ready;
+        client = Socket{::accept(listener, nullptr, nullptr)};
+        if (client.is_open()) {
+#ifdef SO_NOSIGPIPE
+            set_option(client, SOL_SOCKET, SO_NOSIGPIPE, int{1});
+#endif
+            return set_nonblocking(client) ? Ready::Yes : Ready::Error;
+        }
+        if (const int error = socket_error(); !try_again(error) && !other_side_gone(error)) return Ready::Error;
+    }
+}
+
+/* Tells the client of a stream that nothing more will come. */
+inline void finish_sending(socket_t s) {
+#ifdef _WIN32
+    (void)::shutdown(s, SD_SEND);
+#else
+    (void)::shutdown(s, SHUT_WR);
+#endif
+}
+
+/* Closing the socket now resets the connection, as if the device had been unplugged. */
+inline void reset_on_close(socket_t s) {
+    const linger reset{1, 0};
+    set_option(s, SOL_SOCKET, SO_LINGER, reset);
+}
+
+/* The next bytes from a stream socket: their number, 0 if the other side has closed, -1 if nothing came. */
+[[nodiscard]] inline int receive_some(socket_t s, uint8_t* buf, size_t size, Clock::time_point until) {
+    while (wait_socket(s, false, until) == Ready::Yes) {
+        const auto n = ::recv(s, reinterpret_cast<char*>(buf), static_cast<int>(size), 0);
+        if (n >= 0) return static_cast<int>(n);
+        if (!try_again(socket_error())) return -1;
+    }
+    return -1;
+}
+
+enum class Sent { All, TimedOut, Failed };
+
+[[nodiscard]] inline Sent send_all(socket_t s, const uint8_t* data, size_t size, Clock::time_point until) {
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;
+#endif
+    for (size_t off = 0; off < size;) {
+        const Ready ready = wait_socket(s, true, until);
+        if (ready != Ready::Yes) return ready == Ready::No ? Sent::TimedOut : Sent::Failed;
+        const auto n = ::send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(std::min<size_t>(size - off, 65536u)), kFlags);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+        } else if (n == 0 || !try_again(socket_error())) {
+            return Sent::Failed;
+        }
+    }
+    return Sent::All;
+}
+
+} // namespace pl::cli
