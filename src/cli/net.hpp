@@ -23,7 +23,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <cstdlib>
 #include <sys/socket.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -72,7 +74,7 @@ inline constexpr socket_t kNoSocket = -1;
 #endif
 }
 
-/* A socket that closes itself. */
+/* A socket, or a file descriptor, that closes itself. */
 class Socket {
 public:
     explicit Socket(socket_t s = kNoSocket) noexcept : s_(s) {}
@@ -220,6 +222,36 @@ enum class Ready { Yes, No, Error };
     if (::getsockname(s, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0) port = ntohs(bound.sin_port);
     return s;
 }
+
+#ifndef _WIN32
+/* Opens the non-blocking master side of a raw pseudo terminal, and names the port that a program opens. */
+[[nodiscard]] inline Socket open_pty(std::string& port_path, std::string& error) {
+    Socket master{::posix_openpt(O_RDWR | O_NOCTTY)};
+    const char* name = nullptr;
+    if (master.is_open() && ::grantpt(master) == 0 && ::unlockpt(master) == 0) name = ::ptsname(master);
+    if (!name || !*name) {
+        error = "Failed to allocate POSIX PTY";
+        master.close();
+        return master;
+    }
+    port_path = name;
+    struct termios tio{};
+    if (::tcgetattr(master, &tio) == 0) {
+        tio.c_iflag = 0;
+        tio.c_oflag = 0;
+        tio.c_cflag = (tio.c_cflag & ~static_cast<tcflag_t>(CSIZE)) | CS8 | CLOCAL | CREAD;
+        tio.c_lflag = 0;
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        (void)::tcsetattr(master, TCSANOW, &tio);
+    }
+    if (!set_nonblocking(master)) {
+        error = "fcntl(O_NONBLOCK) on PTY failed";
+        master.close();
+    }
+    return master;
+}
+#endif
 
 /* Waits for the next client of a listening socket. */
 [[nodiscard]] inline Ready accept_client(socket_t listener, Clock::time_point until, Socket& client) {

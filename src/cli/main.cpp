@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -58,6 +59,7 @@
 #include "pl/tcp_server.hpp"
 
 #include "net.hpp"
+#include "proxy.hpp"
 
 /*
  * PeripheralLink CLI (`pl-cli`).
@@ -120,6 +122,8 @@ struct CliOptions {
     std::string serve_udp_addr;
     bool serve_pty{false};
     bool loop{false};
+    bool proxy{false};
+    bool keep_credentials{false};
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -306,6 +310,10 @@ CliOptions parse_args(int argc, char** argv) {
             opt.serve_pty = true;
         } else if (a == "--loop") {
             opt.loop = true;
+        } else if (a == "--proxy") {
+            opt.proxy = true;
+        } else if (a == "--keep-credentials") {
+            opt.keep_credentials = true;
         } else if (a == "--probe") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing CIDR argument for --probe"; break; }
             opt.has_probe = true;
@@ -356,6 +364,10 @@ void print_usage() {
               << "  fault <list|schema|inject|clear> Inject, list, inspect schema, or clear deterministic faults ([--device <name>] [--fault-state <path>])\n"
               << "  scenario run                 Execute multi-interface reference scenario\n"
               << "  record <file> [uri|name]     Record a session (--commands <file> for user commands) with SHA-256 footer\n"
+              << "        <file> <uri|name> --proxy (--tcp <host:port> | --udp <host:port> | --pty)\n"
+              << "                               Record another program's traffic with the device: the program opens this port in its\n"
+              << "                               place. Ends when one side closes, on Ctrl+C, or after [--idle-timeout-ms <ms>];\n"
+              << "                               credentials are redacted unless [--keep-credentials]\n"
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
@@ -434,20 +446,26 @@ static void append_u32_be(std::vector<uint8_t>& dst, uint32_t v) {
     dst.push_back(static_cast<uint8_t>(v & 0xFFu));
 }
 
-std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms) {
+/* Reads until a line ends or the device is silent. If the reply is known, reads on as long as what came is its beginning. */
+std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr) {
     std::vector<uint8_t> out;
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
     uint8_t chunk[512];
     while (std::chrono::steady_clock::now() < end) {
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
         auto rr = stream->read(rx_span, pl::Deadline::from_ms(100));
+        const bool incomplete = known && out.size() < known->size() && std::equal(out.begin(), out.end(), known->begin());
         if (!rr) {
-            if (!out.empty()) break;
+            if (!out.empty() && !(incomplete && rr.error().code == pl::ErrorCode::Timeout)) break;
             if (rr.error().code == pl::ErrorCode::Timeout) continue;
             break;
         }
         if (*rr == 0) continue;
         out.insert(out.end(), chunk, chunk + *rr);
+        if (known && out.size() <= known->size() && std::equal(out.begin(), out.end(), known->begin())) {
+            if (out.size() == known->size()) break;
+            continue;
+        }
         if (std::find(out.begin(), out.end(), static_cast<uint8_t>('\n')) != out.end()) {
             break;
         }
@@ -514,6 +532,79 @@ private:
     bool done_{false};
     std::thread thread_;
 };
+
+/* A request and all that the device sent before the next one. */
+struct RecordedExchange {
+    std::vector<uint8_t> request; // empty if the device spoke first
+    std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
+    uint64_t reply_seq{0};
+};
+
+/* Over a stream, pieces that follow each other in the same direction belong together. */
+static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagrams, std::vector<RecordedExchange>& out, std::string& error) {
+    for (const auto& e : entries) {
+        const bool request = e.direction == pl::RecordDirection::Tx;
+        if (!request && e.direction != pl::RecordDirection::Rx) {
+            error = "Recording holds an entry that is neither a request nor a reply (seq " + std::to_string(e.seq) + ")";
+            return false;
+        }
+        if (out.empty() || (request && (datagrams || !out.back().replies.empty()))) {
+            if (!request && datagrams) {
+                error = "The recording begins with data from the device; over UDP the client has to speak first";
+                return false;
+            }
+            out.emplace_back();
+        }
+        RecordedExchange& ex = out.back();
+        if (request) {
+            ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
+        } else if (datagrams || ex.replies.empty()) {
+            ex.replies.push_back(e.payload);
+            ex.reply_seq = e.seq;
+        } else {
+            ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
+        }
+    }
+    if (out.empty()) error = "Recording is empty";
+    return !out.empty();
+}
+
+/* Where `serve` and `record --proxy` wait for a client: a loopback or RFC 5737 address only. */
+struct BindAddress {
+    std::string host;
+    uint32_t net_ip{0};
+    uint16_t port{0};
+};
+
+static bool parse_bind_address(const std::string& flag, const std::string& text, BindAddress& out, std::string& error) {
+    const auto colon = text.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= text.size()) {
+        error = "Invalid " + flag + " address (expected IPv4 <host:port>)";
+        return false;
+    }
+    out.host = text.substr(0, colon);
+    uint32_t port = 0;
+    if (!parse_u32_strict(text.substr(colon + 1).c_str(), port) || port > 65535u) {
+        error = "Invalid " + flag + " port (expected 0..65535)";
+        return false;
+    }
+    out.port = static_cast<uint16_t>(port);
+    if (!pl::win_compat::parse_ipv4(out.host, &out.net_ip)) {
+        error = "Invalid " + flag + " IPv4 host (expected dotted-quad loopback or RFC 5737)";
+        return false;
+    }
+    uint8_t ip[4] = {};
+    std::memcpy(ip, &out.net_ip, 4);
+    const bool loopback = ip[0] == 127u;
+    const bool rfc5737 = (ip[0] == 192u && ip[1] == 0u && ip[2] == 2u) ||
+                         (ip[0] == 198u && ip[1] == 51u && ip[2] == 100u) ||
+                         (ip[0] == 203u && ip[1] == 0u && ip[2] == 113u);
+    if (!loopback && !rfc5737) {
+        error = "Refusing to bind non-loopback, non-RFC5737 address: " + out.host;
+        return false;
+    }
+    return true;
+}
 
 struct ScenarioSpec {
     const char* name;
@@ -2031,6 +2122,38 @@ int main(int argc, char** argv) {
         const std::string& out_path = opt.positional[1];
         const std::string target = opt.positional.size() >= 3 ? opt.positional[2] : "sim-tcp:192.0.2.10:9100";
         const uint64_t sim_seed = 42;
+        // With --proxy a ready line comes first, so every JSON object takes one line.
+        const auto print = [&](const pl::JsonValue& j, const std::string& text) {
+            if (opt.proxy && opt.json_output) {
+                std::cout << j.dump(-1) << "\n" << std::flush;
+            } else {
+                print_result(j, opt.json_output, text);
+            }
+        };
+        const auto fail = [&](int exit_code, const std::string& message) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "record"; err["error"] = message;
+            print(err, "ERROR: " + message);
+            return exit_code;
+        };
+
+        // With --proxy another program asks the questions, at a port that takes the place of the device's own.
+        const bool proxy_tcp = !opt.serve_tcp_addr.empty();
+        const bool proxy_udp = !opt.serve_udp_addr.empty();
+        const int proxy_ports = (proxy_tcp ? 1 : 0) + (proxy_udp ? 1 : 0) + (opt.serve_pty ? 1 : 0);
+        BindAddress bind;
+        if (opt.proxy || proxy_ports > 0) {
+            if (!opt.proxy || proxy_ports != 1 || opt.positional.size() < 3) {
+                return fail(2, "Usage: pl-cli record <recording> <uri|name> --proxy (--tcp <host:port> | --udp <host:port> | --pty)");
+            }
+            if (std::string error; !opt.serve_pty &&
+                !parse_bind_address(proxy_udp ? "--udp" : "--tcp", proxy_udp ? opt.serve_udp_addr : opt.serve_tcp_addr, bind, error)) {
+                return fail(2, error);
+            }
+#ifdef _WIN32
+            if (opt.serve_pty) return fail(4, "--pty is supported on POSIX (Linux/macOS) only; use --tcp or --udp on Windows");
+#endif
+        }
 
         pl::DiagnosticsBus rec_diag(1024);
         auto rec_hub = pl::SimulationHub::create_default(sim_seed);
@@ -2042,7 +2165,7 @@ int main(int argc, char** argv) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "record";
             err["error"] = rerr; err["error_code"] = rcode;
-            print_result(err, opt.json_output, "ERROR: " + rerr);
+            print(err, "ERROR: " + rerr);
             return rrc;
         }
         const std::string& uri = rv.uri;
@@ -2053,7 +2176,7 @@ int main(int argc, char** argv) {
             if (!plg) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "record"; err["error"] = "Failed to load plugin: " + plg.error().message;
-                print_result(err, opt.json_output, "ERROR: failed to load plugin: " + plg.error().message);
+                print(err, "ERROR: failed to load plugin: " + plg.error().message);
                 return 1;
             }
         }
@@ -2065,7 +2188,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "record";
                 err["error"] = "Cannot open commands file: " + opt.commands_file;
-                print_result(err, opt.json_output, "ERROR: cannot open commands file: " + opt.commands_file);
+                print(err, "ERROR: cannot open commands file: " + opt.commands_file);
                 return 2;
             }
             std::string line;
@@ -2078,7 +2201,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "record";
                 err["error"] = "Commands file contains no commands: " + opt.commands_file;
-                print_result(err, opt.json_output, "ERROR: commands file is empty: " + opt.commands_file);
+                print(err, "ERROR: commands file is empty: " + opt.commands_file);
                 return 2;
             }
         } else {
@@ -2096,14 +2219,14 @@ int main(int argc, char** argv) {
         if (!dev) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "record"; err["error"] = dev.error().message;
-            print_result(err, opt.json_output, "ERROR: " + dev.error().message);
+            print(err, "ERROR: " + dev.error().message);
             return 1;
         }
         auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms));
         if (!op) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "record"; err["error"] = op.error().message;
-            print_result(err, opt.json_output, "ERROR: " + op.error().message);
+            print(err, "ERROR: " + op.error().message);
             return 1;
         }
         auto* stream = (*dev)->as_stream();
@@ -2112,12 +2235,142 @@ int main(int argc, char** argv) {
             (void)(*dev)->close();
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "record"; err["error"] = "Target URI does not expose a stream or datagram interface";
-            print_result(err, opt.json_output, "ERROR: Target URI does not expose a stream or datagram interface");
+            print(err, "ERROR: Target URI does not expose a stream or datagram interface");
             return 1;
         }
 
-        pl::TrafficRecorder recorder(1024);
-        recorder.set_redact_credentials(true);
+        pl::TrafficRecorder recorder(SIZE_MAX);
+        recorder.set_redact_credentials(!opt.keep_credentials);
+        pl::SessionMetadata meta;
+        meta.format_version = 1;
+        meta.target_uri = rv.is_named ? rv.name : uri;
+        meta.profile_id = opt.profile_id;
+        meta.sim_seed = sim_seed;
+        meta.sdk_version = pl_sdk_version();
+        std::string entries_sha;
+        std::string payload_sha;
+        /* What every recording reports, once it is saved. */
+        const auto saved_result = [&](size_t tx_total, size_t rx_total) {
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "record";
+            out["file"] = out_path;
+            if (rv.is_named) out["device"] = rv.name;
+            out["uri"] = uri;
+            out["profile_id"] = opt.profile_id;
+            out["sim_seed"] = static_cast<int64_t>(sim_seed);
+            out["entries"] = static_cast<int64_t>(recorder.size());
+            out["tx_bytes"] = static_cast<int64_t>(tx_total);
+            out["rx_bytes"] = static_cast<int64_t>(rx_total);
+            out["entries_sha256"] = entries_sha;
+            out["payload_sha256"] = payload_sha;
+            return out;
+        };
+
+        if (opt.proxy) {
+            const std::string transport = proxy_udp ? "udp" : proxy_tcp ? "tcp" : "pty";
+            DevicePort device(**dev, opt.timeout_ms);
+            if (device.keeps_datagrams() != proxy_udp) {
+                return fail(2, proxy_udp ? "The device takes a stream of bytes; use --tcp or --pty"
+                                         : "The device takes datagrams; use --udp");
+            }
+            // An hour of traffic must not be lost to a wrong path.
+            std::error_code ignored;
+            const bool existed = std::filesystem::exists(out_path, ignored);
+            if (!std::ofstream(out_path, std::ios::binary | std::ios::app)) return fail(2, "Cannot write to " + out_path);
+            const auto fail_empty = [&](const std::string& message) {
+                if (!existed) std::filesystem::remove(out_path, ignored);
+                return fail(1, message);
+            };
+
+            std::string endpoint;
+            std::string open_error;
+            Socket port;
+            if (opt.serve_pty) {
+#ifndef _WIN32
+                port = open_pty(endpoint, open_error);
+#endif
+            } else {
+                port = open_server(proxy_udp ? SOCK_DGRAM : SOCK_STREAM, bind.net_ip, bind.port, 1, open_error);
+                endpoint = bind.host + ":" + std::to_string(bind.port);
+            }
+            if (!port.is_open()) return fail_empty(open_error);
+            finish_on_ctrl_c();
+            if (opt.json_output) {
+                pl::JsonValue rdy = pl::JsonValue::object();
+                rdy["ok"] = true;
+                rdy["command"] = "record";
+                rdy["event"] = "ready";
+                rdy["transport"] = transport;
+                rdy["endpoint"] = endpoint;
+                if (opt.serve_pty) {
+                    rdy["pty_path"] = endpoint;
+                } else {
+                    rdy["host"] = bind.host;
+                    rdy["port"] = static_cast<int64_t>(bind.port);
+                }
+                rdy["uri"] = uri;
+                std::cout << rdy.dump(-1) << "\n" << std::flush;
+            } else {
+                std::cout << "RECORD_READY " << transport << "=" << endpoint << " device=" << uri << "\n" << std::flush;
+            }
+
+            std::unique_ptr<ProgramPort> program;
+            const UdpProgramPort* udp_program = nullptr;
+            if (proxy_tcp) {
+                Socket client;
+                const auto until = opt.has_idle_timeout_ms ? Clock::now() + std::chrono::milliseconds(opt.idle_timeout_ms) : Clock::time_point::max();
+                const Ready came = accept_client(port, until, client);
+                if (came != Ready::Yes) return fail_empty(came == Ready::No ? "No program connected" : "accept() failed (" + socket_error_text() + ")");
+                port.close();
+                program = std::make_unique<TcpProgramPort>(std::move(client));
+            } else if (proxy_udp) {
+                auto udp = std::make_unique<UdpProgramPort>(std::move(port));
+                udp_program = udp.get();
+                program = std::move(udp);
+            } else {
+#ifndef _WIN32
+                program = std::make_unique<PtyProgramPort>(std::move(port));
+#endif
+            }
+
+            ProxyLog log(recorder, rv.is_named ? rv.name : uri, uri, device.keeps_datagrams());
+            const ProxyEnd end = run_proxy(*program, device, log, opt.idle_timeout_ms);
+            log.finish_turn();
+            if (end.by != "program") program->finish();
+            (void)(*dev)->close();
+            if (recorder.size() == 0) return fail_empty(end.error.empty() ? "Nothing was recorded: no traffic came" : end.error);
+            if (auto saved = recorder.export_verified_jsonl(out_path, meta, &entries_sha, &payload_sha); !saved) {
+                return fail(1, saved.error().message);
+            }
+
+            const auto entries = recorder.filter();
+            const auto redacted = std::ranges::count_if(entries, [](const pl::RecordedEntry& e) { return e.redacted; });
+            pl::JsonValue out = saved_result(log.tx_bytes(), log.rx_bytes());
+            out["ok"] = end.error.empty();
+            out["event"] = "done";
+            out["transport"] = transport;
+            out["endpoint"] = endpoint;
+            out["requests"] = static_cast<int64_t>(log.requests());
+            out["ended_by"] = std::string(end.by);
+            out["redacted_entries"] = static_cast<int64_t>(redacted);
+            if (udp_program) out["ignored_other_sender_datagrams"] = static_cast<int64_t>(udp_program->ignored_other_sender());
+            std::string summary = "Recorded " + std::to_string(log.requests()) + " requests (" + std::to_string(log.tx_bytes()) + " bytes to the device, " +
+                                  std::to_string(log.rx_bytes()) + " back) to " + out_path + " (ended by " + std::string(end.by) + ")";
+            if (redacted > 0) {
+                const std::string warning = std::to_string(redacted) + " entries held credentials and were redacted: `serve` will not recognise "
+                                            "or repeat them. Record with --keep-credentials to keep them in the file.";
+                out["warning"] = warning;
+                summary += "\nWARNING: " + warning;
+            }
+            if (!end.error.empty()) {
+                out["error"] = end.error;
+                summary = "ERROR: " + end.error + "\n" + summary;
+            }
+            print(out, summary);
+            return end.error.empty() ? 0 : 1;
+        }
+
         size_t tx_bytes = 0;
         size_t rx_bytes = 0;
         for (size_t i = 0; i < cmds.size(); ++i) {
@@ -2180,15 +2433,6 @@ int main(int argc, char** argv) {
         }
         (void)(*dev)->close();
 
-        pl::SessionMetadata meta;
-        meta.format_version = 1;
-        meta.target_uri = rv.is_named ? rv.name : uri;
-        meta.profile_id = opt.profile_id;
-        meta.sim_seed = sim_seed;
-        meta.sdk_version = pl_sdk_version();
-
-        std::string entries_sha;
-        std::string payload_sha;
         auto exp = recorder.export_verified_jsonl(out_path, meta, &entries_sha, &payload_sha);
         if (!exp) {
             pl::JsonValue err = pl::JsonValue::object();
@@ -2197,20 +2441,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        pl::JsonValue out = pl::JsonValue::object();
-        out["ok"] = true;
-        out["command"] = "record";
-        out["file"] = out_path;
-        if (rv.is_named) out["device"] = rv.name;
-        out["uri"] = uri;
-        out["profile_id"] = opt.profile_id;
-        out["sim_seed"] = static_cast<int64_t>(sim_seed);
+        pl::JsonValue out = saved_result(tx_bytes, rx_bytes);
         out["commands"] = static_cast<int64_t>(cmds.size());
-        out["entries"] = static_cast<int64_t>(recorder.size());
-        out["tx_bytes"] = static_cast<int64_t>(tx_bytes);
-        out["rx_bytes"] = static_cast<int64_t>(rx_bytes);
-        out["entries_sha256"] = entries_sha;
-        out["payload_sha256"] = payload_sha;
         print_result(out, opt.json_output,
                      "Recorded " + std::to_string(cmds.size()) + " exchanges to " + out_path + " (sha256=" + entries_sha + ")");
         return 0;
@@ -2228,26 +2460,6 @@ int main(int argc, char** argv) {
             err["tampered"] = true;
             err["error"] = loaded.error().message;
             print_result(err, opt.json_output, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
-            return 3;
-        }
-
-        std::vector<std::pair<const pl::RecordedEntry*, const pl::RecordedEntry*>> pairs;
-        for (size_t i = 0; i + 1 < loaded->entries.size(); i += 2) {
-            if (loaded->entries[i].direction != pl::RecordDirection::Tx ||
-                loaded->entries[i + 1].direction != pl::RecordDirection::Rx) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "replay"; err["file"] = in_path;
-                err["error"] = "Expected alternating Tx/Rx pairs in recording";
-                print_result(err, opt.json_output, "ERROR: expected alternating Tx/Rx pairs");
-                return 3;
-            }
-            pairs.emplace_back(&loaded->entries[i], &loaded->entries[i + 1]);
-        }
-        if (pairs.empty() || (loaded->entries.size() % 2u) != 0u) {
-            pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "replay"; err["file"] = in_path;
-            err["error"] = "Recording contains empty or unpaired Tx/Rx entries";
-            print_result(err, opt.json_output, "ERROR: empty or unpaired recording");
             return 3;
         }
 
@@ -2296,16 +2508,27 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        std::vector<RecordedExchange> exchanges;
+        if (std::string error; !group_exchanges(loaded->entries, dgram != nullptr, exchanges, error)) {
+            (void)(*dev)->close();
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "replay"; err["file"] = in_path;
+            err["error"] = error;
+            print_result(err, opt.json_output, "ERROR: " + error);
+            return 3;
+        }
+
         size_t tx_bytes = 0;
         size_t rx_bytes = 0;
         size_t exchange_idx = 0;
-        for (const auto& [tx_e, rx_e] : pairs) {
+        for (const auto& ex : exchanges) {
             ++exchange_idx;
-            std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(tx_e->payload.data()), tx_e->payload.size());
-            std::vector<uint8_t> live_rx;
-            if (stream) {
-                auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
-                if (!wr || *wr != tx_e->payload.size()) {
+            const auto tx = std::as_bytes(std::span(ex.request));
+            if (stream && !tx.empty()) {
+                size_t sent = 0;
+                pl::Result<size_t> wr{0};
+                while (sent < tx.size() && (wr = stream->write(tx.subspan(sent), pl::Deadline::from_ms(opt.timeout_ms))) && *wr > 0) sent += *wr;
+                if (sent != tx.size()) {
                     (void)(*dev)->close();
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "replay";
@@ -2313,11 +2536,9 @@ int main(int argc, char** argv) {
                     print_result(err, opt.json_output, "ERROR: write failed during replay");
                     return 1;
                 }
-                tx_bytes += *wr;
-                live_rx = read_reply_bytes(stream, opt.timeout_ms);
-            } else {
+            } else if (dgram) {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
-                if (!wr || *wr != tx_e->payload.size()) {
+                if (!wr || *wr != tx.size()) {
                     (void)(*dev)->close();
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "replay";
@@ -2325,31 +2546,41 @@ int main(int argc, char** argv) {
                     print_result(err, opt.json_output, "ERROR: datagram send failed during replay");
                     return 1;
                 }
-                tx_bytes += *wr;
-                std::vector<std::byte> rx_buf(65536u);
-                auto rr = dgram->recv_from(rx_buf, pl::Deadline::from_ms(opt.timeout_ms));
-                if (!rr) {
-                    (void)(*dev)->close();
-                    pl::JsonValue err = pl::JsonValue::object();
-                    err["ok"] = false; err["command"] = "replay";
-                    err["error"] = rr.error().message;
-                    print_result(err, opt.json_output, "ERROR: datagram receive failed during replay");
-                    return 1;
-                }
-                live_rx.resize(rr->first);
-                if (rr->first > 0) std::memcpy(live_rx.data(), rx_buf.data(), rr->first);
             }
-            rx_bytes += live_rx.size();
-            if (live_rx != rx_e->payload) {
+            tx_bytes += tx.size();
+            for (const auto& reply : ex.replies) {
+                std::vector<uint8_t> live_rx;
+                if (stream) {
+                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
+                    if (exchange_idx == exchanges.size() && live_rx == reply && !reply.empty() && reply.back() != '\n') {
+                        // Between exchanges, extra data shows up at the next reply. Here nothing follows.
+                        const auto extra = read_reply_bytes(stream, 100);
+                        live_rx.insert(live_rx.end(), extra.begin(), extra.end());
+                    }
+                } else {
+                    live_rx.resize(65536u);
+                    auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
+                    if (!rr) {
+                        (void)(*dev)->close();
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "replay";
+                        err["error"] = rr.error().message;
+                        print_result(err, opt.json_output, "ERROR: datagram receive failed during replay");
+                        return 1;
+                    }
+                    live_rx.resize(rr->first);
+                }
+                rx_bytes += live_rx.size();
+                if (live_rx == reply) continue;
                 (void)(*dev)->close();
                 size_t first_diff_offset = 0;
-                const size_t min_len = std::min(live_rx.size(), rx_e->payload.size());
-                while (first_diff_offset < min_len && live_rx[first_diff_offset] == rx_e->payload[first_diff_offset]) {
+                const size_t min_len = std::min(live_rx.size(), reply.size());
+                while (first_diff_offset < min_len && live_rx[first_diff_offset] == reply[first_diff_offset]) {
                     ++first_diff_offset;
                 }
                 const std::string detail = "exchange " + std::to_string(exchange_idx) +
                                            ", byte offset " + std::to_string(first_diff_offset) +
-                                           " (seq " + std::to_string(rx_e->seq) + ")";
+                                           " (seq " + std::to_string(ex.reply_seq) + ")";
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 err["command"] = "replay";
@@ -2358,8 +2589,8 @@ int main(int argc, char** argv) {
                 err["byte_exact"] = false;
                 err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
                 err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff_offset);
-                err["mismatch_seq"] = static_cast<int64_t>(rx_e->seq);
-                err["expected_hex"] = bytes_to_hex_cli(rx_e->payload);
+                err["mismatch_seq"] = static_cast<int64_t>(ex.reply_seq);
+                err["expected_hex"] = bytes_to_hex_cli(reply);
                 err["actual_hex"] = bytes_to_hex_cli(live_rx);
                 err["error"] = "Replay byte mismatch at " + detail;
                 print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
@@ -2375,14 +2606,14 @@ int main(int argc, char** argv) {
         if (rv.is_named) out["device"] = rv.name;
         out["uri"] = uri;
         out["entries_verified"] = static_cast<int64_t>(loaded->entries.size());
-        out["exchanges_replayed"] = static_cast<int64_t>(pairs.size());
+        out["exchanges_replayed"] = static_cast<int64_t>(exchanges.size());
         out["tx_bytes"] = static_cast<int64_t>(tx_bytes);
         out["rx_bytes"] = static_cast<int64_t>(rx_bytes);
         out["byte_exact"] = true;
         out["entries_sha256"] = loaded->entries_sha256;
         out["payload_sha256"] = loaded->payload_sha256;
         print_result(out, opt.json_output,
-                     "Replay PASSED byte-for-byte (" + std::to_string(pairs.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)");
+                     "Replay PASSED byte-for-byte (" + std::to_string(exchanges.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)");
         return 0;
     }
 
@@ -2430,7 +2661,7 @@ int main(int argc, char** argv) {
         const std::string& in_path = opt.positional[1];
         const uint32_t serve_timeout_ms = opt.has_timeout ? opt.timeout_ms : 10000u;
 
-        // 1. Validate recording integrity & alternating Tx/Rx pairs BEFORE opening any port or PTY.
+        // 1. Validate the recording BEFORE opening any port or PTY.
         auto loaded = pl::TrafficRecorder::import_verified_jsonl(in_path);
         if (!loaded) {
             pl::JsonValue err = pl::JsonValue::object();
@@ -2443,82 +2674,33 @@ int main(int argc, char** argv) {
             return 3;
         }
 
-        std::vector<std::pair<const pl::RecordedEntry*, const pl::RecordedEntry*>> pairs;
-        for (size_t i = 0; i + 1 < loaded->entries.size(); i += 2) {
-            if (loaded->entries[i].direction != pl::RecordDirection::Tx ||
-                loaded->entries[i + 1].direction != pl::RecordDirection::Rx) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                err["error"] = "Expected alternating Tx/Rx pairs in recording";
-                emit_serve_result(err, "ERROR: expected alternating Tx/Rx pairs");
-                return 3;
-            }
-            pairs.emplace_back(&loaded->entries[i], &loaded->entries[i + 1]);
-        }
-        if (pairs.empty() || (loaded->entries.size() % 2u) != 0u) {
+        std::vector<RecordedExchange> exchanges;
+        if (std::string error; !group_exchanges(loaded->entries, use_udp, exchanges, error)) {
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-            err["error"] = "Recording contains empty or unpaired Tx/Rx entries";
-            emit_serve_result(err, "ERROR: empty or unpaired recording");
+            err["error"] = error;
+            emit_serve_result(err, "ERROR: " + error);
             return 3;
         }
 
         // 2. Validate transport arguments BEFORE opening any port or PTY.
-        uint32_t bind_net_ip = 0;
-        uint16_t bind_port = 0;
-        std::string bind_host;
+        BindAddress bind;
         if (use_tcp || use_udp) {
-            const std::string& bind_addr = use_udp ? opt.serve_udp_addr : opt.serve_tcp_addr;
-            const std::string flag_name = use_udp ? "--udp" : "--tcp";
-            auto colon = bind_addr.rfind(':');
-            if (colon == std::string::npos || colon == 0 || colon + 1 >= bind_addr.size()) {
+            if (std::string error; !parse_bind_address(use_udp ? "--udp" : "--tcp", use_udp ? opt.serve_udp_addr : opt.serve_tcp_addr, bind, error)) {
                 pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid " + flag_name + " address (expected IPv4 <host:port>)";
-                emit_serve_result(err, "ERROR: invalid " + flag_name + " address (expected IPv4 <host:port>)");
+                err["ok"] = false; err["command"] = "serve"; err["error"] = error;
+                emit_serve_result(err, "ERROR: " + error);
                 return 2;
             }
-            bind_host = bind_addr.substr(0, colon);
-            uint32_t parsed_port = 0;
-            if (!parse_u32_strict(bind_addr.substr(colon + 1).c_str(), parsed_port) || parsed_port > 65535u) {
+        }
+        for (size_t i = 0; use_udp && i < exchanges.size(); ++i) {
+            const auto too_long = [](const std::vector<uint8_t>& payload) { return payload.size() > 65507u; };
+            if (too_long(exchanges[i].request) || std::ranges::any_of(exchanges[i].replies, too_long)) {
                 pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid " + flag_name + " port (expected 0..65535)";
-                emit_serve_result(err, "ERROR: invalid " + flag_name + " port (expected 0..65535)");
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                err["error"] = "Recording exchange " + std::to_string(i + 1) + " exceeds maximum UDP payload size (65507 bytes)";
+                emit_serve_result(err, "ERROR: recording payload exceeds maximum UDP datagram size (65507 bytes)");
                 return 2;
-            }
-            bind_port = static_cast<uint16_t>(parsed_port);
-            if (!pl::win_compat::parse_ipv4(bind_host, &bind_net_ip)) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Invalid " + flag_name + " IPv4 host (expected dotted-quad loopback or RFC 5737)";
-                emit_serve_result(err, "ERROR: invalid " + flag_name + " IPv4 host");
-                return 2;
-            }
-            uint8_t ipb[4] = {};
-            std::memcpy(ipb, &bind_net_ip, 4);
-            const bool is_loopback = (ipb[0] == 127u);
-            const bool is_rfc5737 =
-                (ipb[0] == 192u && ipb[1] == 0u && ipb[2] == 2u) ||
-                (ipb[0] == 198u && ipb[1] == 51u && ipb[2] == 100u) ||
-                (ipb[0] == 203u && ipb[1] == 0u && ipb[2] == 113u);
-            if (!is_loopback && !is_rfc5737) {
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false; err["command"] = "serve";
-                err["error"] = "Refusing to bind non-loopback, non-RFC5737 address: " + bind_host;
-                emit_serve_result(err, "ERROR: refusing to bind non-loopback, non-RFC5737 address: " + bind_host);
-                return 2;
-            }
-            if (use_udp) {
-                for (size_t i = 0; i < pairs.size(); ++i) {
-                    if (pairs[i].first->payload.size() > 65507u || pairs[i].second->payload.size() > 65507u) {
-                        pl::JsonValue err = pl::JsonValue::object();
-                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                        err["error"] = "Recording exchange " + std::to_string(i + 1) + " exceeds maximum UDP payload size (65507 bytes)";
-                        emit_serve_result(err, "ERROR: recording payload exceeds maximum UDP datagram size (65507 bytes)");
-                        return 2;
-                    }
-                }
             }
         }
 #ifdef _WIN32
@@ -2530,6 +2712,16 @@ int main(int argc, char** argv) {
             return 4;
         }
 #endif
+
+        if (opt.loop && use_pty && exchanges.front().request.empty()) {
+            const std::string msg = "The recording begins with data from the device; with --loop over pty nothing tells when the next client is there to read it";
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+            err["error_code"] = "UNSUPPORTED";
+            err["error"] = msg;
+            emit_serve_result(err, "ERROR: " + msg);
+            return 4;
+        }
 
         const std::string serve_transport = use_udp ? "udp" : (use_tcp ? "tcp" : "pty");
         ServeFaults faults;
@@ -2591,17 +2783,17 @@ int main(int argc, char** argv) {
                 rdy["transport"] = transport;
                 rdy["endpoint"] = endpoint;
                 if (transport == "tcp" || transport == "udp") {
-                    rdy["host"] = bind_host;
+                    rdy["host"] = bind.host;
                     rdy["port"] = static_cast<int64_t>(actual_port);
                 } else {
                     rdy["pty_path"] = endpoint;
                 }
-                rdy["exchanges"] = static_cast<int64_t>(pairs.size());
+                rdy["exchanges"] = static_cast<int64_t>(exchanges.size());
                 if (opt.loop) rdy["loop"] = true;
                 std::cout << rdy.dump(-1) << "\n" << std::flush;
             } else {
                 std::cout << "SERVE_READY " << transport << "=" << endpoint
-                          << " exchanges=" << pairs.size() << (opt.loop ? " loop=on" : "") << "\n" << std::flush;
+                          << " exchanges=" << exchanges.size() << (opt.loop ? " loop=on" : "") << "\n" << std::flush;
             }
         };
 
@@ -2630,13 +2822,13 @@ int main(int argc, char** argv) {
             if (faults.active()) {
                 const auto shown = activations_to_json(faults.injector);
                 summary = "Serve ENDED (" + serve_transport + ", " + std::to_string(served) + " of " +
-                          std::to_string(pairs.size()) + " exchanges answered, " +
+                          std::to_string(exchanges.size()) + " exchanges answered, " +
                           std::to_string(faults.injector.activations().size()) + " faults shown)";
-                out["complete"] = served == pairs.size();
+                out["complete"] = served == exchanges.size();
                 out["fault_activations"] = shown;
             }
             emit_serve_result(out, summary);
-            if (served == pairs.size()) ++clients_complete;
+            if (served == exchanges.size()) ++clients_complete;
             return 0;
         };
         auto emit_mismatch = [&](pl::JsonValue& err, const std::string& msg) -> int {
@@ -2691,11 +2883,10 @@ int main(int argc, char** argv) {
                 pl::JsonValue out = pl::JsonValue::object();
                 return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
             };
-            for (size_t idx = 0; idx < pairs.size(); ++idx) {
+            for (size_t idx = 0; idx < exchanges.size(); ++idx) {
                 renew_deadline();
                 const size_t exchange_idx = idx + 1u;
-                const auto& expected = pairs[idx].first->payload;
-                std::vector<uint8_t> reply = pairs[idx].second->payload;
+                const auto& expected = exchanges[idx].request;
                 std::vector<uint8_t> received;
                 received.reserve(expected.size());
 
@@ -2770,6 +2961,8 @@ int main(int argc, char** argv) {
                 }
                 tx_bytes += received.size();
 
+                if (exchanges[idx].replies.empty()) continue;
+                std::vector<uint8_t> reply = exchanges[idx].replies.front();
                 ServeFaults::Delivery delivery;
                 const auto action = faults.answer(transport, reply, delivery);
                 if (action == ServeFaults::Answer::Disconnect) {
@@ -2805,13 +2998,13 @@ int main(int argc, char** argv) {
                 }
                 rx_bytes += reply.size();
             }
-            return finish(pairs.size());
+            return finish(exchanges.size());
         };
 
         if (use_udp) {
-            uint16_t actual_port = bind_port;
+            uint16_t actual_port = bind.port;
             std::string open_error;
-            const Socket sock = open_server(SOCK_DGRAM, bind_net_ip, actual_port, 0, open_error);
+            const Socket sock = open_server(SOCK_DGRAM, bind.net_ip, actual_port, 0, open_error);
             if (!sock.is_open()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
@@ -2819,7 +3012,7 @@ int main(int argc, char** argv) {
                 emit_serve_result(err, "ERROR: " + open_error + " on " + opt.serve_udp_addr);
                 return 1;
             }
-            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
+            const std::string endpoint = bind.host + ":" + std::to_string(actual_port);
             emit_ready("udp", endpoint, actual_port);
 
             // The last datagram that came. With --loop it can end one client's session and begin the next one's.
@@ -2858,11 +3051,11 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> unmatched_first;
                 size_t tx_bytes = 0;
                 size_t rx_bytes = 0;
-                std::vector<bool> answered(pairs.size()); // exchanges whose reply has been sent
+                std::vector<bool> answered(exchanges.size()); // exchanges whose reply has been sent
                 const auto from_peer = [&]() {
                     return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
                 };
-                const auto starts_next_client = [&]() { return !last && datagram_is(pairs.front().first->payload); };
+                const auto starts_next_client = [&]() { return !last && datagram_is(exchanges.front().request); };
 
                 enum class SendResult { Ok, NotSent, TimedOut, Failed };
                 auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
@@ -2876,16 +3069,24 @@ int main(int argc, char** argv) {
                     }
                 };
                 auto answer_exchange = [&](size_t idx) -> SendResult {
-                    std::vector<uint8_t> reply = pairs[idx].second->payload;
-                    ServeFaults::Delivery delivery;
-                    if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) return SendResult::NotSent;
-                    wait_before_reply(delivery.delay_ms);
-                    const SendResult sent = send_to_peer(reply);
-                    if (sent == SendResult::Ok && !answered[idx]) {
-                        answered[idx] = true;
-                        rx_bytes += reply.size();
+                    bool all_sent = true;
+                    size_t bytes = 0;
+                    for (std::vector<uint8_t> reply : exchanges[idx].replies) {
+                        ServeFaults::Delivery delivery;
+                        if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
+                            all_sent = false;
+                            continue;
+                        }
+                        wait_before_reply(delivery.delay_ms);
+                        if (const SendResult sent = send_to_peer(reply); sent != SendResult::Ok) return sent;
+                        bytes += reply.size();
                     }
-                    return sent;
+                    if (!all_sent) return SendResult::NotSent;
+                    if (!answered[idx]) {
+                        answered[idx] = true;
+                        rx_bytes += bytes;
+                    }
+                    return SendResult::Ok;
                 };
                 auto finish = [&]() {
                     pl::JsonValue out = pl::JsonValue::object();
@@ -2911,7 +3112,7 @@ int main(int argc, char** argv) {
 
                 // The request did not come. Names the datagram that came instead, if there was one.
                 auto no_request = [&](size_t idx, const std::string& why, bool timed_out) -> int {
-                    const auto& expected = pairs[idx].first->payload;
+                    const auto& expected = exchanges[idx].request;
                     const size_t first_diff = static_cast<size_t>(
                         std::mismatch(unmatched_first.begin(), unmatched_first.end(), expected.begin(), expected.end()).first -
                         unmatched_first.begin());
@@ -2931,10 +3132,10 @@ int main(int argc, char** argv) {
                     return 3;
                 };
 
-                for (size_t idx = 0; idx < pairs.size(); ++idx) {
+                for (size_t idx = 0; idx < exchanges.size(); ++idx) {
                     renew_deadline();
                     const size_t exchange_idx = idx + 1u;
-                    const auto& expected = pairs[idx].first->payload;
+                    const auto& expected = exchanges[idx].request;
 
                     while (true) {
                         // With --loop the next client may come at any time.
@@ -2987,7 +3188,7 @@ int main(int argc, char** argv) {
                             }
                             ++ignored_other_sender;
                             continue;
-                        } else if (idx > 0 && !datagram_is(expected) && datagram_is(pairs[idx - 1].first->payload)) {
+                        } else if (idx > 0 && !datagram_is(expected) && datagram_is(exchanges[idx - 1].request)) {
                             // The client asks again, for example because the reply was lost.
                             last_heard = Clock::now();
                             const SendResult again = answer_exchange(idx - 1);
@@ -3040,13 +3241,13 @@ int main(int argc, char** argv) {
                     const RecvResult got = receive_datagram(until);
                     if (got == RecvResult::Nothing) continue;
                     if (got != RecvResult::Datagram) break;
-                    const bool repeated = from_peer() && datagram_is(pairs.back().first->payload);
+                    const bool repeated = from_peer() && datagram_is(exchanges.back().request);
                     if (!repeated && starts_next_client()) {
                         next_client_called = true;
                         break;
                     }
                     if (repeated) {
-                        const SendResult again = answer_exchange(pairs.size() - 1u);
+                        const SendResult again = answer_exchange(exchanges.size() - 1u);
                         if (again == SendResult::TimedOut || again == SendResult::Failed) break;
                         if (again == SendResult::Ok) ++repeated_requests;
                         quiet_at = Clock::now() + kQuiet;
@@ -3060,10 +3261,10 @@ int main(int argc, char** argv) {
         }
 
         if (use_tcp) {
-            uint16_t actual_port = bind_port;
+            uint16_t actual_port = bind.port;
             std::string open_error;
             // With --loop the clients that come while another one is served wait for their turn.
-            Socket srv = open_server(SOCK_STREAM, bind_net_ip, actual_port, opt.loop ? SOMAXCONN : 1, open_error);
+            Socket srv = open_server(SOCK_STREAM, bind.net_ip, actual_port, opt.loop ? SOMAXCONN : 1, open_error);
             if (!srv.is_open()) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false; err["command"] = "serve";
@@ -3071,7 +3272,7 @@ int main(int argc, char** argv) {
                 emit_serve_result(err, "ERROR: " + open_error + " on " + opt.serve_tcp_addr);
                 return 1;
             }
-            const std::string endpoint = bind_host + ":" + std::to_string(actual_port);
+            const std::string endpoint = bind.host + ":" + std::to_string(actual_port);
             emit_ready("tcp", endpoint, actual_port);
 
             return serve_clients(endpoint, [&](bool last) -> int {
@@ -3114,45 +3315,19 @@ int main(int argc, char** argv) {
         }
 
 #ifndef _WIN32
-        int mfd = ::posix_openpt(O_RDWR | O_NOCTTY);
-        if (mfd < 0 || ::grantpt(mfd) != 0 || ::unlockpt(mfd) != 0) {
-            if (mfd >= 0) ::close(mfd);
+        std::string slave_path;
+        std::string open_error;
+        const Socket mfd = open_pty(slave_path, open_error);
+        if (!mfd.is_open()) {
             pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "serve"; err["error"] = "Failed to allocate POSIX PTY";
-            emit_serve_result(err, "ERROR: failed to allocate POSIX PTY");
-            return 1;
-        }
-        const char* slave_c = ::ptsname(mfd);
-        if (!slave_c || !*slave_c) {
-            ::close(mfd);
-            pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "serve"; err["error"] = "ptsname() failed";
-            emit_serve_result(err, "ERROR: ptsname() failed");
-            return 1;
-        }
-        const std::string slave_path(slave_c);
-        struct termios tio{};
-        if (::tcgetattr(mfd, &tio) == 0) {
-            tio.c_iflag = 0;
-            tio.c_oflag = 0;
-            tio.c_cflag = (tio.c_cflag & ~CSIZE) | CS8 | CLOCAL | CREAD;
-            tio.c_lflag = 0;
-            tio.c_cc[VMIN] = 1;
-            tio.c_cc[VTIME] = 0;
-            (void)::tcsetattr(mfd, TCSANOW, &tio);
-        }
-        int mflags = ::fcntl(mfd, F_GETFL, 0);
-        if (mflags < 0 || ::fcntl(mfd, F_SETFL, mflags | O_NONBLOCK) != 0) {
-            ::close(mfd);
-            pl::JsonValue err = pl::JsonValue::object();
-            err["ok"] = false; err["command"] = "serve"; err["error"] = "fcntl(O_NONBLOCK) on PTY failed";
-            emit_serve_result(err, "ERROR: fcntl(O_NONBLOCK) on PTY failed");
+            err["ok"] = false; err["command"] = "serve"; err["error"] = open_error;
+            emit_serve_result(err, "ERROR: " + open_error);
             return 1;
         }
         emit_ready("pty", slave_path, 0);
 
         bool unread_replies = false; // of a client that has gone
-        const int result = serve_clients(slave_path, [&](bool last) -> int {
+        return serve_clients(slave_path, [&](bool last) -> int {
             const int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
                     while (!stop_requested()) {
@@ -3236,8 +3411,6 @@ int main(int argc, char** argv) {
             }
             return rc;
         });
-        ::close(mfd);
-        return result;
 #endif
         return 1;
     }

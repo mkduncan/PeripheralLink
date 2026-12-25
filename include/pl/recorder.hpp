@@ -68,12 +68,14 @@ public:
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
     void set_redact_credentials(bool redact) noexcept { redact_ = redact; }
 
+    /* The timestamp is the present time unless one is given. */
     void record(std::string correlation_id,
                 std::string device_id,
                 std::string transport,
                 RecordDirection dir,
                 std::string summary,
-                std::span<const uint8_t> payload = {});
+                std::span<const uint8_t> payload = {},
+                int64_t timestamp_ns = 0);
 
     [[nodiscard]] std::vector<RecordedEntry> filter(std::string_view transport_filter = {},
                                                     std::string_view correlation_filter = {},

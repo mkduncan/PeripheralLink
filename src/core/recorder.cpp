@@ -209,10 +209,11 @@ void TrafficRecorder::record(std::string correlation_id,
                              std::string transport,
                              RecordDirection dir,
                              std::string summary,
-                             std::span<const uint8_t> payload) {
+                             std::span<const uint8_t> payload,
+                             int64_t timestamp_ns) {
     if (!enabled_) return;
     RecordedEntry e;
-    e.timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    e.timestamp_ns = timestamp_ns != 0 ? timestamp_ns : std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     e.correlation_id = std::move(correlation_id);
     e.device_id = std::move(device_id);
