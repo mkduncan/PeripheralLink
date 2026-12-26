@@ -149,6 +149,34 @@ def check_last_request_without_reply(cli_exe: str, tmp: Path) -> None:
                 assert r.returncode == 0 and j["exchanges_replayed"] == 2, f"{scheme}: {r.returncode} {j}"
 
 
+def check_empty_datagram_is_an_answer(cli_exe: str, tmp: Path) -> None:
+    """Over UDP a device can answer with an empty datagram. That is not the same as no answer."""
+    silence, empty = tmp / "no-answer.jsonl", tmp / "empty-answer.jsonl"
+    write_verified_pairs_recording(empty, [(b"NOTE", b"")])
+    lines = empty.read_text(encoding="utf-8").splitlines()
+    del lines[-2]
+    entries_sha, payload_sha = compute_hashes(lines)
+    lines[-1] = json.dumps({**json.loads(lines[-1]), "entry_count": 1, "entries_sha256": entries_sha, "payload_sha256": payload_sha})
+    silence.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    for rec, answers, expected_rc in ((silence, False, 0), (silence, True, 3), (empty, True, 0)):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+
+            def device() -> None:
+                _, peer = server.recvfrom(100)
+                if answers:
+                    server.sendto(b"", peer)
+
+            thread = threading.Thread(target=device, daemon=True)
+            thread.start()
+            r = run_cli(cli_exe, ["--json", "--timeout", "700", "replay", str(rec), f"udp:127.0.0.1:{server.getsockname()[1]}"])
+            thread.join(timeout=5)
+        j = json.loads(r.stdout)
+        assert r.returncode == expected_rc and j["byte_exact"] is (expected_rc == 0), (rec.name, answers, r.returncode, j)
+        if expected_rc == 3:
+            assert (j["mismatch_exchange"], j["mismatch_seq"], j["actual_hex"]) == (1, 1, ""), j
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_replay.py <path-to-pl-cli>", file=sys.stderr)
@@ -297,7 +325,7 @@ def main() -> int:
         assert run_cli(cli_exe, ["--json", "--commands", str(tmp / "missing_cmds.txt"), "record", str(tmp / "m.jsonl"), transports[0]]).returncode == 2
 
         failures = []
-        for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply):
+        for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer):
             try:
                 check(cli_exe, tmp)
             except AssertionError as exc:

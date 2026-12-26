@@ -2623,7 +2623,8 @@ int main(int argc, char** argv) {
                     live_rx.resize(rr->first);
                 }
                 rx_bytes += live_rx.size();
-                if (live_rx == reply) continue;
+                // An empty datagram is an answer too.
+                if (live_rx == reply && !(dgram && silence)) continue;
                 (void)(*dev)->close();
                 size_t first_diff_offset = 0;
                 const size_t min_len = std::min(live_rx.size(), reply.size());
