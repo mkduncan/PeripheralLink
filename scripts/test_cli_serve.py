@@ -31,6 +31,9 @@ Verifies:
     A client that sends a request in pieces (TCP, POSIX PTY) or reads a long
     reply slowly (POSIX PTY) is served as long as each pause is shorter than
     `--timeout`.
+11. Reports a request after the last recorded exchange over TCP, UDP, and (POSIX)
+    PTY, with exit code `3`, whether it comes together with the last request or
+    after the last reply, and also with `--loop` (TCP, UDP).
 """
 from __future__ import annotations
 
@@ -976,6 +979,63 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
     return len(checked)
 
 
+def test_extra_request(cli_exe: str, tmp: Path, transport: str) -> None:
+    """A program that sends one command too many fails, also if it has every reply by then."""
+    rec = tmp / f"extra-{transport}.jsonl"
+    write_verified_pairs_recording(rec, FAULT_PAIRS)
+    *first, (last_request, last_reply) = FAULT_PAIRS
+    extra = b"ONE MORE\r\n"
+    took = 0.0  # from the last request until the extra one was sent
+
+    def ask_all(client: FaultClient, more: bytes, together: bool) -> None:
+        nonlocal took
+        for request, reply in first:
+            assert b"".join(client.ask(request, len(reply), wait_s=5.0)) == reply, transport
+        began = time.monotonic()
+        got = b"".join(client.ask(last_request + (more if together else b""), len(last_reply), wait_s=5.0))
+        assert got == last_reply, (transport, got)
+        if more and not together:
+            os.write(client.fd, more) if transport == "pty" else client.sock.send(more)
+        took = time.monotonic() - began
+
+    def serve(more: bytes, *options: str, together: bool = False) -> tuple[int, dict]:
+        # After its last reply, the device listens for 150 ms over TCP and for a second over UDP.
+        for _ in range(10):
+            result = run_with_faults(cli_exe, rec, transport, list(options), lambda client: ask_all(client, more, together))
+            if together or took < 0.15:
+                return result
+        raise AssertionError(f"this machine is too slow: {took} s for one exchange")
+
+    def check_failed(result: tuple[int, dict], sent: bytes) -> None:
+        rc, err = result
+        assert rc == 3 and err["ok"] is False and err.get("extra_request") is True, (transport, sent, rc, err)
+        assert (err["mismatch_exchange"], err["mismatch_byte_offset"]) == (len(FAULT_PAIRS) + 1, 0), (transport, err)
+        assert (err["expected_hex"], err["actual_hex"]) == ("", sent.hex()), (transport, err)
+
+    check_failed(serve(extra), extra)
+    if transport == "udp":
+        # The last request once more: the client may not have got the reply.
+        rc, done = serve(last_request)
+        assert rc == 0 and done["ok"] is True and done["repeated_requests_answered"] == 1, (rc, done)
+    else:
+        check_failed(serve(extra, together=True), extra)
+        check_failed(serve(last_request), last_request)
+    # Not after a fault: the client may try again, or give up in its own way. A fault that was not shown changes nothing.
+    rc, done = serve(extra, "--fault", "delayed_completion", "--delay-ms", "10", "--max-activations", "1")
+    assert rc == 0 and len(done["fault_activations"]) == 1, (transport, rc, done)
+    check_failed(serve(extra, "--fault", "byte_corruption", "--probability-ppm", "0"), extra)
+
+    if transport != "pty":  # there, with --loop, it is the first request of the next client
+        with LoopServer(cli_exe, rec, transport, "--count", "2") as server:
+            for more in (extra, b""):
+                client = FaultClient(server.ready)
+                ask_all(client, more, together=transport == "tcp")
+                client.close()
+            rc, lines, summary = server.finish()
+            assert rc == 3 and summary["clients_complete"] == 1, (transport, rc, summary)
+            assert [(l["ok"], l.get("extra_request", False)) for l in lines] == [(False, True), (True, False)], (transport, lines)
+
+
 LOOP_CLIENTS = 20
 SHORT_CLIENTS = 300
 
@@ -1422,6 +1482,7 @@ def main() -> int:
         fault_transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:
+            test_extra_request(cli_exe, tmp, transport)
             test_serve_loop(cli_exe, tmp, transport)
             test_late_replies_and_the_limit(cli_exe, tmp, transport)
             if transport != "udp":

@@ -130,7 +130,7 @@ From then on the recording answers the program, without the device: one client a
 pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop
 ```
 
-A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. What a program sends after the last reply of the recording is not checked, so an extra request at the end is not reported.
+A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. A program that sends something else than the recording holds fails with exit code `3`, also if it sends one request too many after the last reply. The device waits for such a request until the program closes the port, over TCP for 0.15 seconds at most, and over UDP until the program has been quiet for a second. Over UDP, the last request once more counts as a repetition, because its reply can have been lost. Over a terminal with `--loop`, an extra request is taken for the first one of the next client.
 
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 

@@ -3033,6 +3033,20 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: " + msg);
             return 3;
         };
+        /* The client has every reply of the recording, and asks for more. */
+        auto emit_extra_request = [&](pl::JsonValue& err, const std::string& endpoint, const std::vector<uint8_t>& received) -> int {
+            const std::string msg = "Unexpected request after the last exchange (" + std::to_string(exchanges.size()) + ")";
+            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+            err["transport"] = serve_transport; err["endpoint"] = endpoint;
+            err["extra_request"] = true;
+            err["mismatch_exchange"] = static_cast<int64_t>(exchanges.size() + 1u);
+            err["mismatch_byte_offset"] = int64_t{0};
+            err["expected_hex"] = "";
+            err["actual_hex"] = bytes_to_hex_cli(received);
+            err["error"] = msg;
+            return emit_mismatch(err, msg);
+        };
+        constexpr size_t kShownBytes = 256; // of an unexpected request
 
         bool write_timed_out = false;
         bool device_removed = false;
@@ -3078,12 +3092,26 @@ int main(int argc, char** argv) {
             if (!loop_results.finish()) std::_Exit(worst);
             return worst;
         };
-        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& transport, const std::string& endpoint) -> int {
+        /* after_last() returns what the client sends after the last exchange, as long as the device still listens. */
+        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, auto&& client_left, auto&& after_last, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
             auto finish = [&](size_t served) {
                 pl::JsonValue out = pl::JsonValue::object();
                 return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
+            };
+            // Best-effort brief drain so error message shows full unexpected frame.
+            // A terminal hands what is left of it to the next client, so with --loop it is read to its end.
+            const auto read_rest = [&](std::vector<uint8_t>& received) {
+                const bool read_all = opt.loop && transport == "pty";
+                while ((read_all || received.size() < kShownBytes) && remaining_ms() > 0) {
+                    uint8_t extra[64];
+                    const size_t room = kShownBytes - std::min(received.size(), kShownBytes);
+                    const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
+                    int en = read_some(extra, read_all ? sizeof(extra) : std::min(sizeof(extra), room), drain_until);
+                    if (en <= 0) break;
+                    received.insert(received.end(), extra, extra + std::min(static_cast<size_t>(en), room));
+                }
             };
             for (size_t idx = 0; idx < exchanges.size(); ++idx) {
                 renew_deadline();
@@ -3139,17 +3167,7 @@ int main(int argc, char** argv) {
                     received.insert(received.end(), buf, buf + n);
                     for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
                         if (received[k] != expected[k]) {
-                            // Best-effort brief drain so error message shows full unexpected frame.
-                            // A terminal hands what is left of it to the next client, so with --loop it is read to its end.
-                            const bool read_all = opt.loop && transport == "pty";
-                            while ((read_all || received.size() < 256u) && remaining_ms() > 0) {
-                                uint8_t extra[64];
-                                const size_t room = 256u - std::min<size_t>(received.size(), 256u);
-                                const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
-                                int en = read_some(extra, read_all ? sizeof(extra) : std::min(sizeof(extra), room), drain_until);
-                                if (en <= 0) break;
-                                received.insert(received.end(), extra, extra + std::min(static_cast<size_t>(en), room));
-                            }
+                            read_rest(received);
                             const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
                                                     ", byte offset " + std::to_string(k);
                             pl::JsonValue err = pl::JsonValue::object();
@@ -3203,6 +3221,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 rx_bytes += reply.size();
+            }
+            // After a fault the client may try again, or give up in its own way.
+            if (std::vector<uint8_t> more = after_last(); !more.empty() && !faults.shown()) {
+                read_rest(more);
+                pl::JsonValue err = pl::JsonValue::object();
+                return emit_extra_request(err, endpoint, more);
             }
             return finish(exchanges.size());
         };
@@ -3461,6 +3485,11 @@ int main(int argc, char** argv) {
                         quiet_at = Clock::now() + kQuiet;
                     } else if (!from_peer()) {
                         ++ignored_other_sender;
+                    } else if (!faults.shown()) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                        const auto shown = static_cast<ptrdiff_t>(std::min(static_cast<size_t>(dgram_len), kShownBytes));
+                        return emit_extra_request(err, endpoint, {dgram_buf.begin(), dgram_buf.begin() + shown});
                     }
                 }
 
@@ -3503,6 +3532,16 @@ int main(int argc, char** argv) {
                 // The pieces of a partial read leave at once.
                 if (faults.active()) set_option(cli, IPPROTO_TCP, TCP_NODELAY, int{1});
 
+                /* Tells the client that nothing more will come, and gives it a moment to leave. Returns what it sends instead. */
+                bool finished = false;
+                const auto finish_connection = [&]() {
+                    finished = true;
+                    finish_sending(cli);
+                    std::vector<uint8_t> more(kShownBytes);
+                    const int n = receive_some(cli, more.data(), more.size(), std::min(deadline_end, Clock::now() + std::chrono::milliseconds(150)));
+                    more.resize(static_cast<size_t>(std::max(n, 0)));
+                    return more;
+                };
                 const int rc = serve_exchanges(
                     [&](uint8_t* buf, size_t max_len, Clock::time_point until) { return receive_some(cli, buf, max_len, until); },
                     [&](const uint8_t* data, size_t len) -> bool {
@@ -3510,13 +3549,11 @@ int main(int argc, char** argv) {
                         write_timed_out = sent == Sent::TimedOut;
                         return sent == Sent::All;
                     },
-                    only_wait, "tcp", endpoint);
+                    only_wait, finish_connection, "tcp", endpoint);
                 if (device_removed) {
                     reset_on_close(cli);
-                } else if (rc == 0) {
-                    finish_sending(cli);
-                    uint8_t drain[64];
-                    (void)receive_some(cli, drain, sizeof(drain), std::min(deadline_end, Clock::now() + std::chrono::milliseconds(150)));
+                } else if (rc == 0 && !finished) {
+                    (void)finish_connection();
                 }
                 return rc;
             });
@@ -3555,6 +3592,32 @@ int main(int argc, char** argv) {
             for (int i = 0; opt.loop && i < 256 && ::read(mfd, ignored, sizeof(ignored)) > 0; ++i) {}
         };
         return serve_clients(slave_path, [&](bool last) -> int {
+            // Keep the PTY master open until the client closes the slave (or the session deadline
+            // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
+            // With --loop it stays open for the next client anyway.
+            // Returns what the client sends instead; after a fault that is ignored.
+            bool closed = false;
+            const auto wait_for_close = [&]() {
+                std::vector<uint8_t> more;
+                while (remaining_ms() > 0) {
+                    struct pollfd pfd{mfd, POLLIN, 0};
+                    const int r = ::poll(&pfd, 1, std::min(remaining_ms(), 100));
+                    if (r < 0 && errno != EINTR) break;
+                    if (r <= 0) continue;
+                    if (pfd.revents & POLLIN) {
+                        more.resize(kShownBytes);
+                        const ssize_t n = ::read(mfd, more.data(), more.size());
+                        more.resize(static_cast<size_t>(std::max<ssize_t>(n, 0)));
+                        if (n > 0 && !faults.shown()) return more;
+                        more.clear();
+                        if (n > 0 || (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))) continue;
+                        break;
+                    }
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+                }
+                closed = true;
+                return more;
+            };
             const int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
                     while (!stop_requested()) {
@@ -3637,31 +3700,9 @@ int main(int argc, char** argv) {
                     if (r > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     return false;
                 },
+                [&]() { return last ? wait_for_close() : std::vector<uint8_t>{}; },
                 "pty", slave_path);
-            // Keep the PTY master open until the client closes the slave (or the session deadline
-            // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
-            // With --loop it stays open for the next client anyway.
-            if (last && rc == 0 && !device_removed) {
-                while (remaining_ms() > 0) {
-                    const int slice = std::min(remaining_ms(), 100);
-                    struct pollfd pfd{};
-                    pfd.fd = mfd;
-                    pfd.events = POLLIN;
-                    int r = ::poll(&pfd, 1, slice);
-                    if (r < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (r == 0) continue;
-                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
-                    if (pfd.revents & POLLIN) {
-                        uint8_t extra[64];
-                        ssize_t rn = ::read(mfd, extra, sizeof(extra));
-                        if (rn == 0) break;
-                        if (rn < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
-                    }
-                }
-            }
+            if (last && rc == 0 && !device_removed && !closed) (void)wait_for_close();
             return rc;
         });
 #endif
