@@ -640,6 +640,7 @@ int32_t eth_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     JsonValue caps = JsonValue::array();
     caps.push_back("device");
     caps.push_back(inst->protocol == "udp" ? "datagram" : "stream");
+    if (inst->protocol != "udp" && !inst->is_virtual) caps.push_back("management");
     j["capabilities"] = std::move(caps);
     if (inst->is_virtual && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         j["serial_number"] = inst->pctx->hub->reference_printer->serial_number();
@@ -1051,17 +1052,37 @@ int32_t eth_discover(void* ctx, const char*, char* out_json, size_t* inout_len) 
     return PL_OK;
 }
 
+/* "finish_sending": nothing more will be written. The other side reads to the end of what was sent, and can still answer. */
+int32_t eth_mgmt_query(PlTransportHandle h, const char* action_c, const char*, char* out_json, size_t* inout_len, uint32_t) {
+    auto* inst = static_cast<EthernetInstance*>(h);
+    if (!inst || !action_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
+    std::lock_guard lk(inst->mu);
+    if (!inst->opened) return PL_ERR_NOT_OPEN;
+    if (std::string_view(action_c) != "finish_sending" || inst->protocol == "udp" || inst->is_virtual) return PL_ERR_UNSUPPORTED;
+    constexpr std::string_view kDone = "{}";
+    if (*inout_len <= kDone.size()) { *inout_len = kDone.size() + 1; return PL_ERR_BUFFER_TOO_SMALL; }
+#if defined(_WIN32)
+    if (::shutdown(inst->sock, SD_SEND) != 0) return PL_ERR_IO;
+#else
+    if (::shutdown(inst->sock, SHUT_WR) != 0) return PL_ERR_IO;
+#endif
+    std::memcpy(out_json, kDone.data(), kDone.size() + 1);
+    *inout_len = kDone.size();
+    return PL_OK;
+}
+
 int32_t eth_shutdown(void* ctx) {
     delete static_cast<EthernetProviderCtx*>(ctx);
     return PL_OK;
 }
 
 const char* const kEthSchemes[] = {"tcp", "udp", "sim-tcp", "sim-udp", nullptr};
-const char* const kEthCaps[]    = {"device", "stream", "datagram", nullptr};
+const char* const kEthCaps[]    = {"device", "stream", "datagram", "management", nullptr};
 
 const PlDeviceVTableV1   kEthDevVt = {&eth_open, &eth_close, &eth_reset, &eth_get_info, &eth_get_state};
 const PlStreamVTableV1   kEthStrVt = {&eth_write, &eth_read, &eth_drain, &eth_flush, &eth_available};
 const PlDatagramVTableV1 kEthDgVt  = {&eth_send_to, &eth_recv_from, &eth_max_dgram};
+const PlManagementVTableV1 kEthMgmtVt = {&eth_mgmt_query};
 
 } // namespace
 
@@ -1088,6 +1109,7 @@ PlProviderDescriptorV1 make_ethernet_provider_descriptor(std::shared_ptr<Simulat
     d.device_vtable = &kEthDevVt;
     d.stream_vtable = &kEthStrVt;
     d.datagram_vtable = &kEthDgVt;
+    d.management_vtable = &kEthMgmtVt;
     return d;
 }
 

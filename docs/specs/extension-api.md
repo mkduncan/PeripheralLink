@@ -72,6 +72,12 @@ Plugins receive a versioned `PlHostApiV1` table providing:
 - `clock_now_ns(...)` — accesses virtual/real simulation clock when attached to a simulator.
 - `allocate` / `free` — optional host allocator hooks for safe cross-DLL memory release.
 
+### Optional management actions
+
+A provider with the capability `management` answers `query_json` for actions of its own, and returns `PL_ERR_UNSUPPORTED` for one that it does not know. One action has the same meaning for every provider:
+
+- `finish_sending` (no arguments, answers `{}`): the program will write nothing more, and still reads. A TCP provider closes its sending direction (`shutdown`), so the device reads the end after all that was written before. A later write fails. `pl-cli record --proxy` calls it when the program has finished sending; a provider that does not know the action needs no change, and its device is not told. The built-in provider for `tcp:` has it.
+
 ## 4. Provider Conformance Kit
 
 `pl_provider_conformance` is a reusable parameterized test suite driven strictly by the provider's declared `capabilities` and `config_schema_json`. Every built-in provider AND the out-of-tree RFC 2217 provider MUST pass all applicable checks:

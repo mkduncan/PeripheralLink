@@ -123,7 +123,7 @@ pl-cli send tcp:127.0.0.1:9200 "@ID?"
 
 It waits for the reply as long as `--timeout` says (2 seconds by default), and exits with `1` if none comes. For a command that the device does not answer, add `--no-reply`, and it ends after 0.2 seconds.
 
-The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
+When the program closes its port, or only says that it has finished sending (a TCP half-close), a `tcp:` device is told so once it has all that was sent before. A device that answers only then does so through the proxy too; `replay` does not tell it, so it gives no answer there. Other devices are not told. The recording then ends when the device closes the connection, or when it has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
 
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
@@ -131,7 +131,7 @@ From then on the recording answers the program, without the device: one client a
 pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop
 ```
 
-A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. What a program sends after the last reply of the recording is not checked, so an extra request at the end is not reported.
+A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. A program that sends something else than the recording holds fails with exit code `3`, also if it sends one request too many after the last reply. The device waits for such a request until the program closes the port, over TCP for 0.15 seconds at most, and over UDP until the program has been quiet for a second. Over UDP, the last request once more counts as a repetition, because its reply can have been lost. Over a terminal with `--loop`, an extra request is taken for the first one of the next client.
 
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 
@@ -141,7 +141,7 @@ pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply
 
 With `pl-cli send` as the program, the first call reports after 2 seconds that no reply came, and the next one prints the answer.
 
-Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop`, a terminal does not tell the device who has opened it, so a client that connects at the very moment when the one before it breaks off in the middle of a conversation can be taken for that one, and has to ask again.
+Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop` on Linux, a client that opens the port at the very moment when another one leaves gets its own replies at the first try, if it begins with the first request of the recording. A reply to the one before it can only reach it if that one leaves while the device is writing, so empty the input after opening the port, as serial libraries do. On macOS, nothing tells the device that the port was closed in between, so such a client can be taken for the one that broke off, and has to ask again.
 
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 

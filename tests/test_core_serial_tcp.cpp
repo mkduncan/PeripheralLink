@@ -13,6 +13,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "pl/c_api.h"
@@ -600,6 +601,51 @@ void test_audit_hardening_regressions() {
         CHECK(s.find("OK STORED split_obj 4") != std::string::npos);
         auto obj = pr.get_object("split_obj");
         CHECK(obj.has_value() && obj->data.size() == 4 && obj->data[0] == 0x00u && obj->data[3] == 0xFFu);
+    }
+}
+
+/* Says one line when it is first read, and is silent from then on. */
+class OneLineDevice final : public pl::IDevice, public pl::IStream {
+public:
+    const pl::DeviceIdentity& identity() const noexcept override { return identity_; }
+    pl::ConnectionState state() const noexcept override { return pl::ConnectionState::Connected; }
+    std::vector<std::string> capabilities() const override { return {std::string(pl::cap::kStream)}; }
+    pl::VoidResult open(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult close() override { return {}; }
+    pl::VoidResult reset(pl::Deadline) override { return {}; }
+    pl::ICapability* query_capability(std::string_view name) noexcept override {
+        return name == pl::cap::kStream ? static_cast<pl::IStream*>(this) : nullptr;
+    }
+
+    pl::Result<size_t> write(std::span<const std::byte> data, pl::Deadline, std::stop_token) override { return data.size(); }
+    pl::Result<size_t> read(std::span<std::byte> buf, pl::Deadline deadline, std::stop_token) override {
+        static constexpr std::string_view kLine = "READY\r\n";
+        if (!std::exchange(spoken_, true)) {
+            std::memcpy(buf.data(), kLine.data(), kLine.size());
+            return kLine.size();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(deadline.remaining_ms()));
+        return std::unexpected(pl::Error::make(pl::ErrorCode::Timeout, "Silent", "test", "read"));
+    }
+    pl::VoidResult drain(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult flush() override { return {}; }
+    pl::Result<size_t> available_bytes() const override { return size_t{0}; }
+
+private:
+    pl::DeviceIdentity identity_;
+    bool spoken_{false};
+};
+
+/* A pause that the hard cap cuts short does not show that the reply is complete. */
+void test_pause_cut_by_hard_cap() {
+    struct Case { uint32_t idle_gap_ms, hard_cap_ms; pl::ReplyTermination expected; };
+    for (const Case c : {Case{5000, 400, pl::ReplyTermination::HardCap}, Case{30, 5000, pl::ReplyTermination::IdleGap}}) {
+        OneLineDevice dev;
+        pl::DeviceSession session(dev, pl::ProfileSessionConfig{pl::LineEnding::CRLF, c.idle_gap_ms, c.hard_cap_ms});
+        auto r = session.send_command("@STATUS?", true, pl::Deadline::from_ms(10000));
+        CHECK(r.has_value() && r->reply == "READY");
+        CHECK(r->termination == c.expected);
+        CHECK(r->hit_hard_cap == (c.expected == pl::ReplyTermination::HardCap));
     }
 }
 
@@ -1718,6 +1764,7 @@ int main() {
     test_conformance_kit_and_c_abi();
     test_audit_hardening_regressions();
     test_silent_peer_liveness_and_first_byte_timeout();
+    test_pause_cut_by_hard_cap();
     test_capability_gating_and_fidelity_defaults();
     test_c_abi_close_device_before_session_no_uaf();
     test_security_matcher_and_script_memory_cap();

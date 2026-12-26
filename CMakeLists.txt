@@ -276,6 +276,8 @@ if(PL_BUILD_TESTS)
         add_test(NAME schema_validation
                  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate_schemas.py"
                          --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME clock_limits_self_test
+                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/clock_limits.py" --self-test)
         if(PL_BUILD_CLI)
             add_test(NAME cli_active_probe
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_probe.py"
