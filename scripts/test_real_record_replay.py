@@ -512,6 +512,7 @@ def _start_rfc2217_loopback_server(
                         observed.append((raw_line, reply_bytes))
                     if reply_delay_s is not None and not stop_ev.wait(reply_delay_s):
                         conn.sendall(_escape_iac(reply_bytes))
+                        stats["replied_at_ns"] = time.monotonic_ns()
         except OSError:
             pass
         finally:
