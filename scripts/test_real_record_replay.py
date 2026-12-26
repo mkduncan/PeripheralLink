@@ -398,7 +398,9 @@ def check_rfc2217_ser2net(cli: str, plugin: str) -> None:
                         p.kill()
 
 
-def _start_rfc2217_loopback_server() -> tuple[int, threading.Event, threading.Thread, dict[str, str], list[tuple[str, bytes]], threading.Lock, dict[str, int]]:
+def _start_rfc2217_loopback_server(
+    reply_delay_s: float | None = 0.0,  # None: never answers
+) -> tuple[int, threading.Event, threading.Thread, dict[str, str], list[tuple[str, bytes]], threading.Lock, dict[str, int]]:
     IAC = 255
     DONT = 254
     DO = 253
@@ -508,7 +510,8 @@ def _start_rfc2217_loopback_server() -> tuple[int, threading.Event, threading.Th
                     reply_bytes = _handle_command(raw_line, state).encode("utf-8")
                     with obs_lock:
                         observed.append((raw_line, reply_bytes))
-                    conn.sendall(_escape_iac(reply_bytes))
+                    if reply_delay_s is not None and not stop_ev.wait(reply_delay_s):
+                        conn.sendall(_escape_iac(reply_bytes))
         except OSError:
             pass
         finally:
