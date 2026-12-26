@@ -16,6 +16,7 @@ Verify `pl-cli record` and `pl-cli replay`:
 6. Notices a reply to a last request that has none in the recording, and what
    has come beyond a recorded reply before the next request, unless an
    earlier request has no reply in the recording.
+7. Records a long reply of several lines whole.
 """
 import ctypes
 import hashlib
@@ -318,6 +319,34 @@ def check_many_short_exchanges(cli_exe: str, tmp: Path) -> None:
             thread.join(20)
 
 
+def check_record_keeps_long_replies_whole(cli_exe: str, tmp: Path) -> None:
+    """A reply of several lines that is longer than what is read at once belongs to its command, and replay then finds the same device."""
+    reply = b"status\r\n" + b"x" * 1100 + b"\r\nready\r\n"
+    rec, commands = tmp / "long-replies.jsonl", tmp / "long-replies.txt"
+    commands.write_text("A\nB\nC\n", encoding="utf-8")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def device() -> None:
+            for _ in range(2):  # record, and then replay
+                channel, _ = server.accept()
+                with channel:
+                    try:
+                        while channel.recv(100):
+                            channel.sendall(reply)
+                    except OSError:
+                        pass  # pl-cli has left without reading all
+
+        threading.Thread(target=device, daemon=True).start()
+        uri = f"tcp:127.0.0.1:{server.getsockname()[1]}"
+        r = run_cli(cli_exe, ["--json", "record", str(rec), uri, "--commands", str(commands)])
+        assert r.returncode == 0, (r.returncode, r.stdout)
+        entries = [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
+        lengths = [len(e["payload_hex"]) // 2 for e in entries if e["direction"] == 1]
+        assert lengths == [len(reply)] * 3, f"{lengths} instead of three replies of {len(reply)} bytes"
+        r = run_cli(cli_exe, ["--json", "replay", str(rec), uri])
+        assert r.returncode == 0, (r.returncode, r.stdout)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_replay.py <path-to-pl-cli>", file=sys.stderr)
@@ -467,7 +496,8 @@ def main() -> int:
 
         failures = []
         for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer,
-                      check_surplus_is_a_mismatch, check_requests_sent_at_once, check_many_short_exchanges):
+                      check_surplus_is_a_mismatch, check_requests_sent_at_once, check_many_short_exchanges,
+                      check_record_keeps_long_replies_whole):
             try:
                 check(cli_exe, tmp)
             except AssertionError as exc:

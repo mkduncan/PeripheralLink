@@ -468,8 +468,9 @@ static bool more_has_come(const pl::IStream* stream) {
 }
 
 /*
- * Reads until a line ends or the device is silent. A known reply is read to its end as long as what comes is its
- * beginning; the time then counts from the last bytes, because a long reply over a slow line takes longer than that.
+ * Reads until the device is silent, or until a line ends and no more has come: a reply can have several lines. A known
+ * reply is read to its end as long as what comes is its beginning; the time then counts from the last bytes, because a
+ * long reply over a slow line takes longer than that.
  */
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr) {
     std::vector<uint8_t> out;
@@ -493,9 +494,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             end = std::chrono::steady_clock::now() + limit;
             continue;
         }
-        if (std::find(out.begin(), out.end(), static_cast<uint8_t>('\n')) != out.end()) {
-            break;
-        }
+        if (out.back() == static_cast<uint8_t>('\n') && *rr < sizeof(chunk) && !more_has_come(stream)) break;
     }
     return out;
 }
