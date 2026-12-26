@@ -16,6 +16,8 @@ here are plain Python sockets and terminals; neither knows of the proxy.
 5. Wrong options, and a session without traffic, fail and leave no file.
 6. A side that leaves, stops reading, or answers late: what it sent before
    still arrives, and what the other side did not get is reported.
+7. Every state of the program with every state of the device: who ends the
+   recording and when, and what it then holds.
 """
 from __future__ import annotations
 
@@ -32,7 +34,9 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 if os.name == "posix":
     import fcntl
@@ -174,13 +178,18 @@ class Device:
             self.sock.close()
 
 
-def open_channel(ready: dict) -> Channel:
+def open_channel(ready: dict, small_buffers: bool = False) -> Channel:
     """The program opens its device: only the address differs from the real one."""
     if ready["transport"] == "pty":
         fd = os.open(ready["pty_path"], os.O_RDWR | os.O_NOCTTY)
         _configure_raw_pty(fd)
         return Channel(fd=fd)
-    sock = socket.create_connection((ready["host"], ready["port"]), timeout=20)
+    sock = socket.socket()
+    if small_buffers:
+        for buffer in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            sock.setsockopt(socket.SOL_SOCKET, buffer, SMALL_BUFFER)
+    sock.settimeout(20)
+    sock.connect((ready["host"], ready["port"]))
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return Channel(sock)
 
@@ -230,8 +239,8 @@ class Cli:
     def press_ctrl_c(self) -> None:
         self.proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
 
-    def finish(self) -> tuple[int, dict]:
-        stdout, _ = self.proc.communicate(timeout=30)
+    def finish(self, wait_s: float = 30) -> tuple[int, dict]:
+        stdout, _ = self.proc.communicate(timeout=wait_s)
         return self.proc.returncode, parse_ndjson_lines(stdout, expected_count=1)[0]
 
 
@@ -817,6 +826,185 @@ def test_program_speaks_after_its_device_has_left(cli_exe: str, tmp: Path, trans
         device.close()
 
 
+class End(NamedTuple):
+    """How a recording ends: by whom, with which exit code, how long after the program's last step, and what the result says."""
+
+    by: str
+    rc: int = 0
+    after: float = 0.0
+    says: str = ""
+
+
+STUCK, IDLE = 1.5, 4.0  # --timeout and --idle-timeout-ms
+NOBODY = End("ctrl_c")
+NOBODY_LOST = End("ctrl_c", 1, 0, "bytes or more that the program sent did not reach the device")
+CLOSED = End("device")
+UNREAD = End("device", 1, STUCK, "The program did not read the device's data for 1500 ms (--timeout)")
+LEFT = End("program", 0, STUCK)
+TALKS_ON = End("program", 0, STUCK, "The device was still sending when the recording ended")
+ABANDONED = End("program", 1, STUCK, "The device did not read the program's data for 1500 ms (--timeout)")
+QUIET = End("idle", 0, IDLE)
+DEAF_DEVICE = End("idle", 1, IDLE, "The device did not read the program's data for 4000 ms (--idle-timeout-ms)")
+DEAF_PROGRAM = End("idle", 1, IDLE, "The program did not read the device's data for 4000 ms (--idle-timeout-ms)")
+
+# What the program does after its request, what the device does, and how that ends without and with --idle-timeout-ms.
+# As long as both are there, only --idle-timeout-ms or Ctrl+C ends a recording. Whatever ends it, the recording holds all
+# that the device has sent until then. It is no success if the device did not get all that the program has sent.
+SESSIONS = {
+    ("reads", "is silent"): (NOBODY, QUIET),
+    ("reads", "talks"): (NOBODY, NOBODY),
+    ("reads", "does not read"): (NOBODY_LOST, DEAF_DEVICE),
+    ("reads", "answers and closes"): (CLOSED, CLOSED),
+    ("reads", "sends much and closes"): (CLOSED, CLOSED),
+    ("does not read", "is silent"): (NOBODY, QUIET),
+    ("does not read", "talks"): (NOBODY, DEAF_PROGRAM),
+    ("does not read", "does not read"): (NOBODY_LOST, DEAF_DEVICE),
+    ("does not read", "answers and closes"): (CLOSED, CLOSED),
+    ("does not read", "sends much and closes"): (UNREAD, UNREAD),
+    ("only listens", "is silent"): (LEFT, LEFT),
+    ("only listens", "talks"): (TALKS_ON, TALKS_ON),
+    ("only listens", "does not read"): (ABANDONED, ABANDONED),
+    ("only listens", "answers and closes"): (CLOSED, CLOSED),
+    ("only listens", "sends much and closes"): (CLOSED, CLOSED),
+    ("leaves", "is silent"): (LEFT, LEFT),
+    ("leaves", "talks"): (TALKS_ON, TALKS_ON),
+    ("leaves", "does not read"): (ABANDONED, ABANDONED),
+    ("leaves", "answers and closes"): (CLOSED, CLOSED),
+    ("leaves", "sends much and closes"): (CLOSED, CLOSED),
+}
+# With a --timeout of 20 seconds: longer than --idle-timeout-ms (1.5 seconds), than the time until Ctrl+C (3 seconds), and than
+# each of these sessions may take.
+PATIENT = 20.0
+PATIENT_SESSIONS = {
+    ("does not read", "is silent"): End("idle", 0, STUCK),
+    ("does not read", "talks"): NOBODY,
+    ("does not read", "sends much and closes"): End("idle", 1, STUCK, "The program did not read the device's data for 1500 ms (--idle-timeout-ms)"),
+}
+# The program's port is a terminal: that has no half-close, and holds far less than a socket.
+TERMINAL_SESSIONS = {
+    ("reads", "answers and closes"): CLOSED,
+    ("does not read", "talks"): NOBODY,
+    ("does not read", "sends much and closes"): UNREAD,
+    ("leaves", "is silent"): LEFT,
+    ("leaves", "talks"): TALKS_ON,
+}
+# The device is a serial one. Nothing tells how much it took of a write that timed out, so that cannot be repeated.
+SERIAL_SESSIONS = {("reads", "does not read"): End("device", 1, STUCK, "The device did not take the program's data")}
+SAID = random.Random(8).randbytes(16 * 1024 * 1024)
+MUCH = 5 * 1024 * 1024  # more than all socket buffers between the device and a program that does not read hold
+# A program sends this to a device that does not read, until nothing more is taken. Windows takes megabytes from it although
+# nobody reads them. The proxy would then see that the program has left only after IDLE, and end the recording as idle.
+ASKED = b"REPORT" + SAID[6 : 1024 * 1024 if os.name == "nt" else None]
+
+
+def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: str, expected: End, timeout: float, idle: float) -> None:
+    port, device_port = ports.split(" to ")
+    rec = tmp / f"session {program} {device_does} {ports} {timeout} {idle}.jsonl"
+    over = threading.Event()
+    said = 0  # so much of SAID the system has taken from the device
+
+    def say(channel: Channel, size: int) -> None:
+        nonlocal said
+        until = said + size
+        while said < until and not over.is_set():
+            try:
+                said += channel.sock.send(SAID[said : min(until, said + 65536)])
+            except TimeoutError:
+                pass
+
+    def act(channel: Channel) -> None:
+        if device_does != "does not read":
+            channel.recv_exact(6)
+        if channel.sock:
+            channel.sock.settimeout(0.2)
+        while device_does == "talks" and said < len(SAID) and not over.is_set():
+            say(channel, 65536 if program == "does not read" else 10)
+            over.wait(0.02)
+        if device_does.endswith("closes"):
+            time.sleep(0.5)  # a program that leaves has left by then
+            say(channel, MUCH if device_does == "sends much and closes" else 10)
+        else:
+            over.wait(60)
+
+    device = Device(device_port, act, small_buffer=device_port == "tcp" and device_does == "does not read")
+    options = ["--idle-timeout-ms", str(int(idle * 1000))] if idle else []
+    channel, got = None, bytearray()
+
+    def read() -> None:
+        while piece := channel.recv(65536, wait_s=60):
+            got.extend(piece)
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        with Cli(cli_exe, "--timeout", str(int(timeout * 1000)), "record", str(rec), device.uri, "--proxy", *port_args(port), *options) as proxy:
+            channel = open_channel(proxy.ready, small_buffers="does not read" in (program, device_does))
+            began = time.monotonic()
+            channel.send(ASKED[:6])
+            asked = 6
+            if device_does == "does not read":
+                channel.sock.settimeout(0.5)
+                try:
+                    while asked < len(ASKED):
+                        asked += channel.sock.send(ASKED[asked : asked + 65536])
+                except TimeoutError:
+                    pass  # nothing more is taken from the program
+            last_step, before = time.monotonic(), said
+            if program in ("only listens", "leaves"):
+                began = last_step
+                channel.close() if program == "leaves" else channel.sock.shutdown(socket.SHUT_WR)
+            if program in ("only listens", "reads"):
+                reader.start()
+            if expected.by == "ctrl_c":
+                time.sleep(3 if timeout > 3 else IDLE + 1)
+                assert proxy.proc.poll() is None, "the recording has ended by itself"
+                last_step, before = time.monotonic(), said
+                proxy.press_ctrl_c()
+            elif expected.by == "idle":
+                time.sleep(1)
+                before = said
+            try:
+                rc, done = proxy.finish(wait_s=expected.after + 12)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("the recording does not end") from None
+            now = time.monotonic()
+            if expected.by == "device":
+                before = said
+        assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
+        assert expected.says in done.get("error", "") + done.get("warning", ""), done
+        assert now - began >= expected.after and now - last_step < expected.after + 10, (now - began, now - last_step, done)
+        entries = recorded(rec)
+        tx, rx = (b"".join(p for d, p in entries if d == n) for n in (0, 1))
+        assert SAID.startswith(rx) and len(rx) >= before, f"{len(rx)} of the {before} bytes that the device had sent are recorded, {done}"
+        # What waits in the system's buffers for a device that does not read is not all recorded then. The error says so.
+        assert ASKED.startswith(tx) and (len(tx) == asked or (device_does, expected.rc) == ("does not read", 1)), (len(tx), asked, done)
+        assert expected.by != "program" or len(tx) == asked, (len(tx), asked, done)
+        if program in ("only listens", "reads"):
+            reader.join(20)
+            assert rx.startswith(got) and (expected.by == "ctrl_c" or len(got) == len(rx)), (len(got), len(rx), done)
+    except AssertionError as e:
+        raise AssertionError(f"the program {program}, the device {device_does} ({ports}, --timeout {timeout} s, idle {idle} s): {str(e)[:900]}") from None
+    finally:
+        over.set()
+        if channel and program != "leaves":
+            channel.close()
+        device.close()
+
+
+def test_how_a_session_ends(cli_exe: str, tmp: Path) -> None:
+    """Every state of the program with every state of the device: who ends the recording, when, and what it then holds."""
+    rows = [("tcp to tcp", *row, end, STUCK, idle) for row, ends in SESSIONS.items() for end, idle in zip(ends, (0, IDLE))]
+    rows += [("tcp to tcp", *row, end, PATIENT, STUCK if end.by == "idle" else 0) for row, end in PATIENT_SESSIONS.items()]
+    if os.name == "posix":
+        rows += [("pty to tcp", *row, end, STUCK, 0) for row, end in TERMINAL_SESSIONS.items()]
+        rows += [("tcp to pty", *row, end, STUCK, 0) for row, end in SERIAL_SESSIONS.items()]
+    wrong = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for future in [pool.submit(run_session, cli_exe, tmp, *row) for row in rows]:
+            if error := future.exception():
+                wrong.append(f"{type(error).__name__}: {error}")
+    assert not wrong, f"{len(wrong)} of {len(rows)} sessions:\n" + "\n".join(wrong)
+
+
 def test_program_without_traffic(cli_exe: str, tmp: Path) -> None:
     rec = tmp / "nothing.jsonl"
     device = Device("tcp")
@@ -1016,6 +1204,7 @@ def main() -> int:
             if transport != "udp":
                 test_reply_with_a_pause(cli_exe, tmp, transport)
                 test_program_speaks_after_its_device_has_left(cli_exe, tmp, transport)
+        test_how_a_session_ends(cli_exe, tmp)
         test_program_without_traffic(cli_exe, tmp)
         if os.name == "posix":
             test_terminal_program_that_only_listens(cli_exe, tmp)
