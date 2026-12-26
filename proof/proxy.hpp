@@ -324,7 +324,7 @@ struct ProxyEnd {
 inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& log, uint32_t timeout_ms, uint32_t idle_timeout_ms) {
     constexpr uint32_t kWaitMs = 5;
     constexpr size_t kMaxQueued = 256u * 1024u;
-    constexpr size_t kMostThatWaits = 16u * 1024u * 1024u; // the system's buffers hold less
+    constexpr size_t kMostThatWaits = 16u * 1024u * 1024u; // more than the system's buffers hold by default
     constexpr std::chrono::milliseconds kLastWords{1000};
     constexpr std::chrono::milliseconds kLookAtDevice{50};
     const std::chrono::milliseconds timeout{timeout_ms};

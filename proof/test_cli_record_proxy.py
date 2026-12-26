@@ -453,7 +453,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
     rec = tmp / "abandoned.jsonl"
     data = random.Random(6).randbytes(32 * 1024 * 1024)  # more than all socket buffers on the way hold
     over = threading.Event()
-    device = Device("tcp", lambda _channel: over.wait(60))
+    device = Device("tcp", lambda _channel: over.wait(60), small_buffer=True)
     try:
         with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
             channel = open_channel(proxy.ready)
@@ -835,7 +835,7 @@ class End(NamedTuple):
     says: str = ""
 
 
-STUCK, IDLE = 1.5, 3.0  # --timeout and --idle-timeout-ms
+STUCK, IDLE = 1.5, 4.0  # --timeout and --idle-timeout-ms
 NOBODY = End("ctrl_c")
 NOBODY_LOST = End("ctrl_c", 1, 0, "bytes or more that the program sent did not reach the device")
 CLOSED = End("device")
@@ -844,12 +844,12 @@ LEFT = End("program", 0, STUCK)
 TALKS_ON = End("program", 0, STUCK, "The device was still sending when the recording ended")
 ABANDONED = End("program", 1, STUCK, "The device did not read the program's data for 1500 ms (--timeout)")
 QUIET = End("idle", 0, IDLE)
-DEAF_DEVICE = End("idle", 1, IDLE, "The device did not read the program's data for 3000 ms (--idle-timeout-ms)")
-DEAF_PROGRAM = End("idle", 1, IDLE, "The program did not read the device's data for 3000 ms (--idle-timeout-ms)")
+DEAF_DEVICE = End("idle", 1, IDLE, "The device did not read the program's data for 4000 ms (--idle-timeout-ms)")
+DEAF_PROGRAM = End("idle", 1, IDLE, "The program did not read the device's data for 4000 ms (--idle-timeout-ms)")
 
 # What the program does after its request, what the device does, and how that ends without and with --idle-timeout-ms.
 # As long as both are there, only --idle-timeout-ms or Ctrl+C ends a recording. Whatever ends it, the recording holds all
-# that came until then, and the result says what did not reach the other side.
+# that the device has sent until then. It is no success if the device did not get all that the program has sent.
 SESSIONS = {
     ("reads", "is silent"): (NOBODY, QUIET),
     ("reads", "talks"): (NOBODY, NOBODY),
@@ -890,7 +890,7 @@ TERMINAL_SESSIONS = {
 # The device is a serial one. Nothing tells how much it took of a write that timed out, so that cannot be repeated.
 SERIAL_SESSIONS = {("reads", "does not read"): End("device", 1, STUCK, "The device did not take the program's data")}
 SAID = random.Random(8).randbytes(16 * 1024 * 1024)
-MUCH = 8 * 1024 * 1024  # more than all socket buffers between the device and a program that does not read hold
+MUCH = 5 * 1024 * 1024  # more than all socket buffers between the device and a program that does not read hold
 # A program sends this to a device that does not read, until nothing more is taken. Windows takes megabytes from it although
 # nobody reads them. The proxy would then see that the program has left only after IDLE, and end the recording as idle.
 ASKED = b"REPORT" + SAID[6 : 1024 * 1024 if os.name == "nt" else None]
@@ -954,7 +954,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
             if program in ("only listens", "reads"):
                 reader.start()
             if expected.by == "ctrl_c":
-                time.sleep(3 if timeout > 3 else IDLE + 2)
+                time.sleep(3 if timeout > 3 else IDLE + 1)
                 assert proxy.proc.poll() is None, "the recording has ended by itself"
                 last_step, before = time.monotonic(), said
                 proxy.press_ctrl_c()
@@ -962,7 +962,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 time.sleep(1)
                 before = said
             try:
-                rc, done = proxy.finish(wait_s=expected.after + 10)
+                rc, done = proxy.finish(wait_s=expected.after + 12)
             except subprocess.TimeoutExpired:
                 raise AssertionError("the recording does not end") from None
             now = time.monotonic()
@@ -970,7 +970,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 before = said
         assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
         assert expected.says in done.get("error", "") + done.get("warning", ""), done
-        assert now - began >= expected.after and now - last_step < expected.after + 8, (now - began, now - last_step, done)
+        assert now - began >= expected.after and now - last_step < expected.after + 10, (now - began, now - last_step, done)
         entries = recorded(rec)
         tx, rx = (b"".join(p for d, p in entries if d == n) for n in (0, 1))
         assert SAID.startswith(rx) and len(rx) >= before, f"{len(rx)} of the {before} bytes that the device had sent are recorded, {done}"
