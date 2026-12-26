@@ -435,6 +435,85 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
             device.close()
 
 
+def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> None:
+    """The device takes nothing and more waits for it than is kept back: that the program leaves is noticed all the same."""
+    rec = tmp / "abandoned.jsonl"
+    data = random.Random(6).randbytes(32 * 1024 * 1024)  # more than all socket buffers on the way hold
+    over = threading.Event()
+    device = Device("tcp", lambda _channel: over.wait(60))
+    try:
+        with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.sock.settimeout(0.5)
+            sent = 0
+            try:
+                while sent < len(data):
+                    sent += channel.sock.send(data[sent : sent + 65536])
+            except TimeoutError:
+                pass  # nothing more is taken from the program
+            left = time.monotonic()
+            channel.close()
+            rc, done = proxy.finish()
+            took = time.monotonic() - left
+        assert rc == 1 and done["ended_by"] == "program" and took < 2 * 1.5 + 6, (rc, done, took)
+        assert done["error"].startswith("The device did not read the program's data for 1500 ms (--timeout)"), done
+        assert b"".join(p for _, p in recorded(rec)) == data[:sent] and done["tx_bytes"] == sent > 256 * 1024, (sent, done)
+        with Cli(cli_exe, "serve", str(rec), "--tcp", "127.0.0.1:0") as served:  # verifies the recording before it opens the port
+            assert served.ready["exchanges"] == 1, served.ready
+    finally:
+        over.set()
+        device.close()
+
+
+def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
+    """A device that no longer reads, and a program that stays and goes on sending: that is no traffic for --idle-timeout-ms."""
+    over = threading.Event()
+    device = Device("tcp", lambda _channel: over.wait(60))
+    try:
+        with Cli(cli_exe, "--timeout", "500", "record", str(tmp / "idle.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0",
+                 "--idle-timeout-ms", "2500") as proxy:
+            channel = open_channel(proxy.ready)
+            began = time.monotonic()
+            threading.Thread(target=send_until_closed, args=(channel, bytes(48 * 1024 * 1024)), daemon=True).start()
+            rc, done = proxy.finish()
+            took = time.monotonic() - began
+        assert rc == 1 and done["ended_by"] == "idle" and 2.5 <= took < 2.5 + 5, (rc, done, took)
+        assert done["error"].startswith("The device did not read the program's data for 2500 ms (--idle-timeout-ms)"), done
+    finally:
+        over.set()
+        channel.close()
+        device.close()
+
+
+def test_device_pauses(cli_exe: str, tmp: Path) -> None:
+    """A printer without paper: it stops reading for longer than --timeout while the program goes on sending, and then takes all."""
+    rec = tmp / "paused.jsonl"
+    data = random.Random(7).randbytes(16 * 1024 * 1024)
+    got = bytearray()
+
+    def pause(channel: Channel) -> None:
+        got.extend(channel.recv(1024))
+        time.sleep(3.0)
+        while len(got) < len(data) and (piece := channel.recv(65536)):
+            got.extend(piece)
+        channel.send(b"printed")
+        channel.recv(1)  # until the program has left
+
+    device = Device("tcp", pause)
+    try:
+        with Cli(cli_exe, "--timeout", "1000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(data)
+            assert channel.recv_exact(7) == b"printed"
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "program" and "warning" not in done, (rc, done)
+        assert bytes(got) == data and done["tx_bytes"] == len(data), (len(got), done)
+        assert recorded(rec) == [(0, data), (1, b"printed")], done
+    finally:
+        device.close()
+
+
 def wait_until_sent(sock: socket.socket) -> bool:
     """Waits until the system has handed over all that was sent. False where nothing tells (Windows)."""
     if sys.platform == "win32":
@@ -851,6 +930,9 @@ def main() -> int:
         test_udp_replies(cli_exe, tmp)
         test_both_directions_at_once(cli_exe, tmp)
         test_side_that_stops_reading(cli_exe, tmp)
+        test_program_leaves_a_device_that_does_not_read(cli_exe, tmp)
+        test_idle_timeout_longer_than_timeout(cli_exe, tmp)
+        test_device_pauses(cli_exe, tmp)
         for transport in transports:
             if transport != "udp":  # nothing tells that a UDP program has left
                 test_program_sends_and_leaves(cli_exe, tmp, transport)
