@@ -341,7 +341,7 @@ jobs:
           tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
           C_LIB="build-sdk/libperipherallink_c.so"
           if [ "$(uname -s)" = "Darwin" ]; then C_LIB="build-sdk/libperipherallink_c.dylib"; fi
-          python3 PeripheralLink/scripts/build_python_wheel.py --library "$C_LIB" --platform "$PLAT" --out-dir out
+          python3 PeripheralLink/scripts/build_python_wheel.py --library "$C_LIB" --cli build-sdk/pl-cli --platform "$PLAT" --out-dir out
 
           # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
           PLUGIN_STAGE="$PWD/plugin-stage"
@@ -621,7 +621,7 @@ jobs:
           $safeTag = $env:TAG -replace '/', '-'
           $fullZip = "out/peripherallink-$safeTag-$($env:PLAT).zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $fullZip
-          python PeripheralLink/scripts/build_python_wheel.py --library build-sdk-mt/peripherallink_c.dll --platform $env:PLAT --out-dir out
+          python PeripheralLink/scripts/build_python_wheel.py --library build-sdk-mt/peripherallink_c.dll --cli build-sdk-mt/pl-cli.exe --platform $env:PLAT --out-dir out
 
           # Create small Windows tools-only zip (CLI, MCP server, JNI DLL + Java sources, profiles/schemas/models, metadata; no libs/headers/scripts)
           $toolsStage = Join-Path $PWD "stage-tools"

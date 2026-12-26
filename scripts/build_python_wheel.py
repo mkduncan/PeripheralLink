@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Build the wheel of the Python package `peripherallink` for one platform, from `bindings/python` and the shared library
-`peripherallink_c`. The same input gives the same file.
+Build the wheel of the Python package `peripherallink` for one platform, from `bindings/python`, the shared library
+`peripherallink_c`, and `pl-cli`. The same input gives the same file.
 
 Stdlib-only: no setuptools, no wheel, no compiler.
 """
@@ -18,16 +18,16 @@ from pathlib import Path
 
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 CMAKE_VER_RE = re.compile(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)")
-# The file name of the library, how such a file begins, and the runtime libraries that a user may not have.
-LIBRARIES = {
-    "windows-x64": ("peripherallink_c.dll", b"MZ", (b"MSVCP140", b"VCRUNTIME140")),
-    "linux-x64": ("libperipherallink_c.so", b"\x7fELF", (b"libstdc++.so", b"libgcc_s.so")),
-    "linux-arm64": ("libperipherallink_c.so", b"\x7fELF", (b"libstdc++.so", b"libgcc_s.so")),
-    "macos-arm64": ("libperipherallink_c.dylib", b"\xcf\xfa\xed\xfe", ()),
+# The file names of the library and the program, how such files begin, and the runtime libraries that a user may not have.
+BINARIES = {
+    "windows-x64": ("peripherallink_c.dll", "pl-cli.exe", b"MZ", (b"MSVCP140", b"VCRUNTIME140")),
+    "linux-x64": ("libperipherallink_c.so", "pl-cli", b"\x7fELF", (b"libstdc++.so", b"libgcc_s.so")),
+    "linux-arm64": ("libperipherallink_c.so", "pl-cli", b"\x7fELF", (b"libstdc++.so", b"libgcc_s.so")),
+    "macos-arm64": ("libperipherallink_c.dylib", "pl-cli", b"\xcf\xfa\xed\xfe", ()),
 }
 MACHINES = {"linux-x64": "x86_64", "linux-arm64": "aarch64"}
 
-SUMMARY = "Talks to devices over TCP, UDP, serial ports, USB and more, and to simulated ones"
+SUMMARY = "Talks to devices over TCP, serial ports, USB and more, and plays recorded ones for tests"
 DESCRIPTION = """\
 The Python package of the PeripheralLink SDK. It needs Python 3.10 or later, and no compiler and no other package.
 
@@ -43,27 +43,30 @@ Documentation: https://github.com/mkduncan/PeripheralLink#python-example
 """
 
 
-def platform_tag(platform: str, library: bytes) -> str:
+def platform_tag(platform: str, binaries: list[bytes]) -> str:
     if platform == "windows-x64":
         return "win_amd64"
     if platform == "macos-arm64":
-        return "macosx_14_0_arm64"  # it needs 13.3, and pip knows only whole versions since macOS 11
-    needed = [(int(major), int(minor)) for major, minor in re.findall(rb"GLIBC_(\d+)\.(\d+)(?:\.\d+)?\0", library)]
-    if not needed:
-        raise ValueError("the library names no version of glibc")
-    return "manylinux_{}_{}_{}".format(*max(needed), MACHINES[platform])
+        return "macosx_14_0_arm64"  # they need 13.3, and pip knows only whole versions since macOS 11
+    needed = [re.findall(rb"GLIBC_(\d+)\.(\d+)(?:\.\d+)?\0", binary) for binary in binaries]
+    if not all(needed):
+        raise ValueError("a binary names no version of glibc")
+    newest = max((int(major), int(minor)) for versions in needed for major, minor in versions)
+    return "manylinux_{}_{}_{}".format(*newest, MACHINES[platform])
 
 
-def build_wheel(repo_root: Path, library_path: Path, platform: str, out_dir: Path) -> Path:
-    name, magic, unwanted = LIBRARIES[platform]
-    library = library_path.read_bytes()
-    if library_path.name != name or not library.startswith(magic):
-        raise ValueError(f"{library_path} is no {name} for {platform}")
-    for needed in unwanted:
-        if needed.lower() in library.lower():
-            raise ValueError(f"{library_path} needs {needed.decode()}, which a user may not have: build it with PL_STATIC_RUNTIME=ON")
+def build_wheel(repo_root: Path, library_path: Path, cli_path: Path, platform: str, out_dir: Path) -> Path:
+    library_name, cli_name, magic, unwanted = BINARIES[platform]
+    binaries = {}
+    for path, name in ((library_path, library_name), (cli_path, cli_name)):
+        binary = binaries[name] = path.read_bytes()
+        if path.name != name or not binary.startswith(magic):
+            raise ValueError(f"{path} is no {name} for {platform}")
+        for needed in unwanted:
+            if needed.lower() in binary.lower():
+                raise ValueError(f"{path} needs {needed.decode()}, which a user may not have: build it with PL_STATIC_RUNTIME=ON")
     version = CMAKE_VER_RE.search((repo_root / "CMakeLists.txt").read_text(encoding="utf-8")).group(1)
-    tag = f"py3-none-{platform_tag(platform, library)}"
+    tag = f"py3-none-{platform_tag(platform, list(binaries.values()))}"
     info = f"peripherallink-{version}.dist-info"
     metadata = (
         "Metadata-Version: 2.1\n"
@@ -78,7 +81,7 @@ def build_wheel(repo_root: Path, library_path: Path, platform: str, out_dir: Pat
     )
     files = {f"peripherallink/{p.name}": p.read_bytes().replace(b"\r\n", b"\n")
              for p in sorted((repo_root / "bindings" / "python" / "peripherallink").glob("*.py"))}
-    files[f"peripherallink/{name}"] = library
+    files |= {f"peripherallink/{name}": binary for name, binary in binaries.items()}
     files[f"{info}/LICENSE"] = (repo_root / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
     files[f"{info}/METADATA"] = metadata.encode()
     files[f"{info}/WHEEL"] = f"Wheel-Version: 1.0\nGenerator: build_python_wheel.py\nRoot-Is-Purelib: false\nTag: {tag}\n".encode()
@@ -92,7 +95,7 @@ def build_wheel(repo_root: Path, library_path: Path, platform: str, out_dir: Pat
         for path, data in files.items():
             entry = zipfile.ZipInfo(path, FIXED_ZIP_TIME)
             entry.compress_type = zipfile.ZIP_DEFLATED
-            entry.external_attr = 0o100644 << 16
+            entry.external_attr = (0o100755 if path == f"peripherallink/{cli_name}" else 0o100644) << 16
             wheel.writestr(entry, data)
     return out
 
@@ -101,18 +104,20 @@ def self_test(repo_root: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="pl_wheel_st_") as td:
         tmp = Path(td)
 
-        def library(name: str, data: bytes) -> Path:
+        def binary(name: str, data: bytes) -> Path:
             (tmp / name).write_bytes(data)
             return tmp / name
 
         elf = b"\x7fELF...GLIBC_2.2.5\0GLIBC_2.34\0GLIBC_2.4\0"
-        good = library("libperipherallink_c.so", elf)
-        first, second = (build_wheel(repo_root, good, "linux-x64", tmp / out) for out in ("a", "b"))
-        assert first.name.endswith("-py3-none-manylinux_2_34_x86_64.whl"), first.name
+        good = binary("libperipherallink_c.so", elf)
+        cli = binary("pl-cli", elf + b"GLIBC_2.38\0")
+        first, second = (build_wheel(repo_root, good, cli, "linux-x64", tmp / out) for out in ("a", "b"))
+        assert first.name.endswith("-py3-none-manylinux_2_38_x86_64.whl"), first.name
         assert first.read_bytes() == second.read_bytes(), "the same input gives another file"
         with zipfile.ZipFile(first) as wheel:
             names = wheel.namelist()
-            assert "peripherallink/__init__.py" in names and "peripherallink/libperipherallink_c.so" in names, names
+            assert {"peripherallink/__init__.py", "peripherallink/libperipherallink_c.so", "peripherallink/pl-cli"} <= set(names), names
+            assert [n for n in names if wheel.getinfo(n).external_attr >> 16 & 0o111] == ["peripherallink/pl-cli"], "what can be run"
             assert len(wheel.read(names[-1]).splitlines()) == len(names), "RECORD does not name every file"
         for data, platform, why in (
             (elf + b"libstdc++.so.6\0", "linux-x64", "needs libstdc++"),
@@ -121,23 +126,24 @@ def self_test(repo_root: Path) -> None:
             (elf, "windows-x64", "another platform's file name"),
         ):
             try:
-                build_wheel(repo_root, library("libperipherallink_c.so", data), platform, tmp / "bad")
+                build_wheel(repo_root, binary("libperipherallink_c.so", data), cli, platform, tmp / "bad")
             except ValueError:
                 continue
             raise AssertionError(f"accepted a library that is wrong: {why}")
-        try:
-            build_wheel(repo_root, library("peripherallink_c.dll", b"MZ...MSVCP140.dll\0"), "windows-x64", tmp / "bad")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("accepted a DLL that needs the Visual C++ runtime")
+        for library, program in ((b"MZ...MSVCP140.dll\0", b"MZ"), (b"MZ", b"MZ...VCRUNTIME140.dll\0")):
+            try:
+                build_wheel(repo_root, binary("peripherallink_c.dll", library), binary("pl-cli.exe", program), "windows-x64", tmp / "bad")
+            except ValueError:
+                continue
+            raise AssertionError("accepted a binary that needs the Visual C++ runtime")
     print("BUILD_PYTHON_WHEEL_SELF_TEST_OK")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build the wheel of the Python package for one platform.")
     ap.add_argument("--library", type=Path, help="The shared library peripherallink_c, built with PL_BUILD_PYTHON=ON and PL_STATIC_RUNTIME=ON")
-    ap.add_argument("--platform", choices=LIBRARIES)
+    ap.add_argument("--cli", type=Path, help="pl-cli of the same build")
+    ap.add_argument("--platform", choices=BINARIES)
     ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -145,9 +151,9 @@ def main() -> int:
     if args.self_test:
         self_test(repo_root)
         return 0
-    if not (args.library and args.platform and args.out_dir):
-        ap.error("--library, --platform, and --out-dir are required")
-    out = build_wheel(repo_root, args.library, args.platform, args.out_dir)
+    if not (args.library and args.cli and args.platform and args.out_dir):
+        ap.error("--library, --cli, --platform, and --out-dir are required")
+    out = build_wheel(repo_root, args.library, args.cli, args.platform, args.out_dir)
     print(f"BUILD_PYTHON_WHEEL_OK {out} bytes={out.stat().st_size}")
     return 0
 

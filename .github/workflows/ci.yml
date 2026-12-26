@@ -260,9 +260,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S PeripheralLink -B build-wheel -G Ninja `
             -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON `
-            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF
-          cmake --build build-wheel --parallel 4 --target peripherallink_c
-          python PeripheralLink/scripts/build_python_wheel.py --library build-wheel/peripherallink_c.dll --platform windows-x64 --out-dir wheel-out
+            -DPL_BUILD_TESTS=OFF
+          cmake --build build-wheel --parallel 4 --target peripherallink_c pl-cli
+          python PeripheralLink/scripts/build_python_wheel.py --library build-wheel/peripherallink_c.dll --cli build-wheel/pl-cli.exe --platform windows-x64 --out-dir wheel-out
           $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
           python PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$pluginDll" --heavy
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
@@ -575,7 +575,7 @@ jobs:
         working-directory: PeripheralLink
         run: |
           set -euo pipefail
-          python3 scripts/build_python_wheel.py --library build/linux-x64-modern/libperipherallink_c.so --platform linux-x64 --out-dir build/wheel
+          python3 scripts/build_python_wheel.py --library build/linux-x64-modern/libperipherallink_c.so --cli build/linux-x64-modern/pl-cli --platform linux-x64 --out-dir build/wheel
           PATH="$(dirname "${{ steps.oldest-python.outputs.python-path }}"):$PATH" python3 scripts/test_python_package.py --wheel build/wheel --heavy | tee /dev/stderr | grep -q 'python=3\.10\.'
       - name: Self-Test Packaged Archive Verification Gate
         working-directory: PeripheralLink
@@ -768,6 +768,7 @@ jobs:
             --self-test-missing-native
           python3 PeripheralLink/scripts/build_python_wheel.py \
             --library build-sdk-arm64/libperipherallink_c.so \
+            --cli build-sdk-arm64/pl-cli \
             --platform linux-arm64 \
             --out-dir wheel-arm64
           python3 PeripheralLink/scripts/test_python_package.py \
@@ -1058,6 +1059,7 @@ jobs:
             "PeripheralLink/build/macos-arm64-modern/pl-cli" --plugin "$PLUGIN_DYLIB"
           python3 PeripheralLink/scripts/build_python_wheel.py \
             --library PeripheralLink/build/macos-arm64-modern/libperipherallink_c.dylib \
+            --cli PeripheralLink/build/macos-arm64-modern/pl-cli \
             --platform macos-arm64 --out-dir wheel-out
           python3 PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$PLUGIN_DYLIB" --heavy
       - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (macOS arm64)

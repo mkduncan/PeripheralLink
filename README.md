@@ -343,7 +343,46 @@ python -m venv pl-venv
 .\pl-venv\Scripts\python example.py
 ```
 
-`write` takes `bytes` and returns when all of them are written. `read` returns the `bytes` that have come, as soon as there are any, so a long reply takes several calls. Both, and `open`, take a `timeout` in seconds (5 by default, 300 at most). `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
+The package talks to devices that send and take a stream of bytes, so not to `udp:` addresses, where `write` and `read` raise `UNSUPPORTED`. `write` takes `bytes` and returns when all of them are written. `read` returns the `bytes` that have come, as soon as there are any, so a long reply takes several calls. Both, and `open`, take a `timeout` in seconds (5 by default, 300 at most). `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
+
+#### Testing Your Program Without the Device
+
+`peripherallink.testing.serve` starts a recorded device in place of the real one. At the end it fails the test if the program has sent something else than in the recording, or more, or less, and names the exchange. This is a test of `example.py` above with [pytest](https://docs.pytest.org), `test_example.py`:
+<!-- pl-example:python-test -->
+```python
+import subprocess
+import sys
+
+import peripherallink.testing
+
+
+def test_prints_the_model():
+    with peripherallink.testing.serve("printer.jsonl") as printer:
+        result = subprocess.run([sys.executable, "example.py", printer.uri], capture_output=True, text=True)
+    assert result.stdout.startswith("PL-REF-LP1")
+```
+
+These commands record the simulated printer's answer to `@ID?`, and run the test. For your own device, put its address in place of the last one.
+
+Linux / macOS:
+<!-- pl-example:python-test-bash -->
+```bash
+echo '@ID?' > commands.txt
+pl-venv/bin/python -m peripherallink --commands commands.txt record printer.jsonl sim-tcp:192.0.2.10:9100
+pl-venv/bin/python -m pip install pytest
+pl-venv/bin/python -m pytest
+```
+
+Windows (PowerShell):
+<!-- pl-example:python-test-powershell -->
+```powershell
+Set-Content commands.txt '@ID?'
+.\pl-venv\Scripts\python -m peripherallink --commands commands.txt record printer.jsonl sim-tcp:192.0.2.10:9100
+.\pl-venv\Scripts\python -m pip install pytest
+.\pl-venv\Scripts\python -m pytest
+```
+
+`python -m peripherallink` is the `pl-cli` of the package, so it also records what your own program and its device say to each other (`record --proxy`, see [above](#a-recorded-device-in-place-of-the-real-one)). The device in a test has its `address`, such as `127.0.0.1:49152`, and its `uri` with the transport in front. It takes one connection. `serve(..., transport="udp")` is for a program that sends datagrams, and on Linux and macOS `transport="terminal"` takes the place of a serial port. `fault="accept_never_reply"`, or another name from `python -m peripherallink fault list`, shows how the program copes with it; what it sends after the fault is not judged. The device ends with the test, even if the test is interrupted or killed.
 
 ---
 

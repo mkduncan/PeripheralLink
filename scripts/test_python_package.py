@@ -6,7 +6,9 @@ with the commands of the README, and without a package index.
 1. The README's Python example, taken out of the file and run as printed, talks to the simulated printer and to a TCP device.
 2. In that environment (this file again, with --inside): every byte arrives unchanged; strings and bytes are kept apart;
    errors carry the SDK's codes, all of them; a wait ends in time; devices are listed; a plugin is loaded (--plugin).
-3. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
+3. A recorded device takes the place of a real one over every transport: a right program passes, and a wrong one fails with
+   the exchange named. The README's test does the same with pytest, and leaves no process behind when it is interrupted.
+4. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
    device each, leak neither memory nor handles. A planted leak of either kind is noticed.
 
 Usage: test_python_package.py --wheel <file or folder> [--plugin <library>] [--heavy]
@@ -20,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -273,10 +276,95 @@ def inside(args: argparse.Namespace) -> None:
     checks = [check_talks, check_errors, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
+    checks.append(check_recorded_devices)
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
     for check in checks:
         check(pl)
+
+
+def check_recorded_devices(pl) -> None:
+    import peripherallink.testing
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_cli_serve import write_verified_pairs_recording
+
+    pairs = [(b"ID?\r\n", b"A DEVICE\r\n"), (b"WEIGH\r\n", b"12.5 kg\r\n"), (b"BYE\r\n", b"OK\r\n")]
+    write_verified_pairs_recording(Path("device.jsonl"), pairs)
+    replies = dict(pairs)
+    identify, weigh, bye = replies
+
+    def reply_to(request: bytes) -> bytes | None:
+        return next((reply for known, reply in replies.items() if request.startswith(known)), None)
+
+    def program(transport: str, device, requests: list[bytes]) -> None:
+        """Sends the requests, and waits for the reply to each that begins like one in the recording."""
+        if transport == "terminal":
+            with pl.open(device.uri) as port:
+                for request in requests:
+                    port.write(request)
+                    got, reply = b"", reply_to(request) or b""
+                    while len(got) < len(reply):
+                        got += port.read()
+                    assert got == reply
+                time.sleep(0.5)  # macOS drops what the device has not read yet when the port is closed
+            return
+        host, port = device.address.split(":")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM) as connection:
+            connection.settimeout(10)
+            connection.connect((host, int(port)))
+            for request in requests:
+                connection.send(request)
+                if reply := reply_to(request):
+                    assert connection.recv(100) == reply
+
+    def failure(transport: str, requests: list[bytes], fault: str | None = None) -> str | None:
+        try:
+            with peripherallink.testing.serve("device.jsonl", transport=transport, fault=fault) as device:
+                if requests:
+                    program(transport, device, requests)
+        except AssertionError as error:
+            return str(error)
+        return None
+
+    transports = ["tcp", "udp", *(["terminal"] if os.name == "posix" else [])]
+    for transport in transports:
+        # Over TCP the device listens for only 150 ms after its last reply.
+        one_too_many = [bye, b"MORE\r\n"] if transport == "udp" else [bye + b"MORE\r\n"]
+        for requests, expected in (
+            ([identify, weigh, bye], None),
+            ([identify, b"WHO?\r\n"], "exchange 2: the program has sent b'WHO?\\r\\n' instead of b'WEIGH\\r\\n'"),
+            ([identify, weigh], "exchange 3: the program has sent nothing instead of b'BYE\\r\\n'"),
+            ([], "exchange 1: the program has not sent anything"),
+            ([identify, weigh, *one_too_many], "exchange 4 is not in the recording: the program has sent b'MORE\\r\\n'"),
+        ):
+            got = failure(transport, requests)
+            assert got == expected, (transport, requests, got)
+        # A program that gives up after a fault is no failure, and one that never meets the fault is.
+        with peripherallink.testing.serve("device.jsonl", transport=transport, fault="accept_never_reply") as device:
+            replies.clear()  # it does not wait for one
+            program(transport, device, [identify])
+            time.sleep(0.5)
+        replies.update(pairs)
+        assert failure(transport, [], "accept_never_reply") == "exchange 1: the program has not sent anything"
+
+    # The test's own failure stays the one that is reported, unless the program has sent something wrong before it.
+    for requests, expected in (([identify], ZeroDivisionError), ([b"WHO?\r\n"], AssertionError)):
+        try:
+            with peripherallink.testing.serve("device.jsonl") as device:
+                program("tcp", device, requests)
+                raise ZeroDivisionError
+        except (ZeroDivisionError, AssertionError) as error:
+            assert type(error) is expected, repr(error)
+            assert expected is ZeroDivisionError or isinstance(error.__cause__, ZeroDivisionError), repr(error.__cause__)
+        else:
+            raise AssertionError("the test's own failure is lost")
+    for recording, options in (("missing.jsonl", {}), ("device.jsonl", {"transport": "usb"}), ("device.jsonl", {"fault": "no_such_fault"})):
+        try:
+            with peripherallink.testing.serve(recording, **options):
+                raise AssertionError(f"served {recording} {options}")
+        except ValueError:
+            pass
 
 
 # ---------------------------------------------------------------- outside
@@ -285,6 +373,14 @@ def readme_block(readme: str, marker: str) -> str:
     found = re.findall(rf"<!-- {re.escape(marker)} -->\s*```\w*\n(.*?)```", readme, re.DOTALL)
     assert len(found) == 1, f"README.md has {len(found)} blocks {marker}"
     return found[0]
+
+
+def shell(readme: str, marker: str) -> list[str]:
+    """The README's commands for this system."""
+    if os.name == "nt":
+        return ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'\n" + readme_block(readme, f"{marker}-powershell")]
+    return ["bash", "-euc", readme_block(readme, f"{marker}-bash")]
 
 
 def sdk_codes(repo_root: Path) -> str:
@@ -301,6 +397,54 @@ def run(command: list[str], folder: Path, environment: dict[str, str]) -> str:
     result = subprocess.run(command, cwd=folder, env=environment, text=True, capture_output=True, timeout=900)
     assert result.returncode == 0, f"{command[:3]} ended with {result.returncode}:\n{result.stdout}\n{result.stderr}"
     return result.stdout
+
+
+# A test that is interrupted while its device waits. What pl-cli inherits of the output stays open as long as it lives.
+INTERRUPTED_TEST = """\
+import sys, time
+import peripherallink.testing
+
+def test_waits():
+    with peripherallink.testing.serve("printer.jsonl"):
+        print("WAITS", file=sys.__stderr__, flush=True)
+        time.sleep(60)
+"""
+LEFT_BEHIND = """\
+import subprocess, time
+from peripherallink.testing import _PL_CLI
+device = subprocess.Popen([_PL_CLI, "serve", "printer.jsonl", "--tcp", "127.0.0.1:0", "--loop"], stdout=subprocess.DEVNULL)
+print("WAITS", device.pid, flush=True)
+time.sleep(60)
+"""
+
+
+def ends_with_everything(command: list[str], folder: Path, environment: dict[str, str], stop, wait_s: float) -> tuple[bool, str]:
+    """Starts the command, stops it when it says WAITS, and tells whether every process that has its output then ends."""
+    process = subprocess.Popen(command, cwd=folder, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    printed = ""
+    while "WAITS" not in printed:
+        line = process.stdout.readline()
+        assert line, f"{command} ended too early: {printed}"
+        printed += line
+    stop(process)
+    try:
+        process.communicate(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        return False, printed
+    return True, printed
+
+
+def check_nothing_is_left(python: Path, folder: Path, environment: dict[str, str]) -> None:
+    (folder / "interrupted.py").write_text(INTERRUPTED_TEST, encoding="utf-8")
+    (folder / "left_behind.py").write_text(LEFT_BEHIND, encoding="utf-8")
+    press_ctrl_c = lambda process: process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+    for stop in (press_ctrl_c, subprocess.Popen.kill):
+        ended, printed = ends_with_everything([str(python), "-m", "pytest", "-s", "interrupted.py"], folder, environment, stop, 15)
+        assert ended, f"a process is left: {printed}"
+    ended, printed = ends_with_everything([str(python), "left_behind.py"], folder, environment, subprocess.Popen.kill, 2)
+    os.kill(int(re.search(r"WAITS (\d+)", printed).group(1)), signal.SIGTERM)
+    assert not ended, "a device that was left behind on purpose is not noticed"
 
 
 def main() -> int:
@@ -326,13 +470,8 @@ def main() -> int:
         folder = Path(td)
         shutil.copy(wheels[0], folder)
         (folder / "example.py").write_text(readme_block(readme, "pl-example:python"), encoding="utf-8")
-        if os.name == "nt":
-            script = "$ErrorActionPreference = 'Stop'\n" + readme_block(readme, "pl-example:python-powershell")
-            printed = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], folder, environment)
-            python = folder / "pl-venv" / "Scripts" / "python.exe"
-        else:
-            printed = run(["bash", "-euc", readme_block(readme, "pl-example:python-bash")], folder, environment)
-            python = folder / "pl-venv" / "bin" / "python"
+        printed = run(shell(readme, "pl-example:python"), folder, environment)
+        python = folder / "pl-venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         assert "PL-REF-LP1" in printed.splitlines()[-1], f"the README's example printed {printed!r}"
 
         def answer(connection: socket.socket) -> None:
@@ -350,6 +489,17 @@ def main() -> int:
         if args.heavy:
             command.append("--heavy")
         print(run(command, folder, environment), end="")
+
+        # The README's test of the program above. pytest comes from the package index.
+        environment.pop("PIP_NO_INDEX")
+        (folder / "test_example.py").write_text(readme_block(readme, "pl-example:python-test"), encoding="utf-8")
+        printed = run(shell(readme, "pl-example:python-test"), folder, environment)
+        assert "1 passed" in printed, printed
+        example = folder / "example.py"
+        example.write_text(example.read_text(encoding="utf-8").replace("@ID?", "@WHO?"), encoding="utf-8")
+        wrong = subprocess.run([str(python), "-m", "pytest"], cwd=folder, env=environment, text=True, capture_output=True, timeout=120)
+        assert wrong.returncode == 1 and "exchange 1: the program has sent b'@WHO?" in wrong.stdout, wrong
+        check_nothing_is_left(python, folder, environment)
         version = run([str(python), "--version"], folder, environment).strip()
     print(f"PYTHON_PACKAGE_OK {wheels[0].name} python={version.split()[-1]} plugin={'loaded' if args.plugin else 'none'} heavy={str(args.heavy).lower()}")
     return 0
