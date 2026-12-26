@@ -3408,7 +3408,7 @@ int main(int argc, char** argv) {
             (void)::tcflush(mfd, TCOFLUSH);
 #endif
             if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
-                (void)::tcflush(slave, TCIFLUSH);
+                drop_unread(slave);
                 ::close(slave);
             }
         };

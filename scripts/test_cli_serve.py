@@ -788,6 +788,7 @@ class FaultClient:
     def __init__(self, ready: dict) -> None:
         self.transport = ready["transport"]
         self.lost = False
+        self.ended = ""  # how the last ask() ended
         if self.transport == "pty":
             self.fd = os.open(ready["pty_path"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             _configure_raw_pty(self.fd)
@@ -799,6 +800,8 @@ class FaultClient:
     def ask(self, request: bytes, expected_len: int, wait_s: float = 0.4) -> list[bytes]:
         """Send a request and collect the pieces of the reply until it is complete, silent for `wait_s`, or cut off."""
         pieces: list[bytes] = []
+        began = time.monotonic()
+        self.ended = "complete"
         try:
             if self.transport == "pty":
                 os.write(self.fd, request)
@@ -807,6 +810,7 @@ class FaultClient:
             while sum(map(len, pieces)) < expected_len:
                 if self.transport == "pty":
                     if not select.select([self.fd], [], [], wait_s)[0]:
+                        self.ended = "silence"
                         break
                     piece = os.read(self.fd, 65536)
                 else:
@@ -814,12 +818,15 @@ class FaultClient:
                     piece = self.sock.recv(65536)
                 if not piece:
                     self.lost = True
+                    self.ended = "closed"
                     break
                 pieces.append(piece)
         except (TimeoutError, socket.timeout):
-            pass
-        except OSError:
+            self.ended = "silence"
+        except OSError as e:
             self.lost = True
+            self.ended = repr(e)
+        self.ended += f" after {time.monotonic() - began:.3f} s"
         return pieces
 
     def close(self) -> None:
@@ -1019,7 +1026,11 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
             client = FaultClient(server.ready)
             got = b"".join(client.ask(request, len(reply), wait_s=5.0))
             client.close()
-            assert got == reply, (n, got)
+            if got != reply:
+                time.sleep(0.5)
+                server.proc.kill()
+                printed = parse_ndjson_lines(server.proc.communicate()[0])
+                raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed[n - 1 :]}")
         rc, _, summary = server.finish()
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 

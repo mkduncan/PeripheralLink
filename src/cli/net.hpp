@@ -25,6 +25,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <cstdlib>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
@@ -233,6 +234,20 @@ inline void make_raw(struct termios& tio) {
     tio.c_lflag = 0;
     tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
+}
+
+/*
+ * Drops what a terminal's program has not read. Linux does not do that in one step: for a moment even an empty terminal
+ * looks readable to a program that already waits for its reply, which then finds nothing. So an empty one is left alone.
+ */
+inline void drop_unread(int port) {
+#ifdef __linux__
+    struct termios tio{};
+    int unread = 0;
+    // In canonical mode the system counts only complete lines.
+    if (::tcgetattr(port, &tio) == 0 && !(tio.c_lflag & ICANON) && ::ioctl(port, FIONREAD, &unread) == 0 && unread == 0) return;
+#endif
+    (void)::tcflush(port, TCIFLUSH);
 }
 
 /* Opens the non-blocking master side of a raw pseudo terminal, and names the port that a program opens. */
