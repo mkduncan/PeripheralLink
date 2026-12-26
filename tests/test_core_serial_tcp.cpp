@@ -9,8 +9,10 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "pl/c_api.h"
@@ -308,6 +310,33 @@ void test_session_traits_and_shared_state() {
     (void)(*ser_dev)->close();
     (void)(*tcp_dev)->close();
     tcp_srv.stop();
+}
+
+void test_available_bytes_over_real_tcp() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(4242);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_ethernet_provider_descriptor(hub)).has_value());
+    pl::ReferenceTcpServer server(hub->reference_printer);
+    const auto port = server.start(0, "127.0.0.1");
+    CHECK(port.has_value());
+    auto dev = reg.create_from_uri("tcp:127.0.0.1:" + std::to_string(*port));
+    CHECK(dev && (*dev)->open(pl::Deadline::from_ms(2000)).has_value());
+    auto* stream = (*dev)->as_stream();
+    CHECK(stream != nullptr);
+    CHECK(stream->available_bytes().value_or(1) == 0);
+    const std::string query = "@GET media.darkness\r\n";
+    CHECK(stream->write(std::as_bytes(std::span(query)), pl::Deadline::from_ms(2000)).value_or(0) == query.size());
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    size_t waiting = 0;
+    while ((waiting = stream->available_bytes().value_or(0)) == 0 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(waiting > 0);
+    std::vector<std::byte> reply(4096);
+    CHECK(stream->read(reply, pl::Deadline::from_ms(2000)).value_or(0) >= waiting);
+    (void)(*dev)->close();
+    server.stop();
 }
 
 void test_simulator_determinism_and_faults() {
@@ -1675,6 +1704,7 @@ int main() {
     test_external_profile_loading();
     test_os_free_connection_policy();
     test_session_traits_and_shared_state();
+    test_available_bytes_over_real_tcp();
     test_simulator_determinism_and_faults();
     test_recorder_pcapng_btsnoop_and_redaction();
     test_conformance_kit_and_c_abi();

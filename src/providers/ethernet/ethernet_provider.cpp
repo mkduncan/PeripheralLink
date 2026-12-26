@@ -35,6 +35,7 @@
   #include <netinet/in.h>
   #include <netinet/tcp.h>
   #include <poll.h>
+  #include <sys/ioctl.h>
   #include <sys/socket.h>
   #include <unistd.h>
   #if defined(__linux__)
@@ -856,6 +857,14 @@ int32_t eth_available(PlTransportHandle h, size_t* out_bytes) {
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
     std::lock_guard lk(inst->mu);
     *out_bytes = inst->is_virtual ? inst->sim_rx.size() : 0u;
+    if (inst->is_virtual || !inst->opened) return PL_OK;
+#if defined(_WIN32)
+    u_long n = 0;
+    if (ioctlsocket(inst->sock, FIONREAD, &n) == 0) *out_bytes = n;
+#else
+    int n = 0;
+    if (::ioctl(inst->sock, FIONREAD, &n) == 0 && n > 0) *out_bytes = static_cast<size_t>(n);
+#endif
     return PL_OK;
 }
 
