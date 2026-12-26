@@ -90,7 +90,7 @@ Record what your own program and its device say to each other. The program conne
 pl-cli record session.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
 ```
 
-The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then.
+The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
 
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
