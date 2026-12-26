@@ -14,8 +14,8 @@ Verify `pl-cli record` and `pl-cli replay`:
 5. Keeps every entry of a long session, and reads a reply with a line end and a
    pause in it to its recorded end, however long it takes.
 6. Notices a reply to a last request that has none in the recording, and what
-   has come beyond a recorded reply before the next request, unless an
-   earlier request has no reply in the recording.
+   has come beyond a recorded reply before the next request or at the end,
+   unless an earlier request has no reply in the recording.
 7. Records a long reply of several lines whole.
 """
 import ctypes
@@ -198,6 +198,13 @@ def check_surplus_is_a_mismatch(cli_exe: str, tmp: Path) -> None:
     cases = [
         ("tcp", [(b"A", block), (b"B", b"OK")], [block + b"OK"]),
         ("udp", [(b"A", b"one"), (b"B", b"two")], [b"one", b"two"]),
+    ]
+    # The same after the last request, where no next reply shows it.
+    line = block[1:] + b"\n"
+    cases += [
+        ("tcp", [(b"A", line)], [line + b"OK\n"]),
+        ("udp", [(b"A", b"one")], [b"one", b"two"]),
+        ("udp", [(b"A", b"one")], [b"one", b""]),
     ]
     if os.name == "posix":
         cases.append(("pty", [(b"A", block), (b"B", b"OK")], [block + b"OK"]))

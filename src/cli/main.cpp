@@ -2612,11 +2612,11 @@ int main(int argc, char** argv) {
             print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
             return 3;
         };
-        // What is there before a request does not belong to it, but to the exchange before. This does not wait: what comes
-        // later is compared with the next reply.
+        // What is there before a request does not belong to it, but to the exchange before. Between exchanges this does not
+        // wait: what comes later is compared with the next reply.
         const auto* datagrams = dynamic_cast<const pl::IStream*>(dgram); // IDatagram cannot tell what has come
-        const auto surplus = [&]() -> std::optional<std::vector<uint8_t>> {
-            if (!more_has_come(stream ? stream : datagrams)) return std::nullopt;
+        const auto surplus = [&](bool wait) -> std::optional<std::vector<uint8_t>> {
+            if (!wait && !more_has_come(stream ? stream : datagrams)) return std::nullopt;
             std::vector<uint8_t> more;
             if (stream) {
                 more = read_reply_bytes(stream, 100);
@@ -2629,18 +2629,19 @@ int main(int argc, char** argv) {
             }
             return more;
         };
+        const auto surplus_after = [&](size_t index, const std::vector<uint8_t>& more) {
+            const auto& reply = exchanges[index - 1].replies.back();
+            auto live_rx = reply;
+            live_rx.insert(live_rx.end(), more.begin(), more.end());
+            return mismatch(index, reply, live_rx);
+        };
         // A program can send several requests at once. The recording then holds one without a reply, and its answer among
         // those to a later one. From there on, what is there early can be right, and only the next reply shows it.
         bool all_answered = true;
         for (const auto& ex : exchanges) {
             if (exchange_idx > 0) {
                 all_answered = all_answered && !exchanges[exchange_idx - 1].replies.empty();
-                if (const auto more = all_answered ? surplus() : std::nullopt) {
-                    const auto& reply = exchanges[exchange_idx - 1].replies.back();
-                    auto live_rx = reply;
-                    live_rx.insert(live_rx.end(), more->begin(), more->end());
-                    return mismatch(exchange_idx, reply, live_rx);
-                }
+                if (const auto more = all_answered ? surplus(false) : std::nullopt) return surplus_after(exchange_idx, *more);
             }
             ++exchange_idx;
             const auto tx = std::as_bytes(std::span(ex.request));
@@ -2676,11 +2677,6 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> live_rx;
                 if (stream) {
                     live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
-                    if (exchange_idx == exchanges.size() && live_rx == reply && !reply.empty() && reply.back() != '\n') {
-                        // Before the next request, the device is asked for extra data. Here nothing follows.
-                        const auto extra = read_reply_bytes(stream, 100);
-                        live_rx.insert(live_rx.end(), extra.begin(), extra.end());
-                    }
                 } else {
                     live_rx.resize(65536u);
                     auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
@@ -2699,6 +2695,11 @@ int main(int argc, char** argv) {
                 // An empty datagram is an answer too.
                 if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
             }
+        }
+        // After the last reply nothing follows that would show what comes late. Over a stream, a line end ends it.
+        if (const auto& last = exchanges.back().replies; all_answered && !last.empty()) {
+            const bool wait = dgram || last.back().empty() || last.back().back() != '\n';
+            if (const auto more = surplus(wait)) return surplus_after(exchanges.size(), *more);
         }
         (void)(*dev)->close();
 
