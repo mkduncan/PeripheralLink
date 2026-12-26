@@ -43,6 +43,8 @@ from test_cli_serve import LoopServer, _configure_raw_pty, parse_ndjson_lines, w
 REQUESTS = 1000
 # A terminal in its default mode changes these, takes them out, or acts upon them.
 CONTROL = bytes([0x0D, 0x0A, 0x03, 0x04, 0x11, 0x13, 0x7F])
+# For a side that does not read. Otherwise Windows Server takes data for it for up to 3.3 seconds, 2 MB of it after 1.6.
+SMALL_BUFFER = 65536
 
 
 def frame(body: bytes) -> bytes:
@@ -105,7 +107,7 @@ class Channel:
 class Device:
     """Answers framed requests until it is closed. `session` replaces that for one stream connection."""
 
-    def __init__(self, transport: str, session=None) -> None:
+    def __init__(self, transport: str, session=None, small_buffer: bool = False) -> None:
         self.received, self.sent, self.requests = hashlib.sha256(), hashlib.sha256(), 0
         self.session = session or self.answer_all
         self.slave = -1
@@ -118,6 +120,8 @@ class Device:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM)
             self.sock.bind(("127.0.0.1", 0))
             self.uri = f"{transport}:127.0.0.1:{self.sock.getsockname()[1]}"
+            if small_buffer:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
             if transport == "tcp":
                 self.sock.listen(1)
             run = self.run_udp if transport == "udp" else self.run_tcp
@@ -440,7 +444,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
     rec = tmp / "abandoned.jsonl"
     data = random.Random(6).randbytes(32 * 1024 * 1024)  # more than all socket buffers on the way hold
     over = threading.Event()
-    device = Device("tcp", lambda _channel: over.wait(60))
+    device = Device("tcp", lambda _channel: over.wait(60), small_buffer=True)
     try:
         with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
             channel = open_channel(proxy.ready)
@@ -468,7 +472,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
 def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
     """A device that no longer reads, and a program that stays and goes on sending: that is no traffic for --idle-timeout-ms."""
     over = threading.Event()
-    device = Device("tcp", lambda _channel: over.wait(60))
+    device = Device("tcp", lambda _channel: over.wait(60), small_buffer=True)
     try:
         with Cli(cli_exe, "--timeout", "500", "record", str(tmp / "idle.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0",
                  "--idle-timeout-ms", "2500") as proxy:
