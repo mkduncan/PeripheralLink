@@ -4,6 +4,11 @@ Check that README.md and release notes do not cite an older PeripheralLink SDK,
 Virtualization (lab), RFC 2217 plugin, or Contract release than the pinned or
 latest published release.
 
+A version below the one that this repository pins is an error. With `--online`,
+a version below the latest published release is an error only with
+`--release-gate`, and a warning without it: another repository can publish a
+release at any time, and no change here has caused that.
+
 Stdlib-only and Python 3.9+ compatible.
 """
 from __future__ import annotations
@@ -221,6 +226,22 @@ def scan_file(path: Path, mins: dict[str, tuple[int, int, int]]) -> list[str]:
     return errs
 
 
+def check_files(
+    paths: list[Path],
+    pinned: dict[str, tuple[int, int, int]],
+    published: dict[str, tuple[int, int, int]],
+    release_gate: bool,
+) -> tuple[list[str], list[str]]:
+    """Returns what is wrong, and what is only behind a published release and does not count here."""
+    latest = {comp: max_ver(pinned.get(comp), published.get(comp)) for comp in {*pinned, *published}}
+    errs = [e for path in paths for e in scan_file(path, latest if release_gate else pinned)]
+    if release_gate:
+        return errs, []
+    # Of the lines that are behind a published release, those that are not behind the pinned one too.
+    places = {e.split(" < ", 1)[0] for e in errs}
+    return errs, [w for path in paths for w in scan_file(path, latest) if w.split(" < ", 1)[0] not in places]
+
+
 def run_self_test() -> int:
     mins = {
         "sdk": (0, 7, 0),
@@ -289,10 +310,30 @@ def run_self_test() -> int:
                 print(f"SELF-TEST FAIL: {label} expected stale {expected_comp} error, got: {c_errs}", file=sys.stderr)
                 return 1
 
+        # The plugin has published 0.2.5, and this repository still names and pins 0.2.4.
+        published = {**mins, "plugin": (0, 2, 5)}
+        stale_lab = tmp / "stale_lab_notes_notes.md"
+        for label, paths, release_gate, n_errs, n_warnings in (
+            ("published elsewhere, release gate", [r_clean, n_clean], True, 2, 0),
+            ("published elsewhere, other runs", [r_clean, n_clean], False, 0, 2),
+            ("behind the pinned version, other runs", [stale_lab], False, 1, 1),
+        ):
+            found = check_files(paths, mins, published, release_gate)
+            if (len(found[0]), len(found[1])) != (n_errs, n_warnings):
+                print(f"SELF-TEST FAIL: {label}: expected {n_errs} errors and {n_warnings} warnings, got: {found}", file=sys.stderr)
+                return 1
+
+    release_yml = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
+    calls = [line for line in release_yml.read_text(encoding="utf-8").splitlines() if "check_version_freshness.py --readme" in line]
+    if not calls or not all("--online" in line and "--release-gate" in line for line in calls):
+        print(f"SELF-TEST FAIL: release.yml has to check with --online --release-gate, got: {calls}", file=sys.stderr)
+        return 1
+
     print(
         "VERSION_FRESHNESS_SELF_TEST_OK "
         "(pagination=pass, clean=pass, stale_sdk=fail, stale_bash_quickstart=fail, "
-        "stale_ps_quickstart=fail, stale_lab=fail, stale_plugin=fail, stale_contract=fail)"
+        "stale_ps_quickstart=fail, stale_lab=fail, stale_plugin=fail, stale_contract=fail, "
+        "published_elsewhere_release_gate=fail, published_elsewhere_other_runs=warn)"
     )
     return 0
 
@@ -303,6 +344,7 @@ def main() -> int:
     ap.add_argument("--notes", help="Optional path to generated release notes markdown")
     ap.add_argument("--repo-root", default=".", help="SDK repo root containing CMakeLists.txt and siblings.lock")
     ap.add_argument("--online", action="store_true", help="Also query latest non-draft GitHub releases via gh api")
+    ap.add_argument("--release-gate", action="store_true", help="With --online: fail, not warn, if a published release is newer or cannot be looked up")
     ap.add_argument("--sdk-min", help="Override minimum SDK semver (X.Y.Z)")
     ap.add_argument("--lab-min", help="Override minimum Lab semver (X.Y.Z)")
     ap.add_argument("--plugin-min", help="Override minimum RFC 2217 plugin semver (X.Y.Z)")
@@ -324,6 +366,7 @@ def main() -> int:
     for comp, ver in read_sibling_versions(root / "siblings.lock").items():
         mins[comp] = max_ver(mins.get(comp), ver)  # type: ignore[assignment]
 
+    published: dict[str, tuple[int, int, int]] = {}
     if args.online:
         repos = {
             "sdk": "mkduncan/PeripheralLink",
@@ -333,11 +376,13 @@ def main() -> int:
         }
         for comp, repo in repos.items():
             latest, err = fetch_latest_published_version(repo)
-            if err:
+            if err and args.release_gate:
                 print(f"ERROR: {err}", file=sys.stderr)
                 return 2
+            if err:
+                print(f"::warning::{err}")
             if latest is not None:
-                mins[comp] = max_ver(mins.get(comp), latest)  # type: ignore[assignment]
+                published[comp] = latest
 
     for comp, raw in (
         ("sdk", args.sdk_min),
@@ -350,20 +395,21 @@ def main() -> int:
             if parsed is None:
                 ap.error(f"invalid --{comp}-min semver: {raw}")
             mins[comp] = parsed
+            published.pop(comp, None)
 
-    errs: list[str] = []
-    if args.readme:
-        errs.extend(scan_file(Path(args.readme), mins))
-    if args.notes:
-        errs.extend(scan_file(Path(args.notes), mins))
-
+    paths = [Path(p) for p in (args.readme, args.notes) if p]
+    errs, warnings = check_files(paths, mins, published, args.release_gate)
+    for w in warnings:
+        print(f"::warning::STALE_VERSION: {w}")
     if errs:
         for e in errs:
             print(f"STALE_VERSION: {e}", file=sys.stderr)
         return 1
 
+    if args.release_gate:
+        mins = {comp: max_ver(mins.get(comp), published.get(comp)) for comp in {*mins, *published}}  # type: ignore[misc]
     summary = " ".join(f"{k}>={fmt_ver(v)}" for k, v in sorted(mins.items()))
-    print(f"VERSION_FRESHNESS_OK {summary}")
+    print(f"VERSION_FRESHNESS_OK warnings={len(warnings)} {summary}")
     return 0
 
 
