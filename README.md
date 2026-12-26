@@ -84,10 +84,40 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 ### A Recorded Device in Place of the Real One
 
-Record what your own program and its device say to each other. The program connects to `127.0.0.1:9200` instead of the device; every byte passes on unchanged:
+The commands below call `pl-cli` by its name. In each terminal, first go to the folder of the five-minute start and put its `bin` folder on the `PATH`. On Linux and macOS:
 
 ```bash
-pl-cli record session.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
+export PATH="$PWD/pl-sdk/bin:$PATH"
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:PATH = "$PWD\pl-sdk\bin;$env:PATH"
+```
+
+Then record what your own program and its device say to each other. `192.0.2.10:9100` stands for the address of your device. The program connects to `127.0.0.1:9200` instead of the device; every byte passes on unchanged:
+
+```bash
+pl-cli record device.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
+```
+
+Without a device, start the simulated label printer in a second terminal, where it runs for two minutes:
+
+```bash
+pl-cli simulate 9100 120000 127.0.0.1
+```
+
+Record that one instead:
+
+```bash
+pl-cli record device.jsonl tcp:127.0.0.1:9100 --proxy --tcp 127.0.0.1:9200
+```
+
+In a third terminal, `pl-cli send` can take the part of your program, here and below:
+
+```bash
+pl-cli send tcp:127.0.0.1:9200 "@ID?"
 ```
 
 The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
@@ -95,7 +125,7 @@ The proxy does not tell the device that the program has only finished sending (a
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
 ```bash
-pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop
 ```
 
 A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. What a program sends after the last reply of the recording is not checked, so an extra request at the end is not reported.
@@ -103,8 +133,10 @@ A connected program that sends nothing more, or takes nothing more of a reply, f
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 
 ```bash
-pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
 ```
+
+With `pl-cli send` as the program, the first call prints an empty line, and the next one prints the answer.
 
 Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop`, a terminal does not tell the device who has opened it, so a client that connects at the very moment when the one before it breaks off in the middle of a conversation can be taken for that one, and has to ask again.
 
