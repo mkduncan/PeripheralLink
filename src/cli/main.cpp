@@ -1870,16 +1870,14 @@ int main(int argc, char** argv) {
                 print_result(err, opt.json_output, "ERROR: " + msg);
                 return 1;
             }
-            /* The session takes the pause that --timeout cuts short for the end of the reply, and a system timer can end it up to 16 ms early. */
-            const bool cut = res->hit_hard_cap || wall_ms + 16 >= limit_ms;
-            if (cut && !opt.json_output) {
+            if (res->hit_hard_cap && !opt.json_output) {
                 std::cerr << "WARNING: the reply was still coming, or had only just ended, after " << wall_ms << " ms; it can be incomplete.\n";
             }
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
             if (rv.is_named) out["device"] = rv.name;
             out["reply"] = res->reply;
-            out["termination"] = termination_name(cut ? pl::ReplyTermination::HardCap : res->termination);
+            out["termination"] = termination_name(res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
             print_result(out, opt.json_output, res->reply);

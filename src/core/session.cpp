@@ -210,7 +210,8 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         if (!r) {
             if (r.error().code == ErrorCode::Timeout) {
                 if (got_any) {
-                    /* Idle gap reached: reply complete! */
+                    /* Idle gap reached: reply complete, unless the hard cap has cut the pause short. */
+                    hit_cap = slice_ms < idle_gap;
                     break;
                 }
                 if (std::chrono::steady_clock::now() >= first_byte_end) {
