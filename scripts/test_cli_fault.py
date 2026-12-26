@@ -102,6 +102,7 @@ def _run_two_step_and_one_shot(
     extra_args: list[str],
     check_fn,
     timeout_ms: str | None = None,
+    replies: bool = True,
 ) -> None:
     # Two-step mode
     state_file.unlink(missing_ok=True)
@@ -115,9 +116,10 @@ def _run_two_step_and_one_shot(
     op_args += ["send", uri, command]
     r_op = run_cli(cli, op_args)
     assert_no_not_implemented(r_op, f"{scenario} 2-step")
-    assert r_op.returncode == 0, f"[{scenario} 2-step op] rc={r_op.returncode} out={r_op.stdout} err={r_op.stderr}"
+    assert r_op.returncode == (0 if replies else 1), f"[{scenario} 2-step op] rc={r_op.returncode} out={r_op.stdout} err={r_op.stderr}"
     j_op = json.loads(r_op.stdout)
-    assert j_op["ok"] is True, j_op
+    assert j_op["ok"] is replies, j_op
+    assert replies or j_op["error_code"] == "TIMEOUT", j_op
     check_fn(j_op, f"{scenario} 2-step")
 
     r_clr = run_cli(cli, ["--json", "--fault-state", str(state_file), "fault", "clear"])
@@ -249,7 +251,7 @@ def main() -> int:
 
         _run_two_step_and_one_shot(
             cli, state_file, "accept_never_reply", tcp_uri, "@ID?",
-            ["--target-transport", "tcp"], check_no_reply, timeout_ms="400",
+            ["--target-transport", "tcp"], check_no_reply, timeout_ms="400", replies=False,
         )
         verified.add("accept_never_reply")
 
