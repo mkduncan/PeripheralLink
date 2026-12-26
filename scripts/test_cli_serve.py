@@ -1098,6 +1098,35 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
 
+def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
+    """With `--loop`, a client that opens the port in the moment in which another one has left gets its own replies at the first try."""
+    import termios
+
+    pairs = [(b"ID?\r\n", b"DEVICE\r\n"), (b"BYE\r\n", b"CLOSED\r\n")]
+    # What the one before sends before it leaves, without reading a reply. One that only opens the port is no client.
+    before = [b"", b"I", b"ID?\r", b"ID?\r\n", b"WHO?\r\n", b"ID?\r\nID?\r\n", b"ID?\r\nBYE\r\n"]
+    rec = tmp / "loop-right-after.jsonl"
+    write_verified_pairs_recording(rec, pairs)
+    wrong = []
+    for said in before:
+        for wait_s in (0.0, 0.0005, 0.02):  # the device has read it, or has even answered it, before the next one comes
+            with LoopServer(cli_exe, rec, "pty") as server:
+                for n in range(20):
+                    left = FaultClient(server.ready)
+                    if said:
+                        os.write(left.fd, said)
+                    time.sleep(wait_s)
+                    left.close()
+                    client = FaultClient(server.ready)
+                    termios.tcflush(client.fd, termios.TCIFLUSH)  # as serial libraries do: what waits there is not for this client
+                    got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
+                    client.close()
+                    if got != [reply for _, reply in pairs]:
+                        wrong.append((said, wait_s, n, got))
+                        break
+    assert not wrong, wrong
+
+
 # A client that goes on for three times the limit, with pauses of a tenth of it.
 SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES = 1500, 0.15, 32
 
@@ -1261,6 +1290,9 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         finally:
             client.close()
 
+    # Over UDP nothing tells that a client has left, and on macOS nothing that a terminal's port was closed in between.
+    tries_after_another = 10 if transport == "udp" or (transport == "pty" and sys.platform == "darwin") else 1
+
     # One client after another, without a pause between them. Nobody reads what the server prints meanwhile, and
     # twenty results are more than a pipe holds on Windows: the device must go on answering all the same.
     with LoopServer(cli_exe, rec, transport, "--count", str(LOOP_CLIENTS)) as server:
@@ -1298,8 +1330,8 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         wrong.close()
         assert failed["ok"] is False and failed["client"] == 1 and failed["mismatch_exchange"] == 2, (transport, failed)
         session(server, count=1)
-        # Over UDP nothing tells that a client has left: it gives way once it has been quiet for a second.
-        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=10)
+        # Over UDP a client gives way once it has been quiet for a second.
+        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=tries_after_another)
         rc, lines, summary = server.finish()
         assert rc == 3 and summary["ok"] is False, (transport, rc, summary)
         assert [(l["client"], l["ok"]) for l in lines] == [(2, False), (3, True)], (transport, lines)
@@ -1313,7 +1345,7 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         assert unlucky.ask(pairs[0][0], 1, wait_s=5.0 if transport == "tcp" else 0.3) == [], transport
         assert unlucky.lost is (transport == "tcp"), transport
         unlucky.close()
-        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=10)
+        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=tries_after_another)
         rc, lines, summary = server.finish()
         assert rc == 0 and summary["faults_shown"] == 1, (transport, rc, summary)
         assert [(l["client"], l["complete"], len(l["fault_activations"])) for l in lines] == [(1, False, 1), (2, True, 0)], (transport, lines)
@@ -1493,6 +1525,8 @@ def main() -> int:
         if os.name == "posix":
             test_terminal_clients_at_once(cli_exe, tmp)
             test_terminal_reply_read_slowly(cli_exe, tmp)
+            if sys.platform == "linux":
+                test_terminal_client_right_after_another(cli_exe, tmp)
             test_pty_happy_and_slow_final_reply(cli_exe, rec_path, pairs, final_delay_s=0.0)
             test_pty_happy_and_slow_final_reply(cli_exe, nonsim_rec, nonsim_pairs, final_delay_s=2.1)
             test_pty_stalled_client_timeout(cli_exe, tmp)

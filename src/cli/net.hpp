@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -29,6 +30,9 @@
 #include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 #endif
 
 namespace pl::cli {
@@ -316,6 +320,107 @@ public:
 private:
     [[maybe_unused]] std::string port_path_;
     [[maybe_unused]] std::optional<Clock::time_point> not_raw_since_;
+};
+
+/*
+ * Counts the visits of a pseudo terminal's port on Linux: one lasts from when a program opens the port until nobody has it
+ * open any more. The terminal itself tells only that nobody has it open now, so a client that left and one that came in
+ * the same moment look like one. Elsewhere, and if the system refuses to watch the port, there are no visits.
+ */
+class PortWatch {
+public:
+    explicit PortWatch([[maybe_unused]] std::string port_path) {
+#ifdef __linux__
+        port_path_ = std::move(port_path);
+        reports_ = Socket{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
+        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE)) reports_.close();
+#endif
+    }
+
+    /* How many visits have begun, and how many have ended. */
+    [[nodiscard]] uint64_t begun() const noexcept { return begun_; }
+    [[nodiscard]] uint64_t ended() const noexcept { return ended_; }
+
+    /* Waits for the terminal, or for somebody who opens or closes its port. Returns what poll() says about the terminal. */
+    int wait(struct pollfd& terminal, int wait_ms) {
+        struct pollfd both[2] = {terminal, {reports_, POLLIN, 0}};
+        const int r = ::poll(both, reports_.is_open() ? 2 : 1, wait_ms);
+        if (r <= 0) return r;
+        terminal.revents = both[0].revents;
+        look(terminal.fd);
+        return terminal.revents != 0 ? 1 : 0;
+    }
+
+    /* To be called after something was read: whoever sent it had opened the port before. */
+    void look([[maybe_unused]] socket_t master, [[maybe_unused]] bool some_not_reported = false) {
+#ifdef __linux__
+        for (int tries = 0; reports_.is_open(); ++tries) {
+            (void)read_reports();
+            struct pollfd terminal{master, 0, 0};
+            const bool open = ::poll(&terminal, 1, 0) == 0;
+            if (read_reports()) continue;
+            if (open == (open_ > 0)) return;
+            if (!open) { // two who closed it in a row are reported as one
+                open_ = 0;
+                ended_ = begun_;
+                return;
+            }
+            // Linux reports that the port is closed just before it is, and that it is open just after.
+            if (tries < 40) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                continue;
+            }
+            open_ = 1; // two who opened it in a row are reported as one
+            if (some_not_reported || begun_ == 0) ++begun_;
+            ended_ = begun_ - 1u;
+        }
+#endif
+    }
+
+    /* What the device itself opens and closes in act() is no visit. It has to open the port only for reading. */
+    void not_a_visit([[maybe_unused]] socket_t master, auto&& act) {
+#ifdef __linux__
+        look(master);
+        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE);
+        act();
+        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE);
+        look(master, true);
+#else
+        act();
+#endif
+    }
+
+private:
+#ifdef __linux__
+    bool report(uint32_t what) { return ::inotify_add_watch(reports_, port_path_.c_str(), what) >= 0; }
+
+    bool read_reports() {
+        alignas(struct inotify_event) char buf[4096];
+        bool any = false;
+        for (ssize_t n; (n = ::read(reports_, buf, sizeof(buf))) > 0;) {
+            for (ssize_t at = 0; at < n;) {
+                const auto* event = reinterpret_cast<const struct inotify_event*>(buf + at);
+                at += static_cast<ssize_t>(sizeof(*event) + event->len);
+                if (event->mask & IN_OPEN) {
+                    if (open_++ == 0) ++begun_;
+                } else if ((event->mask & IN_CLOSE) && open_ > 0) {
+                    if (--open_ == 0) ended_ = begun_;
+                } else if (event->mask & IN_CLOSE_WRITE) {
+                    ended_ = ++begun_; // that it had opened the port was not reported
+                }
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    std::string port_path_;
+    int open_{0}; // how often it is open now
+#endif
+
+    Socket reports_;
+    uint64_t begun_{0};
+    uint64_t ended_{0};
 };
 #endif
 

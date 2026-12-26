@@ -3598,36 +3598,110 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: " + open_error);
             return 1;
         }
+        PortWatch port_watch{slave_path};
         emit_ready("pty", slave_path, 0);
 
         RawPort raw_port{slave_path};
+        uint64_t visit = 0; // that of the client being served, or served last
+        const auto next_is_here = [&]() { return opt.loop && port_watch.begun() > visit; };
         bool unread_replies = false;
         // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
         const auto forget_unread_replies = [&]() {
             if (!opt.loop || !std::exchange(unread_replies, false)) return;
 #ifdef __linux__
-            // Also what the terminal has not taken over yet. Elsewhere this would drop what the next client has already sent.
-            (void)::tcflush(mfd, TCOFLUSH);
+            // Also what the terminal has not taken over yet. A next client that already waits would see the end of the
+            // connection for a moment. Elsewhere this would drop what it has already sent.
+            if (!next_is_here()) (void)::tcflush(mfd, TCOFLUSH);
 #endif
-            if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
-                drop_unread(slave);
-                ::close(slave);
+            port_watch.not_a_visit(mfd, [&] {
+                if (const int slave = ::open(slave_path.c_str(), O_RDONLY | O_NOCTTY | O_NONBLOCK); slave >= 0) {
+                    drop_unread(slave);
+                    ::close(slave);
+                }
+            });
+        };
+        // With --loop, what the terminal hands over in one piece can come from a client that has left and from the next one.
+        std::vector<uint8_t> arrived;      // from the client being served, or from the next one if none is
+        std::vector<uint8_t> next_arrived; // from the one after it, which has then taken over
+        const auto read_all = [&]() -> bool {
+            auto& into = next_arrived.empty() ? arrived : next_arrived;
+            const size_t before = into.size();
+            uint8_t buf[256];
+            // More than a terminal holds, so a client that never stops sending does not keep the device here.
+            for (int i = 0; i < 256; ++i) {
+                const ssize_t n = ::read(mfd, buf, sizeof(buf));
+                if (n <= 0) break;
+                into.insert(into.end(), buf, buf + n);
             }
+            port_watch.look(mfd);
+            return into.size() > before;
+        };
+        /*
+         * What a client has sent can come a moment after the news that it has left, and the next one speaks a moment after
+         * it has come. So this reads until nothing has come for 20 ms. False if nothing came at all.
+         */
+        const auto read_what_is_on_its_way = [&]() -> bool {
+            constexpr size_t kMost = 65536;
+            bool any = false;
+            for (int i = 0; i < 20 && arrived.size() < kMost; ++i) {
+                struct pollfd pfd{mfd, POLLIN, 0};
+                const int r = ::poll(&pfd, 1, 1);
+                if (r > 0 && (pfd.revents & POLLIN) && read_all()) {
+                    any = true;
+                    i = 0;
+                } else if (r > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            return any;
+        };
+        const auto begins_recording = [&](std::span<const uint8_t> data) {
+            for (const auto& ex : exchanges) {
+                const size_t n = std::min(data.size(), ex.request.size());
+                if (!std::equal(ex.request.begin(), ex.request.begin() + static_cast<ptrdiff_t>(n), data.begin())) return false;
+                data = data.subspan(n);
+            }
+            return data.empty();
+        };
+        /* Finds where the next client begins: with the first request of the recording. False if nothing shows it. */
+        const auto split_off_next = [&](size_t from) -> bool {
+            const std::span<const uint8_t> all(arrived);
+            for (size_t i = from; i < all.size() && (i == 0 || all.size() - i >= exchanges.front().request.size()); ++i) {
+                if (!begins_recording(all.subspan(i))) continue;
+                next_arrived.assign(arrived.begin() + static_cast<ptrdiff_t>(i), arrived.end());
+                arrived.resize(i);
+                return true;
+            }
+            return false;
+        };
+        /* Something has arrived, and nobody is served: from which visit is it? */
+        const auto begin_client = [&]() {
+            if (port_watch.begun() > visit + 1u) {
+                (void)read_what_is_on_its_way();
+                // If it can all be from one client, that is the one that is still there and waits for its reply.
+                if (begins_recording(arrived)) visit = port_watch.begun() - 1u;
+                else (void)split_off_next(1);
+            }
+            if (port_watch.begun() > visit) ++visit;
         };
         // Neither must the requests that it sent and that were not answered.
         const auto forget_unanswered_requests = [&]() {
-            uint8_t ignored[256];
-            // More than a terminal holds, so a client that never stops sending does not keep the device here.
-            for (int i = 0; opt.loop && i < 256 && ::read(mfd, ignored, sizeof(ignored)) > 0; ++i) {}
+            if (!opt.loop) return;
+            (void)read_all();
+            if (next_arrived.empty() && next_is_here()) (void)split_off_next(0);
+            arrived.clear();
         };
         return serve_clients(slave_path, [&](bool last) -> int {
+            if (!next_arrived.empty()) arrived = std::exchange(next_arrived, {});
             // Keep the PTY master open until the client closes the slave (or the session deadline
             // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
             // With --loop it stays open for the next client anyway.
             // Returns what the client sends instead; after a fault that is ignored.
             bool closed = false;
             const auto wait_for_close = [&]() {
-                std::vector<uint8_t> more;
+                std::vector<uint8_t> more = std::exchange(arrived, {});
+                if (!more.empty() && !faults.shown()) return more;
+                more.clear();
                 while (remaining_ms() > 0) {
                     struct pollfd pfd{mfd, POLLIN, 0};
                     const int r = ::poll(&pfd, 1, std::min(remaining_ms(), 100));
@@ -3650,15 +3724,44 @@ int main(int argc, char** argv) {
             const int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
                     while (!stop_requested()) {
-                        // With --loop the next client may come at any time. Nothing tells when it opens the port, only its first bytes do.
+                        // With --loop the next client may come at any time. Only its first bytes tell that it asks something.
                         const bool nobody_yet = !client_here;
+                        if (!arrived.empty()) {
+                            if (nobody_yet) {
+                                if (next_is_here()) forget_unread_replies();
+                                begin_client();
+                                renew_deadline();
+                            }
+                            const size_t n = std::min(max_len, arrived.size());
+                            std::copy_n(arrived.begin(), n, buf);
+                            arrived.erase(arrived.begin(), arrived.begin() + static_cast<ptrdiff_t>(n));
+                            client_here = true;
+                            unread_replies = true;
+                            return static_cast<int>(n);
+                        }
+                        if (!next_arrived.empty()) {
+                            forget_unread_replies();
+                            return 0;
+                        }
                         (void)raw_port.look(mfd);
                         int slice_ms = wait_slice_ms(opt.loop && nobody_yet ? Clock::time_point::max() : until);
                         // Only a look tells that a client has opened the port.
                         if (RawPort::kOpeningResetsMode && nobody_yet) slice_ms = std::min(slice_ms, 5);
                         struct pollfd pfd{mfd, POLLIN, 0};
-                        const int r = ::poll(&pfd, 1, slice_ms);
+                        const int r = port_watch.wait(pfd, slice_ms);
                         if (r < 0 && errno != EINTR) return -1;
+                        if (opt.loop) {
+                            const uint64_t ended = port_watch.ended();
+                            bool more = r > 0 && (pfd.revents & POLLIN) && read_all();
+                            if (next_is_here()) {
+                                forget_unread_replies();
+                                if (!nobody_yet || (!more && ended > visit)) more = read_what_is_on_its_way() || more;
+                                if (more && !nobody_yet) (void)split_off_next(0);
+                                if (!more && !nobody_yet) return 0;
+                                if (!more) visit = std::max(visit, ended); // those came and went without a word
+                            }
+                            if (more) continue;
+                        }
                         if (r > 0 && (pfd.revents & POLLIN)) {
                             const ssize_t n = ::read(mfd, buf, max_len);
                             if (n > 0) {
@@ -3687,15 +3790,16 @@ int main(int argc, char** argv) {
                 [&](const uint8_t* data, size_t len) -> bool {
                     size_t off = 0;
                     bool client_left = false;
-                    while (off < len) {
+                    while (off < len && !client_left) {
                         if (remaining_ms() <= 0) {
                             write_timed_out = true;
                             break;
                         }
                         struct pollfd pfd{mfd, POLLOUT, 0};
-                        const int r = ::poll(&pfd, 1, wait_slice_ms(deadline_end));
+                        const int r = port_watch.wait(pfd, wait_slice_ms(deadline_end));
                         if (r < 0 && errno != EINTR) break;
-                        if (r <= 0) continue;
+                        client_left = next_is_here();
+                        if (r <= 0 || client_left) continue;
                         if (!(pfd.revents & POLLOUT)) {
                             client_left = true;
                             break;
@@ -3720,8 +3824,8 @@ int main(int argc, char** argv) {
                 },
                 [&](int wait_ms) {
                     struct pollfd pfd{mfd, POLLHUP, 0};
-                    const int r = ::poll(&pfd, 1, wait_ms);
-                    if (r > 0 && client_here && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                    const int r = port_watch.wait(pfd, wait_ms);
+                    if (client_here && (next_is_here() || (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))))) {
                         forget_unanswered_requests();
                         forget_unread_replies();
                         return true;
