@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Changed behaviour
+- **`pl-cli send` waits for a reply as long as `--timeout` says, over every transport (`src/cli/main.cpp`, `scripts/test_cli_send.py`):** over a stream (TCP, serial, USB, a plugin) it gave up when no byte had come within 200 ms, printed an empty line, and exited with `0`, so the reply of a slower device was missed. It now waits for the whole `--timeout` (2 seconds by default), as it does over UDP, and if nothing comes it exits with `1` and names the limit (`TIMEOUT` under `--json`). If a device does not answer a command, add `--no-reply`: over a stream, where it had no effect before, `send` then ends 0.2 seconds after it has sent the command. `--timeout` also takes the place of the profile's limit for a whole reply (1.5 seconds in the default profile), and if a device is still sending when it ends, a warning on stderr says that the reply can be incomplete. The defaults of the library (`DeviceSession`) are unchanged.
+
 ### Changed
 - **`README.md`:** The section on recorded devices says how `pl-cli` is found after the five-minute start and which address is that of your own device, can be tried without a device, and no longer overwrites the `session.jsonl` of the five-minute start.
 - **A draft that changes the terminal code is tested on macOS (`.github/workflows/macos-terminal.yml`, `scripts/changes_terminal_code.py`):** if a draft pull request changes the terminal code for Linux and macOS, or its tests, the serve, proxy, and replay tests run on one macOS machine. Until now they first ran there when the draft was marked ready. Other drafts do not start a macOS machine.

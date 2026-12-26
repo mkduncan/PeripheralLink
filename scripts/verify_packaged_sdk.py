@@ -41,6 +41,7 @@ import zipfile
 from pathlib import Path
 
 import test_cli_record_proxy
+import test_cli_send
 import test_cli_serve
 
 REQUIRED_PROFILES = (
@@ -279,7 +280,8 @@ def _verify_packaged_faults_23(cli_path: Path, extract_dir: Path) -> list[str]:
                 op_args += ["--timeout", timeout_ms]
             op_args += ["send", tcp_uri, "@ID?"]
             ro, jo, e = _check_json_ok(op_args, f"{sc} 2-step op")
-            if e or ro is None or ro.returncode != 0 or jo is None or jo.get("ok") is not True:
+            replies = sc != "accept_never_reply"
+            if e or ro is None or ro.returncode != (0 if replies else 1) or jo is None or jo.get("ok") is not replies:
                 return e or f"[{sc} 2-step op] failed rc={ro.returncode if ro else 'none'} out={jo!r}"
             ce = check_fn(jo, f"{sc} 2-step")
             if ce:
@@ -801,8 +803,9 @@ def _verify_packaged_rfc2217_record_replay(
                 subnegs = stats["com_port_subnegs"]
             if subnegs < 4:
                 return [f"packaged RFC 2217 expected >=4 COM-PORT subnegotiations, got {subnegs}"], subnegs
+            test_cli_send.check_plugin(str(cli_path), str(plugin_lib))
             return [], subnegs
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, json.JSONDecodeError) as exc:
             return [f"packaged RFC 2217 check exception: {exc}"], 0
         finally:
             stop_ev.set()
@@ -1732,6 +1735,10 @@ def verify_archive(
         if errs:
             return False, errs
 
+        errs.extend(_verify_packaged_send(cli_path, platform))
+        if errs:
+            return False, errs
+
         # 15. Packaged plugin author's kit (new_provider.py -> build against unpacked SDK -> load -> verify -> planted violation fails)
         kit_errs, kit_passed = _verify_packaged_plugin_kit(cli_path, extract_dir, platform)
         errs.extend(kit_errs)
@@ -1979,6 +1986,8 @@ def verify_tools_archive(
         errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
         if not errs:
             errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
+        if not errs:
+            errs.extend(_verify_packaged_send(cli_path, platform))
         if errs:
             return False, errs
 
@@ -2516,6 +2525,19 @@ def _verify_packaged_serve_loop_and_proxy(cli_path: Path, platform: str) -> list
     print(
         f"PACKAGED_RECORD_PROXY_OK platform={platform} transports={','.join(transports)} "
         f"requests={test_cli_record_proxy.REQUESTS} unchanged=true served_same_program=true",
+        flush=True,
+    )
+    return []
+
+
+def _verify_packaged_send(cli_path: Path, platform: str) -> list[str]:
+    try:
+        transports = test_cli_send.check_builtin(str(cli_path))
+    except (AssertionError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        return [f"packaged send: {exc!r}"]
+    print(
+        f"PACKAGED_SEND_OK platform={platform} transports={','.join(transports)} "
+        "heard_600ms_of_2000=true missed_600ms_of_300=exit_1 no_reply_at_once=true",
         flush=True,
     )
     return []
