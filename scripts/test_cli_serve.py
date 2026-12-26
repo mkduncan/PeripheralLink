@@ -51,6 +51,8 @@ import threading
 import time
 from pathlib import Path
 
+from clock_limits import lasted_at_least
+
 
 def parse_ndjson_lines(raw: str, expected_count: int | None = None) -> list[dict]:
     lines = raw.splitlines()
@@ -903,7 +905,7 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
         for (request, _), reply in zip(FAULT_PAIRS, corrupted):
             t0 = time.monotonic()
             assert b"".join(c.ask(request, len(reply), wait_s=5.0)) == reply
-            assert time.monotonic() - t0 >= 0.28, transport
+            assert lasted_at_least(t0, time.monotonic(), 0.3), transport
 
     run(["--fault", "delayed_completion", "--fault", "byte_corruption", "--delay-ms", "300"], late,
         complete=True, served=3, shown=["delayed_completion", "byte_corruption"] * 3)
@@ -1116,10 +1118,10 @@ def test_late_replies_and_the_limit(cli_exe: str, tmp: Path, transport: str) -> 
             client = FaultClient(server.ready)
             began = time.monotonic()
             got = b"".join(client.ask(question, len(wanted), wait_s=3.0))
-            took = time.monotonic() - began
+            ended = time.monotonic()
             client.close()
             rc, lines, _ = server.finish()
-        assert got == wanted and took >= delay_ms * times / 1000 - 0.05, (case, got, took, client.ended, rc, lines)
+        assert got == wanted and lasted_at_least(began, ended, delay_ms * times / 1000), (case, got, ended - began, client.ended, rc, lines)
         assert rc == 0 and lines[0]["complete"] is True and len(lines[0]["fault_activations"]) == times, (case, rc, lines)
 
     where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
@@ -1160,7 +1162,7 @@ def test_request_in_pieces(cli_exe: str, tmp: Path, transport: str) -> None:
         for n in range(pieces - 1):
             send(steady, request[n * size:(n + 1) * size])
             time.sleep(gap_s)
-        assert time.monotonic() - began >= 3 * timeout_ms / 1000
+        assert lasted_at_least(began, time.monotonic(), 3 * timeout_ms / 1000)
         ask_all(steady, request[(pieces - 1) * size:])
         steady.close()
         quick = FaultClient(server.ready)
@@ -1229,7 +1231,7 @@ def test_terminal_reply_read_slowly(cli_exe: str, tmp: Path) -> None:
             got += piece
             time.sleep(SLOW_GAP_S)
         assert bytes(got) == long_reply, (len(got), len(long_reply))
-        assert time.monotonic() - began >= 3 * SLOW_TIMEOUT_MS / 1000
+        assert lasted_at_least(began, time.monotonic(), 3 * SLOW_TIMEOUT_MS / 1000)
         assert b"".join(slow.ask(b"BYE", 2, wait_s=5.0)) == b"ok"
         slow.close()
         rc, lines, summary = server.finish()

@@ -42,6 +42,7 @@ if os.name == "posix":
     import fcntl
     import termios
 
+from clock_limits import lasted_at_least
 from test_cli_serve import LoopServer, _configure_raw_pty, parse_ndjson_lines, write_verified_pairs_recording
 
 REQUESTS = 1000
@@ -499,8 +500,9 @@ def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
             began = time.monotonic()
             threading.Thread(target=send_until_closed, args=(channel, bytes(48 * 1024 * 1024)), daemon=True).start()
             rc, done = proxy.finish()
-            took = time.monotonic() - began
-        assert rc == 1 and done["ended_by"] == "idle" and 2.5 <= took < 2.5 + 5, (rc, done, took)
+            ended = time.monotonic()
+        assert rc == 1 and done["ended_by"] == "idle", (rc, done)
+        assert lasted_at_least(began, ended, 2.5) and ended - began < 2.5 + 5, (ended - began, done)
         assert done["error"].startswith("The device did not read the program's data for 2500 ms (--idle-timeout-ms)"), done
     finally:
         over.set()
@@ -985,7 +987,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 before = said
         assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
         assert expected.says in done.get("error", "") + done.get("warning", ""), done
-        assert now - began >= expected.after and now - last_step < expected.after + 10, (now - began, now - last_step, done)
+        assert lasted_at_least(began, now, expected.after) and now - last_step < expected.after + 10, (now - began, now - last_step, done)
         entries = recorded(rec)
         tx, rx = (b"".join(p for d, p in entries if d == n) for n in (0, 1))
         assert SAID.startswith(rx) and len(rx) >= before, f"{len(rx)} of the {before} bytes that the device had sent are recorded, {done}"
