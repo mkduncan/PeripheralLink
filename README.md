@@ -90,11 +90,15 @@ Record what your own program and its device say to each other. The program conne
 pl-cli record session.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
 ```
 
+The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it.
+
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
 ```bash
 pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop
 ```
+
+A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes.
 
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 

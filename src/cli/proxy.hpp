@@ -343,7 +343,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     bool enough = false; // one side has left, and what the device says is no longer waited for
     bool device_still_sends = false;
     auto last_moved = Clock::now();
-    auto rest_since = last_moved; // when a side left, or when the device last took data
+    auto rest_since = last_moved; // when a side left, or when the device last took data or had none to take
     auto looked_at_device = last_moved;
     const auto something_moved = [&]() {
         moved = true;
@@ -419,15 +419,21 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         }
         if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
 
-        if (program_open && device_listens && to_device.bytes < kMaxQueued) {
+        // As long as the device takes data, a full queue holds the program back: it must not believe that a slow device has
+        // it all. A device that has taken nothing for the whole time may never do so again, and only reading on tells
+        // that the program has left.
+        const bool has_room = to_device.bytes < kMaxQueued;
+        if (program_open && device_listens && (has_room || waited >= timeout)) {
             const bool wait = all_sent && next == Next::Program;
             const ReadResult r = program.read(buf, wait ? static_cast<int>(kWaitMs) : 0);
             if (r.state == ReadResult::Data) {
+                if (to_device.parts.empty()) rest_since = Clock::now();
                 log.add(RecordDirection::Tx, std::span(buf).first(r.size));
                 to_device.push(std::span(buf).first(r.size));
                 next = Next::DeviceReply;
                 last_was_device = false;
-                something_moved();
+                if (has_room) something_moved();
+                else moved = true; // for --idle-timeout-ms the session stands still
             } else if (r.state == ReadResult::Closed) {
                 program_open = false;
                 something_moved();

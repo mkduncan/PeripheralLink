@@ -25,6 +25,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <cstdlib>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
@@ -235,6 +236,20 @@ inline void make_raw(struct termios& tio) {
     tio.c_cc[VTIME] = 0;
 }
 
+/*
+ * Drops what a terminal's program has not read. Linux does not do that in one step: for a moment even an empty terminal
+ * looks readable to a program that already waits for its reply, which then finds nothing. So an empty one is left alone.
+ */
+inline void drop_unread(int port) {
+#ifdef __linux__
+    struct termios tio{};
+    int unread = 0;
+    // In canonical mode the system counts only complete lines.
+    if (::tcgetattr(port, &tio) == 0 && !(tio.c_lflag & ICANON) && ::ioctl(port, FIONREAD, &unread) == 0 && unread == 0) return;
+#endif
+    (void)::tcflush(port, TCIFLUSH);
+}
+
 /* Opens the non-blocking master side of a raw pseudo terminal, and names the port that a program opens. */
 [[nodiscard]] inline Socket open_pty(std::string& port_path, std::string& error) {
     Socket master{::posix_openpt(O_RDWR | O_NOCTTY)};
@@ -347,7 +362,8 @@ inline void reset_on_close(socket_t s) {
 
 enum class Sent { All, TimedOut, Failed };
 
-[[nodiscard]] inline Sent send_all(socket_t s, const uint8_t* data, size_t size, Clock::time_point until) {
+/* Sends everything. Whenever the other side has taken more, progressed() gives the new time limit. */
+[[nodiscard]] inline Sent send_all(socket_t s, const uint8_t* data, size_t size, Clock::time_point until, auto&& progressed) {
 #ifdef MSG_NOSIGNAL
     constexpr int kFlags = MSG_NOSIGNAL;
 #else
@@ -359,6 +375,7 @@ enum class Sent { All, TimedOut, Failed };
         const auto n = ::send(s, reinterpret_cast<const char*>(data + off), static_cast<int>(std::min<size_t>(size - off, 65536u)), kFlags);
         if (n > 0) {
             off += static_cast<size_t>(n);
+            until = progressed();
         } else if (n == 0 || !try_again(socket_error())) {
             return Sent::Failed;
         }
