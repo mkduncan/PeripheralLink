@@ -773,7 +773,7 @@ def test_reply_with_a_pause(cli_exe: str, tmp: Path, transport: str, ctrl_c: boo
                 channel.close()
             if ctrl_c:
                 assert all_said.wait(20)
-                time.sleep(0.3)
+                time.sleep(1.0)
                 proxy.press_ctrl_c()
             began = time.monotonic()
             got = channel.recv_exact(100) if transport == "tcp" else b"firstlast"

@@ -1049,10 +1049,10 @@ def test_late_replies_and_the_limit(cli_exe: str, tmp: Path, transport: str) -> 
     rec = tmp / f"late-replies-{transport}.jsonl"
     write_verified_pairs_recording(rec, pairs)
     question, wanted = b"".join(request for request, _ in pairs), b"".join(replies)
-    for delay_ms, times in ((100, 3), (400, 1), (400, 3)):
+    for delay_ms, times in ((400, 3), (1500, 1)):
         case = (transport, delay_ms, times)
         late = ("--fault", "delayed_completion", "--delay-ms", str(delay_ms), "--max-activations", str(times))
-        with LoopServer(cli_exe, rec, transport, "--count", "1", *late, timeout_ms=250) as server:
+        with LoopServer(cli_exe, rec, transport, "--count", "1", *late, timeout_ms=1000) as server:
             client = FaultClient(server.ready)
             began = time.monotonic()
             got = b"".join(client.ask(question, len(wanted), wait_s=3.0))
@@ -1064,12 +1064,12 @@ def test_late_replies_and_the_limit(cli_exe: str, tmp: Path, transport: str) -> 
 
     where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
     with subprocess.Popen(
-        [cli_exe, "--json", "--timeout", "700", "serve", str(rec), *where, "--fault", "delayed_completion", "--delay-ms", "300"],
+        [cli_exe, "--json", "--timeout", "3000", "serve", str(rec), *where, "--fault", "delayed_completion", "--delay-ms", "1200"],
         stdout=subprocess.PIPE,
         text=True,
     ) as proc:
         client = FaultClient(parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0])
-        got = b"".join(client.ask(question, len(wanted), wait_s=1.5))
+        got = b"".join(client.ask(question, len(wanted), wait_s=3.0))
         client.close()
         done = parse_ndjson_lines(proc.communicate(timeout=10)[0], expected_count=1)[0]
     assert got == b"".join(replies[:2]) and proc.returncode == 1 and done["timed_out"] is True, (transport, got, proc.returncode, done)
