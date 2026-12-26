@@ -16,7 +16,9 @@ here are plain Python sockets and terminals; neither knows of the proxy.
 5. Wrong options, and a session without traffic, fail and leave no file.
 6. A side that leaves, stops reading, or answers late: what it sent before
    still arrives, and what the other side did not get is reported.
-7. Every state of the program with every state of the device: who ends the
+7. The device is told that the program has only finished sending, once it has
+   all that was sent before.
+8. Every state of the program with every state of the device: who ends the
    recording and when, and what it then holds.
 """
 from __future__ import annotations
@@ -594,12 +596,16 @@ def test_device_that_talks_by_itself(cli_exe: str, tmp: Path, transport: str, ha
     said = []
 
     def talk(channel: Channel) -> None:
+        listens = True
         while True:
-            if select.select([channel.sock], [], [], 0.05)[0]:
+            if listens and select.select([channel.sock], [], [], 0.05)[0]:
                 if not (request := channel.recv(100)):
-                    return
+                    listens = False  # nothing more comes, and it talks on all the same
+                    continue
                 said.append(b"got " + request)
             else:
+                if not listens:
+                    time.sleep(0.05)
                 said.append(b"%06d kg\r\n" % len(said))
             channel.send(said[-1])
 
@@ -773,10 +779,38 @@ def test_late_answer(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_answer_after_the_last_byte(cli_exe: str, tmp: Path) -> None:
+    """A device that answers only when it is told that nothing more comes. It is told so after all that came before."""
+    rec = tmp / "told.jsonl"
+    data = random.Random(9).randbytes(3 * 1024 * 1024)
+
+    def digest(channel: Channel) -> None:
+        got = hashlib.sha256()
+        while block := channel.recv(65536):
+            got.update(block)
+        channel.send(got.digest())
+
+    device = Device("tcp", digest)
+    try:
+        with Cli(cli_exe, "--timeout", "4000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(data)
+            channel.sock.shutdown(socket.SHUT_WR)
+            reply = channel.recv_exact(32)
+            assert reply == hashlib.sha256(data).digest(), f"the device answered {reply.hex()!r}"
+            assert channel.recv(1) == b""
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "program" and "warning" not in done, (rc, done)
+        assert recorded(rec) == [(0, data), (1, reply)], done
+    finally:
+        device.close()
+
+
 def test_reply_with_a_pause(cli_exe: str, tmp: Path, transport: str, ctrl_c: bool = False) -> None:
     """The program has asked its last question. The device pauses in the middle of its answer: the recording holds all of it."""
     rec = tmp / f"pause-{transport}-{ctrl_c}.jsonl"
-    all_said = threading.Event()
+    all_said, over = threading.Event(), threading.Event()
 
     def pausing(channel: Channel) -> None:
         assert channel.recv_exact(6) == b"REPORT"
@@ -784,7 +818,7 @@ def test_reply_with_a_pause(cli_exe: str, tmp: Path, transport: str, ctrl_c: boo
         time.sleep(1.5)
         channel.send(b"last")
         all_said.set()
-        channel.recv(1)
+        over.wait(60)  # it does not close, so only its silence tells that this was all
 
     device = Device("tcp", pausing)
     try:
@@ -810,6 +844,7 @@ def test_reply_with_a_pause(cli_exe: str, tmp: Path, transport: str, ctrl_c: boo
         assert rc == 0 and "warning" not in done and took < (5 if ctrl_c else 10), (transport, rc, done, took)
         assert done["ended_by"] == ("ctrl_c" if ctrl_c else "program"), (transport, done)
     finally:
+        over.set()
         device.close()
 
 
@@ -853,6 +888,7 @@ NOBODY_LOST = End("ctrl_c", 1, 0, "bytes or more that the program sent did not r
 CLOSED = End("device")
 UNREAD = End("device", 1, STUCK, "The program did not read the device's data for 1500 ms (--timeout)")
 LEFT = End("program", 0, STUCK)
+LEFT_FIRST = End("program")
 TALKS_ON = End("program", 0, STUCK, "The device was still sending when the recording ended")
 ABANDONED = End("program", 1, STUCK, "The device did not read the program's data for 1500 ms (--timeout)")
 QUIET = End("idle", 0, IDLE)
@@ -876,13 +912,13 @@ SESSIONS = {
     ("only listens", "is silent"): (LEFT, LEFT),
     ("only listens", "talks"): (TALKS_ON, TALKS_ON),
     ("only listens", "does not read"): (ABANDONED, ABANDONED),
-    ("only listens", "answers and closes"): (CLOSED, CLOSED),
-    ("only listens", "sends much and closes"): (CLOSED, CLOSED),
+    ("only listens", "answers and closes"): (LEFT_FIRST, LEFT_FIRST),
+    ("only listens", "sends much and closes"): (LEFT_FIRST, LEFT_FIRST),
     ("leaves", "is silent"): (LEFT, LEFT),
     ("leaves", "talks"): (TALKS_ON, TALKS_ON),
     ("leaves", "does not read"): (ABANDONED, ABANDONED),
-    ("leaves", "answers and closes"): (CLOSED, CLOSED),
-    ("leaves", "sends much and closes"): (CLOSED, CLOSED),
+    ("leaves", "answers and closes"): (LEFT_FIRST, LEFT_FIRST),
+    ("leaves", "sends much and closes"): (LEFT_FIRST, LEFT_FIRST),
 }
 # With a --timeout of 20 seconds: longer than --idle-timeout-ms (1.5 seconds), than the time until Ctrl+C (3 seconds), and than
 # each of these sessions may take.
@@ -891,6 +927,8 @@ PATIENT_SESSIONS = {
     ("does not read", "is silent"): End("idle", 0, STUCK),
     ("does not read", "talks"): NOBODY,
     ("does not read", "sends much and closes"): End("idle", 1, STUCK, "The program did not read the device's data for 1500 ms (--idle-timeout-ms)"),
+    ("only listens", "leaves when told"): LEFT_FIRST,
+    ("leaves", "leaves when told"): LEFT_FIRST,
 }
 # The program's port is a terminal: that has no half-close, and holds far less than a socket.
 TERMINAL_SESSIONS = {
@@ -939,6 +977,9 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
         if device_does.endswith("closes"):
             time.sleep(0.5)  # a program that leaves has left by then
             say(channel, much if device_does == "sends much and closes" else 10)
+        elif device_does == "leaves when told":
+            while channel.recv(100, wait_s=60):
+                pass
         else:
             over.wait(60)
 
@@ -983,7 +1024,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
             except subprocess.TimeoutExpired:
                 raise AssertionError("the recording does not end") from None
             now = time.monotonic()
-            if expected.by == "device":
+            if expected.by == "device" or device_does.endswith("closes"):
                 before = said
         assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
         assert expected.says in done.get("error", "") + done.get("warning", ""), done
@@ -1221,6 +1262,7 @@ def main() -> int:
         test_slow_device_is_not_cut_off(cli_exe, tmp)
         test_device_leaves(cli_exe, tmp)
         test_late_answer(cli_exe, tmp)
+        test_answer_after_the_last_byte(cli_exe, tmp)
         test_reply_with_a_pause(cli_exe, tmp, "tcp", ctrl_c=True)
         for transport in transports:
             if transport != "udp":

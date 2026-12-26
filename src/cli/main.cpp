@@ -2484,7 +2484,7 @@ int main(int argc, char** argv) {
             log.finish_turn();
             // After the device has left, the program has as long to take the rest as the device has when the program leaves first.
             constexpr std::chrono::milliseconds kSecond{1000};
-            const bool device_left = end.by == "device" && end.program_has_all;
+            const bool device_left = !end.device_open && end.program_has_all;
             const auto to_take_the_rest = device_left ? std::max(kSecond, std::chrono::milliseconds(opt.timeout_ms)) : kSecond;
             const size_t sent_too_late = end.by == "program" ? 0 : program->finish(to_take_the_rest);
             (void)(*dev)->close();
