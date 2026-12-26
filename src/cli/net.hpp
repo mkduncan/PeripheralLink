@@ -280,36 +280,13 @@ inline void drop_unread(int port) {
  */
 class RawPort {
 public:
-#ifdef __APPLE__
-    static constexpr bool kOpeningResetsMode = true;
-#else
     static constexpr bool kOpeningResetsMode = false;
-#endif
     enum class State { NeverOpened, NotRaw, Raw };
 
     explicit RawPort(std::string port_path) : port_path_(std::move(port_path)) {}
 
     /* To be called every few milliseconds, and before a write, which has to wait until the port is raw. */
     State look([[maybe_unused]] socket_t master) {
-#ifdef __APPLE__
-        struct termios tio{};
-        if (::tcgetattr(master, &tio) != 0) return State::NeverOpened;
-        if (!(tio.c_lflag & ECHO)) {
-            not_raw_since_.reset();
-            return State::Raw;
-        }
-        if (!not_raw_since_) not_raw_since_ = Clock::now();
-        if (Clock::now() - *not_raw_since_ < std::chrono::milliseconds(2)) return State::NotRaw;
-        not_raw_since_.reset();
-        // Through the port, because setting the mode from this side would drop what the program has already sent.
-        const int port = ::open(port_path_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
-        if (port < 0) return State::Raw; // the program keeps the port to itself, with the mode that it has chosen
-        if (::tcgetattr(port, &tio) == 0 && (tio.c_lflag & ECHO)) {
-            make_raw(tio);
-            (void)::tcsetattr(port, TCSANOW, &tio);
-        }
-        ::close(port);
-#endif
         return State::Raw;
     }
 
