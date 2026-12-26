@@ -367,9 +367,11 @@ void print_usage() {
               << "        <file> <uri|name> --proxy (--tcp <host:port> | --udp <host:port> | --pty)\n"
               << "                               Record another program's traffic with the device: the program opens this port in its\n"
               << "                               place. Ends when one side closes, on Ctrl+C, or after [--idle-timeout-ms <ms>];\n"
-              << "                               credentials are redacted unless [--keep-credentials]. When one side has left, the\n"
-              << "                               other one has --timeout (2000 ms) to take and answer the rest. What the device says\n"
-              << "                               before the program is there waits in the system's buffers (a few KB on a serial port).\n"
+              << "                               credentials are redacted unless [--keep-credentials]. After the program has left, it\n"
+              << "                               ends when the device has been silent for --timeout (2000 ms); Ctrl+C ends it sooner and\n"
+              << "                               keeps what came until then. After the device has left, the program has that time to\n"
+              << "                               take the rest. What the device says before the program is there waits in the system's\n"
+              << "                               buffers (a few KB on a serial port).\n"
               << "                               The device is not told that the program has only finished sending (a TCP half-close)\n"
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
@@ -2372,7 +2374,10 @@ int main(int argc, char** argv) {
             ProxyLog log(recorder, rv.is_named ? rv.name : uri, uri, device.keeps_datagrams());
             const ProxyEnd end = run_proxy(*program, device, log, opt.timeout_ms, opt.idle_timeout_ms);
             log.finish_turn();
-            if (end.by != "program") program->finish();
+            // The program has as long to take the rest as the device has when the program leaves first.
+            constexpr std::chrono::milliseconds kSecond{1000};
+            const auto to_take_the_rest = end.by == "ctrl_c" ? kSecond : std::max(kSecond, std::chrono::milliseconds(opt.timeout_ms));
+            const size_t sent_too_late = end.by == "program" ? 0 : program->finish(to_take_the_rest);
             (void)(*dev)->close();
             if (recorder.size() == 0) return fail_empty(end.error.empty() ? "Nothing was recorded: no traffic came" : end.error);
             if (auto saved = recorder.export_verified_jsonl(out_path, meta, &entries_sha, &payload_sha); !saved) {
@@ -2400,6 +2405,10 @@ int main(int argc, char** argv) {
             if (tcp_program && tcp_program->was_reset()) {
                 if (!warning.empty()) warning += " ";
                 warning += "The program closed its port without reading all that the device sent; what it sent last itself may be missing.";
+            }
+            if (sent_too_late > 0) {
+                if (!warning.empty()) warning += " ";
+                warning += "The program sent " + std::to_string(sent_too_late) + " more bytes after the recording had ended; they are not in it.";
             }
             if (end.device_still_sends) {
                 if (!warning.empty()) warning += " ";

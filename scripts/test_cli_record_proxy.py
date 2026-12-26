@@ -748,6 +748,71 @@ def test_late_answer(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_reply_with_a_pause(cli_exe: str, tmp: Path, transport: str, ctrl_c: bool = False) -> None:
+    """The program has asked its last question. The device pauses in the middle of its answer: the recording holds all of it."""
+    rec = tmp / f"pause-{transport}-{ctrl_c}.jsonl"
+    all_said = threading.Event()
+
+    def pausing(channel: Channel) -> None:
+        assert channel.recv_exact(6) == b"REPORT"
+        channel.send(b"first")
+        time.sleep(1.5)
+        channel.send(b"last")
+        all_said.set()
+        channel.recv(1)
+
+    device = Device("tcp", pausing)
+    try:
+        # After 2.2 seconds the last word is less than a second old. It was the last one all the same.
+        with Cli(cli_exe, "--timeout", "20000" if ctrl_c else "2200", "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(b"REPORT")
+            if transport == "tcp":
+                channel.sock.shutdown(socket.SHUT_WR)
+            else:
+                channel.close()
+            if ctrl_c:
+                assert all_said.wait(20)
+                time.sleep(0.3)
+                proxy.press_ctrl_c()
+            began = time.monotonic()
+            got = channel.recv_exact(100) if transport == "tcp" else b"firstlast"
+            rc, done = proxy.finish()
+            took = time.monotonic() - began
+            if transport == "tcp":
+                channel.close()
+        assert got == b"firstlast" and recorded(rec) == [(0, b"REPORT"), (1, b"firstlast")], (transport, got, recorded(rec), rc, done)
+        assert rc == 0 and "warning" not in done and took < (5 if ctrl_c else 10), (transport, rc, done, took)
+        assert done["ended_by"] == ("ctrl_c" if ctrl_c else "program"), (transport, done)
+    finally:
+        device.close()
+
+
+def test_program_speaks_after_its_device_has_left(cli_exe: str, tmp: Path, transport: str) -> None:
+    """Nobody takes what the program sends then, and the recording does not hold it. The result says so."""
+    rec = tmp / f"too-late-{transport}.jsonl"
+
+    def answer_and_leave(channel: Channel) -> None:
+        channel.send(answer(channel.recv_frame()))
+
+    device = Device("tcp", answer_and_leave)
+    request = frame(b"hello")
+    try:
+        with Cli(cli_exe, "--timeout", "5000", "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(request)
+            assert channel.recv_frame() == answer(request)
+            time.sleep(1.5)
+            channel.send(b"anyone?")
+            channel.close()
+            rc, done = proxy.finish()
+        assert rc == 0 and done["ended_by"] == "device", (transport, rc, done)
+        assert recorded(rec) == [(0, request), (1, answer(request))], (transport, recorded(rec))
+        assert "sent 7 more bytes" in done.get("warning", ""), (transport, done)
+    finally:
+        device.close()
+
+
 def test_program_without_traffic(cli_exe: str, tmp: Path) -> None:
     rec = tmp / "nothing.jsonl"
     device = Device("tcp")
@@ -942,6 +1007,11 @@ def main() -> int:
         test_slow_device_is_not_cut_off(cli_exe, tmp)
         test_device_leaves(cli_exe, tmp)
         test_late_answer(cli_exe, tmp)
+        test_reply_with_a_pause(cli_exe, tmp, "tcp", ctrl_c=True)
+        for transport in transports:
+            if transport != "udp":
+                test_reply_with_a_pause(cli_exe, tmp, transport)
+                test_program_speaks_after_its_device_has_left(cli_exe, tmp, transport)
         test_program_without_traffic(cli_exe, tmp)
         if os.name == "posix":
             test_terminal_program_that_only_listens(cli_exe, tmp)

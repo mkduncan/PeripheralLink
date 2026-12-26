@@ -36,8 +36,8 @@ public:
     [[nodiscard]] virtual std::string write_error() const { return {}; }
     /* False as long as the program is not there. What the device says meanwhile waits in the system's buffers. */
     [[nodiscard]] virtual bool reachable() const { return true; }
-    /* Nothing more will come. Gives the program a moment to read what it has been sent. */
-    virtual void finish() {}
+    /* Nothing more will come. Gives the program time to read what it has been sent. Returns how much it still sent meanwhile. */
+    virtual size_t finish(std::chrono::milliseconds /*limit*/) { return 0; }
 };
 
 class TcpProgramPort final : public ProgramPort {
@@ -68,11 +68,13 @@ public:
     /* The program closed its port without reading all. The system may then drop what the program sent last. */
     [[nodiscard]] bool was_reset() const noexcept { return reset_; }
 
-    void finish() override {
+    size_t finish(std::chrono::milliseconds limit) override {
         finish_sending(s_);
-        uint8_t ignored[256];
-        const auto until = Clock::now() + std::chrono::seconds(1);
-        while (receive_some(s_, ignored, sizeof(ignored), until) > 0) {}
+        std::vector<uint8_t> ignored(65536u);
+        size_t still_sent = 0;
+        const auto until = Clock::now() + limit;
+        for (int n; (n = receive_some(s_, ignored.data(), ignored.size(), until)) > 0;) still_sent += static_cast<size_t>(n);
+        return still_sent;
     }
 
 private:
@@ -165,10 +167,17 @@ public:
 
     [[nodiscard]] bool reachable() const override { return program_here_ || had_traffic_; }
 
-    void finish() override {
+    size_t finish(std::chrono::milliseconds limit) override {
         std::vector<uint8_t> ignored(256);
-        const auto until = Clock::now() + std::chrono::seconds(1);
-        while (Clock::now() < until && read(ignored, 100).state != ReadResult::Closed) {}
+        size_t still_sent = 0;
+        const bool stopped = stop_requested(); // only a Ctrl+C from here on cuts this short
+        const auto until = Clock::now() + limit;
+        while (Clock::now() < until && (stopped || !stop_requested())) {
+            const ReadResult r = read(ignored, 100);
+            if (r.state == ReadResult::Closed) break;
+            still_sent += r.size;
+        }
+        return still_sent;
     }
 
 private:
@@ -344,6 +353,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     bool device_still_sends = false;
     auto last_moved = Clock::now();
     auto rest_since = last_moved; // when a side left, or when the device last took data or had none to take
+    auto device_spoke = last_moved;
     auto looked_at_device = last_moved;
     const auto something_moved = [&]() {
         moved = true;
@@ -401,11 +411,11 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         const auto quiet = now - last_moved;
         const auto waited = now - rest_since;
         if (!enough && device_has_all && (!program_open || !device_listens)) {
-            // Time for the answer to the last request, or for what the device still says to data that the system has taken
-            // for it. A device that talks by itself never falls silent, so that time has an end.
-            const bool answered = !device_listens || log.requests() == 0 || last_was_device;
-            device_still_sends = waited >= std::max(timeout, kLastWords) && quiet < kLastWords;
-            enough = device_still_sends || quiet >= (answered ? kLastWords : std::max(timeout, kLastWords));
+            // The answer to the last request can come late, and pause: it is over when the device has been silent for the
+            // whole time. A device that talks by itself never is, so once that time has passed its next word is the last.
+            const auto limit = std::max(timeout, kLastWords);
+            device_still_sends = device_spoke - rest_since >= limit;
+            enough = device_still_sends || quiet >= (log.requests() == 0 ? kLastWords : limit);
         }
         const bool all_sent = device_has_all && to_program.parts.empty();
         if (all_sent) {
@@ -456,6 +466,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 next = last_was_device || r.size == buf.size() ? Next::DeviceMore : Next::Program;
                 last_was_device = true;
                 something_moved();
+                device_spoke = last_moved;
             } else if (r.state == ReadResult::Closed) {
                 device_open = device_listens = false;
                 something_moved();
