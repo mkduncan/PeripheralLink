@@ -6,7 +6,8 @@ terminal, and with `--plugin <lib>` the RFC 2217 plugin against a loopback serve
   1. A device that answers after 600 ms is heard with `--timeout 2000` and without
      `--timeout`, and missed with `--timeout 300`: exit code 1 and an error that
      names the limit.
-  2. `--no-reply` sends the whole command and returns without waiting.
+  2. `--no-reply` sends the whole command, and ends long before `--timeout`. The
+     device gets the command, also if it is still sending something itself.
   3. Over TCP, `--timeout` also replaces the profile's limit for a whole reply
      (1,500 ms in the default profile), and a reply that is cut at the limit is
      reported, on stderr or under `--json` as `hard_cap`.
@@ -47,7 +48,7 @@ class Device:
 
 
 @contextlib.contextmanager
-def tcp_device(delay_s: float | None, endless: bool = False):
+def tcp_device(delay_s: float | None, endless: bool = False, talks_first: bool = False):
     received = bytearray()
     stop = threading.Event()
     server = socket.create_server(("127.0.0.1", 0))
@@ -56,6 +57,9 @@ def tcp_device(delay_s: float | None, endless: bool = False):
         with contextlib.suppress(OSError):
             client, _ = server.accept()
             with client:
+                for _ in range(3 if talks_first else 0):
+                    client.sendall(b"STATUS\r\n")
+                    time.sleep(0.01)
                 while b"\n" not in received:
                     chunk = client.recv(1024)
                     if not chunk:
@@ -169,6 +173,13 @@ def check_no_reply_returns_at_once(cli: str, name: str, device_with) -> None:
         device.wait_for(FRAMED)
 
 
+def check_no_reply_reaches_a_device_that_talks(cli: str) -> None:
+    with tcp_device(NEVER, talks_first=True) as device:
+        r = send(cli, device, "--no-reply")
+        assert (r.returncode, r.stdout.strip()) == (0, "Sent 6 bytes (no-reply)"), f"--no-reply to a device that talks: {r}"
+        device.wait_for(FRAMED)
+
+
 def check_limit_of_a_whole_reply(cli: str) -> None:
     with tcp_device(1.8) as device:
         r = send(cli, device, "--timeout", "4000")
@@ -206,6 +217,7 @@ def check_builtin(cli: str) -> list[str]:
         except AssertionError as failure:
             failures.append(str(failure))
     assert not failures, "\n".join(failures)
+    check_no_reply_reaches_a_device_that_talks(cli)
     check_limit_of_a_whole_reply(cli)
     return list(transports)
 

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -357,7 +358,7 @@ void print_usage() {
               << "  connect <uri|name>           Connect to target URI or named virtual device and report capabilities\n"
               << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
               << "                               and wait for the reply. If none comes within --timeout (2000 ms), the exit code is 1.\n"
-              << "                               --no-reply does not wait: use it for a command that the device does not answer\n"
+              << "                               --no-reply ends after 0.2 s: use it for a command that the device does not answer\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
               << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
@@ -732,7 +733,12 @@ static const char* termination_name(pl::ReplyTermination t) {
     return "unknown";
 }
 
-/* Sends a command as DeviceSession does, and does not wait for what the device answers. */
+/*
+ * Sends a command as DeviceSession does, and does not wait for a reply.
+ * What the device says in the next 200 ms is read and dropped: a TCP connection that is closed with unread data in it, or
+ * while the other side is still sending, is reset, and the command can be lost with it. A server for serial ports, for
+ * example, is then still answering the settings of the port.
+ */
 static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view command, pl::LineEnding ending, pl::Deadline deadline) {
     if (auto valid = pl::DeviceSession::validate_interpolated_field(command); !valid) return std::unexpected(valid.error());
     std::string framed(command);
@@ -748,6 +754,11 @@ static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_vi
         auto error = w ? pl::Error::make(pl::ErrorCode::Timeout, "Zero bytes written before deadline", "cli", "send") : w.error();
         if (sent > 0) error.code = pl::ErrorCode::DeliveryIndeterminate;
         return std::unexpected(std::move(error));
+    }
+    std::array<std::byte, 4096> dropped{};
+    const auto leave = pl::Deadline::after(std::chrono::milliseconds(std::min(200u, deadline.remaining_ms())));
+    while (!leave.expired()) {
+        if (auto r = stream.read(dropped, leave); !r && r.error().code != pl::ErrorCode::Timeout) break;
     }
     return sent;
 }

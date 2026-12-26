@@ -120,7 +120,7 @@ In a third terminal, `pl-cli send` can take the part of your program, here and b
 pl-cli send tcp:127.0.0.1:9200 "@ID?"
 ```
 
-It waits for the reply as long as `--timeout` says (2 seconds by default), and exits with `1` if none comes. For a command that the device does not answer, add `--no-reply`.
+It waits for the reply as long as `--timeout` says (2 seconds by default), and exits with `1` if none comes. For a command that the device does not answer, add `--no-reply`, and it ends after 0.2 seconds.
 
 The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
 
