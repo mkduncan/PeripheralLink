@@ -60,6 +60,26 @@ inline void finish_on_ctrl_c() {
 #endif
 }
 
+/* From now on the end of the standard input asks the command to finish, as Ctrl+C does. What comes before is ignored.
+ * If the program that has started the command holds the other end of a pipe, the command ends with it, even if that
+ * program is killed. */
+inline void finish_when_stdin_ends() {
+    std::thread([] {
+        char ignored[256];
+#ifdef _WIN32
+        const HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
+        DWORD got = 0;
+        while (::ReadFile(input, ignored, sizeof(ignored), &got, nullptr) && got > 0) {}
+#else
+        ssize_t got = 0;
+        do {
+            got = ::read(STDIN_FILENO, ignored, sizeof(ignored));
+        } while (got > 0 || (got < 0 && errno == EINTR));
+#endif
+        g_stop_requested.store(true);
+    }).detach();
+}
+
 #ifdef _WIN32
 using socket_t = SOCKET;
 inline constexpr socket_t kNoSocket = INVALID_SOCKET;

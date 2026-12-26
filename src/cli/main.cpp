@@ -124,6 +124,7 @@ struct CliOptions {
     std::string serve_udp_addr;
     bool serve_pty{false};
     bool loop{false};
+    bool until_stdin_ends{false};
     bool proxy{false};
     bool keep_credentials{false};
     bool has_probe{false};
@@ -312,6 +313,8 @@ CliOptions parse_args(int argc, char** argv) {
             opt.serve_pty = true;
         } else if (a == "--loop") {
             opt.loop = true;
+        } else if (a == "--until-stdin-ends") {
+            opt.until_stdin_ends = true;
         } else if (a == "--proxy") {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
@@ -390,6 +393,8 @@ void print_usage() {
               << "                               request, or for the client to take more of a reply, not the whole session.\n"
               << "                               What the system has buffered counts as taken: if a client reads a large\n"
               << "                               reply slowly, --timeout has to be longer than the reading takes\n"
+              << "        [--until-stdin-ends]   With --loop: also end when the standard input does, so that a test which holds\n"
+              << "                               the other end of a pipe leaves no device behind, even if it is killed\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
               << "                               delayed_completion, malformed_frame, truncated_reply; over TCP and PTY also\n"
               << "                               partial_read and surprise_removal, over UDP packet_loss (tune them with\n"
@@ -2869,6 +2874,14 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: specify exactly one of --tcp <host:port>, --udp <host:port>, or --pty");
             return 2;
         }
+        if (opt.until_stdin_ends && !opt.loop) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "serve";
+            err["error"] = "--until-stdin-ends needs --loop";
+            emit_serve_result(err, "ERROR: --until-stdin-ends needs --loop");
+            return 2;
+        }
         const std::string& in_path = opt.positional[1];
         const uint32_t serve_timeout_ms = opt.has_timeout ? opt.timeout_ms : 10000u;
 
@@ -3086,6 +3099,7 @@ int main(int argc, char** argv) {
         auto serve_clients = [&](const std::string& endpoint, auto&& serve_client) -> int {
             if (!opt.loop) return serve_client(true);
             finish_on_ctrl_c();
+            if (opt.until_stdin_ends) finish_when_stdin_ends();
 #ifndef _WIN32
             // Whoever reads the results may leave before the device does.
             (void)std::signal(SIGPIPE, SIG_IGN);

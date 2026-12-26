@@ -1049,6 +1049,7 @@ class LoopServer:
         where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
         self.proc = subprocess.Popen(
             [cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), *where, "--loop", *options],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1480,6 +1481,39 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             assert rc == 3 and [(l["client"], l["ok"]) for l in lines] == [(2, True)], (rc, lines, summary)
 
 
+def test_until_stdin_ends(cli_exe: str, tmp: Path, transport: str) -> None:
+    """The device ends with the test that has started it, however that one ends."""
+    request, reply = b"ID?\r\n", b"LOOP-DEVICE\r\n"
+    rec = tmp / f"stdin-{transport}.jsonl"
+    write_verified_pairs_recording(rec, [(request, reply), (b"NEXT\r\n", b"DONE\r\n")])
+
+    with LoopServer(cli_exe, rec, transport, "--until-stdin-ends") as server:
+        server.proc.stdin.write("only the end of it counts\n")
+        server.proc.stdin.flush()
+        time.sleep(0.3)
+        assert server.proc.poll() is None
+        rc, lines, summary = server.finish()  # closes it
+        assert rc == 0 and lines == [] and summary["clients"] == 0, (rc, lines, summary)
+
+    with LoopServer(cli_exe, rec, transport, "--until-stdin-ends") as server:
+        client = FaultClient(server.ready)
+        assert b"".join(client.ask(request, len(reply), wait_s=5.0)) == reply
+        rc, lines, summary = server.finish()
+        client.close()
+        assert rc == 3 and [l["mismatch_exchange"] for l in lines] == [2], (rc, lines, summary)
+        assert "stopped" in lines[0]["error"] and lines[0]["actual_hex"] == "", lines
+
+    with LoopServer(cli_exe, rec, transport) as server:  # a device in the background has no input
+        server.proc.stdin.close()
+        time.sleep(0.3)
+        assert server.proc.poll() is None
+        server.proc.stdin = None
+
+    r = subprocess.run([cli_exe, "--json", "serve", str(rec), "--tcp", "127.0.0.1:0", "--until-stdin-ends"],
+                       stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10)
+    assert r.returncode == 2 and "--loop" in parse_ndjson_lines(r.stdout, expected_count=1)[0]["error"], (r.returncode, r.stdout)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_serve.py <path-to-pl-cli>", file=sys.stderr)
@@ -1519,6 +1553,7 @@ def main() -> int:
             test_extra_request(cli_exe, tmp, transport)
             test_serve_loop(cli_exe, tmp, transport)
             test_late_replies_and_the_limit(cli_exe, tmp, transport)
+            test_until_stdin_ends(cli_exe, tmp, transport)
             if transport != "udp":
                 test_request_in_pieces(cli_exe, tmp, transport)
         faults_ok += f" loop_clients={LOOP_CLIENTS} loop_transports={','.join(fault_transports)}"
