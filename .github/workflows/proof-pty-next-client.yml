@@ -9,22 +9,19 @@ permissions:
 
 jobs:
   pty-next-client:
-    name: Terminal clients without a pause (macOS arm64)
-    runs-on: macos-15
+    name: Terminal clients without a pause (Linux x86_64)
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: proof
       - name: Before the repair
         uses: actions/checkout@v4
         with:
-          ref: ae0ae7dc3e32067fd6bfaaa98a1eb8abfb1394a1
+          ref: dbdc94176df760ea41facb20aa7c4c56e84111eb
           path: before
       - name: With the repair
         uses: actions/checkout@v4
         with:
-          ref: 3d98047685637bb02edf1aa27aac1e4c8abd1a4b
+          ref: edfbdd5b7093ca86cdd0a12ca6a51be744fc6f19
           path: after
       - uses: actions/checkout@v4
         with:
@@ -34,41 +31,48 @@ jobs:
       - name: Build both versions of pl-cli
         run: |
           set -euo pipefail
-          sw_vers
+          uname -r; nproc
           for v in before after; do
             git -C "$v" log -1 --format="$v: %H %s"
-            cmake -S "$v" -B "build-$v" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
-              -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > "$v.log" 2>&1 || { tail -30 "$v.log"; exit 1; }
+            cmake -S "$v" -B "build-$v" -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > "$v.log" 2>&1 || { tail -30 "$v.log"; exit 1; }
             cmake --build "build-$v" --parallel 4 --target pl-cli >> "$v.log" 2>&1 || { tail -40 "$v.log"; exit 1; }
           done
-      - name: The checks of the terminal mode, three times with each version
+      - name: The test of 300 terminal clients in a loop, with each version
         run: |
           set -uo pipefail
-          for v in before after before after before after; do
-            PYTHONPATH=after/scripts python3 - "$v" <<'PY' || exit 1
-          import sys, tempfile, time
+          cat > loop.py <<'PY'
+          import collections, re, select, sys, tempfile, time
           from pathlib import Path
-          import test_cli_record_proxy as t
-          name, bad = sys.argv[1], False
-          for check in (t.test_free_conversation, t.test_terminal_program_that_only_listens, t.test_terminal_modes):
-              began = time.monotonic()
+          import test_cli_serve as t
+          name, how, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+          class AskingAllTheTime:
+              """Like select, but without sleeping: it meets a short moment far more often."""
+              @staticmethod
+              def select(r, w, x, wait_s):
+                  end = time.monotonic() + wait_s
+                  while not (ready := select.select(r, w, x, 0))[0] and time.monotonic() < end:
+                      pass
+                  return ready
+          if how == "asking":
+              t.select = AskingAllTheTime
+          cli, tmp, end = str(Path(f"build-{name}/pl-cli").resolve()), Path(tempfile.mkdtemp()), time.monotonic() + seconds
+          clients, kinds, texts = 0, collections.Counter(), []
+          while time.monotonic() < end:
               try:
-                  check(str(Path(f"build-{name}/pl-cli").resolve()), Path(tempfile.mkdtemp()))
-                  result = "passed"
-              except Exception as e:
-                  result, bad = f"FAILED {type(e).__name__} {str(e)[:300]}", True
-              print(f"CHECK {name}: {check.__name__}: {result} seconds={time.monotonic() - began:.1f}", flush=True)
-          sys.stdout.flush()
-          import os
-          os._exit(1 if bad and name == "after" else 0)
+                  t.test_terminal_clients_at_once(cli, tmp)
+                  clients += t.SHORT_CLIENTS
+              except AssertionError as e:
+                  n, how_it_ended = re.match(r"client (\d+) got .*?: (.*?) after ", str(e)).groups()
+                  clients += int(n)
+                  kinds[how_it_ended] += 1
+                  texts.append(str(e)[:700])
+          print(f"LOOP {name}, {how}: {clients} clients, {sum(kinds.values())} without a reply {dict(kinds)}", flush=True)
+          for text in texts[:2]:
+              print("   ", text, flush=True)
           PY
-          done
-      - name: The complete command tests with the repair
-        if: ${{ !cancelled() }}
-        run: |
-          set -uo pipefail
-          failed=0
-          for test in test_cli_serve test_cli_record_proxy test_cli_record_replay; do
-            (cd build-after && python3 "../after/scripts/$test.py" "$PWD/pl-cli" "$PWD/../after") || { echo "$test FAILED"; failed=1; }
-          done
-          exit $failed
+          export PYTHONPATH=after/scripts
+          for v in before after; do python3 loop.py "$v" plain 80; done
+          for v in before after; do python3 loop.py "$v" asking 40; done
+          for i in 1 2; do (while :; do :; done) & done
+          for v in before after; do python3 loop.py "$v" loaded 50; done
+          kill $(jobs -p)
