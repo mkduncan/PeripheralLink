@@ -1025,7 +1025,7 @@ jobs:
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
             --repo mkduncan/PeripheralLink-Contract
-          python3 scripts/check_version_freshness.py --readme README.md --notes /tmp/release-notes.md --repo-root . --online
+          python3 scripts/check_version_freshness.py --readme README.md --notes /tmp/release-notes.md --repo-root . --online --release-gate
           cp /tmp/release-notes.md dist/release-notes-preview.md
       - name: Publish GitHub Pre-Release (on Version Tag)
         if: startsWith(github.ref, 'refs/tags/v')

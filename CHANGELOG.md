@@ -6,6 +6,8 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ### Changed
 - **`README.md`:** The section on recorded devices says how `pl-cli` is found after the five-minute start and which address is that of your own device, can be tried without a device, and no longer overwrites the `session.jsonl` of the five-minute start.
+- **A draft that changes the terminal code is tested on macOS (`.github/workflows/macos-terminal.yml`, `scripts/changes_terminal_code.py`):** if a draft pull request changes the terminal code for Linux and macOS, or its tests, the serve, proxy, and replay tests run on one macOS machine. Until now they first ran there when the draft was marked ready. Other drafts do not start a macOS machine.
+- **A release of another repository no longer fails the checks here (`scripts/check_version_freshness.py`, `.github/workflows/release.yml`):** a version in `README.md` that is behind a published release, but not behind the version pinned here, is a warning. With the new `--release-gate`, which the release workflow uses, it is an error as before.
 
 ## [0.10.0] - 2026-12-26
 

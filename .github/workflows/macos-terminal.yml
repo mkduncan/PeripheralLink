@@ -1,0 +1,99 @@
+name: macOS Terminal Tests (Draft Pull Requests)
+
+# macOS treats a terminal differently from Linux, and the quick checks of a draft in ci.yml do not run there.
+# A draft that changes the terminal code or its tests therefore runs these tests on one macOS machine.
+# Every other change meets them in the full set of ci.yml, which this workflow does not replace.
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened ]
+    # The files that scripts/changes_terminal_code.py looks into; its self-test compares the two lists.
+    paths:
+      - .github/workflows/macos-terminal.yml
+      - scripts/changes_terminal_code.py
+      - scripts/test_cli_record_proxy.py
+      - scripts/test_cli_record_replay.py
+      - scripts/test_cli_send.py
+      - scripts/test_cli_serve.py
+      - scripts/test_pty_serial.py
+      - scripts/test_real_record_replay.py
+      - src/cli/main.cpp
+      - src/cli/net.hpp
+      - src/cli/proxy.hpp
+      - src/providers/serial/serial_provider.cpp
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changed:
+    name: Look for Changed Terminal Code
+    if: github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      terminal: ${{ steps.look.outputs.terminal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Self-Test
+        run: python3 scripts/changes_terminal_code.py --self-test
+      - name: Compare with the Base Branch
+        id: look
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: python3 scripts/changes_terminal_code.py --base "$BASE"
+
+  macos-terminal:
+    name: Serve, Proxy, Replay & Serial Tests over a Terminal (macOS arm64)
+    needs: changed
+    if: needs.changed.outputs.terminal == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Read the Pinned Contract SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink/siblings.lock", encoding="utf-8") as f:
+              pins = {s["repo"]: s["sha"] for s in json.load(f)["siblings"]}
+          print(f"contract_sha={pins['mkduncan/PeripheralLink-Contract']}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - name: Build pl-cli
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset macos-arm64-modern
+          cmake --build build/macos-arm64-modern --target pl-cli --parallel 4
+      - name: Serve, Proxy & Replay Tests
+        working-directory: PeripheralLink
+        run: >
+          ctest --test-dir build/macos-arm64-modern --output-on-failure --no-tests=error
+          -R '^cli_(record_proxy|record_replay|serve_recording|send)$'
+      - name: Serial Port & Real Replay over a Terminal
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/test_pty_serial.py build/macos-arm64-modern/pl-cli
+          python3 scripts/test_real_record_replay.py build/macos-arm64-modern/pl-cli --pty
