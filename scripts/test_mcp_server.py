@@ -18,12 +18,15 @@ import tempfile
 import test_cli_send
 
 def check_late_reply(mcp_exe, audit_path):
-    with test_cli_send.tcp_device(0.6) as device:
+    def run(device):
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "pl_send_command", "arguments": {"uri": device.uri, "command": test_cli_send.COMMAND}
         }}
-        proc = subprocess.run([mcp_exe, "--allow-physical-writes", "--audit-log", audit_path],
+        return subprocess.run([mcp_exe, "--allow-physical-writes", "--audit-log", audit_path],
                               input=json.dumps(call) + "\n", text=True, capture_output=True, timeout=15)
+
+    proc = test_cli_send.first_valid_try("pl_send_command", lambda: test_cli_send.tcp_device(0.6),
+                                         test_cli_send.reply_came_too_late(1.5), run)
     assert proc.returncode == 0, f"MCP exit={proc.returncode} stderr={proc.stderr}"
     result = json.loads(proc.stdout)["result"]
     out = json.loads(result["content"][0]["text"])
