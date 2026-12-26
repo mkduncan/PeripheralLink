@@ -14,6 +14,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **`pl-cli record` lost the beginning of long recordings (`src/cli/main.cpp`):** with more than 512 commands it kept only the last 1,024 entries, and still reported success.
 - **`IStream::available_bytes()` was always 0 for a real TCP connection (`src/providers/ethernet/ethernet_provider.cpp`):** it now returns how many bytes can be read without waiting.
 - **`pl-cli record` cut a long reply of several lines (`src/cli/main.cpp`):** of a reply longer than 512 bytes it kept only what it had read when it saw the first line end; the rest became the reply to the next command, or was lost after the last one. A pause after a line end still ends a reply; record a device that pauses there with `--proxy`.
+- **Redacting took far too long for much data with many credentials (`src/core/diagnostics.cpp`):** the time grew with the square of the size, so that 4 MiB with a credential in each line took many seconds. It now grows with the size.
 - **`pl-cli serve --pty` on macOS answered a client in the default mode of the terminal (`src/cli/net.hpp`):** macOS sets that mode whenever a program opens the port. Until the client had set its own mode, line ends and control characters of a reply changed, and the reply came back as if the client had sent it. The port is now made raw as soon as it has been opened, also with `record --proxy --pty`.
 
 ### Added

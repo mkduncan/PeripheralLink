@@ -1009,6 +1009,14 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
     bus.clear();
     CHECK(bus.poll(10).empty());
 
+    std::string many, many_redacted;
+    for (int i = 0; i < 20000; ++i) {
+        const std::string n = std::to_string(i);
+        many += n + " token=" + std::string(static_cast<size_t>(i % 30), 'x') + "\n{\"psk\": \"y" + n + "\"}\n";
+        many_redacted += n + " token=[REDACTED]\n{\"psk\": \"[REDACTED]\"}\n";
+    }
+    CHECK(pl::DiagnosticsBus::redact_sensitive(many) == many_redacted);
+
     std::string kv = pl::DiagnosticsBus::redact_sensitive(
         "passphrase=abc password=def psk=ghi PASS jkl secret=mno token=pqr community=stu Authorization: Basic xyz\r\nnext");
     CHECK(kv.find("abc") == std::string::npos && kv.find("def") == std::string::npos &&
