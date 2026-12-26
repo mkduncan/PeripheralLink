@@ -60,7 +60,7 @@ def branches(kind: str, condition: str) -> tuple[str, str]:
 
 def terminal_lines(text: str) -> set[int]:
     found: set[int] = set()
-    part: list[int] = []  # the lines since the outermost #if or #else that begins a part for Linux and macOS
+    part: list[int] = []  # the lines from the outermost #if, #elif, or #else that begins a part for Linux and macOS
     names_one = False
     open_ifs: list[tuple[str, str]] = []
     for number, line in enumerate(text.splitlines(), 1):
@@ -77,15 +77,15 @@ def terminal_lines(text: str) -> set[int]:
             open_ifs.pop()
         elif kind in ("else", "elif"):
             otherwise = open_ifs[-1][1]
-            open_ifs[-1] = (otherwise, otherwise)
+            open_ifs[-1] = branches(kind, condition) if kind == "elif" and otherwise == "any" else (otherwise, otherwise)
         else:
             open_ifs.append(branches(kind, condition))
         if not any(now == "posix" for now, _ in open_ifs):
             if names_one:
                 found.update(part)
-            part = []
-        if not part:
-            names_one = False
+            part, names_one = [], False
+        elif not part:
+            part, names_one = [number], bool(TERMINAL.search(line))
     return found
 
 
@@ -137,7 +137,16 @@ def self_test() -> None:
         "#endif",
         "if (opt.serve_pty) return;",       # 15
     ))
-    assert terminal_lines(text) == {5, 6, 7, 8, 9, 15}, sorted(terminal_lines(text))
+    assert terminal_lines(text) == {4, 5, 6, 7, 8, 9, 15}, sorted(terminal_lines(text))
+    # The directive that begins a part belongs to it: changing only that one can take the part away from macOS.
+    for lines, expected in (
+        (("#ifndef _WIN32", "make_raw(tio);", "#endif"), {1, 2, 3}),
+        (("#if !defined(_WIN32) && defined(__linux__)", "make_raw(tio);", "#endif"), {1, 2, 3}),
+        (("#ifdef _WIN32", "int windows;", "#elif defined(__linux__)", "make_raw(tio);", "#endif"), {3, 4, 5}),
+        (("#ifdef PL_OPTION", "int option;", "#elif defined(__linux__)", "make_raw(tio);", "#endif"), {3, 4, 5}),
+        (("make_raw(tio);", "#ifndef _WIN32", "int sockets_only;", "#endif"), {1}),
+    ):
+        assert terminal_lines("\n".join(lines)) == expected, (lines, sorted(terminal_lines("\n".join(lines))))
 
     # What commits of this repository changed, without their tests.
     for commit, expected in (
