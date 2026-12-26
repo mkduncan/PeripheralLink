@@ -8,71 +8,76 @@ permissions:
   contents: read
 
 jobs:
-  pty-next-client:
-    name: Terminal clients without a pause (Linux x86_64)
-    runs-on: ubuntu-24.04
+  side-that-does-not-read:
+    name: A device that does not read (Windows, machine ${{ matrix.machine }})
+    runs-on: windows-2025
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
     steps:
-      - name: Before the repair
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: dbdc94176df760ea41facb20aa7c4c56e84111eb
-          path: before
-      - name: With the repair
-        uses: actions/checkout@v4
-        with:
-          ref: edfbdd5b7093ca86cdd0a12ca6a51be744fc6f19
-          path: after
+          ref: b8b054c1607467471f716066c28a2a3f12c82862
+          path: PeripheralLink
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: 8bb74238532795fb55e602a442074c77f0585664
           path: PeripheralLink-Contract
-      - name: Build both versions of pl-cli
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Build pl-cli (32-bit)
+        shell: bash
         run: |
           set -euo pipefail
-          uname -r; nproc
-          for v in before after; do
-            git -C "$v" log -1 --format="$v: %H %s"
-            cmake -S "$v" -B "build-$v" -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > "$v.log" 2>&1 || { tail -30 "$v.log"; exit 1; }
-            cmake --build "build-$v" --parallel 4 --target pl-cli >> "$v.log" 2>&1 || { tail -40 "$v.log"; exit 1; }
-          done
-      - name: The test of 300 terminal clients in a loop, with each version
+          cmake --preset release -S PeripheralLink -B build-x86 -DPL_BUILD_GUI=OFF > build.log 2>&1 || (cd PeripheralLink && cmake --preset release -B ../build-x86 > ../build.log 2>&1) || { tail -30 build.log; exit 1; }
+          cmake --build build-x86 --parallel 4 --target pl-cli >> build.log 2>&1 || { tail -40 build.log; exit 1; }
+          ls build-x86/pl-cli.exe
+      - name: Measure
+        shell: bash
         run: |
           set -uo pipefail
-          cat > loop.py <<'PY'
-          import collections, re, select, sys, tempfile, time
-          from pathlib import Path
-          import test_cli_serve as t
-          name, how, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
-          class AskingAllTheTime:
-              """Like select, but without sleeping: it meets a short moment far more often."""
-              @staticmethod
-              def select(r, w, x, wait_s):
-                  end = time.monotonic() + wait_s
-                  while not (ready := select.select(r, w, x, 0))[0] and time.monotonic() < end:
-                      pass
-                  return ready
-          if how == "asking":
-              t.select = AskingAllTheTime
-          cli, tmp, end = str(Path(f"build-{name}/pl-cli").resolve()), Path(tempfile.mkdtemp()), time.monotonic() + seconds
-          clients, kinds, texts = 0, collections.Counter(), []
-          while time.monotonic() < end:
-              try:
-                  t.test_terminal_clients_at_once(cli, tmp)
-                  clients += t.SHORT_CLIENTS
-              except AssertionError as e:
-                  n, how_it_ended = re.match(r"client (\d+) got .*?: (.*?) after ", str(e)).groups()
-                  clients += int(n)
-                  kinds[how_it_ended] += 1
-                  texts.append(str(e)[:700])
-          print(f"LOOP {name}, {how}: {clients} clients, {sum(kinds.values())} without a reply {dict(kinds)}", flush=True)
-          for text in texts[:2]:
-              print("   ", text, flush=True)
+          cat > drip.py <<'PY'
+          """The system alone: when does it still take 4 KB for a peer that never reads?"""
+          import select, socket, time
+          for n in range(4):
+              server = socket.create_server(("127.0.0.1", 0)); s = socket.create_connection(server.getsockname()); peer, _ = server.accept()
+              s.setblocking(False); began = last = time.monotonic(); taken = 0; times = []
+              while time.monotonic() - began < 12:
+                  try:
+                      k = s.send(bytes(4096))
+                  except BlockingIOError:
+                      select.select([], [s], [], 0.02); continue
+                  now = time.monotonic(); taken += k
+                  if times and now - times[-1][1] < 0.1: times[-1][1:] = [now, times[-1][2] + k]
+                  else: times.append([now, now, k])
+              print("SYSTEM took", taken, "bytes; in stretches (from s, to s, bytes):", [(round(a - began, 2), round(b - began, 2), k) for a, b, k in times][:40], flush=True)
+              for x in (s, peer, server): x.close()
           PY
-          export PYTHONPATH=after/scripts
-          for v in before after; do python3 loop.py "$v" plain 80; done
-          for v in before after; do python3 loop.py "$v" asking 40; done
-          for i in 1 2; do (while :; do :; done) & done
-          for v in before after; do python3 loop.py "$v" loaded 50; done
-          kill $(jobs -p)
+          cat > times.py <<'PY'
+          """test_idle_timeout_longer_than_timeout, with the times at which the recording and the process end."""
+          import sys, tempfile, threading, time
+          from pathlib import Path
+          import test_cli_record_proxy as p
+          for n in range(12):
+              over, t = threading.Event(), {}
+              device = p.Device("tcp", lambda _c: over.wait(60))
+              with p.Cli(sys.argv[1], "--timeout", "500", "record", str(Path(tempfile.mkdtemp()) / "i.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0", "--idle-timeout-ms", "2500") as proxy:
+                  channel = p.open_channel(proxy.ready); began = time.monotonic()
+                  def end_of_recording():
+                      try:
+                          channel.sock.settimeout(60); channel.sock.recv(1)
+                      except OSError: pass
+                      t["recording ended"] = round(time.monotonic() - began, 2)
+                  threading.Thread(target=p.send_until_closed, args=(channel, bytes(48 * 1024 * 1024)), daemon=True).start()
+                  threading.Thread(target=end_of_recording, daemon=True).start()
+                  rc, done = proxy.finish(); t["process ended"] = round(time.monotonic() - began, 2)
+              over.set(); channel.close(); device.close()
+              print("PROXY", rc, done["ended_by"], "tx_bytes", done["tx_bytes"], t, flush=True)
+          PY
+          export PYTHONPATH=PeripheralLink/scripts
+          python drip.py
+          python times.py build-x86/pl-cli.exe
