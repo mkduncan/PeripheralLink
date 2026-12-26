@@ -981,6 +981,31 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
     return len(checked)
 
 
+def check_what_a_closed_terminal_keeps() -> None:
+    """The README says when `serve --pty` cannot see a last request: macOS drops it if a port opened with O_NONBLOCK is closed."""
+    for flag, kept in ((0, True), (os.O_NONBLOCK, sys.platform != "darwin")):
+        master, slave = os.openpty()
+        _configure_raw_pty(slave)
+        got = []
+
+        def read_later() -> None:
+            time.sleep(0.2)
+            try:
+                got.append(os.read(master, 100))
+            except OSError:  # Linux reports a closed port so
+                got.append(b"")
+
+        port = os.open(os.ttyname(slave), os.O_RDWR | os.O_NOCTTY | flag)
+        os.close(slave)
+        reader = threading.Thread(target=read_later)
+        reader.start()
+        os.write(port, b"LAST\r\n")
+        os.close(port)
+        reader.join()
+        os.close(master)
+        assert got == [b"LAST\r\n" if kept else b""], (flag, got)
+
+
 def test_extra_request(cli_exe: str, tmp: Path, transport: str) -> None:
     """A program that sends one command too many fails, also if it has every reply by then."""
     rec = tmp / f"extra-{transport}.jsonl"
@@ -999,6 +1024,10 @@ def test_extra_request(cli_exe: str, tmp: Path, transport: str) -> None:
         if more and not together:
             os.write(client.fd, more) if transport == "pty" else client.sock.send(more)
         took = time.monotonic() - began
+        if transport == "pty":
+            import termios
+
+            termios.tcdrain(client.fd)  # see check_what_a_closed_terminal_keeps
 
     def serve(more: bytes, *options: str, together: bool = False) -> tuple[int, dict]:
         # After its last reply, the device listens for 150 ms over TCP and for a second over UDP.
@@ -1547,6 +1576,8 @@ def main() -> int:
         test_udp_boundaries_and_second_sender(cli_exe, tmp)
         test_udp_boundary_mismatch(cli_exe, tmp)
         test_udp_arg_and_tamper_guards(cli_exe, nonsim_udp_rec, tmp)
+        if os.name == "posix":
+            check_what_a_closed_terminal_keeps()
         fault_transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:

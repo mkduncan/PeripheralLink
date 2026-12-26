@@ -470,8 +470,8 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
                             got += more
                         began = 0.0
                         for line in lines:
-                            if began:
-                                time.sleep(0.02)
+                            while began and time.monotonic() - began < 0.02:
+                                pass  # a sleep of 20 ms takes up to 0.1 s on some machines, and the reply would be over
                             send(line)
                             now = time.monotonic()
                             pauses.append(now - began if began else 0.0)
