@@ -496,7 +496,8 @@ def write_verified_pairs_recording(
     ph = hashlib.sha256()
     seq = 0
     for idx, (tx, rx) in enumerate(pairs, start=1):
-        for direction, summary, payload in ((0, "tx", tx), (1, "rx", rx)):
+        replies = rx if isinstance(rx, list) else [rx]
+        for direction, summary, payload in ((0, "tx", tx), *((1, "rx", reply) for reply in replies)):
             seq += 1
             entry = {
                 "seq": seq,
@@ -1039,6 +1040,41 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
 SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES = 1500, 0.15, 32
 
 
+def test_late_replies_and_the_limit(cli_exe: str, tmp: Path, transport: str) -> None:
+    """With --loop the limit is the client's: what the device takes for its replies does not count. Without, it covers the session."""
+    replies = [b"first\r\n", b"second\r\n", b"third\r\n"]
+    requests = [b"ONE\r\n", b"TWO\r\n", b"THREE\r\n"]
+    # A client that has nothing more to do than to wait: for three datagrams, or for the answers to three requests in a row.
+    pairs = [(requests[0], replies)] if transport == "udp" else list(zip(requests, replies))
+    rec = tmp / f"late-replies-{transport}.jsonl"
+    write_verified_pairs_recording(rec, pairs)
+    question, wanted = b"".join(request for request, _ in pairs), b"".join(replies)
+    for delay_ms, times in ((100, 3), (400, 1), (400, 3)):
+        case = (transport, delay_ms, times)
+        late = ("--fault", "delayed_completion", "--delay-ms", str(delay_ms), "--max-activations", str(times))
+        with LoopServer(cli_exe, rec, transport, "--count", "1", *late, timeout_ms=250) as server:
+            client = FaultClient(server.ready)
+            began = time.monotonic()
+            got = b"".join(client.ask(question, len(wanted), wait_s=3.0))
+            took = time.monotonic() - began
+            client.close()
+            rc, lines, _ = server.finish()
+        assert got == wanted and took >= delay_ms * times / 1000 - 0.05, (case, got, took, client.ended, rc, lines)
+        assert rc == 0 and lines[0]["complete"] is True and len(lines[0]["fault_activations"]) == times, (case, rc, lines)
+
+    where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
+    with subprocess.Popen(
+        [cli_exe, "--json", "--timeout", "700", "serve", str(rec), *where, "--fault", "delayed_completion", "--delay-ms", "300"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        client = FaultClient(parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0])
+        got = b"".join(client.ask(question, len(wanted), wait_s=1.5))
+        client.close()
+        done = parse_ndjson_lines(proc.communicate(timeout=10)[0], expected_count=1)[0]
+    assert got == b"".join(replies[:2]) and proc.returncode == 1 and done["timed_out"] is True, (transport, got, proc.returncode, done)
+
+
 def test_request_in_pieces(cli_exe: str, tmp: Path, transport: str) -> None:
     """With `--loop`, `--timeout` limits each pause within a request, not how long the request takes."""
     timeout_ms, gap_s, pieces = SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES
@@ -1220,15 +1256,6 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         assert rc == 0 and summary["faults_shown"] == 1, (transport, rc, summary)
         assert [(l["client"], l["complete"], len(l["fault_activations"])) for l in lines] == [(1, False, 1), (2, True, 0)], (transport, lines)
 
-    # A reply that is late by more than the time limit is not sent.
-    late = ("--count", "1", "--fault", "delayed_completion", "--delay-ms", "5000")
-    with LoopServer(cli_exe, rec, transport, *late, timeout_ms=600) as server:
-        client = FaultClient(server.ready)
-        assert client.ask(pairs[0][0], 1, wait_s=3.0 if transport != "udp" else 1.5) == [], transport
-        client.close()
-        rc, lines, summary = server.finish()
-        assert rc == 1 and lines[0]["timed_out"] is True and summary["clients_complete"] == 0, (transport, rc, lines, summary)
-
     # The reader of the results leaves: the device goes on answering and ends as told.
     with LoopServer(cli_exe, rec, transport, "--count", "3") as server:
         server.proc.stdout.close()
@@ -1396,6 +1423,7 @@ def main() -> int:
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:
             test_serve_loop(cli_exe, tmp, transport)
+            test_late_replies_and_the_limit(cli_exe, tmp, transport)
             if transport != "udp":
                 test_request_in_pieces(cli_exe, tmp, transport)
         faults_ok += f" loop_clients={LOOP_CLIENTS} loop_transports={','.join(fault_transports)}"

@@ -2826,6 +2826,7 @@ int main(int argc, char** argv) {
 
         // One client: the time limits the whole session. With --loop it starts again with every client, every exchange,
         // and whatever part of a request arrives or of a reply the client takes, so it limits each wait for the next part.
+        // What the device itself takes for a late reply does not count.
         // What the system has buffered of a reply counts as taken.
         auto deadline_end = Clock::now() + std::chrono::milliseconds(serve_timeout_ms);
         auto renew_deadline = [&]() {
@@ -2863,10 +2864,13 @@ int main(int argc, char** argv) {
 
         /* Holds a reply back. client_left(ms) waits that long, or less if the client leaves. False if it has left. */
         auto wait_before_reply = [&](uint32_t delay_ms, auto&& client_left) {
-            const auto until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(delay_ms));
+            // The device takes this time, not the client: with --loop it does not count.
+            const auto late = Clock::now() + std::chrono::milliseconds(delay_ms);
+            const auto until = opt.loop ? late : std::min(deadline_end, late);
             while (!stop_requested() && Clock::now() < until) {
                 if (client_left(wait_slice_ms(until))) return false;
             }
+            renew_deadline();
             return true;
         };
         /* A late reply over a socket cannot reach another client, so nothing needs to be watched. */
@@ -3161,6 +3165,7 @@ int main(int argc, char** argv) {
                         }
                         (void)wait_before_reply(delivery.delay_ms, only_wait);
                         if (const SendResult sent = send_to_peer(reply); sent != SendResult::Ok) return sent;
+                        renew_deadline();
                         bytes += reply.size();
                     }
                     if (!all_sent) return SendResult::NotSent;
