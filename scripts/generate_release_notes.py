@@ -572,6 +572,9 @@ def main() -> int:
                 prev_sizes[suffix] = int(asset["size"])
         if aname.endswith(".jar") and aname.startswith("peripherallink-"):
             prev_sizes["java-jar"] = int(asset["size"])
+        for ending in ("win_amd64", "x86_64", "aarch64", "arm64"):
+            if aname.endswith(f"{ending}.whl"):
+                prev_sizes[f"python-{ending}"] = int(asset["size"])
 
     size_parts: list[str] = []
     size_deltas: list[tuple[str, int, int]] = []
@@ -611,6 +614,7 @@ def main() -> int:
     for label, pattern, key in (
         ("vcpkg-ports", "peripherallink-*-vcpkg-ports.tar.gz", "vcpkg-ports.tar.gz"),
         ("java-jar", "peripherallink-*.jar", "java-jar"),
+        *((f"python-{ending}", f"peripherallink-*{ending}.whl", f"python-{ending}") for ending in ("win_amd64", "x86_64", "aarch64", "arm64")),
     ):
         matches = sorted(glob.glob(str(dist_dir / pattern)))
         if len(matches) == 1:
