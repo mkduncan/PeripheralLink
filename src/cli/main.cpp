@@ -2374,9 +2374,10 @@ int main(int argc, char** argv) {
             ProxyLog log(recorder, rv.is_named ? rv.name : uri, uri, device.keeps_datagrams());
             const ProxyEnd end = run_proxy(*program, device, log, opt.timeout_ms, opt.idle_timeout_ms);
             log.finish_turn();
-            // The program has as long to take the rest as the device has when the program leaves first.
+            // After the device has left, the program has as long to take the rest as the device has when the program leaves first.
             constexpr std::chrono::milliseconds kSecond{1000};
-            const auto to_take_the_rest = end.by == "ctrl_c" ? kSecond : std::max(kSecond, std::chrono::milliseconds(opt.timeout_ms));
+            const bool device_left = end.by == "device" && end.program_has_all;
+            const auto to_take_the_rest = device_left ? std::max(kSecond, std::chrono::milliseconds(opt.timeout_ms)) : kSecond;
             const size_t sent_too_late = end.by == "program" ? 0 : program->finish(to_take_the_rest);
             (void)(*dev)->close();
             if (recorder.size() == 0) return fail_empty(end.error.empty() ? "Nothing was recorded: no traffic came" : end.error);

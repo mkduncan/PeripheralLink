@@ -306,6 +306,7 @@ struct ProxyEnd {
     std::string_view by;
     std::string error;
     bool device_still_sends{false}; // it did not fall silent after one side had left
+    bool program_has_all{true};     // what the device said has been passed on to the program
 };
 
 /*
@@ -364,7 +365,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         if (error.empty() && !to_device.parts.empty()) {
             error = "The last " + std::to_string(to_device.bytes) + " bytes or more that the program sent did not reach the device";
         }
-        return {by, std::move(error), device_still_sends};
+        return {by, std::move(error), device_still_sends, to_program.parts.empty()};
     };
     const auto not_read = [&](std::chrono::milliseconds limit, const char* option) {
         return (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
