@@ -14,7 +14,8 @@ Verify `pl-cli record` and `pl-cli replay`:
 5. Keeps every entry of a long session, and reads a reply with a line end and a
    pause in it to its recorded end, however long it takes.
 6. Notices a reply to a last request that has none in the recording, and what
-   has come beyond a recorded reply before the next request.
+   has come beyond a recorded reply before the next request, unless an
+   earlier request has no reply in the recording.
 """
 import ctypes
 import hashlib
@@ -248,26 +249,40 @@ def check_surplus_is_a_mismatch(cli_exe: str, tmp: Path) -> None:
     assert not wrong, "; ".join(wrong)
 
 
-def check_surplus_after_a_request_without_reply(cli_exe: str, tmp: Path) -> None:
-    """In the middle of a recording, a request without a reply gets one. There are many, because nothing tells pl-cli to wait for it."""
-    rec = tmp / "surplus-no-reply.jsonl"
-    count = 5000
-    write_verified_pairs_recording(rec, [(b"A", [])] * count + [(b"B", b"two")])
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
-        server.bind(("127.0.0.1", 0))
-        server.settimeout(20)
-        args = [cli_exe, "--json", "--timeout", "2000", "replay", str(rec), f"udp:127.0.0.1:{server.getsockname()[1]}"]
-        proc = subprocess.Popen(args, text=True, stdout=subprocess.PIPE)
-        try:
-            _, peer = server.recvfrom(100)
-            server.sendto(b"two", peer)
-            j = json.loads(proc.communicate(timeout=20)[0])
-        finally:
-            proc.kill()
-            proc.communicate()
-    exchange = j.get("mismatch_exchange") or 0
-    assert (proc.returncode, j.get("mismatch_byte_offset"), j.get("expected_hex"), j.get("actual_hex")) == (3, 0, "", b"two".hex()), str(j)[:300]
-    assert 1 <= exchange <= count and j["mismatch_seq"] == exchange, str(j)[:300]
+def check_requests_sent_at_once(cli_exe: str, tmp: Path) -> None:
+    """A program sent several requests at once: an answer that comes earlier than in the recording is no surplus."""
+    rec = tmp / "at-once.jsonl"
+    pairs, window = [], []
+    for n in range(500):
+        q, r = [b"Q%d.%d" % (n, i) for i in range(4)], [b"R%d.%d" % (n, i) for i in range(4)]
+        pairs += [(q[0], []), (q[1], [r[0], r[1]])]
+        window += [(q[0], []), (q[1], [r[0]]), (q[2], [r[1], r[2]]), (q[3], [r[3]])]
+    cases = [
+        ("two at once", pairs, b"R", (0, True, None, None, None)),
+        ("a window", window, b"R", (0, True, None, None, None)),
+        ("another answer", [(b"Qa", []), (b"Qb", [b"Rb"])], b"X", (3, False, 2, 0, 3)),
+    ]
+    wrong = []
+    for name, recorded, answer, want in cases:
+        write_verified_pairs_recording(rec, recorded)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(20)
+
+            def device() -> None:  # answers each request at once
+                for _ in recorded:
+                    request, peer = server.recvfrom(100)
+                    server.sendto(answer + request[1:], peer)
+
+            thread = threading.Thread(target=device, daemon=True)
+            thread.start()
+            r = run_cli(cli_exe, ["--json", "--timeout", "5000", "replay", str(rec), f"udp:127.0.0.1:{server.getsockname()[1]}"])
+            thread.join(20)
+        j = json.loads(r.stdout)
+        got = (r.returncode, j.get("byte_exact"), j.get("mismatch_exchange"), j.get("mismatch_byte_offset"), j.get("mismatch_seq"))
+        if got != want:
+            wrong.append(f"{name}: {got} instead of {want}")
+    assert not wrong, "; ".join(wrong)
 
 
 def check_many_short_exchanges(cli_exe: str, tmp: Path) -> None:
@@ -452,7 +467,7 @@ def main() -> int:
 
         failures = []
         for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer,
-                      check_surplus_is_a_mismatch, check_surplus_after_a_request_without_reply, check_many_short_exchanges):
+                      check_surplus_is_a_mismatch, check_requests_sent_at_once, check_many_short_exchanges):
             try:
                 check(cli_exe, tmp)
             except AssertionError as exc:

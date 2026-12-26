@@ -2630,11 +2630,14 @@ int main(int argc, char** argv) {
             }
             return more;
         };
+        // A program can send several requests at once. The recording then holds one without a reply, and its answer among
+        // those to a later one. From there on, what is there early can be right, and only the next reply shows it.
+        bool all_answered = true;
         for (const auto& ex : exchanges) {
             if (exchange_idx > 0) {
-                if (const auto more = surplus()) {
-                    const auto& before = exchanges[exchange_idx - 1].replies;
-                    const auto reply = before.empty() ? std::vector<uint8_t>{} : before.back();
+                all_answered = all_answered && !exchanges[exchange_idx - 1].replies.empty();
+                if (const auto more = all_answered ? surplus() : std::nullopt) {
+                    const auto& reply = exchanges[exchange_idx - 1].replies.back();
                     auto live_rx = reply;
                     live_rx.insert(live_rx.end(), more->begin(), more->end());
                     return mismatch(exchange_idx, reply, live_rx);
@@ -2667,7 +2670,7 @@ int main(int argc, char** argv) {
             }
             tx_bytes += tx.size();
             auto expected = ex.replies;
-            // A reply that the recording does not hold shows up before the next request or its reply. After the last request nothing follows.
+            // A reply that the recording does not hold shows up in front of the next one. After the last request nothing follows.
             const bool silence = expected.empty() && exchange_idx == exchanges.size();
             if (silence) expected.emplace_back();
             for (const auto& reply : expected) {
