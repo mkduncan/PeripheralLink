@@ -473,13 +473,29 @@ static bool more_has_come(const pl::IStream* stream) {
 /*
  * Reads until the device is silent, or until a line ends and no more has come: a reply can have several lines. A known
  * reply is read to its end as long as what comes is its beginning; the time then counts from the last bytes, because a
- * long reply over a slow line takes longer than that.
+ * long reply over a slow line takes longer than that. Where the next reply can be early, `beyond` holds what has come of
+ * it: it is read first, and what goes beyond the known reply is kept there.
  */
-std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr) {
+std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
+                                      std::vector<uint8_t>* beyond = nullptr) {
     std::vector<uint8_t> out;
+    if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
     auto end = std::chrono::steady_clock::now() + limit;
     bool as_known = known != nullptr;
+    size_t compared = 0;
+    const auto known_is_complete = [&]() {
+        const size_t common = std::min(out.size(), known->size());
+        as_known = as_known && (beyond || out.size() <= known->size()) &&
+                   std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
+                              known->begin() + static_cast<ptrdiff_t>(compared));
+        compared = common;
+        if (!as_known || out.size() < known->size()) return false;
+        if (beyond) beyond->assign(out.begin() + static_cast<ptrdiff_t>(common), out.end());
+        out.resize(common);
+        return true;
+    };
+    if (!out.empty() && known_is_complete()) return out;
     uint8_t chunk[512];
     while (std::chrono::steady_clock::now() < end) {
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
@@ -489,11 +505,9 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             break;
         }
         if (*rr == 0) continue;
-        const auto before = static_cast<ptrdiff_t>(out.size());
         out.insert(out.end(), chunk, chunk + *rr);
-        as_known = as_known && out.size() <= known->size() && std::equal(out.begin() + before, out.end(), known->begin() + before);
+        if (as_known && known_is_complete()) break;
         if (as_known) {
-            if (out.size() == known->size()) break;
             end = std::chrono::steady_clock::now() + limit;
             continue;
         }
@@ -583,7 +597,14 @@ struct RecordedExchange {
     std::vector<uint8_t> request; // empty if the device spoke first
     std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
     uint64_t last_seq{0}; // of its last entry
+    bool several_requests{false}; // over a stream: the request has several entries, or several lines
 };
+
+static bool has_several_lines(const std::vector<uint8_t>& data) {
+    const auto ends_line = [](uint8_t b) { return b == '\r' || b == '\n'; };
+    const auto end = std::find_if(data.begin(), data.end(), ends_line);
+    return std::find_if_not(end, data.end(), ends_line) != data.end();
+}
 
 /* Over a stream, pieces that follow each other in the same direction belong together. */
 static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagrams, std::vector<RecordedExchange>& out, std::string& error) {
@@ -603,6 +624,7 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
         RecordedExchange& ex = out.back();
         ex.last_seq = e.seq;
         if (request) {
+            ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
@@ -2713,13 +2735,16 @@ int main(int argc, char** argv) {
             return mismatch(index, reply, live_rx);
         };
         // A program can send several requests at once. The recording then holds one without a reply, and its answer among
-        // those to a later one. From there on, what is there early can be right, and only the next reply shows it.
-        bool all_answered = true;
+        // those to a later one, or over a stream several requests before a reply. From there on, what is there early can
+        // be right, and only the next reply shows it.
+        bool can_be_early = false;
+        std::vector<uint8_t> early; // over a stream: what has come of the next reply together with the one before
         for (const auto& ex : exchanges) {
             if (exchange_idx > 0) {
-                all_answered = all_answered && !exchanges[exchange_idx - 1].replies.empty();
-                if (const auto more = all_answered ? surplus(false) : std::nullopt) return surplus_after(exchange_idx, *more);
+                can_be_early = can_be_early || exchanges[exchange_idx - 1].replies.empty();
+                if (const auto more = can_be_early ? std::nullopt : surplus(false)) return surplus_after(exchange_idx, *more);
             }
+            can_be_early = can_be_early || ex.several_requests;
             ++exchange_idx;
             const auto tx = std::as_bytes(std::span(ex.request));
             if (stream && !tx.empty()) {
@@ -2752,8 +2777,10 @@ int main(int argc, char** argv) {
             if (silence) expected.emplace_back();
             for (const auto& reply : expected) {
                 std::vector<uint8_t> live_rx;
-                if (stream) {
-                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
+                if (stream && silence && !early.empty()) {
+                    live_rx = early;
+                } else if (stream) {
+                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply, can_be_early && !silence ? &early : nullptr);
                 } else {
                     live_rx.resize(65536u);
                     auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
@@ -2773,6 +2800,7 @@ int main(int argc, char** argv) {
                 if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
             }
         }
+        if (!early.empty()) return surplus_after(exchanges.size(), early);
         // After the last reply nothing follows that would show what comes late, and the recording holds no answer that could
         // still be early. Over a stream, a line end ends the reply.
         if (const auto& last = exchanges.back().replies; !last.empty()) {

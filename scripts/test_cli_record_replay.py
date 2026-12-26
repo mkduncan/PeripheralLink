@@ -16,7 +16,9 @@ Verify `pl-cli record` and `pl-cli replay`:
 6. Notices a reply to a last request that has none in the recording, and what
    has come beyond a recorded reply before the next request or at the end,
    unless an earlier request has no reply in the recording.
-7. Records a long reply of several lines whole.
+7. Accepts a device that answers several requests over TCP or a terminal faster
+   than in the recording, where the recording shows that they were sent at once.
+8. Records a long reply of several lines whole.
 """
 import ctypes
 import hashlib
@@ -296,6 +298,80 @@ def check_requests_sent_at_once(cli_exe: str, tmp: Path) -> None:
     assert not wrong, "; ".join(wrong)
 
 
+def check_early_replies_over_a_stream(cli_exe: str, tmp: Path) -> None:
+    """The same over a stream, where two replies arrive as one. The recording shows where that can happen."""
+    rec = tmp / "early.jsonl"
+    several_lines = [(b"Q0\nQ1\n", b"R0\n"), (b"Q2\n", b"R1\nR2\n"), (b"Q3\n", b"R3\n")]
+    several_entries = [(b"A", []), (b"B", b"1"), (b"C", b"23"), (b"D", b"4")]
+    one_by_one = [(b"Q0\n", b"R0\n"), (b"Q1\n", b"R1\n")]
+    passed = (0, True, None, None, None, None)
+    # What the device waits for and then sends at once, and what replay says.
+    cases = [
+        ("several lines", several_lines, [(b"Q0\nQ1\n", b"R0\nR1\n"), (b"Q2\n", b"R2\n"), (b"Q3\n", b"R3\n")], passed),
+        ("several entries", several_entries, [(b"AB", b"12"), (b"C", b"3"), (b"D", b"4")], passed),
+        ("a part of the next reply", several_lines, [(b"Q0\nQ1\n", b"R0\nR"), (b"Q2\n", b"1\nR2\n"), (b"Q3\n", b"R3\n")], passed),
+        ("one by one, as recorded", several_lines, [(b"Q0\nQ1\n", b"R0\n"), (b"Q2\n", b"R1\nR2\n"), (b"Q3\n", b"R3\n")], passed),
+        ("another early reply", several_lines, [(b"Q0\nQ1\n", b"R0\nX1\n"), (b"Q2\n", b"")], (3, False, 2, 0, "52310a52320a", "58310a")),
+        ("one reply too many", several_lines, [(b"Q0\nQ1\n", b"R0\nR1\n"), (b"Q2\n", b"R2\n"), (b"Q3\n", b"R3\nR4\n")],
+         (3, False, 3, 3, "52330a", "52330a52340a")),
+        ("a reply to the last request", [*several_lines[:2], (b"Q3\n", [])], [(b"Q0\nQ1\n", b"R0\nR1\nR2\nR3\n"), (b"Q2\nQ3\n", b"")],
+         (3, False, 3, 0, "", "52330a")),
+        ("every request has its reply", one_by_one, [(b"Q0\n", b"R0\nR1\n")], (3, False, 1, 3, "52300a", "52300a52310a")),
+    ]
+    wrong = []
+    for transport in ["tcp", *(["pty"] if os.name == "posix" else [])]:
+        for name, recorded, script, want in cases:
+            write_verified_pairs_recording(rec, recorded)
+            if transport == "tcp":
+                server = socket.create_server(("127.0.0.1", 0))
+                server.settimeout(20)
+                uri = f"tcp:127.0.0.1:{server.getsockname()[1]}"
+            else:
+                master, slave = os.openpty()
+                _configure_raw_pty(slave)
+                uri = f"serial:{os.ttyname(slave)}@115200,8N1,none"
+
+            def device() -> None:
+                if transport == "tcp":
+                    channel, _ = server.accept()
+                    receive, send = channel.recv, channel.sendall
+                else:
+                    channel = None
+                    receive, send = lambda size: os.read(master, size), lambda data: os.write(master, data)
+                try:
+                    for expected, answer in script:
+                        got = b""
+                        while len(got) < len(expected) and (more := receive(len(expected) - len(got))):
+                            got += more
+                        if got != expected:
+                            return
+                        send(answer)
+                    done.wait(20)  # the connection stays open until replay has ended
+                except OSError:
+                    pass  # it has left
+                finally:
+                    if channel:
+                        channel.close()
+
+            done = threading.Event()
+            thread = threading.Thread(target=device, daemon=True)
+            thread.start()
+            r = run_cli(cli_exe, ["--json", "--timeout", "2000", "replay", str(rec), uri])
+            done.set()
+            if transport == "tcp":
+                thread.join(20)
+                server.close()
+            else:
+                os.close(slave)
+                thread.join(20)
+                os.close(master)
+            j = json.loads(r.stdout)
+            got = (r.returncode, *(j.get(key) for key in ("byte_exact", "mismatch_exchange", "mismatch_byte_offset", "expected_hex", "actual_hex")))
+            if got != want:
+                wrong.append(f"{transport}, {name}: {got} instead of {want}")
+    assert not wrong, "; ".join(wrong)
+
+
 def check_many_short_exchanges(cli_exe: str, tmp: Path) -> None:
     """A device that answers as recorded passes, also if each reply comes in one piece right after its request."""
     rec = tmp / "short-exchanges.jsonl"
@@ -506,7 +582,7 @@ def main() -> int:
 
         failures = []
         for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer,
-                      check_surplus_is_a_mismatch, check_requests_sent_at_once, check_many_short_exchanges,
+                      check_surplus_is_a_mismatch, check_requests_sent_at_once, check_early_replies_over_a_stream, check_many_short_exchanges,
                       check_record_keeps_long_replies_whole):
             try:
                 check(cli_exe, tmp)
