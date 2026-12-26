@@ -39,6 +39,21 @@ void DiagnosticsBus::remove_sink(uint64_t sink_id) {
 
 std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
     std::string out(input);
+    // Puts what stays together anew. To replace in place would move the whole rest of the text for each credential.
+    std::string redacted;
+    size_t copied = 0; // so much of `out` is in `redacted`
+    const auto redact = [&](size_t from, size_t to) {
+        redacted.append(out, copied, from - copied);
+        redacted += "[REDACTED]";
+        copied = to;
+    };
+    const auto finish_key = [&]() {
+        if (copied == 0) return;
+        redacted.append(out, copied);
+        out = std::move(redacted);
+        redacted.clear();
+        copied = 0;
+    };
     auto ci_eq = [](char a, char b) {
         return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
     };
@@ -61,9 +76,10 @@ std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
                    (header_line || (out[val_end] != ' ' && out[val_end] != '&' && out[val_end] != '"' && out[val_end] != ',' && out[val_end] != '}'))) {
                 ++val_end;
             }
-            out.replace(val_start, val_end - val_start, "[REDACTED]");
-            pos = val_start + 10;
+            redact(val_start, val_end);
+            pos = val_end;
         }
+        finish_key();
     }
 
     /* 2. JSON string fields: "passphrase": "..." / "password":"..." / "psk": "..." etc. */
@@ -89,12 +105,13 @@ std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
                 else ++val_end;
             }
             if (val_end <= out.size()) {
-                out.replace(val_start, val_end - val_start, "[REDACTED]");
-                pos = val_start + 10;
+                redact(val_start, val_end);
+                pos = val_end;
             } else {
                 break;
             }
         }
+        finish_key();
     }
     return out;
 }

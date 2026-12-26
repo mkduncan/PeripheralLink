@@ -9,8 +9,10 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "pl/c_api.h"
@@ -310,6 +312,33 @@ void test_session_traits_and_shared_state() {
     tcp_srv.stop();
 }
 
+void test_available_bytes_over_real_tcp() {
+    pl::DiagnosticsBus diag;
+    auto hub = pl::SimulationHub::create_default(4242);
+    pl::ProviderRegistry reg(diag);
+    CHECK(reg.register_provider(pl::make_ethernet_provider_descriptor(hub)).has_value());
+    pl::ReferenceTcpServer server(hub->reference_printer);
+    const auto port = server.start(0, "127.0.0.1");
+    CHECK(port.has_value());
+    auto dev = reg.create_from_uri("tcp:127.0.0.1:" + std::to_string(*port));
+    CHECK(dev && (*dev)->open(pl::Deadline::from_ms(2000)).has_value());
+    auto* stream = (*dev)->as_stream();
+    CHECK(stream != nullptr);
+    CHECK(stream->available_bytes().value_or(1) == 0);
+    const std::string query = "@GET media.darkness\r\n";
+    CHECK(stream->write(std::as_bytes(std::span(query)), pl::Deadline::from_ms(2000)).value_or(0) == query.size());
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    size_t waiting = 0;
+    while ((waiting = stream->available_bytes().value_or(0)) == 0 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(waiting > 0);
+    std::vector<std::byte> reply(4096);
+    CHECK(stream->read(reply, pl::Deadline::from_ms(2000)).value_or(0) >= waiting);
+    (void)(*dev)->close();
+    server.stop();
+}
+
 void test_simulator_determinism_and_faults() {
     auto run_sim = [](uint64_t seed) {
         pl::SimulationEngine eng(seed, pl::SimTimeMode::Virtual);
@@ -422,7 +451,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.9.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.10.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -692,7 +721,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.9.0";
+    mock.version = "0.10.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -980,6 +1009,14 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
     bus.clear();
     CHECK(bus.poll(10).empty());
 
+    std::string many, many_redacted;
+    for (int i = 0; i < 20000; ++i) {
+        const std::string n = std::to_string(i);
+        many += n + " token=" + std::string(static_cast<size_t>(i % 30), 'x') + "\n{\"psk\": \"y" + n + "\"}\n";
+        many_redacted += n + " token=[REDACTED]\n{\"psk\": \"[REDACTED]\"}\n";
+    }
+    CHECK(pl::DiagnosticsBus::redact_sensitive(many) == many_redacted);
+
     std::string kv = pl::DiagnosticsBus::redact_sensitive(
         "passphrase=abc password=def psk=ghi PASS jkl secret=mno token=pqr community=stu Authorization: Basic xyz\r\nnext");
     CHECK(kv.find("abc") == std::string::npos && kv.find("def") == std::string::npos &&
@@ -997,7 +1034,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.9.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.10.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);
@@ -1675,6 +1712,7 @@ int main() {
     test_external_profile_loading();
     test_os_free_connection_policy();
     test_session_traits_and_shared_state();
+    test_available_bytes_over_real_tcp();
     test_simulator_determinism_and_faults();
     test_recorder_pcapng_btsnoop_and_redaction();
     test_conformance_kit_and_c_abi();

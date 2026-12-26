@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.9.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.10.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -293,6 +293,9 @@ if(PL_BUILD_TESTS)
                              "$<TARGET_FILE:pl-cli>")
             add_test(NAME cli_serve_recording
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_serve.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_record_proxy
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_record_proxy.py"
                              "$<TARGET_FILE:pl-cli>")
         endif()
     endif()
