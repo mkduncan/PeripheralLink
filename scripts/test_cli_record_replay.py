@@ -266,21 +266,24 @@ def check_requests_sent_at_once(cli_exe: str, tmp: Path) -> None:
         pairs += [(q[0], []), (q[1], [r[0], r[1]])]
         window += [(q[0], []), (q[1], [r[0]]), (q[2], [r[1], r[2]]), (q[3], [r[3]])]
     cases = [
-        ("two at once", pairs, b"R", (0, True, None, None, None)),
-        ("a window", window, b"R", (0, True, None, None, None)),
-        ("another answer", [(b"Qa", []), (b"Qb", [b"Rb"])], b"X", (3, False, 2, 0, 3)),
+        ("two at once", pairs, b"R", b"", (0, True, None, None, None)),
+        ("a window", window, b"R", b"", (0, True, None, None, None)),
+        ("another answer", [(b"Qa", []), (b"Qb", [b"Rb"])], b"X", b"", (3, False, 2, 0, 3)),
+        ("one answer too many", [(b"Qa", []), (b"Qb", [b"Ra"])], b"R", b"more", (3, False, 2, 2, 3)),
     ]
     wrong = []
-    for name, recorded, answer, want in cases:
+    for name, recorded, answer, more, want in cases:
         write_verified_pairs_recording(rec, recorded)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
             server.bind(("127.0.0.1", 0))
             server.settimeout(20)
 
-            def device() -> None:  # answers each request at once
-                for _ in recorded:
+            def device() -> None:  # answers each request at once, and the first one with `more` too
+                for n in range(len(recorded)):
                     request, peer = server.recvfrom(100)
                     server.sendto(answer + request[1:], peer)
+                    if n == 0 and more:
+                        server.sendto(more, peer)
 
             thread = threading.Thread(target=device, daemon=True)
             thread.start()

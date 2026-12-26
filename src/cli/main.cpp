@@ -2696,8 +2696,9 @@ int main(int argc, char** argv) {
                 if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
             }
         }
-        // After the last reply nothing follows that would show what comes late. Over a stream, a line end ends it.
-        if (const auto& last = exchanges.back().replies; all_answered && !last.empty()) {
+        // After the last reply nothing follows that would show what comes late, and the recording holds no answer that could
+        // still be early. Over a stream, a line end ends the reply.
+        if (const auto& last = exchanges.back().replies; !last.empty()) {
             const bool wait = dgram || last.back().empty() || last.back().back() != '\n';
             if (const auto more = surplus(wait)) return surplus_after(exchanges.size(), *more);
         }
