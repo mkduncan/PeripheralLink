@@ -356,6 +356,8 @@ void print_usage() {
               << "  inspect <uri|name|provider>  Inspect provider schema, named virtual device, or device descriptor\n"
               << "  connect <uri|name>           Connect to target URI or named virtual device and report capabilities\n"
               << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
+              << "                               and wait for the reply. If none comes within --timeout (2000 ms), the exit code is 1.\n"
+              << "                               --no-reply does not wait: use it for a command that the device does not answer\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
               << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
@@ -728,6 +730,26 @@ static const char* termination_name(pl::ReplyTermination t) {
         case pl::ReplyTermination::NoReply: return "no_reply";
     }
     return "unknown";
+}
+
+/* Sends a command as DeviceSession does, and does not wait for what the device answers. */
+static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view command, pl::LineEnding ending, pl::Deadline deadline) {
+    if (auto valid = pl::DeviceSession::validate_interpolated_field(command); !valid) return std::unexpected(valid.error());
+    std::string framed(command);
+    framed += pl::line_ending_bytes(ending);
+    const auto bytes = std::as_bytes(std::span(framed));
+    size_t sent = 0;
+    while (sent < bytes.size()) {
+        auto w = stream.write(bytes.subspan(sent), deadline);
+        if (w && *w > 0) {
+            sent += *w;
+            continue;
+        }
+        auto error = w ? pl::Error::make(pl::ErrorCode::Timeout, "Zero bytes written before deadline", "cli", "send") : w.error();
+        if (sent > 0) error.code = pl::ErrorCode::DeliveryIndeterminate;
+        return std::unexpected(std::move(error));
+    }
+    return sent;
 }
 
 static constexpr std::string_view kGlobalFaultRulePrefix = "__pl_global__:";
@@ -1591,6 +1613,12 @@ int main(int argc, char** argv) {
         }
         auto prof = profiles.get(opt.profile_id);
         pl::ProfileSessionConfig scfg = prof ? prof->session : pl::ProfileSessionConfig{};
+        const uint32_t limit_ms = pl::Deadline::from_ms(opt.timeout_ms).duration_ms;
+        if (cmd == "send") {
+            /* --timeout is the only limit: on its own the session waits 200 ms for a first byte, and no longer than the profile says for the whole reply. */
+            scfg.first_byte_timeout_ms = limit_ms;
+            scfg.reply_hard_cap_ms = limit_ms;
+        }
         pl::DeviceSession session(**dev, scfg, &diag);
 
         if (cmd == "connect") {
@@ -1781,26 +1809,66 @@ int main(int argc, char** argv) {
             /* Default idempotent=false so non-idempotent commands are never assumed safe to retry */
             bool is_idemp = (opt.positional.size() >= 4 && opt.positional[3] == "--idempotent");
             auto wall_start = std::chrono::steady_clock::now();
-            auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
-            auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wall_start).count();
-            (void)(*dev)->close();
-            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
-            if (!res) {
+            const auto wall_ms_since_start = [&]() {
+                return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wall_start).count());
+            };
+            const auto report_error = [&](const pl::Error& error, int64_t wall_ms) {
                 pl::JsonValue err = pl::JsonValue::object();
                 err["ok"] = false;
                 if (rv.is_named) err["device"] = rv.name;
-                err["error"] = res.error().message;
-                err["error_code"] = std::string(pl::error_code_name(res.error().code));
-                err["elapsed_ms"] = static_cast<int64_t>(wall_ms);
+                err["error"] = error.message;
+                err["error_code"] = std::string(pl::error_code_name(error.code));
+                err["elapsed_ms"] = wall_ms;
                 err["fault_activations"] = activations_to_json(sim_hub->engine->faults());
-                print_result(err, opt.json_output, "ERROR: " + res.error().message);
+                print_result(err, opt.json_output, "ERROR: " + error.message);
                 return 1;
+            };
+            if (auto* stream = (*dev)->as_stream(); stream && opt.no_reply) {
+                auto sent = send_without_reply(*stream, payload_str, scfg.line_ending, pl::Deadline::from_ms(opt.timeout_ms));
+                const int64_t wall_ms = wall_ms_since_start();
+                (void)(*dev)->close();
+                (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
+                if (!sent) return report_error(sent.error(), wall_ms);
+                pl::JsonValue out = pl::JsonValue::object();
+                out["ok"] = true;
+                if (rv.is_named) out["device"] = rv.name;
+                out["bytes_sent"] = static_cast<int64_t>(*sent);
+                out["no_reply"] = true;
+                out["elapsed_ms"] = wall_ms;
+                out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
+                print_result(out, opt.json_output, "Sent " + std::to_string(*sent) + " bytes (no-reply)");
+                return 0;
+            }
+            auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
+            const int64_t wall_ms = wall_ms_since_start();
+            (void)(*dev)->close();
+            (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
+            if (!res) return report_error(res.error(), wall_ms);
+            if (res->termination == pl::ReplyTermination::NoReply) {
+                const std::string msg = "Timed out waiting for a reply after " + std::to_string(limit_ms) + " ms (no reply received)";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                if (rv.is_named) err["device"] = rv.name;
+                err["reply"] = "";
+                err["termination"] = termination_name(res->termination);
+                err["error"] = msg;
+                err["error_code"] = std::string(pl::error_code_name(pl::ErrorCode::Timeout));
+                err["timeout_ms"] = static_cast<int64_t>(limit_ms);
+                err["elapsed_ms"] = wall_ms;
+                err["fault_activations"] = activations_to_json(sim_hub->engine->faults());
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 1;
+            }
+            /* The session takes the pause that --timeout cuts short for the end of the reply, and a system timer can end it up to 16 ms early. */
+            const bool cut = res->hit_hard_cap || wall_ms + 16 >= limit_ms;
+            if (cut && !opt.json_output) {
+                std::cerr << "WARNING: the reply was still coming, or had only just ended, after " << wall_ms << " ms; it can be incomplete.\n";
             }
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
             if (rv.is_named) out["device"] = rv.name;
             out["reply"] = res->reply;
-            out["termination"] = termination_name(res->termination);
+            out["termination"] = termination_name(cut ? pl::ReplyTermination::HardCap : res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
             print_result(out, opt.json_output, res->reply);
