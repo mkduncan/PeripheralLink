@@ -49,6 +49,16 @@ REQUESTS = 1000
 CONTROL = bytes([0x0D, 0x0A, 0x03, 0x04, 0x11, 0x13, 0x7F])
 # For a side that does not read. Otherwise Windows Server takes data for it for up to 3.3 seconds, 2 MB of it after 1.6.
 SMALL_BUFFER = 65536
+# Loopback announces segments of 64 KB, and Linux then sends up to 2.6 MB ahead to a side that does not read. With segments
+# as on a network it is less than 0.1 MB.
+SEGMENT = 1400
+
+
+def hold_little(sock: socket.socket) -> None:
+    """As little as possible shall wait in the system for a side that does not read. To be called before it connects."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
+    if sys.platform == "linux" and sock.type == socket.SOCK_STREAM:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, SEGMENT)
 
 
 def frame(body: bytes) -> bytes:
@@ -125,7 +135,7 @@ class Device:
             self.sock.bind(("127.0.0.1", 0))
             self.uri = f"{transport}:127.0.0.1:{self.sock.getsockname()[1]}"
             if small_buffer:
-                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
+                hold_little(self.sock)
             if transport == "tcp":
                 self.sock.listen(1)
             run = self.run_udp if transport == "udp" else self.run_tcp
@@ -186,8 +196,8 @@ def open_channel(ready: dict, small_buffers: bool = False) -> Channel:
         return Channel(fd=fd)
     sock = socket.socket()
     if small_buffers:
-        for buffer in (socket.SO_RCVBUF, socket.SO_SNDBUF):
-            sock.setsockopt(socket.SOL_SOCKET, buffer, SMALL_BUFFER)
+        hold_little(sock)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SMALL_BUFFER)
     sock.settimeout(20)
     sock.connect((ready["host"], ready["port"]))
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -890,11 +900,12 @@ TERMINAL_SESSIONS = {
 }
 # The device is a serial one. Nothing tells how much it took of a write that timed out, so that cannot be repeated.
 SERIAL_SESSIONS = {("reads", "does not read"): End("device", 1, STUCK, "The device did not take the program's data")}
-SAID = random.Random(8).randbytes(16 * 1024 * 1024)
-MUCH = 5 * 1024 * 1024  # more than all socket buffers between the device and a program that does not read hold
+MUCH = 1024 * 1024  # four times what the proxy keeps for a side that is slow
+FILLS_ALL = MUCH if sys.platform == "linux" else 5 * MUCH  # more than that and all socket buffers on the way to a program hold
+SAID = random.Random(8).randbytes(FILLS_ALL + 65536)
 # A program sends this to a device that does not read, until nothing more is taken. Windows takes megabytes from it although
 # nobody reads them. The proxy would then see that the program has left only after IDLE, and end the recording as idle.
-ASKED = b"REPORT" + SAID[6 : 1024 * 1024 if os.name == "nt" else None]
+ASKED = b"REPORT" + SAID[6 : MUCH if os.name == "nt" else FILLS_ALL]
 
 
 def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: str, expected: End, timeout: float, idle: float) -> None:
@@ -902,6 +913,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
     rec = tmp / f"session {program} {device_does} {ports} {timeout} {idle}.jsonl"
     over = threading.Event()
     said = 0  # so much of SAID the system has taken from the device
+    much = FILLS_ALL if program == "does not read" and port == "tcp" else MUCH
 
     def say(channel: Channel, size: int) -> None:
         nonlocal said
@@ -917,12 +929,14 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
             channel.recv_exact(6)
         if channel.sock:
             channel.sock.settimeout(0.2)
+        if (program, device_does) == ("does not read", "talks"):
+            say(channel, much)
         while device_does == "talks" and said < len(SAID) and not over.is_set():
-            say(channel, 65536 if program == "does not read" else 10)
+            say(channel, 10)
             over.wait(0.02)
         if device_does.endswith("closes"):
             time.sleep(0.5)  # a program that leaves has left by then
-            say(channel, MUCH if device_does == "sends much and closes" else 10)
+            say(channel, much if device_does == "sends much and closes" else 10)
         else:
             over.wait(60)
 
@@ -990,6 +1004,10 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
         device.close()
 
 
+def fills_buffers(program: str, device_does: str) -> bool:
+    return device_does == "does not read" or (program == "does not read" and device_does in ("talks", "sends much and closes"))
+
+
 def test_how_a_session_ends(cli_exe: str, tmp: Path) -> None:
     """Every state of the program with every state of the device: who ends the recording, when, and what it then holds."""
     rows = [("tcp to tcp", *row, end, STUCK, idle) for row, ends in SESSIONS.items() for end, idle in zip(ends, (0, IDLE))]
@@ -997,9 +1015,11 @@ def test_how_a_session_ends(cli_exe: str, tmp: Path) -> None:
     if os.name == "posix":
         rows += [("pty to tcp", *row, end, STUCK, 0) for row, end in TERMINAL_SESSIONS.items()]
         rows += [("tcp to pty", *row, end, STUCK, 0) for row, end in SERIAL_SESSIONS.items()]
+    # Most sessions only wait. Those that fill buffers also compute, so no more of them run at once than there are CPUs.
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     wrong = []
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        for future in [pool.submit(run_session, cli_exe, tmp, *row) for row in rows]:
+    with ThreadPoolExecutor(max_workers=16) as waiting, ThreadPoolExecutor(max_workers=min(cpus, 16)) as busy:
+        for future in [(busy if fills_buffers(*row[1:3]) else waiting).submit(run_session, cli_exe, tmp, *row) for row in rows]:
             if error := future.exception():
                 wrong.append(f"{type(error).__name__}: {error}")
     assert not wrong, f"{len(wrong)} of {len(rows)} sessions:\n" + "\n".join(wrong)
