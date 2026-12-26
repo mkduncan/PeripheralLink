@@ -291,8 +291,12 @@ int main(int argc, char** argv) {
                         is_err = true;
                         payload["error"] = "Failed to open target device";
                     } else {
-                        pl::DeviceSession sess(**dev, pl::ProfileSessionConfig{pl::LineEnding::CRLF, 25, 1000});
-                        auto r = sess.send_command(cmd, idemp, pl::Deadline::from_ms(1500));
+                        // On its own the session waits only 200 ms for a first byte.
+                        constexpr uint32_t kReplyMs = 1500;
+                        pl::ProfileSessionConfig scfg{pl::LineEnding::CRLF, 25, kReplyMs};
+                        scfg.first_byte_timeout_ms = kReplyMs;
+                        pl::DeviceSession sess(**dev, scfg);
+                        auto r = sess.send_command(cmd, idemp, pl::Deadline::from_ms(kReplyMs));
                         (void)(*dev)->close();
                         if (!r) { is_err = true; payload["error"] = r.error().message; }
                         else {

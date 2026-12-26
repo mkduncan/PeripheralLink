@@ -7,12 +7,28 @@ End-to-end verification of `pl-mcp-server`:
 - Multi-interface scenario tool succeeds (10/10 interfaces)
 - Audit log written with security decision records
 - Tool quota enforcement triggers cleanly
+- A real device that answers after 600 ms is heard, once the operator allows physical writes
 """
 import json
 import os
 import subprocess
 import sys
 import tempfile
+
+import test_cli_send
+
+def check_late_reply(mcp_exe, audit_path):
+    with test_cli_send.tcp_device(0.6) as device:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "pl_send_command", "arguments": {"uri": device.uri, "command": test_cli_send.COMMAND}
+        }}
+        proc = subprocess.run([mcp_exe, "--allow-physical-writes", "--audit-log", audit_path],
+                              input=json.dumps(call) + "\n", text=True, capture_output=True, timeout=15)
+    assert proc.returncode == 0, f"MCP exit={proc.returncode} stderr={proc.stderr}"
+    result = json.loads(proc.stdout)["result"]
+    out = json.loads(result["content"][0]["text"])
+    assert not result["isError"] and out["untrusted_device_output"] == test_cli_send.REPLY, f"a reply after 600 ms was missed: {result}"
+    os.remove(audit_path)
 
 def main():
     mcp_exe = sys.argv[1]
@@ -158,7 +174,9 @@ def main():
     )
     os.remove(audit_path_2)
 
-    print("MCP_SERVER_VERIFICATION_PASSED (initialize, notification silence, tools/list, virtual send + discovery/scenario fences, MAC-prefix & physical block, fault schema check, kind=206 truncated reply, 64 KiB line cap, quota, audit log)")
+    check_late_reply(mcp_exe, os.path.join(tempfile.gettempdir(), "pl_mcp_audit_late_test.jsonl"))
+
+    print("MCP_SERVER_VERIFICATION_PASSED (initialize, notification silence, tools/list, virtual send + discovery/scenario fences, MAC-prefix & physical block, fault schema check, kind=206 truncated reply, reply after 600 ms, 64 KiB line cap, quota, audit log)")
     return 0
 
 if __name__ == "__main__":
