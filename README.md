@@ -84,10 +84,40 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 ### A Recorded Device in Place of the Real One
 
-Record what your own program and its device say to each other. The program connects to `127.0.0.1:9200` instead of the device; every byte passes on unchanged:
+The commands below call `pl-cli` by its name. In each terminal, first go to the folder of the five-minute start and put its `bin` folder on the `PATH`. On Linux and macOS:
 
 ```bash
-pl-cli record session.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
+export PATH="$PWD/pl-sdk/bin:$PATH"
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:PATH = "$PWD\pl-sdk\bin;$env:PATH"
+```
+
+Then record what your own program and its device say to each other. `192.0.2.10:9100` stands for the address of your device. The program connects to `127.0.0.1:9200` instead of the device; every byte passes on unchanged:
+
+```bash
+pl-cli record device.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
+```
+
+Without a device, start the simulated label printer in a second terminal, where it runs for two minutes:
+
+```bash
+pl-cli simulate 9100 120000 127.0.0.1
+```
+
+Record that one instead:
+
+```bash
+pl-cli record device.jsonl tcp:127.0.0.1:9100 --proxy --tcp 127.0.0.1:9200
+```
+
+In a third terminal, `pl-cli send` can take the part of your program, here and below:
+
+```bash
+pl-cli send tcp:127.0.0.1:9200 "@ID?"
 ```
 
 The proxy does not tell the device that the program has only finished sending (a TCP half-close), so a device that answers only after that gives no answer through it. After the program has left, the recording ends when the device has been silent for `--timeout` (2 seconds by default), so a long `--timeout` makes the end wait as long; Ctrl+C ends it sooner and keeps what came until then. A device that is not a `tcp:` one, such as a serial or USB device, ends the recording with an error when it takes nothing for `--timeout`, so give a longer one if it can pause, such as a printer without paper.
@@ -95,7 +125,7 @@ The proxy does not tell the device that the program has only finished sending (a
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
 ```bash
-pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop
 ```
 
 A connected program that sends nothing more, or takes nothing more of a reply, for 10 seconds is disconnected; `--timeout <ms>` changes that. What the system has already buffered counts as taken, so a program that reads a large reply slowly needs a `--timeout` longer than its reading takes. What a program sends after the last reply of the recording is not checked, so an extra request at the end is not reported.
@@ -103,8 +133,10 @@ A connected program that sends nothing more, or takes nothing more of a reply, f
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 
 ```bash
-pl-cli serve session.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
 ```
+
+With `pl-cli send` as the program, the first call prints an empty line, and the next one prints the answer.
 
 Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop`, a terminal does not tell the device who has opened it, so a client that connects at the very moment when the one before it breaks off in the middle of a conversation can be taken for that one, and has to ask again.
 
@@ -291,7 +323,7 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 | **Parallel** (`parallel:`, `sim-parallel:`) | Forward `IWriteOnlySink` & stuck-BUSY simulation; IEEE 1284 reverse modes declared as strings only | Win, Linux, macOS 15 | **V1 (simulated)** | Never uses raw port I/O; IEEE 1284 reverse modes unverified; OS LPT/`ppdev` V4/V5 **blocked**. |
 | **Bluetooth** (`bt:`, `ble:`) | Native Linux Classic RFCOMM/L2CAP over `AF_BLUETOOTH` (`HCIGETDEVINFO`, non-blocking timeouts, `std::stop_token` cancellation); simulated Classic SPP and BLE `IGattAttribute` + BLE Wi-Fi Provisioning Service (`7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3`) | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V3 (Linux RFCOMM/L2CAP over `hci_vhci` in KVM CI)** / **V1 (Win/macOS & BLE simulated)** | Native Classic RFCOMM and L2CAP sockets pass in KVM against `hci_vhci` + `btvirt` (reported as `V3`, `unverified` otherwise). Native BLE GATT, SDP, and Windows/macOS Bluetooth remain simulated (`V1`). |
 | **Wi-Fi** (`wifi:`) | Native Linux `nl80211` over `AF_NETLINK` (discovery, status, scan; association refused by default; opt-in `allow_explicit_associate` via ephemeral `wpa_supplicant`); SDK UDP `bind_interface` (`SO_BINDTODEVICE` on Linux); native Windows `wlanapi.dll` enumeration only | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V4 (Linux `nl80211` + SDK UDP over `mac80211_hwsim` in KVM CI)** / **V1 (Win/macOS simulated)** | Passes in KVM against `mac80211_hwsim` (`V4`, `unverified` otherwise). Native Windows `wlanapi` lists adapters only (`unverified`); macOS CoreWLAN remains unimplemented. |
-| **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.4` (`0d43bb2`, `51254430301`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`. |
+| **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.5` (`80ece39`, `51921405920`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`, with the plugin that `siblings.lock` pins. |
 | **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location & SHA-256 verification, `record --proxy` for another program's traffic with its device, `serve <recording>` over loopback/RFC 5737 TCP, UDP, and POSIX PTY, with `--loop` for one client after another and `--fault <name>` for a device that stays silent, answers late or wrongly, or disappears, `--plugin <lib> verify`, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), plugin author's kit (`scripts/new_provider.py`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS) plus standalone multi-platform `peripherallink-<tag>.jar` (zero-config `-cp`), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`/`arm64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives (plus `peripherallink-v0.10.0-windows-x64-tools.zip` under `5.87 MB` for Windows tools only, `peripherallink-v0.10.0-linux-arm64.tar.gz`, `peripherallink-v0.10.0-vcpkg-ports.tar.gz` for `vcpkg install peripherallink --overlay-ports=...`, and `peripherallink-v0.10.0.jar`) and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`. |
 
 See [`inventory/interface-inventory.csv`](inventory/interface-inventory.csv), [`inventory/interface-inventory.json`](inventory/interface-inventory.json), [`verification/traceability-matrix.md`](verification/traceability-matrix.md), and [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for the complete item-by-item breakdown.

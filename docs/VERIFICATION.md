@@ -1,4 +1,4 @@
-# Verification Ledger - `PeripheralLink` (`v0.9.0`)
+# Verification Ledger - `PeripheralLink` (`v0.10.0`)
 
 Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees using standard free GitHub-hosted runners and local host verification.
 
@@ -175,6 +175,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #69 Full (`b8b054c`) - FAIL** | `work/sdk-record-proxy` | Windows x86: idle end after 7.9 s, limit 7.5. Windows Server takes data late for a deaf device | Win/Linux/macOS | 2026-12-26 | 16/1/0 | Test setup repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/51889474205 |
 | **Proxy sessions, proof 3 (`16c22fb`)** | `proof/pty-next-client` | Session table 30 of 30 rounds; that idle test: up to 8.3 s as it was, 6.2 s with a small device buffer | Win/Linux/macOS | 2026-12-26 | 6/0/0 | Cause shown | https://github.com/mkduncan/PeripheralLink/actions/runs/51896745325 |
 | **PR #69 Full (`9f51421`) - FAIL** | `work/sdk-record-proxy` | Coverage job: 4 of 49 proxy sessions too slow. 16 at once hashed up to 16 MiB, unoptimised | Win/Linux/macOS | 2026-12-26 | 16/1/0 | Test repaired, limits kept | https://github.com/mkduncan/PeripheralLink/actions/runs/51909115435 |
+| **PR #69 Full (`99379af`)** | `work/sdk-record-proxy` | `serve --loop`, `record --proxy`, `replay` over TCP, UDP, PTY; coverage job passes with the limits kept | Win/Linux/macOS | 2026-12-26 | 17/0/0 | `v0.10.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/51916123532 |
+| **`main` Push (`02ae6d4`)** | `main` (PR #69) | `hygiene` OK; 11 jobs skipped via `51916123532` | `ubuntu-24.04` | 2026-12-26 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51918178219 |
+| **`v0.10.0` Dry-Run (`02ae6d4`)** | `main` (`workflow_dispatch`) | Archives built and verified; the publish step was skipped | Win/Linux/macOS | 2026-12-26 | 14/0/0 | `v0.10.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51918189925 |
+| **`v0.10.0` Release (`02ae6d4`)** | `tag v0.10.0` | Published `2026-12-26T08:36:31Z`; `9/9` digests OK | Win/Linux/macOS | 2026-12-26 | 14/0/0 | Release `v0.10.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51919962229 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -248,6 +252,25 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-further1-serve-faults` | `fafd4c0` | none | Replaced by a smaller `serve --fault` that acts only on replies and uses the existing fault injector; deleted unmerged |
 | `work/plugin-ci-budget-and-0.2.5-prep` | `65364d5` | `PeripheralLink-Provider-Rfc2217` PR #22 (merged `3f62c7b`) | Merged & deleted |
 | `work/lab-run-order` | `ce9b7c7` | `PeripheralLink-Virtualization` PR #62 (merged `3d2b698`) | Merged & deleted |
+| `work/sdk-same-tree-check` | `08de1ef` | PR #67 (merged `4efed00`) | Merged & deleted; full `51725386147` (`17/17`) |
+| `work/sdk-serve-loop` | `e180e98` | PR #68 (merged `2fad02f`) | Merged & deleted; full `51837350085` failed on macOS (`4/1/12`), repaired in PR #69 |
+| `work/sdk-record-proxy` | `99379af` | PR #69 (merged `02ae6d4`) | Merged & deleted; full `51916123532` (`17/17`), tagged `v0.10.0` (`51919962229`, `14/14`) |
+| `proof/pty-next-client` | not merged | PR #70 (closed unmerged) | Proof runs for the terminal and proxy tests; commits kept at `refs/pull/70/head`; branch deleted |
+
+### Verified Release Asset Digests (`v0.10.0`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` (`1521` B) | `f296155e8ed7e0fd09018becab55f2ce2cd17c8265c59846adc31b3f9ccde8f6` |
+| `peripherallink-v0.10.0-linux-arm64.tar.gz` (`4870047` B) | `ebc2a1220ba24bf5f675422a156992ecd2568b39f1d8ac33d408f867ab0d6e8e` |
+| `peripherallink-v0.10.0-linux-x64.tar.gz` (`5156360` B) | `e4f240608d86fd89a3fd0594bb1b5661dabe984e63b4afd528110d2dd0a4b80d` |
+| `peripherallink-v0.10.0-macos-arm64.tar.gz` (`2454790` B) | `0f7acc64c537ef899498d81330f2cb827e50d60c3eaf213b32c0a39cc518b33a` |
+| `peripherallink-v0.10.0-vcpkg-ports.tar.gz` (`241234` B) | `04571531c89a39872a0485a7b64c844828e3f5961050c6a3586a36f1cff9baf9` |
+| `peripherallink-v0.10.0-windows-x64-tools.zip` (`1699743` B) | `840a4e67958e5f65e30f3220779a6257b9f766681dad9f7455a9a12e0a1ef9b9` |
+| `peripherallink-v0.10.0-windows-x64.zip` (`17738365` B) | `02a4bc359cca80647fc76c888be11f6a2e527f58a05467b24633cf6d9362e7c2` |
+| `peripherallink-v0.10.0.jar` (`3190244` B) | `a4f03a298616f0fac02fcead28fc08a56a2366eeaac010cad73dbf523504d051` |
+| `sbom-peripherallink.cdx.json` (`16223` B) | `8307212cee5a8b16a6b6dd1668de366f6471c1ea12361996614d6ad99d169da9` |
+| `SHA256SUMS.txt` (`911` B, *GitHub asset digest*) | `19c2c55e56dd77c1fffcf97c0879405d5e3afbdb56c95f7f6677dfa4489d1b0f` |
 
 ### Verified Release Asset Digests (`v0.8.0`)
 
@@ -399,7 +422,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 
 ---
 
-## 2. Recorded Local Clean-Tree Verification Runs (`2026-12-07` – `2026-12-10`)
+## 2. Recorded Local Clean-Tree Verification Runs (`2026-12-07` – `2026-12-26`)
 
 | Run | Commit | Command | Toolchain & Version | Machine / Env | Date | Duration | Counts (Pass / Fail / Skip) | Fidelity Established | Outcome Note |
 |---|---|---|---|---|---|---|---|---|---|
@@ -411,6 +434,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **Linux GCC 15.2 Full 4-Repo Suite** | `c1a19d5` | `sh scripts/verify_linux_full.sh` | GCC `15.2.0` | WSL2 Ubuntu 26.04 x86_64 | 2026-12-07 | 305.06 s | **PASS** (Contract + RFC 2217 `108/108` & `14/14` + SDK `7/7` + Virtualization `3/3`) | **V1 / V2** | PASS |
 | **Linux V3 PTY Serial & Two-Namespace `veth`** | `c1a19d5` / `2a90ece` | `sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh` | GCC `15.2.0`, `stty`, Python 3, `iproute2` | WSL2 Ubuntu 26.04 x86_64 | 2026-12-07 | 116.26 s | **PASS** (`/dev/pts/2` + `198.51.100.1 <-> 198.51.100.2`, `pl-veth1` `rx_bytes=897 tx_bytes=954`) | **V3** (Linux PTY & `veth`) | PASS |
 | **Full-History Hygiene & Process-Language Scan** | `b979eb9` / `b99aebe` (and CI `48507993272`) | `python scripts/hygiene_scan.py --check-process-language --denylist <external-denylist> --allowed-vid 1209 .` | Python 3 | Windows 10 Pro x64 + `ubuntu-24.04` CI | 2026-12-10 | < 2 s | **PASS (0 findings)** across tree, full git history, commit messages & identities | **Publication hygiene** | `HYGIENE SCAN PASSED` (also verified on `v0.1.2` release gate https://github.com/mkduncan/PeripheralLink/actions/runs/48512133674) |
+| **README commands with the published `v0.10.0`** | `02ae6d4`, `a3789c8` | Five-minute start and recorded device, as printed | PowerShell 7.7 and 5.1, bash; `windows-x64`, `linux-x64` archives | Windows 10, WSL2 | 2026-12-26 | 97 s (recorded device) | **6 / 0 / 0** | **V1 / V2** | PASS |
 
 ---
 

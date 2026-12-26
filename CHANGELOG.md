@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **`README.md`:** The section on recorded devices says how `pl-cli` is found after the five-minute start and which address is that of your own device, can be tried without a device, and no longer overwrites the `session.jsonl` of the five-minute start.
+
 ## [0.10.0] - 2026-12-26
 
 ### Changed behaviour
