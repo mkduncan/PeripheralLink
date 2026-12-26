@@ -324,6 +324,7 @@ struct ProxyEnd {
 inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& log, uint32_t timeout_ms, uint32_t idle_timeout_ms) {
     constexpr uint32_t kWaitMs = 5;
     constexpr size_t kMaxQueued = 256u * 1024u;
+    constexpr size_t kMostThatWaits = 16u * 1024u * 1024u; // the system's buffers hold less
     constexpr std::chrono::milliseconds kLastWords{1000};
     constexpr std::chrono::milliseconds kLookAtDevice{50};
     const std::chrono::milliseconds timeout{timeout_ms};
@@ -375,13 +376,17 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         return (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
                std::to_string(limit.count()) + " ms (" + option + ")";
     };
-    /* While the program holds the device back, what the device says waits in the system's buffers. It has come all the same. */
+    /*
+     * While the program holds the device back, what the device says waits in the system's buffers. It has come all the same.
+     * Reading makes room for more, so a device that goes on talking is not listened to for longer than that.
+     */
     const auto record_what_waits = [&]() {
         const auto until = Clock::now() + kLastWords;
-        while (to_program.bytes >= kMaxQueued && device_open && !log.full() && Clock::now() < until) {
-            const ReadResult r = device.read(buf, static_cast<uint32_t>(kLookAtDevice.count()));
+        for (size_t left = kMostThatWaits; to_program.bytes >= kMaxQueued && device_open && left > 0 && !log.full() && Clock::now() < until;) {
+            const ReadResult r = device.read(std::span(buf).first(std::min(left, buf.size())), static_cast<uint32_t>(kLookAtDevice.count()));
             if (r.state != ReadResult::Data) break;
             log.add(RecordDirection::Rx, std::span(buf).first(r.size));
+            left -= r.size;
         }
     };
 
@@ -447,9 +452,8 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         }
         if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
 
-        // Each pass tries for some milliseconds to pass data on. Reading on takes more at a time, up to a few megabytes.
         const bool has_room = to_device.bytes < kMaxQueued;
-        for (int parts = has_room ? 1 : waited >= timeout ? 64 : 0; parts > 0 && program_open && device_listens && !log.full(); --parts) {
+        if (program_open && device_listens && (has_room || waited >= timeout)) {
             const bool wait = all_sent && next == Next::Program;
             const ReadResult r = program.read(buf, wait ? static_cast<int>(kWaitMs) : 0);
             if (r.state == ReadResult::Data) {
@@ -466,8 +470,6 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 rest_since = last_moved;
             } else if (r.state == ReadResult::Failed) {
                 return end("program", "Reading from the program failed (" + socket_error_text() + ")");
-            } else {
-                break;
             }
         }
 

@@ -47,27 +47,6 @@ jobs:
           gen=; [ "$RUNNER_OS" = Windows ] && gen="-G Ninja"
           cmake -S PeripheralLink -B build $gen -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF > build.log 2>&1 || { tail -30 build.log; exit 1; }
           cmake --build build --parallel 4 --target pl-cli >> build.log 2>&1 || { tail -40 build.log; exit 1; }
-      - name: The system alone, for a side that never reads
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import select, socket, time
-          for size in (None, None, 4096, 4096, 65536, 65536):
-              server = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen(1)
-              if size: server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
-              s = socket.create_connection(server.getsockname()); peer, _ = server.accept()
-              s.setblocking(False); began = time.monotonic(); taken = 0; times = []
-              while time.monotonic() - began < 7:
-                  try:
-                      k = s.send(bytes(4096))
-                  except BlockingIOError:
-                      select.select([], [s], [], 0.02); continue
-                  now = time.monotonic(); taken += k
-                  if times and now - times[-1][1] < 0.1: times[-1][1:] = [now, times[-1][2] + k]
-                  else: times.append([now, now, k])
-              print("SYSTEM receive buffer", size, "took", taken, "bytes; from s, to s, bytes:", [(round(a - began, 2), round(b - began, 2), k) for a, b, k in times][:20], flush=True)
-              for x in (s, peer, server): x.close()
-          PY
       - name: The failed test, with and without a small receive buffer of the device
         shell: bash
         run: |
@@ -77,16 +56,25 @@ jobs:
           import test_cli_record_proxy as p
           for n in range(12):
               over, t, small = threading.Event(), {}, n % 2
-              device = p.Device("tcp", lambda _c: over.wait(60))
-              if small: device.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+              device = p.Device("tcp", lambda _c: over.wait(60), small_buffer=bool(small))
               with p.Cli(sys.argv[1], "--timeout", "500", "record", str(Path(tempfile.mkdtemp()) / "i.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0", "--idle-timeout-ms", "2500") as proxy:
                   channel = p.open_channel(proxy.ready); began = time.monotonic()
                   threading.Thread(target=p.send_until_closed, args=(channel, bytes(48 * 1024 * 1024)), daemon=True).start()
                   rc, done = proxy.finish(); took = round(time.monotonic() - began, 2)
               over.set(); channel.close(); device.close()
+              if small and rc == 1 and not 2.5 <= took < 7.5: print("OUTSIDE THE LIMIT")
               print("PROXY", "small receive buffer" if small else "as it is", rc, done["ended_by"], "tx_bytes", done["tx_bytes"], took, flush=True)
           PY
-          PYTHONPATH=PeripheralLink/scripts python3 times.py build/pl-cli
+          cat > leaves.py <<'PY'
+          import sys, tempfile, time
+          from pathlib import Path
+          import test_cli_record_proxy as p
+          for n in range(4):
+              b = time.monotonic()
+              with tempfile.TemporaryDirectory() as td: p.test_program_leaves_a_device_that_does_not_read(sys.argv[1], Path(td))
+              print("LEAVES", round(time.monotonic() - b, 2), flush=True)
+          PY
+          export PYTHONPATH=PeripheralLink/scripts; python3 times.py build/pl-cli; python3 leaves.py build/pl-cli
       - name: The table, five times
         shell: bash
         run: |

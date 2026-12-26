@@ -47,6 +47,8 @@ from test_cli_serve import LoopServer, _configure_raw_pty, parse_ndjson_lines, w
 REQUESTS = 1000
 # A terminal in its default mode changes these, takes them out, or acts upon them.
 CONTROL = bytes([0x0D, 0x0A, 0x03, 0x04, 0x11, 0x13, 0x7F])
+# For a side that does not read. Otherwise Windows Server takes data for it for up to 3.3 seconds, 2 MB of it after 1.6.
+SMALL_BUFFER = 65536
 
 
 def frame(body: bytes) -> bytes:
@@ -109,7 +111,7 @@ class Channel:
 class Device:
     """Answers framed requests until it is closed. `session` replaces that for one stream connection."""
 
-    def __init__(self, transport: str, session=None) -> None:
+    def __init__(self, transport: str, session=None, small_buffer: bool = False) -> None:
         self.received, self.sent, self.requests = hashlib.sha256(), hashlib.sha256(), 0
         self.session = session or self.answer_all
         self.slave = -1
@@ -122,6 +124,8 @@ class Device:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM)
             self.sock.bind(("127.0.0.1", 0))
             self.uri = f"{transport}:127.0.0.1:{self.sock.getsockname()[1]}"
+            if small_buffer:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
             if transport == "tcp":
                 self.sock.listen(1)
             run = self.run_udp if transport == "udp" else self.run_tcp
@@ -174,13 +178,18 @@ class Device:
             self.sock.close()
 
 
-def open_channel(ready: dict) -> Channel:
+def open_channel(ready: dict, small_buffers: bool = False) -> Channel:
     """The program opens its device: only the address differs from the real one."""
     if ready["transport"] == "pty":
         fd = os.open(ready["pty_path"], os.O_RDWR | os.O_NOCTTY)
         _configure_raw_pty(fd)
         return Channel(fd=fd)
-    sock = socket.create_connection((ready["host"], ready["port"]), timeout=20)
+    sock = socket.socket()
+    if small_buffers:
+        for buffer in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            sock.setsockopt(socket.SOL_SOCKET, buffer, SMALL_BUFFER)
+    sock.settimeout(20)
+    sock.connect((ready["host"], ready["port"]))
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return Channel(sock)
 
@@ -472,7 +481,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
 def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
     """A device that no longer reads, and a program that stays and goes on sending: that is no traffic for --idle-timeout-ms."""
     over = threading.Event()
-    device = Device("tcp", lambda _channel: over.wait(60))
+    device = Device("tcp", lambda _channel: over.wait(60), small_buffer=True)
     try:
         with Cli(cli_exe, "--timeout", "500", "record", str(tmp / "idle.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0",
                  "--idle-timeout-ms", "2500") as proxy:
@@ -882,7 +891,9 @@ TERMINAL_SESSIONS = {
 SERIAL_SESSIONS = {("reads", "does not read"): End("device", 1, STUCK, "The device did not take the program's data")}
 SAID = random.Random(8).randbytes(16 * 1024 * 1024)
 MUCH = 8 * 1024 * 1024  # more than all socket buffers between the device and a program that does not read hold
-ASKED = b"REPORT" + SAID[6:]
+# A program sends this to a device that does not read, until nothing more is taken. Windows takes megabytes from it although
+# nobody reads them. The proxy would then see that the program has left only after IDLE, and end the recording as idle.
+ASKED = b"REPORT" + SAID[6 : 1024 * 1024 if os.name == "nt" else None]
 
 
 def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: str, expected: End, timeout: float, idle: float) -> None:
@@ -914,7 +925,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
         else:
             over.wait(60)
 
-    device = Device(device_port, act)
+    device = Device(device_port, act, small_buffer=device_port == "tcp" and device_does == "does not read")
     options = ["--idle-timeout-ms", str(int(idle * 1000))] if idle else []
     channel, got = None, bytearray()
 
@@ -925,7 +936,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
     reader = threading.Thread(target=read, daemon=True)
     try:
         with Cli(cli_exe, "--timeout", str(int(timeout * 1000)), "record", str(rec), device.uri, "--proxy", *port_args(port), *options) as proxy:
-            channel = open_channel(proxy.ready)
+            channel = open_channel(proxy.ready, small_buffers="does not read" in (program, device_does))
             began = time.monotonic()
             channel.send(ASKED[:6])
             asked = 6
@@ -951,7 +962,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 time.sleep(1)
                 before = said
             try:
-                rc, done = proxy.finish(wait_s=expected.after + 8)
+                rc, done = proxy.finish(wait_s=expected.after + 10)
             except subprocess.TimeoutExpired:
                 raise AssertionError("the recording does not end") from None
             now = time.monotonic()
@@ -959,7 +970,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 before = said
         assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
         assert expected.says in done.get("error", "") + done.get("warning", ""), done
-        assert now - began >= expected.after and now - last_step < expected.after + 6, (now - began, now - last_step, done)
+        assert now - began >= expected.after and now - last_step < expected.after + 8, (now - began, now - last_step, done)
         entries = recorded(rec)
         tx, rx = (b"".join(p for d, p in entries if d == n) for n in (0, 1))
         assert SAID.startswith(rx) and len(rx) >= before, f"{len(rx)} of the {before} bytes that the device had sent are recorded, {done}"
