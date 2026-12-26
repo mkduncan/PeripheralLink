@@ -1028,8 +1028,8 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
             client.close()
             if got != reply:
                 time.sleep(0.5)
-                server.proc.kill()
-                printed = parse_ndjson_lines(server.proc.communicate()[0])
+                server.press_ctrl_c()
+                printed = parse_ndjson_lines(server.proc.communicate(timeout=5)[0])
                 raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed[n - 1 :]}")
         rc, _, summary = server.finish()
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
