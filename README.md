@@ -1,6 +1,6 @@
 # PeripheralLink (`v0.10.0`)
 
-**Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
+**Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, Python package, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
 
 > **Status:** Pre-1.0 engineering preview (`v0.10.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
 > **USB Test Identifiers:** Virtual USB profiles and models use [pid.codes](https://pid.codes/1209/0001/) private test IDs (`VID 0x1209`, `PID 0x0001`-`0x000F`). These are **for private testing only, are not unique, and must not be redistributed on physical hardware**.
@@ -81,6 +81,7 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
   The C++ example below then builds without any other setting.
 - **Java**: one file, `peripherallink-v0.10.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
+- **Python**: one wheel for each system, which needs no other package. See the [Python example](#python-example).
 
 ### A Recorded Device in Place of the Real One
 
@@ -299,6 +300,50 @@ $sources = @(Get-ChildItem "$sdkDir\bindings\java\src\io\github\mkduncan\periphe
 & $javac --release 8 -d classes $sources QuickstartJava.java
 & $java -cp classes QuickstartJava $jniLib
 ```
+
+### Python Example
+
+The Python package needs Python 3.10 or later and nothing else: no compiler, no other package, and none of the archives above. It is not on PyPI. Download the wheel for your system from the [releases page](https://github.com/mkduncan/PeripheralLink/releases) into an empty folder; its name begins with `peripherallink-` and ends with
+
+- `win_amd64.whl` for Windows x64,
+- `x86_64.whl` for Linux x64, or `aarch64.whl` for Linux ARM64, with the glibc version in the name or a later one,
+- `arm64.whl` for macOS 14 or later on Apple silicon.
+
+`example.py`:
+<!-- pl-example:python -->
+```python
+import sys
+
+import peripherallink
+
+# The simulated label printer. Your own device has an address such as tcp:192.0.2.20:9100 or serial:COM3@115200,8N1,none.
+address = sys.argv[1] if len(sys.argv) > 1 else "sim-tcp:192.0.2.10:9100"
+
+try:
+    with peripherallink.open(address) as device:
+        device.write(b"@ID?\r\n")
+        print(device.read().decode().strip())
+except peripherallink.Error as error:
+    sys.exit(f"{address}: {error}")
+```
+
+Linux / macOS:
+<!-- pl-example:python-bash -->
+```bash
+python3 -m venv pl-venv
+pl-venv/bin/python -m pip install ./peripherallink-*.whl
+pl-venv/bin/python example.py
+```
+
+Windows (PowerShell):
+<!-- pl-example:python-powershell -->
+```powershell
+python -m venv pl-venv
+.\pl-venv\Scripts\python -m pip install (Get-Item peripherallink-*.whl).FullName
+.\pl-venv\Scripts\python example.py
+```
+
+`write` takes `bytes` and returns when all of them are written. `read` returns the `bytes` that have come, as soon as there are any, so a long reply takes several calls. Both, and `open`, take a `timeout` in seconds (5 by default, 300 at most). `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
 
 ---
 
