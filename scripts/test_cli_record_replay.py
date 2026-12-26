@@ -13,10 +13,14 @@ Verify `pl-cli record` and `pl-cli replay`:
    - forged valid footer hashes with mutated Rx payload_hex (caught by live replay mismatch)
 5. Keeps every entry of a long session, and reads a reply with a line end and a
    pause in it to its recorded end, however long it takes.
-6. Notices a reply to a last request that has none in the recording.
+6. Notices a reply to a last request that has none in the recording, and what
+   has come beyond a recorded reply before the next request.
 """
+import ctypes
 import hashlib
 import json
+import os
+import signal
 import socket
 import struct
 import subprocess
@@ -26,7 +30,7 @@ import threading
 import time
 from pathlib import Path
 
-from test_cli_serve import write_verified_pairs_recording
+from test_cli_serve import _configure_raw_pty, write_verified_pairs_recording
 
 
 def compute_hashes(raw_lines):
@@ -177,6 +181,128 @@ def check_empty_datagram_is_an_answer(cli_exe: str, tmp: Path) -> None:
             assert (j["mismatch_exchange"], j["mismatch_seq"], j["actual_hex"]) == (1, 1, ""), j
 
 
+def suspend(proc: subprocess.Popen, on: bool) -> None:
+    if os.name == "nt":
+        ntdll = ctypes.WinDLL("ntdll")
+        (ntdll.NtSuspendProcess if on else ntdll.NtResumeProcess)(ctypes.c_void_p(int(proc._handle)))
+    else:
+        proc.send_signal(signal.SIGSTOP if on else signal.SIGCONT)
+    time.sleep(0.1)
+
+
+def check_surplus_is_a_mismatch(cli_exe: str, tmp: Path) -> None:
+    """What a device sends beyond a recorded reply differs from the recording, even if it looks like the next reply."""
+    block = b"x" * 512  # as much as is read at once
+    cases = [
+        ("tcp", [(b"A", block), (b"B", b"OK")], [block + b"OK"]),
+        ("udp", [(b"A", b"one"), (b"B", b"two")], [b"one", b"two"]),
+    ]
+    if os.name == "posix":
+        cases.append(("pty", [(b"A", block), (b"B", b"OK")], [block + b"OK"]))
+    wrong = []
+    for transport, recorded, sent in cases:
+        rec = tmp / "surplus.jsonl"
+        write_verified_pairs_recording(rec, recorded)
+        if transport == "pty":
+            master, slave = os.openpty()
+            _configure_raw_pty(slave)
+            uri = f"serial:{os.ttyname(slave)}@115200,8N1,none"
+        else:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM)
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(20)
+            uri = f"{transport}:127.0.0.1:{server.getsockname()[1]}"
+            if transport == "tcp":
+                server.listen(1)
+        proc = subprocess.Popen([cli_exe, "--json", "--timeout", "2000", "replay", str(rec), uri], text=True, stdout=subprocess.PIPE)
+        try:
+            # The device answers the first request with all of this, and no other request. pl-cli stands still meanwhile, so
+            # that all of it has come before the next request.
+            if transport == "tcp":
+                channel, _ = server.accept()
+                assert channel.recv(1) == b"A"
+                answer = channel.sendall
+            elif transport == "udp":
+                _, peer = server.recvfrom(100)
+                answer = lambda data: server.sendto(data, peer)
+            else:
+                assert os.read(master, 1) == b"A"
+                answer = lambda data: os.write(master, data)
+            suspend(proc, True)
+            for part in sent:
+                answer(part)
+            suspend(proc, False)
+            j = json.loads(proc.communicate(timeout=20)[0])
+        finally:
+            proc.kill()
+            proc.communicate()
+            if transport == "pty":
+                os.close(master)
+                os.close(slave)
+            else:
+                server.close()
+        first = recorded[0][1]
+        got = (proc.returncode, j["byte_exact"], j.get("mismatch_exchange"), j.get("mismatch_byte_offset"), j.get("mismatch_seq"), j.get("expected_hex"), j.get("actual_hex"))
+        if got != (3, False, 1, len(first), 2, first.hex(), b"".join(sent).hex()):
+            wrong.append(f"{transport}, {len(recorded)} recorded, {[len(p) for p in sent]} bytes sent: {str(got[:5])}")
+    assert not wrong, "; ".join(wrong)
+
+
+def check_surplus_after_a_request_without_reply(cli_exe: str, tmp: Path) -> None:
+    """In the middle of a recording, a request without a reply gets one. There are many, because nothing tells pl-cli to wait for it."""
+    rec = tmp / "surplus-no-reply.jsonl"
+    count = 5000
+    write_verified_pairs_recording(rec, [(b"A", [])] * count + [(b"B", b"two")])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(20)
+        args = [cli_exe, "--json", "--timeout", "2000", "replay", str(rec), f"udp:127.0.0.1:{server.getsockname()[1]}"]
+        proc = subprocess.Popen(args, text=True, stdout=subprocess.PIPE)
+        try:
+            _, peer = server.recvfrom(100)
+            server.sendto(b"two", peer)
+            j = json.loads(proc.communicate(timeout=20)[0])
+        finally:
+            proc.kill()
+            proc.communicate()
+    exchange = j.get("mismatch_exchange") or 0
+    assert (proc.returncode, j.get("mismatch_byte_offset"), j.get("expected_hex"), j.get("actual_hex")) == (3, 0, "", b"two".hex()), str(j)[:300]
+    assert 1 <= exchange <= count and j["mismatch_seq"] == exchange, str(j)[:300]
+
+
+def check_many_short_exchanges(cli_exe: str, tmp: Path) -> None:
+    """A device that answers as recorded passes, also if each reply comes in one piece right after its request."""
+    rec = tmp / "short-exchanges.jsonl"
+    write_verified_pairs_recording(rec, [(b"Q%d\n" % n, b"R%d\n" % n) for n in range(1000)])
+    for transport in ("tcp", "udp"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(20)
+
+            def device() -> None:
+                if transport == "tcp":
+                    server.listen(1)
+                    ready.set()
+                    channel, _ = server.accept()
+                    channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    with channel, channel.makefile("rb") as requests:
+                        for request in requests:
+                            channel.sendall(b"R" + request[1:])
+                else:
+                    ready.set()
+                    for _ in range(1000):
+                        request, peer = server.recvfrom(100)
+                        server.sendto(b"R" + request[1:], peer)
+
+            ready = threading.Event()
+            thread = threading.Thread(target=device, daemon=True)
+            thread.start()
+            assert ready.wait(20)
+            r = run_cli(cli_exe, ["--json", "replay", str(rec), f"{transport}:127.0.0.1:{server.getsockname()[1]}"])
+            assert r.returncode == 0 and json.loads(r.stdout)["byte_exact"] is True, f"{transport}: {r.stdout[:300]}"
+            thread.join(20)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_replay.py <path-to-pl-cli>", file=sys.stderr)
@@ -325,14 +451,15 @@ def main() -> int:
         assert run_cli(cli_exe, ["--json", "--commands", str(tmp / "missing_cmds.txt"), "record", str(tmp / "m.jsonl"), transports[0]]).returncode == 2
 
         failures = []
-        for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer):
+        for check in (check_long_recording, check_reply_in_parts, check_slow_reply, check_last_request_without_reply, check_empty_datagram_is_an_answer,
+                      check_surplus_is_a_mismatch, check_surplus_after_a_request_without_reply, check_many_short_exchanges):
             try:
                 check(cli_exe, tmp)
             except AssertionError as exc:
                 failures.append(f"{check.__name__}: {exc}")
         assert not failures, "\n".join(failures)
 
-    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4, long_recording=1200, reply_in_parts=ok, slow_reply=ok, unrecorded_reply=noticed)")
+    print("CLI_RECORD_REPLAY_PASSED (transports=3, exchanges=6, user_commands=3, tamper_cases=4, long_recording=1200, reply_in_parts=ok, slow_reply=ok, unrecorded_reply=noticed, surplus=noticed)")
     return 0
 
 

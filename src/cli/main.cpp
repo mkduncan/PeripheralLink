@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -458,6 +459,12 @@ static void append_u32_be(std::vector<uint8_t>& dst, uint32_t v) {
     dst.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
     dst.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
     dst.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+/* Tells without waiting whether the device has sent more. A provider that cannot tell says no. */
+static bool more_has_come(const pl::IStream* stream) {
+    const auto waiting = stream ? stream->available_bytes() : pl::Result<size_t>{0};
+    return waiting && *waiting > 0;
 }
 
 /*
@@ -2580,7 +2587,59 @@ int main(int argc, char** argv) {
         size_t tx_bytes = 0;
         size_t rx_bytes = 0;
         size_t exchange_idx = 0;
+        const auto mismatch = [&](size_t index, const std::vector<uint8_t>& reply, const std::vector<uint8_t>& live_rx) {
+            (void)(*dev)->close();
+            size_t first_diff_offset = 0;
+            const size_t min_len = std::min(live_rx.size(), reply.size());
+            while (first_diff_offset < min_len && live_rx[first_diff_offset] == reply[first_diff_offset]) {
+                ++first_diff_offset;
+            }
+            const uint64_t last_seq = exchanges[index - 1].last_seq;
+            const std::string detail = "exchange " + std::to_string(index) +
+                                       ", byte offset " + std::to_string(first_diff_offset) +
+                                       " (seq " + std::to_string(last_seq) + ")";
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "replay";
+            err["file"] = in_path;
+            err["uri"] = uri;
+            err["byte_exact"] = false;
+            err["mismatch_exchange"] = static_cast<int64_t>(index);
+            err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff_offset);
+            err["mismatch_seq"] = static_cast<int64_t>(last_seq);
+            err["expected_hex"] = bytes_to_hex_cli(reply);
+            err["actual_hex"] = bytes_to_hex_cli(live_rx);
+            err["error"] = "Replay byte mismatch at " + detail;
+            print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
+            return 3;
+        };
+        // What is there before a request does not belong to it, but to the exchange before. This does not wait: what comes
+        // later is compared with the next reply.
+        const auto* datagrams = dynamic_cast<const pl::IStream*>(dgram); // IDatagram cannot tell what has come
+        const auto surplus = [&]() -> std::optional<std::vector<uint8_t>> {
+            if (!more_has_come(stream ? stream : datagrams)) return std::nullopt;
+            std::vector<uint8_t> more;
+            if (stream) {
+                more = read_reply_bytes(stream, 100);
+                if (more.empty()) return std::nullopt;
+            } else {
+                more.resize(65536u);
+                const auto rr = dgram->recv_from(std::as_writable_bytes(std::span(more)), pl::Deadline::from_ms(100));
+                if (!rr) return std::nullopt;
+                more.resize(rr->first);
+            }
+            return more;
+        };
         for (const auto& ex : exchanges) {
+            if (exchange_idx > 0) {
+                if (const auto more = surplus()) {
+                    const auto& before = exchanges[exchange_idx - 1].replies;
+                    const auto reply = before.empty() ? std::vector<uint8_t>{} : before.back();
+                    auto live_rx = reply;
+                    live_rx.insert(live_rx.end(), more->begin(), more->end());
+                    return mismatch(exchange_idx, reply, live_rx);
+                }
+            }
             ++exchange_idx;
             const auto tx = std::as_bytes(std::span(ex.request));
             if (stream && !tx.empty()) {
@@ -2608,7 +2667,7 @@ int main(int argc, char** argv) {
             }
             tx_bytes += tx.size();
             auto expected = ex.replies;
-            // A reply that the recording does not hold shows up in front of the next one. After the last request nothing follows.
+            // A reply that the recording does not hold shows up before the next request or its reply. After the last request nothing follows.
             const bool silence = expected.empty() && exchange_idx == exchanges.size();
             if (silence) expected.emplace_back();
             for (const auto& reply : expected) {
@@ -2616,7 +2675,7 @@ int main(int argc, char** argv) {
                 if (stream) {
                     live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
                     if (exchange_idx == exchanges.size() && live_rx == reply && !reply.empty() && reply.back() != '\n') {
-                        // Between exchanges, extra data shows up at the next reply. Here nothing follows.
+                        // Before the next request, the device is asked for extra data. Here nothing follows.
                         const auto extra = read_reply_bytes(stream, 100);
                         live_rx.insert(live_rx.end(), extra.begin(), extra.end());
                     }
@@ -2636,30 +2695,7 @@ int main(int argc, char** argv) {
                 }
                 rx_bytes += live_rx.size();
                 // An empty datagram is an answer too.
-                if (live_rx == reply && !(dgram && silence)) continue;
-                (void)(*dev)->close();
-                size_t first_diff_offset = 0;
-                const size_t min_len = std::min(live_rx.size(), reply.size());
-                while (first_diff_offset < min_len && live_rx[first_diff_offset] == reply[first_diff_offset]) {
-                    ++first_diff_offset;
-                }
-                const std::string detail = "exchange " + std::to_string(exchange_idx) +
-                                           ", byte offset " + std::to_string(first_diff_offset) +
-                                           " (seq " + std::to_string(ex.last_seq) + ")";
-                pl::JsonValue err = pl::JsonValue::object();
-                err["ok"] = false;
-                err["command"] = "replay";
-                err["file"] = in_path;
-                err["uri"] = uri;
-                err["byte_exact"] = false;
-                err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
-                err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff_offset);
-                err["mismatch_seq"] = static_cast<int64_t>(ex.last_seq);
-                err["expected_hex"] = bytes_to_hex_cli(reply);
-                err["actual_hex"] = bytes_to_hex_cli(live_rx);
-                err["error"] = "Replay byte mismatch at " + detail;
-                print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
-                return 3;
+                if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
             }
         }
         (void)(*dev)->close();
