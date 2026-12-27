@@ -1,4 +1,4 @@
-# Verification Ledger - `PeripheralLink` (`v0.10.0`)
+# Verification Ledger - `PeripheralLink` (`v0.11.0`)
 
 Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees using standard free GitHub-hosted runners and local host verification.
 
@@ -225,6 +225,11 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **`main` Push (`198a154`)** | `main` (PR #83) | `hygiene` OK; the other jobs skipped via `52083507357` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52089899269 |
 | **`v0.11.0` Dry-Run 3 (`198a154`) - FAIL** | `main` (`workflow_dispatch`) | `cli_record_proxy` failed on Windows Server 2022: the system took all the program's data for a test device that does not read | Win/Linux/macOS | 2026-12-27 | 6/1/3 | The test device now holds little | https://github.com/mkduncan/PeripheralLink/actions/runs/52090256254 |
 | **Deaf Test Device, Proof (#84, closed unmerged)** | `proof/deaf-talker` | `record --proxy` with a device that does not read, Windows Server 2022: 15 of 400 failed with the test as it was, 0 of 400 as repaired; none on Windows Server 2025 and Linux | Win/Linux | 2026-12-27 | 5/0/0 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52092000397 |
+| **PR #85 Full (`a00dd3e`)** | `work/sdk-deaf-talker-test` | All jobs with the repaired test device | Win/Linux/macOS | 2026-12-27 | 17/0/0 | `v0.11.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/52096544209 |
+| **`main` Push (`241de39`)** | `main` (PR #85) | `hygiene` OK; the other jobs skipped via `52096544209` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52100225870 |
+| **Weekly Fuzz (`fuzz.yml`, `schedule` event)** | `main` (`241de39`) | `3x10m`: `16,322,257` `fuzz_json_profile`, `32,264,904` `fuzz_snmp_ber`, `14,686,511` `fuzz_ble_prov_http_tftp` runs; no finding | `ubuntu-24.04` (Clang 19) | 2026-12-27 | 1/0/0 | The commit of `v0.11.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52104196507 |
+| **`v0.11.0` Dry-Run (`241de39`)** | `main` (`workflow_dispatch`) | Archives and wheels built and verified; the publish step was skipped | Win/Linux/macOS | 2026-12-27 | 14/0/0 | `v0.11.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/52100689148 |
+| **`v0.11.0` Release (`241de39`)** | `tag v0.11.0` | Published `2026-12-27T12:44:14Z`; `13/13` digests OK | Win/Linux/macOS | 2026-12-27 | 14/0/0 | Release `v0.11.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52106441685 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -316,6 +321,26 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-python-package` | `367f707` | PR #77 (merged `81aa752`) | Merged & deleted; full `52062161280` (`17/17`) |
 | `work/sdk-wheel-leak-test` | `e5b2c04` | PR #81 (merged `3d19669`) | Merged & deleted; full `52076438448` (`17/17`) |
 | `work/sdk-pin-plugin-0.2.5` | `152e620` | PR #83 (merged `198a154`) | Merged & deleted; full `52083507357` (`17/17`) |
+| `work/sdk-deaf-talker-test` | `a00dd3e` | PR #85 (merged `241de39`) | Merged & deleted; full `52096544209` (`17/17`), tagged `v0.11.0` (`52106441685`, `14/14`) |
+
+### Verified Release Asset Digests (`v0.11.0`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` (`1521` B) | `6e214d50a1e69704bfcc36c4c615a788744f695176339e9c2a7cd9427763a2fc` |
+| `peripherallink-0.11.0-py3-none-macosx_14_0_arm64.whl` (`1120845` B) | `29f8515ea415ee8c1929a88fcfe78f676362ed4ffcc0b4428bb0336905371771` |
+| `peripherallink-0.11.0-py3-none-manylinux_2_35_x86_64.whl` (`2611001` B) | `a535b3a64c63d677a3ee2c1c9ff40b6ef296ef8470e05cfe2f8e3c28db78be5e` |
+| `peripherallink-0.11.0-py3-none-manylinux_2_38_aarch64.whl` (`2464624` B) | `c7f32a0e51d19ab002c179b036b61181192a0f715ef5a60ef3258a0b4af281be` |
+| `peripherallink-0.11.0-py3-none-win_amd64.whl` (`1173531` B) | `929f9da062f76fa6861c1d71865fbb437a5e84c193ed1239e4795eebb6c8fa2e` |
+| `peripherallink-v0.11.0-linux-arm64.tar.gz` (`4883716` B) | `85325f262a7af9ce57ca1d1aa2e5ec25282a79c337c01b5121c2b41ac693bd27` |
+| `peripherallink-v0.11.0-linux-x64.tar.gz` (`5172581` B) | `fde0aecd61608f42850ea6288a22713bfb7bdeac0b5c9056b65ca4caaa1a874e` |
+| `peripherallink-v0.11.0-macos-arm64.tar.gz` (`2470521` B) | `a93c1516bc50992ba8931a9b2cde77625df0471b002c2a9a3edd5466c4cb5b6d` |
+| `peripherallink-v0.11.0-vcpkg-ports.tar.gz` (`248094` B) | `ddd28deac0f653f9940140df54e9418cc365f2b9a094194db638f1d307ca2462` |
+| `peripherallink-v0.11.0-windows-x64-tools.zip` (`1710317` B) | `658ad079e99a3e22b698dc114fd20149187924e6a10f3a2d9883226a381e538b` |
+| `peripherallink-v0.11.0-windows-x64.zip` (`17753576` B) | `c75a1b2f54e7b82dbc305204359c3acd0607a8b62d98ee173461bc7fba4133e5` |
+| `peripherallink-v0.11.0.jar` (`3189773` B) | `73098d2517b7206666f9aaaf1398e809a50d874d73f2847a0424ab9e8f279799` |
+| `sbom-peripherallink.cdx.json` (`17924` B) | `27c08b53647c10b9406f6eee12dcf8bbc0ed5cf68e0dbba1e94757b45d0c5af3` |
+| `SHA256SUMS.txt` (`1388` B, *GitHub asset digest*) | `b091355fad9f41dccd58a294af04ce0bcde31693c93306f7c6d410336c028c27` |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
