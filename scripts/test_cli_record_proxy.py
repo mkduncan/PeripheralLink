@@ -428,7 +428,7 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
 
     # The same with Ctrl+C: the recording holds more than the device got, so it is no success.
     over = threading.Event()
-    device = Device("tcp", lambda _channel: over.wait(60))
+    device = Device("tcp", lambda _channel: over.wait(60), small_buffer=True)
     try:
         with Cli(cli_exe, "record", str(tmp / "stopped.jsonl"), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
             channel = open_channel(proxy.ready)
@@ -445,10 +445,10 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
     for silent in ("device", "program"):
         rec = tmp / f"stalled-{silent}.jsonl"
         over = threading.Event()
-        device = Device("tcp", push if silent == "program" else lambda _channel: over.wait(60))
+        device = Device("tcp", push if silent == "program" else lambda _channel: over.wait(60), small_buffer=silent == "device")
         try:
             with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0", "--idle-timeout-ms", "1000") as proxy:
-                channel = open_channel(proxy.ready)
+                channel = open_channel(proxy.ready, small_buffers=silent == "program")
                 if silent == "device":
                     threading.Thread(target=push, args=(channel,), daemon=True).start()
                 rc, done = proxy.finish()
@@ -649,7 +649,7 @@ def test_device_that_talks_and_does_not_read(cli_exe: str, tmp: Path) -> None:
             channel.send(b"1.250 kg\r\n")
             time.sleep(0.05)
 
-    device = Device("tcp", talk)
+    device = Device("tcp", talk, small_buffer=True)
     try:
         with Cli(cli_exe, "--timeout", "1500", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
             channel = open_channel(proxy.ready)

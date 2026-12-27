@@ -221,6 +221,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #81 Full (`e5b2c04`)** | `work/sdk-wheel-leak-test` | All jobs with both repaired tests | Win/Linux/macOS | 2026-12-27 | 17/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52076438448 |
 | **`main` Push (`3d19669`)** | `main` (PR #81) | `hygiene` OK; the other jobs skipped via `52076438448` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52078756266 |
 | **`v0.11.0` Dry-Run 2 (`3d19669`) - FAIL** | `main` (`workflow_dispatch`) | All archives and wheels built and verified. The check of the release notes refused them: `siblings.lock` pinned plugin `v0.2.4`, and `v0.2.5` is published | Win/Linux/macOS | 2026-12-27 | 13/1/0 | Pin raised | https://github.com/mkduncan/PeripheralLink/actions/runs/52079107679 |
+| **PR #83 Full (`152e620`)** | `work/sdk-pin-plugin-0.2.5` | All jobs with plugin `v0.2.5`; macOS on attempt 2, attempt 1 got no machine | Win/Linux/macOS | 2026-12-27 | 17/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52083507357 |
+| **`main` Push (`198a154`)** | `main` (PR #83) | `hygiene` OK; the other jobs skipped via `52083507357` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52089899269 |
+| **`v0.11.0` Dry-Run 3 (`198a154`) - FAIL** | `main` (`workflow_dispatch`) | `cli_record_proxy` failed on Windows Server 2022: the system took all the program's data for a test device that does not read | Win/Linux/macOS | 2026-12-27 | 6/1/3 | The test device now holds little | https://github.com/mkduncan/PeripheralLink/actions/runs/52090256254 |
+| **Deaf Test Device, Proof (#84, closed unmerged)** | `proof/deaf-talker` | `record --proxy` with a device that does not read, Windows Server 2022: 15 of 400 failed with the test as it was, 0 of 400 as repaired; none on Windows Server 2025 and Linux | Win/Linux | 2026-12-27 | 5/0/0 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52092000397 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -311,6 +315,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-release-0.11.0` | `992619c` | PR #76 (merged with PR #77, `81aa752`) | Merged & deleted |
 | `work/sdk-python-package` | `367f707` | PR #77 (merged `81aa752`) | Merged & deleted; full `52062161280` (`17/17`) |
 | `work/sdk-wheel-leak-test` | `e5b2c04` | PR #81 (merged `3d19669`) | Merged & deleted; full `52076438448` (`17/17`) |
+| `work/sdk-pin-plugin-0.2.5` | `152e620` | PR #83 (merged `198a154`) | Merged & deleted; full `52083507357` (`17/17`) |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
