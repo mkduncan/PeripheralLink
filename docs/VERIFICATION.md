@@ -207,6 +207,9 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **Terminal client proof (`8ed1d28`)** | `proof/terminal-next-client` | Six other loads do not show the fault either | Linux | 2026-12-27 | 2/0/0 | Load too weak | https://github.com/mkduncan/PeripheralLink/actions/runs/52056689457 |
 | **Terminal client proof (`6e9e290`)** | `proof/terminal-next-client` | Processors taken away for 25 ms at a time: 16 of 8,960 clients without a reply before the repair, none after | Linux | 2026-12-27 | 2/0/0 | Fault shown | https://github.com/mkduncan/PeripheralLink/actions/runs/52057386998 |
 | **Terminal client proof (`3c5d73f`)** | `proof/terminal-next-client` | Three loads, release and ASan: 19 of 53,760 clients without a reply before the repair, none of 53,760 after; the test itself 48 times OK | Linux | 2026-12-27 | 4/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52057933983 |
+| **PR #77 Draft (`e910c3c`) - FAIL** | `work/sdk-python-package` | Linux: the test of a Python write's time limit waited in vain, because the device took all 64 MiB in one go. Superseded before Windows ended | Win/Linux | 2026-12-27 | 1/1/9 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52058670033 |
+| **PR #77 terminal check (`e910c3c`)** | `work/sdk-python-package` | Serve, proxy, replay, and serial tests over a terminal, with the repair | macOS | 2026-12-27 | 2/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52058670069 |
+| **Write limit proof (`0191e26`)** | `proof/python-write-limit` | The repaired test 100 times on each system, half of them with busy processors: OK every time; without the limit in the package it fails every time | Win/Linux/macOS | 2026-12-27 | 3/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52059788469 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -289,6 +292,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-send-timeout` | `7f338da` | PR #72 (merged `8b317e3`) | Merged & deleted; full `52003895956` (`17/17`) |
 | `proof/macos-terminal-check` | not merged | PR #74 (closed unmerged) | Proof for the terminal check on macOS; commits kept at `refs/pull/74/head`; branch deleted |
 | `proof/macos-send-test` | not merged | PR #75 (closed unmerged) | Proof of the repaired `cli_send` on macOS; commits kept at `refs/pull/75/head`; branch deleted |
+| `proof/terminal-next-client` | not merged | PR #78 (closed unmerged) | Proof of the repaired terminal with `serve --loop`; commits kept at `refs/pull/78/head`; branch deleted |
+| `proof/python-write-limit` | not merged | PR #79 (closed unmerged) | Proof of the repaired test of a write's time limit; commits kept at `refs/pull/79/head`; branch deleted |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
