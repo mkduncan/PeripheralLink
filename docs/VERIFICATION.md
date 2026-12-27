@@ -230,6 +230,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **Weekly Fuzz (`fuzz.yml`, `schedule` event)** | `main` (`241de39`) | `3x10m`: `16,322,257` `fuzz_json_profile`, `32,264,904` `fuzz_snmp_ber`, `14,686,511` `fuzz_ble_prov_http_tftp` runs; no finding | `ubuntu-24.04` (Clang 19) | 2026-12-27 | 1/0/0 | The commit of `v0.11.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52104196507 |
 | **`v0.11.0` Dry-Run (`241de39`)** | `main` (`workflow_dispatch`) | Archives and wheels built and verified; the publish step was skipped | Win/Linux/macOS | 2026-12-27 | 14/0/0 | `v0.11.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/52100689148 |
 | **`v0.11.0` Release (`241de39`)** | `tag v0.11.0` | Published `2026-12-27T12:44:14Z`; `13/13` digests OK | Win/Linux/macOS | 2026-12-27 | 14/0/0 | Release `v0.11.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52106441685 |
+| **PR #86 (`e8312eb`)** | `docs/0.11.0-records` | Documents only: `hygiene` OK, 11 jobs skipped | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Documents only | https://github.com/mkduncan/PeripheralLink/actions/runs/52110660240 |
+| **`main` Push (`b441f17`)** | `main` (PR #86) | Documents only: `hygiene` OK, 11 jobs skipped | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Documents only | https://github.com/mkduncan/PeripheralLink/actions/runs/52111024358 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -322,6 +324,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-wheel-leak-test` | `e5b2c04` | PR #81 (merged `3d19669`) | Merged & deleted; full `52076438448` (`17/17`) |
 | `work/sdk-pin-plugin-0.2.5` | `152e620` | PR #83 (merged `198a154`) | Merged & deleted; full `52083507357` (`17/17`) |
 | `work/sdk-deaf-talker-test` | `a00dd3e` | PR #85 (merged `241de39`) | Merged & deleted; full `52096544209` (`17/17`), tagged `v0.11.0` (`52106441685`, `14/14`) |
+| `docs/0.11.0-records` | `e8312eb` | PR #86 (merged `b441f17`) | Merged & deleted; documents only, `52110660240` (`1/0/11`), `main` `52111024358` (`1/0/11`) |
 
 ### Verified Release Asset Digests (`v0.11.0`)
 
