@@ -1,0 +1,76 @@
+name: Proof (Terminal Client Right After Another)
+
+on:
+  push:
+    branches: [ proof/terminal-next-client ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: ${{ matrix.build }}, ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ before, repaired ]
+        build: [ release, asan ]
+    env:
+      PRESET: ${{ matrix.build == 'asan' && 'clang-san' || 'linux-x64-modern' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof-checkout
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+          ref: ${{ matrix.variant == 'before' && '071dab3c1bd8d75f6de3e5776528659836a403ec' || github.sha }}
+      - id: lock
+        run: python3 -c "import json; print('contract_sha=' + next(s['sha'] for s in json.load(open('PeripheralLink/siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Install Ninja & Clang 19
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 update && timeout 600 sudo apt-get -o Acquire::Retries=3 install -y --no-upgrade ninja-build clang-19 g++-14
+      - name: Build pl-cli
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset "$PRESET" ${{ matrix.build == 'asan' && '-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19' || '' }}
+          cmake --build "build/$PRESET" --target pl-cli --parallel 4
+      - name: Many Clients with All Processors Loaded
+        run: python3 proof-checkout/proof/stress_next_client.py "PeripheralLink/build/$PRESET/pl-cli" ${{ matrix.variant == 'before' && '--must-fail --minutes 4' || '' }}
+      - name: All Tests of serve
+        if: matrix.variant == 'repaired'
+        run: python3 PeripheralLink/scripts/test_cli_serve.py "PeripheralLink/build/$PRESET/pl-cli"
+      - name: Cost of record
+        if: matrix.variant == 'repaired' && matrix.build == 'release'
+        run: python3 proof-checkout/proof/measure_record.py "PeripheralLink/build/$PRESET/pl-cli"
+
+  macos:
+    name: Cost of record (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - id: lock
+        run: python3 -c "import json; print('contract_sha=' + next(s['sha'] for s in json.load(open('PeripheralLink/siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Build pl-cli
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset macos-arm64-modern
+          cmake --build build/macos-arm64-modern --target pl-cli --parallel 4
+      - name: Cost of record
+        run: python3 PeripheralLink/proof/measure_record.py PeripheralLink/build/macos-arm64-modern/pl-cli
+      - name: All Tests of serve
+        run: python3 PeripheralLink/scripts/test_cli_serve.py PeripheralLink/build/macos-arm64-modern/pl-cli
