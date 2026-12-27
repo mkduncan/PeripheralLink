@@ -3654,8 +3654,8 @@ int main(int argc, char** argv) {
          * What a client has sent can come a moment after the news that it has left, and the next one speaks a moment after
          * it has come. So this reads until nothing has come for 20 ms. False if nothing came at all.
          */
+        constexpr size_t kMost = 65536;
         const auto read_what_is_on_its_way = [&]() -> bool {
-            constexpr size_t kMost = 65536;
             bool any = false;
             for (int i = 0; i < 20 && arrived.size() < kMost; ++i) {
                 struct pollfd pfd{mfd, POLLIN, 0};
@@ -3688,12 +3688,21 @@ int main(int argc, char** argv) {
             }
             return false;
         };
+        /*
+         * To be called after read_what_is_on_its_way(). True if all of it is from clients that have left, because the one
+         * that came last has sent nothing yet. Of one that sends very much at once, that is only known when it is done.
+         */
+        const auto next_is_silent = [&]() {
+            port_watch.look(mfd);
+            return port_watch.last_is_silent() && arrived.size() < kMost;
+        };
         /* Something has arrived, and nobody is served: from which visit is it? */
         const auto begin_client = [&]() {
             if (port_watch.begun() > visit + 1u) {
                 (void)read_what_is_on_its_way();
+                if (next_is_silent()) visit = port_watch.begun() - 2u;
                 // If it can all be from one client, that is the one that is still there and waits for its reply.
-                if (begins_recording(arrived)) visit = port_watch.begun() - 1u;
+                else if (begins_recording(arrived)) visit = port_watch.begun() - 1u;
                 else (void)split_off_next(1);
             }
             if (port_watch.begun() > visit) ++visit;
@@ -3702,7 +3711,10 @@ int main(int argc, char** argv) {
         const auto forget_unanswered_requests = [&]() {
             if (!opt.loop) return;
             (void)read_all();
-            if (next_arrived.empty() && next_is_here()) (void)split_off_next(0);
+            if (next_arrived.empty() && next_is_here()) {
+                (void)read_what_is_on_its_way();
+                if (!next_is_silent()) (void)split_off_next(0);
+            }
             arrived.clear();
         };
         return serve_clients(slave_path, [&](bool last) -> int {
@@ -3770,7 +3782,7 @@ int main(int argc, char** argv) {
                             if (next_is_here()) {
                                 forget_unread_replies();
                                 if (!nobody_yet || (!more && ended > visit)) more = read_what_is_on_its_way() || more;
-                                if (more && !nobody_yet) (void)split_off_next(0);
+                                if (more && !nobody_yet && !next_is_silent()) (void)split_off_next(0);
                                 if (!more && !nobody_yet) return 0;
                                 if (!more) visit = std::max(visit, ended); // those came and went without a word
                             }

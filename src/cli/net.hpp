@@ -345,7 +345,8 @@ private:
 /*
  * Counts the visits of a pseudo terminal's port on Linux: one lasts from when a program opens the port until nobody has it
  * open any more. The terminal itself tells only that nobody has it open now, so a client that left and one that came in
- * the same moment look like one. Elsewhere, and if the system refuses to watch the port, there are no visits.
+ * the same moment look like one. It also tells whether the last visitor has sent something yet: if not, what has arrived is
+ * from those before. Elsewhere, and if the system refuses to watch the port, there are no visits.
  */
 class PortWatch {
 public:
@@ -353,13 +354,15 @@ public:
 #ifdef __linux__
         port_path_ = std::move(port_path);
         reports_ = Socket{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
-        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE)) reports_.close();
+        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE | IN_MODIFY)) reports_.close();
 #endif
     }
 
     /* How many visits have begun, and how many have ended. */
     [[nodiscard]] uint64_t begun() const noexcept { return begun_; }
     [[nodiscard]] uint64_t ended() const noexcept { return ended_; }
+    /* Whether the visitor who came last has sent nothing yet. This is known a moment after something has arrived. */
+    [[nodiscard]] bool last_is_silent() const noexcept { return somebody_spoke_ && !last_spoke_; }
 
     /* Waits for the terminal, or for somebody who opens or closes its port. Returns what poll() says about the terminal. */
     int wait(struct pollfd& terminal, int wait_ms) {
@@ -401,9 +404,10 @@ public:
     void not_a_visit([[maybe_unused]] socket_t master, auto&& act) {
 #ifdef __linux__
         look(master);
-        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE);
+        if (open_ == 0) last_spoke_ = false; // whoever comes now is not reported
+        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE | IN_MODIFY);
         act();
-        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE);
+        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE | IN_MODIFY);
         look(master, true);
 #else
         act();
@@ -421,12 +425,20 @@ private:
             for (ssize_t at = 0; at < n;) {
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buf + at);
                 at += static_cast<ssize_t>(sizeof(*event) + event->len);
+                if (event->mask & IN_MODIFY) {
+                    somebody_spoke_ = last_spoke_ = true;
+                    continue; // who is there has not changed
+                }
                 if (event->mask & IN_OPEN) {
-                    if (open_++ == 0) ++begun_;
+                    if (open_++ == 0) {
+                        ++begun_;
+                        last_spoke_ = false;
+                    }
                 } else if ((event->mask & IN_CLOSE) && open_ > 0) {
                     if (--open_ == 0) ended_ = begun_;
                 } else if (event->mask & IN_CLOSE_WRITE) {
                     ended_ = ++begun_; // that it had opened the port was not reported
+                    last_spoke_ = false;
                 }
                 any = true;
             }
@@ -437,6 +449,8 @@ private:
     std::string port_path_;
     int open_{0}; // how often it is open now
 #endif
+    bool somebody_spoke_{false};
+    bool last_spoke_{false};
 
     Socket reports_;
     uint64_t begun_{0};
