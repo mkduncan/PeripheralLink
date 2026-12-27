@@ -543,11 +543,26 @@ def run_self_test() -> int:
             )
             assert str(child_pid) not in chk.stdout, f"orphaned Windows child PID {child_pid} still running: {chk.stdout}"
         else:
+            alive = False
             try:
                 os.kill(child_pid, 0)
-                raise AssertionError(f"orphaned POSIX child PID {child_pid} still running")
+                alive = True
             except ProcessLookupError:
-                pass
+                alive = False
+            except PermissionError:
+                alive = True
+            if alive:
+                ps = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(child_pid)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                state = ps.stdout.strip()
+                if state and not state.startswith("Z"):
+                    raise AssertionError(
+                        f"orphaned POSIX child PID {child_pid} still running (state={state!r})"
+                    )
 
     print("REPEAT_TESTS_SELF_TEST_OK")
     return 0
