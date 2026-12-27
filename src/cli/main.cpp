@@ -381,7 +381,7 @@ void print_usage() {
               << "                               with an error when it takes nothing for --timeout; give a longer one if it can pause.\n"
               << "                               What the device says before the program is there waits in the system's buffers (a few\n"
               << "                               KB on a serial port).\n"
-              << "                               The device is not told that the program has only finished sending (a TCP half-close)\n"
+              << "                               A tcp: device is told when the program has finished sending or has closed its port.\n"
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
               << "                               what such a program sends before that has CR LF in place of LF\n"

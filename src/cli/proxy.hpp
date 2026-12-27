@@ -36,8 +36,8 @@ public:
     [[nodiscard]] virtual std::string write_error() const { return {}; }
     /* False as long as the program is not there. What the device says meanwhile waits in the system's buffers. */
     [[nodiscard]] virtual bool reachable() const { return true; }
-    /* After Closed: the program may still listen, and the device has to be told that nothing more comes. */
-    [[nodiscard]] virtual bool only_finished_sending() const { return false; }
+    /* After Closed: what has come is all that the program has sent, so the device has to be told that nothing more comes. */
+    [[nodiscard]] virtual bool has_sent_all() const { return true; }
     /* Nothing more will come. Gives the program time to read what it has been sent. Returns how much it still sent meanwhile. */
     virtual size_t finish(std::chrono::milliseconds /*limit*/) { return 0; }
 };
@@ -70,7 +70,7 @@ public:
     /* The program closed its port without reading all. The system may then drop what the program sent last. */
     [[nodiscard]] bool was_reset() const noexcept { return reset_; }
 
-    [[nodiscard]] bool only_finished_sending() const override { return !reset_; }
+    [[nodiscard]] bool has_sent_all() const override { return !reset_; }
 
     size_t finish(std::chrono::milliseconds limit) override {
         finish_sending(s_);
@@ -491,7 +491,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
             } else if (r.state == ReadResult::Closed) {
                 left("program");
                 program_open = false;
-                device_must_be_told = program.only_finished_sending();
+                device_must_be_told = program.has_sent_all();
                 something_moved();
                 rest_since = last_moved;
             } else if (r.state == ReadResult::Failed) {

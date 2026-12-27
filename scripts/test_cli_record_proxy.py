@@ -779,10 +779,10 @@ def test_late_answer(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
-def test_answer_after_the_last_byte(cli_exe: str, tmp: Path) -> None:
+def test_answer_after_the_last_byte(cli_exe: str, tmp: Path, transport: str) -> None:
     """A device that answers only when it is told that nothing more comes. It is told so after all that came before."""
-    rec = tmp / "told.jsonl"
-    data = random.Random(9).randbytes(3 * 1024 * 1024)
+    rec = tmp / f"told-{transport}.jsonl"
+    data = random.Random(9).randbytes(3 * 1024 * 1024 if transport == "tcp" else 256 * 1024)
 
     def digest(channel: Channel) -> None:
         got = hashlib.sha256()
@@ -792,14 +792,16 @@ def test_answer_after_the_last_byte(cli_exe: str, tmp: Path) -> None:
 
     device = Device("tcp", digest)
     try:
-        with Cli(cli_exe, "--timeout", "4000", "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+        with Cli(cli_exe, "--timeout", "4000", "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
             channel = open_channel(proxy.ready)
             channel.send(data)
-            channel.sock.shutdown(socket.SHUT_WR)
-            reply = channel.recv_exact(32)
-            assert reply == hashlib.sha256(data).digest(), f"the device answered {reply.hex()!r}"
-            assert channel.recv(1) == b""
-            channel.close()
+            reply = hashlib.sha256(data).digest()
+            if transport == "tcp":
+                channel.sock.shutdown(socket.SHUT_WR)
+                got = channel.recv_exact(32)
+                assert got == reply, f"the device answered {got.hex()!r}"
+                assert channel.recv(1) == b""
+            channel.close()  # a terminal has no half-close, so its program does not see the answer; the recording holds it
             rc, done = proxy.finish()
         assert rc == 0 and done["ended_by"] == "program" and "warning" not in done, (rc, done)
         assert recorded(rec) == [(0, data), (1, reply)], done
@@ -1262,10 +1264,10 @@ def main() -> int:
         test_slow_device_is_not_cut_off(cli_exe, tmp)
         test_device_leaves(cli_exe, tmp)
         test_late_answer(cli_exe, tmp)
-        test_answer_after_the_last_byte(cli_exe, tmp)
         test_reply_with_a_pause(cli_exe, tmp, "tcp", ctrl_c=True)
         for transport in transports:
             if transport != "udp":
+                test_answer_after_the_last_byte(cli_exe, tmp, transport)
                 test_reply_with_a_pause(cli_exe, tmp, transport)
                 test_program_speaks_after_its_device_has_left(cli_exe, tmp, transport)
         test_how_a_session_ends(cli_exe, tmp)
