@@ -1,0 +1,46 @@
+name: Proof of the Talking Test Device
+on:
+  push:
+    branches: [proof/send-device-pauses]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  send:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, platform: macos-arm64, n: 1 }
+          - { runner: macos-15, platform: macos-arm64, n: 2 }
+          - { runner: macos-15, platform: macos-arm64, n: 3 }
+          - { runner: ubuntu-22.04, platform: linux-x64, n: 1 }
+          - { runner: windows-2025, platform: windows-x64, n: 1 }
+    name: ${{ matrix.runner }} ${{ matrix.n }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-pkg-${{ matrix.platform }}
+          path: pkg
+          run-id: 52066018545
+          github-token: ${{ github.token }}
+      - run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          find pkg -type f | head -20
+          "$PY" - <<'PY'
+          import pathlib, tarfile, zipfile
+          for p in list(pathlib.Path("pkg").rglob("*")):
+              if p.name.endswith(".tar.gz"): tarfile.open(p).extractall("sdk")
+              elif p.name.endswith(".zip"): zipfile.ZipFile(p).extractall("sdk")
+          PY
+          CLI=$(find sdk -type f \( -name pl-cli -o -name pl-cli.exe \) | head -1); chmod +x "$CLI"; echo "$CLI"
+          "$PY" proof/repeat_send_checks.py "$CLI" 60
