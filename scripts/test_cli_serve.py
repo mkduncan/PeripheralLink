@@ -1153,6 +1153,22 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                     if got != [reply for _, reply in pairs]:
                         wrong.append((said, wait_s, n, got))
                         break
+    # The next one is there before the device has read anything, and says its first word before that, or a while later.
+    for speaks_after_s in (0.0, 0.08, 0.3):
+        with LoopServer(cli_exe, rec, "pty") as server:
+            for said in before:
+                server.proc.send_signal(signal.SIGSTOP)
+                left = FaultClient(server.ready)
+                if said:
+                    os.write(left.fd, said)
+                left.close()
+                client = FaultClient(server.ready)
+                threading.Timer(0.02, server.proc.send_signal, [signal.SIGCONT]).start()
+                time.sleep(speaks_after_s)
+                got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
+                client.close()
+                if got != [reply for _, reply in pairs]:
+                    wrong.append((said, f"speaks after {speaks_after_s} s", got))
     assert not wrong, wrong
 
 
