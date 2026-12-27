@@ -1156,7 +1156,10 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                     time.sleep(wait_s)
                     left.close()
                     client = FaultClient(server.ready)
-                    termios.tcflush(client.fd, termios.TCIFLUSH)  # as serial libraries do: what waits there is not for this client
+                    # What waits there is not for this client. Linux can still be about to deliver a part of it; a look makes it do so.
+                    termios.tcflush(client.fd, termios.TCIFLUSH)
+                    select.select([client.fd], [], [], 0)
+                    termios.tcflush(client.fd, termios.TCIFLUSH)
                     got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
                     client.close()
                     if got != [reply for _, reply in pairs]:
