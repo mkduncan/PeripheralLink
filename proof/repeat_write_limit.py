@@ -17,14 +17,16 @@ def main() -> int:
         burners = [multiprocessing.Process(target=burn, daemon=True) for _ in range(busy)]
         for burner in burners:
             burner.start()
+        seen = 0
         for _ in range(times // 2):
             began = time.monotonic()
             try:
                 test.check_a_timeout_covers_the_whole_call(pl)
             except AssertionError as error:
                 failures.append((busy, str(error)[:200]))
+                seen += 1
             longest = max(longest, time.monotonic() - began)
-            if expect == "fails" and len(failures) % (times // 2) == 3:
+            if expect == "fails" and seen == 3:
                 break
         for burner in burners:
             burner.kill()
