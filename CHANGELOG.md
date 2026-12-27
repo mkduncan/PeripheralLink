@@ -30,6 +30,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ### Changed
 - **Version bump & `v0.10.0` baselines:** Bumped version `0.10.0 -> 0.11.0` across `CMakeLists.txt`, `pl_sdk_version()`, `src/core/registry.cpp`, MCP server, Studio GUI, built-in providers, the vcpkg port, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.11.x`), `docs/specs/build-and-release.md`, `README.md`, and tests; updated the CI check of published release notes and the ABI compatibility baseline to `v0.10.0`.
+- **Plugin pin `v0.2.5` (`siblings.lock`):** the checks and the packaged archives are tested with `PeripheralLink-Provider-Rfc2217` `v0.2.5` (`80ece39`) instead of `v0.2.4`. The plugin's behaviour is the same in both.
 - **Release notes name what has become slower (`scripts/generate_release_notes.py`):** they take over the section "Slower than before" of this file, if a version has one.
 - **`README.md`:** The section on recorded devices says how `pl-cli` is found after the five-minute start and which address is that of your own device, can be tried without a device, and no longer overwrites the `session.jsonl` of the five-minute start.
 - **A draft that changes the terminal code is tested on macOS (`.github/workflows/macos-terminal.yml`, `scripts/changes_terminal_code.py`):** if a draft pull request changes the terminal code for Linux and macOS, or its tests, the serve, proxy, and replay tests run on one macOS machine. Until now they first ran there when the draft was marked ready. Other drafts do not start a macOS machine.

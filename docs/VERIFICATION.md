@@ -218,6 +218,9 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **Leak test proof (`141f9cc`)** | `proof/python-leak-test` | The repaired test with the wheels of that dry run: OK three times each, and it fails when each closed device loses 300 or 600 bytes. No machine for macOS 14 | Win/Linux/macOS | 2026-12-27 | 6/0/0 (1 cancelled) | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52067620093 |
 | **PR #81 Full (`79191ab`) - FAIL** | `work/sdk-wheel-leak-test` | macOS: all 5 tries of `send --no-reply` to a device that talks were void, because the pauses of the test device took longer than asked. The leak test passed on every system | Win/Linux/macOS | 2026-12-27 | 16/1/0 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52072126697 |
 | **Talking device proof (`fa867d9`)** | `proof/send-device-pauses` | Void tries of `send --no-reply` on idle macOS machines: 5 of 180 with the test as it was, 0 of 180 as repaired; none on Linux and Windows | Win/Linux/macOS | 2026-12-27 | 5/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52074207833 |
+| **PR #81 Full (`e5b2c04`)** | `work/sdk-wheel-leak-test` | All jobs with both repaired tests | Win/Linux/macOS | 2026-12-27 | 17/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52076438448 |
+| **`main` Push (`3d19669`)** | `main` (PR #81) | `hygiene` OK; the other jobs skipped via `52076438448` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52078756266 |
+| **`v0.11.0` Dry-Run 2 (`3d19669`) - FAIL** | `main` (`workflow_dispatch`) | All archives and wheels built and verified. The check of the release notes refused them: `siblings.lock` pinned plugin `v0.2.4`, and `v0.2.5` is published | Win/Linux/macOS | 2026-12-27 | 13/1/0 | Pin raised | https://github.com/mkduncan/PeripheralLink/actions/runs/52079107679 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -307,6 +310,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-recordings-tell-all` | `2e2de98` | none | In PR #77; deleted |
 | `work/sdk-release-0.11.0` | `992619c` | PR #76 (merged with PR #77, `81aa752`) | Merged & deleted |
 | `work/sdk-python-package` | `367f707` | PR #77 (merged `81aa752`) | Merged & deleted; full `52062161280` (`17/17`) |
+| `work/sdk-wheel-leak-test` | `e5b2c04` | PR #81 (merged `3d19669`) | Merged & deleted; full `52076438448` (`17/17`) |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
