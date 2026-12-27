@@ -87,12 +87,14 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 
 The commands below call `pl-cli` by its name. In each terminal, first go to the folder of the five-minute start and put its `bin` folder on the `PATH`. On Linux and macOS:
 
+<!-- pl-recorded:path-bash -->
 ```bash
 export PATH="$PWD/pl-sdk/bin:$PATH"
 ```
 
 On Windows (PowerShell):
 
+<!-- pl-recorded:path-powershell -->
 ```powershell
 $env:PATH = "$PWD\pl-sdk\bin;$env:PATH"
 ```
@@ -105,18 +107,21 @@ pl-cli record device.jsonl tcp:192.0.2.10:9100 --proxy --tcp 127.0.0.1:9200
 
 Without a device, start the simulated label printer in a second terminal, where it runs for two minutes:
 
+<!-- pl-recorded:simulate -->
 ```bash
 pl-cli simulate 9100 120000 127.0.0.1
 ```
 
 Record that one instead:
 
+<!-- pl-recorded:record-proxy -->
 ```bash
 pl-cli record device.jsonl tcp:127.0.0.1:9100 --proxy --tcp 127.0.0.1:9200
 ```
 
 In a third terminal, `pl-cli send` can take the part of your program, here and below:
 
+<!-- pl-recorded:send -->
 ```bash
 pl-cli send tcp:127.0.0.1:9200 "@ID?"
 ```
@@ -127,6 +132,7 @@ When the program closes its port, or only says that it has finished sending (a T
 
 From then on the recording answers the program, without the device: one client after another, until Ctrl+C.
 
+<!-- pl-recorded:serve-loop -->
 ```bash
 pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop
 ```
@@ -135,11 +141,46 @@ A connected program that sends nothing more, or takes nothing more of a reply, f
 
 To test how the program copes with a fault, let the first client meet a device that stays silent; the next one finds it working:
 
+<!-- pl-recorded:serve-fault -->
 ```bash
 pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --fault accept_never_reply --max-activations 1
 ```
 
 With `pl-cli send` as the program, the first call reports after 2 seconds that no reply came, and the next one prints the answer.
+
+#### Allowing Changing Fields and Comparing Recordings
+
+Real devices include clocks, counters, measurements, and checksums that change from run to run. `pl-cli recording allow` adds fixed-length field rules (`any`, `digits`, `hex`, a fixed-length set of `values`, or a `checksum` over a range in the same entry: `xor`, `sum`, `crc8`, or `crc16`) and upgrades the file to Format 2; recordings without rules stay Format 1. The length of a message never changes. `serve` can also echo a request slice (`--from-request <offset>`) or fill current UTC time (`--fill-time <format>`) into a reply before computing checksums and applying `--fault`. If you edit rules by hand, run `pl-cli recording seal <file>` to validate them and recompute the SHA-256 footer; unsealed files are refused as tampered.
+
+`pl-cli recording diff old.jsonl new.jsonl` compares two recordings under the old recording's rules (exit `0` when equal, `3` when different, `2` for a missing, damaged, or unknown-format file; `--suggest` proposes rules for differing fixed-length fields). The example below records 200 exchanges before and after a firmware update, allows the changing `JOBS=` and `LABELS=` counters, and finds the single changed `@ID?` reply while staying silent about the allowed counters (exits `3`):
+
+Linux / macOS:
+<!-- pl-recorded:diff-bash -->
+```bash
+pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-old --firmware 1.0.0
+pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-new --firmware 1.1.0
+pl-cli send lp-new "@PRINT 1"
+{ printf '@ID?\n@PRINT 1\n'; for i in $(seq 1 198); do printf '@STAT?\n'; done; } > cmds200.txt
+pl-cli --commands cmds200.txt record old.jsonl lp-old
+pl-cli --commands cmds200.txt record new.jsonl lp-new
+pl-cli recording allow old.jsonl --after "JOBS=" --length 1 --kind digits
+pl-cli recording allow old.jsonl --after "LABELS=" --length 1 --kind digits
+pl-cli recording diff old.jsonl new.jsonl
+```
+
+Windows (PowerShell):
+<!-- pl-recorded:diff-powershell -->
+```powershell
+pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-old --firmware 1.0.0
+pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-new --firmware 1.1.0
+pl-cli send lp-new "@PRINT 1"
+@("@ID?", "@PRINT 1") + (1..198 | ForEach-Object { "@STAT?" }) | Set-Content cmds200.txt
+pl-cli --commands cmds200.txt record old.jsonl lp-old
+pl-cli --commands cmds200.txt record new.jsonl lp-new
+pl-cli recording allow old.jsonl --after "JOBS=" --length 1 --kind digits
+pl-cli recording allow old.jsonl --after "LABELS=" --length 1 --kind digits
+pl-cli recording diff old.jsonl new.jsonl
+```
 
 Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop` on Linux, a client that opens the port at the very moment when another one leaves gets its own replies at the first try, whenever it speaks, if it begins with the first request of the recording. A reply to the one before it can only reach it if that one leaves while the device is writing, so empty the input after opening the port, as serial libraries do. On a very busy machine, the rest of such a reply can come even after that. On macOS, nothing tells the device that the port was closed in between, so such a client can be taken for the one that broke off, and has to ask again. If a program there has opened the port with `O_NONBLOCK` and closes it right after a request, macOS can drop the request before the device reads it, and the device then does not report it.
 
@@ -347,28 +388,60 @@ The package talks to devices that send and take a stream of bytes, so not to `ud
 
 #### Testing Your Program Without the Device
 
-`peripherallink.testing.serve` starts a recorded device in place of the real one. At the end it fails the test if the program has sent something else than in the recording, or more, or less, and names the exchange. This is a test of `example.py` above with [pytest](https://docs.pytest.org), `test_example.py`:
-<!-- pl-example:python-test -->
+`peripherallink.testing.serve` starts a recorded device in place of the real one, honouring Format 2 field rules, and `peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. At the end of a `serve` block it fails the test if the program has sent something outside the recording or its rules, or more, or less, and names the exchange.
+
+Here is a program `job.py` that prints a chosen number of labels and checks printer status, and a [pytest](https://docs.pytest.org) test `test_job.py`:
+
+`job.py`:
+<!-- pl-example:python-job -->
 ```python
-import subprocess
 import sys
 
-import peripherallink.testing
+import peripherallink
 
 
-def test_prints_the_model():
-    with peripherallink.testing.serve("printer.jsonl") as printer:
-        result = subprocess.run([sys.executable, "example.py", printer.uri], capture_output=True, text=True)
-    assert result.stdout.startswith("PL-REF-LP1")
+def _ask(printer: peripherallink.Device, command: bytes) -> str:
+    printer.write(command)
+    reply = b""
+    while not reply.endswith(b"\r\n"):
+        reply += printer.read()
+    return reply.decode().strip()
+
+
+def run_job(address: str, copies: int = 1) -> tuple[str, str]:
+    with peripherallink.open(address) as printer:
+        printed = _ask(printer, f"@PRINT {copies}\r\n".encode())
+        status = _ask(printer, b"@STAT?\r\n")
+        return printed, status
+
+
+if __name__ == "__main__":
+    print(run_job(sys.argv[1]))
 ```
 
-These commands record the simulated printer's answer to `@ID?`, and run the test. For your own device, put its address in place of the last one.
+`test_job.py`:
+<!-- pl-example:python-test -->
+```python
+import peripherallink.testing
+from job import run_job
+
+
+def test_prints_and_checks_status():
+    with peripherallink.testing.serve("printer.jsonl") as printer:
+        printed, status = run_job(printer.uri, copies=3)
+    assert printed == "OK PRINTED 3" and "PAPER=OK" in status
+```
+
+These commands create a named virtual device, record a 1-copy session, allow any 1-digit copy count and echo it in the reply, and run the test with `copies=3`:
 
 Linux / macOS:
 <!-- pl-example:python-test-bash -->
 ```bash
-echo '@ID?' > commands.txt
-pl-venv/bin/python -m peripherallink --commands commands.txt record printer.jsonl sim-tcp:192.0.2.10:9100
+pl-venv/bin/python -m peripherallink virtual create sim-tcp:192.0.2.10:9100 --name lab-lp
+printf '@PRINT 1\n@STAT?\n' > commands.txt
+pl-venv/bin/python -m peripherallink --commands commands.txt record printer.jsonl lab-lp
+pl-venv/bin/python -m peripherallink recording allow printer.jsonl --after "@PRINT " --length 1 --kind digits
+pl-venv/bin/python -m peripherallink recording allow printer.jsonl --after "PRINTED " --length 1 --kind digits --from-request 7
 pl-venv/bin/python -m pip install pytest
 pl-venv/bin/python -m pytest
 ```
@@ -376,9 +449,28 @@ pl-venv/bin/python -m pytest
 Windows (PowerShell):
 <!-- pl-example:python-test-powershell -->
 ```powershell
-Set-Content commands.txt '@ID?'
-.\pl-venv\Scripts\python -m peripherallink --commands commands.txt record printer.jsonl sim-tcp:192.0.2.10:9100
+.\pl-venv\Scripts\python -m peripherallink virtual create sim-tcp:192.0.2.10:9100 --name lab-lp
+@('@PRINT 1', '@STAT?') | Set-Content commands.txt
+.\pl-venv\Scripts\python -m peripherallink --commands commands.txt record printer.jsonl lab-lp
+.\pl-venv\Scripts\python -m peripherallink recording allow printer.jsonl --after "@PRINT " --length 1 --kind digits
+.\pl-venv\Scripts\python -m peripherallink recording allow printer.jsonl --after "PRINTED " --length 1 --kind digits --from-request 7
 .\pl-venv\Scripts\python -m pip install pytest
+.\pl-venv\Scripts\python -m pytest
+```
+
+Break `job.py` so it sends `@WHO?` instead of `@STAT?`, and `pytest` fails (exit `1`) naming exchange 2:
+
+Linux / macOS:
+<!-- pl-example:python-test-wrong-bash -->
+```bash
+pl-venv/bin/python -c "from pathlib import Path; p = Path('job.py'); p.write_text(p.read_text().replace('@STAT?', '@WHO?'))"
+pl-venv/bin/python -m pytest
+```
+
+Windows (PowerShell):
+<!-- pl-example:python-test-wrong-powershell -->
+```powershell
+.\pl-venv\Scripts\python -c "from pathlib import Path; p = Path('job.py'); p.write_text(p.read_text().replace('@STAT?', '@WHO?'))"
 .\pl-venv\Scripts\python -m pytest
 ```
 

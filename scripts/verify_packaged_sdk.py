@@ -41,6 +41,7 @@ import zipfile
 from pathlib import Path
 
 import test_cli_record_proxy
+import test_cli_rules
 import test_cli_send
 import test_cli_serve
 
@@ -1739,6 +1740,17 @@ def verify_archive(
         if errs:
             return False, errs
 
+        rules_errs, rules_transports = _verify_packaged_recording_rules(cli_path)
+        errs.extend(rules_errs)
+        if not errs and emit_markers:
+            print(
+                f"PACKAGED_RECORDING_RULES_OK platform={platform} "
+                f"transports={','.join(rules_transports)} diff_200=1_changed_silent_rules",
+                flush=True,
+            )
+        if errs:
+            return False, errs
+
         # 15. Packaged plugin author's kit (new_provider.py -> build against unpacked SDK -> load -> verify -> planted violation fails)
         kit_errs, kit_passed = _verify_packaged_plugin_kit(cli_path, extract_dir, platform)
         errs.extend(kit_errs)
@@ -1988,6 +2000,9 @@ def verify_tools_archive(
             errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
         if not errs:
             errs.extend(_verify_packaged_send(cli_path, platform))
+        if not errs:
+            r_errs, _ = _verify_packaged_recording_rules(cli_path)
+            errs.extend(r_errs)
         if errs:
             return False, errs
 
@@ -2006,6 +2021,15 @@ def verify_tools_archive(
                 flush=True,
             )
     return True, []
+
+
+def _verify_packaged_recording_rules(cli_path: Path) -> tuple[list[str], list[str]]:
+    try:
+        with tempfile.TemporaryDirectory(prefix="pl_pkg_rules_") as td:
+            transports = test_cli_rules.verify_packaged_rules(str(cli_path), Path(td))
+            return [], transports
+    except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+        return [f"packaged recording rules/diff verification failed: {exc}"], []
 
 
 def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -> list[str]:
