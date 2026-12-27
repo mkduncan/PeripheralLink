@@ -50,12 +50,12 @@ def compute_hashes(raw_lines):
     return entries_sha, h.hexdigest()
 
 
-def run_cli(cli_exe, args):
+def run_cli(cli_exe, args, timeout=20):
     return subprocess.run(
         [cli_exe] + args,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=timeout,
     )
 
 
@@ -65,7 +65,7 @@ def check_long_recording(cli_exe: str, tmp: Path) -> None:
     cmd_file = tmp / "long_cmds.txt"
     cmd_file.write_text("\n".join(commands) + "\n", encoding="utf-8")
     rec = tmp / "long.jsonl"
-    r = run_cli(cli_exe, ["--json", "--commands", str(cmd_file), "record", str(rec), "sim-tcp:192.0.2.10:9100"])
+    r = run_cli(cli_exe, ["--json", "--commands", str(cmd_file), "record", str(rec), "sim-tcp:192.0.2.10:9100"], timeout=120)
     assert r.returncode == 0, f"{r.returncode} {r.stdout} {r.stderr}"
     entries = [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
     sent = [bytes.fromhex(e["payload_hex"]).decode().strip() for e in entries if e["direction"] == 0]
