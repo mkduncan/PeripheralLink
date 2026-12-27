@@ -58,6 +58,13 @@ class Device:
             time.sleep(0.01)
 
 
+def pause(seconds: float) -> None:
+    """A sleep of 10 ms takes up to 0.1 s on some machines, and the device would then talk for longer than pl-cli stays."""
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        pass
+
+
 @contextlib.contextmanager
 def tcp_device(delay_s: float | None, endless: bool = False, talks_first: bool = False):
     stop = threading.Event()
@@ -67,7 +74,8 @@ def tcp_device(delay_s: float | None, endless: bool = False, talks_first: bool =
     def talk_on(client: socket.socket, began: float) -> None:
         """Goes on without a pause until the other side has left. `began` is the time before the send before."""
         try:
-            while not stop.wait(0.002):
+            while not stop.is_set():
+                pause(0.002)
                 now = time.monotonic()
                 client.sendall(b"MORE\r\n")
                 device.longest_pause = max(device.longest_pause, time.monotonic() - began)
@@ -81,7 +89,7 @@ def tcp_device(delay_s: float | None, endless: bool = False, talks_first: bool =
             with client:
                 for _ in range(3 if talks_first else 0):
                     client.sendall(b"STATUS\r\n")
-                    time.sleep(0.01)
+                    pause(0.01)
                 device.talked_until = time.monotonic()
                 while b"\n" not in device.data:
                     chunk = client.recv(1024)
