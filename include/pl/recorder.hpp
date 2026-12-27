@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,7 +17,7 @@ namespace pl {
 /*
  * Recording & Replay subsystem:
  *  - Timestamped requests, responses, events, and fault activations with correlation IDs
- *  - Bounded retention ring, filtering, redaction, JSONL export/import, partial replay
+ *  - Bounded retention ring, filtering, redaction, JSONL export/import (Format 1 & Format 2 rules)
  *  - Standards-compliant PCAPNG writer (network LinkType 1/101 & USB LinkType 220)
  *  - Standards-compliant btsnoop v1 writer (Bluetooth HCI H4 datalink 1002)
  */
@@ -28,6 +29,117 @@ enum class RecordDirection : uint8_t {
     Fault = 3
 };
 
+enum class RuleKind : uint8_t {
+    Any      = 0,
+    Digits   = 1,
+    Hex      = 2,
+    Values   = 3,
+    Checksum = 4
+};
+
+enum class HexCase : uint8_t {
+    Any   = 0,
+    Upper = 1,
+    Lower = 2
+};
+
+enum class ChecksumAlgorithm : uint8_t {
+    Xor   = 0,
+    Sum   = 1,
+    Crc8  = 2,
+    Crc16 = 3
+};
+
+enum class ChecksumEncoding : uint8_t {
+    Binary   = 0,
+    Be       = 1,
+    Le       = 2,
+    HexUpper = 3,
+    HexLower = 4
+};
+
+enum class FillKind : uint8_t {
+    None    = 0,
+    Request = 1,
+    Time    = 2
+};
+
+enum class TimeFormat : uint8_t {
+    Iso8601Utc    = 0, // YYYY-MM-DDTHH:MM:SSZ (20)
+    HmsUtc        = 1, // HH:MM:SS (8)
+    YmdUtc        = 2, // YYYY-MM-DD (10)
+    YmdhmsCompact = 3, // YYYYMMDDHHMMSS (14)
+    EpochS10      = 4  // 0000000000 (10)
+};
+
+struct FieldRule {
+    size_t offset{0};
+    size_t length{0};
+    RuleKind kind{RuleKind::Any};
+    HexCase hex_case{HexCase::Any};
+    std::vector<std::vector<uint8_t>> values;
+    bool values_as_hex{false};
+
+    ChecksumAlgorithm checksum_alg{ChecksumAlgorithm::Crc16};
+    ChecksumEncoding checksum_encoding{ChecksumEncoding::HexUpper};
+    size_t cover_offset{0};
+    size_t cover_length{0};
+    uint16_t crc_poly{0x1021};
+    uint16_t crc_init{0xFFFF};
+    bool crc_ref_in{false};
+    bool crc_ref_out{false};
+    uint16_t crc_xor_out{0x0000};
+
+    FillKind fill{FillKind::None};
+    size_t from_offset{0};
+    TimeFormat time_format{TimeFormat::Iso8601Utc};
+
+    [[nodiscard]] JsonValue to_json() const;
+    static Result<FieldRule> from_json(const JsonValue& j);
+    [[nodiscard]] std::string describe() const;
+    [[nodiscard]] bool operator==(const FieldRule&) const = default;
+};
+
+struct RuleCompareResult {
+    bool ok{true};
+    bool incomplete{false};
+    size_t mismatch_offset{0};
+    size_t allowed_differences{0};
+    std::optional<FieldRule> failed_rule;
+    std::vector<uint8_t> expected_checksum;
+};
+
+[[nodiscard]] size_t time_format_length(TimeFormat fmt) noexcept;
+[[nodiscard]] std::string format_utc_time(TimeFormat fmt, int64_t unix_seconds);
+[[nodiscard]] uint8_t compute_xor(std::span<const uint8_t> data, uint8_t init = 0) noexcept;
+[[nodiscard]] uint8_t compute_sum8(std::span<const uint8_t> data, uint8_t init = 0) noexcept;
+[[nodiscard]] uint8_t compute_crc8(std::span<const uint8_t> data,
+                                   uint8_t poly = 0x07,
+                                   uint8_t init = 0x00,
+                                   bool ref_in = false,
+                                   bool ref_out = false,
+                                   uint8_t xor_out = 0x00) noexcept;
+[[nodiscard]] uint16_t compute_crc16(std::span<const uint8_t> data,
+                                     uint16_t poly = 0x1021,
+                                     uint16_t init = 0xFFFF,
+                                     bool ref_in = false,
+                                     bool ref_out = false,
+                                     uint16_t xor_out = 0x0000) noexcept;
+[[nodiscard]] std::vector<uint8_t> encode_checksum(const FieldRule& rule, std::span<const uint8_t> payload);
+
+Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j);
+VoidResult validate_entry_rules(size_t payload_len, RecordDirection dir, std::span<const FieldRule> rules);
+[[nodiscard]] RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
+                                                        std::span<const FieldRule> rules,
+                                                        std::span<const uint8_t> prefix);
+[[nodiscard]] RuleCompareResult compare_with_rules(std::span<const uint8_t> expected,
+                                                   std::span<const FieldRule> rules,
+                                                   std::span<const uint8_t> actual);
+Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
+                                              std::span<const FieldRule> reply_rules,
+                                              std::span<const uint8_t> live_request,
+                                              int64_t unix_seconds);
+
 struct RecordedEntry {
     uint64_t seq{0};
     int64_t timestamp_ns{0};
@@ -38,6 +150,7 @@ struct RecordedEntry {
     std::string summary;
     std::vector<uint8_t> payload;
     bool redacted{false};
+    std::vector<FieldRule> rules;
 
     [[nodiscard]] JsonValue to_json() const;
     static Result<RecordedEntry> from_json(const JsonValue& j);
@@ -92,7 +205,13 @@ public:
                                      const SessionMetadata& meta,
                                      std::string* out_entries_sha256 = nullptr,
                                      std::string* out_payload_sha256 = nullptr) const;
+    static VoidResult write_verified_jsonl(std::string_view file_path,
+                                           const VerifiedSession& session,
+                                           std::string* out_entries_sha256 = nullptr,
+                                           std::string* out_payload_sha256 = nullptr);
     static Result<VerifiedSession> import_verified_jsonl(std::string_view file_path);
+    static Result<VerifiedSession> import_verified_jsonl_text(std::string_view raw);
+    static Result<VerifiedSession> seal_verified_jsonl_text(std::string_view raw);
 
     /* Export Ethernet/IP (link_type=1) or USB (link_type=220) records to PCAPNG */
     VoidResult export_pcapng(std::string_view file_path, uint16_t link_type = 1,

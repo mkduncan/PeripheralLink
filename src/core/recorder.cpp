@@ -4,7 +4,9 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 
 #include "pl/diagnostics.hpp"
@@ -166,7 +168,821 @@ std::string compute_payload_sha256(const std::vector<RecordedEntry>& entries) {
     return sha256_hex_impl(buf.data(), buf.size());
 }
 
+constexpr size_t kMaxRulesPerEntry = 256;
+constexpr size_t kMaxValuesPerRule = 256;
+
+bool is_allowed_key(std::string_view k, std::initializer_list<std::string_view> allowed) {
+    for (std::string_view a : allowed) {
+        if (k == a) return true;
+    }
+    return false;
+}
+
+VoidResult check_only_keys(const JsonValue& obj,
+                           std::initializer_list<std::string_view> allowed,
+                           std::string_view context) {
+    for (const auto& [k, _] : obj.as_object()) {
+        if (!is_allowed_key(k, allowed)) {
+            return std::unexpected(Error::make(
+                ErrorCode::Protocol,
+                "Unknown field '" + k + "' in " + std::string(context),
+                "recorder", "validate"));
+        }
+    }
+    return {};
+}
+
+uint32_t reflect_bits(uint32_t val, unsigned width) noexcept {
+    uint32_t out = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        out = (out << 1) | (val & 1u);
+        val >>= 1;
+    }
+    return out;
+}
+
+bool is_ascii_digit(uint8_t b) noexcept {
+    return b >= static_cast<uint8_t>('0') && b <= static_cast<uint8_t>('9');
+}
+
+bool is_ascii_hex(uint8_t b, HexCase c) noexcept {
+    if (is_ascii_digit(b)) return true;
+    if (c == HexCase::Upper) return b >= static_cast<uint8_t>('A') && b <= static_cast<uint8_t>('F');
+    if (c == HexCase::Lower) return b >= static_cast<uint8_t>('a') && b <= static_cast<uint8_t>('f');
+    return (b >= static_cast<uint8_t>('A') && b <= static_cast<uint8_t>('F')) ||
+           (b >= static_cast<uint8_t>('a') && b <= static_cast<uint8_t>('f'));
+}
+
+std::string bytes_to_hex_case(std::span<const uint8_t> b, bool upper) {
+    const char* kHex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    std::string out;
+    out.reserve(b.size() * 2);
+    for (uint8_t x : b) {
+        out.push_back(kHex[x >> 4]);
+        out.push_back(kHex[x & 0x0Fu]);
+    }
+    return out;
+}
+
+std::string_view rule_kind_str(RuleKind k) noexcept {
+    switch (k) {
+        case RuleKind::Any:      return "any";
+        case RuleKind::Digits:   return "digits";
+        case RuleKind::Hex:      return "hex";
+        case RuleKind::Values:   return "values";
+        case RuleKind::Checksum: return "checksum";
+    }
+    return "unknown";
+}
+
+std::string_view hex_case_str(HexCase c) noexcept {
+    switch (c) {
+        case HexCase::Any:   return "any";
+        case HexCase::Upper: return "upper";
+        case HexCase::Lower: return "lower";
+    }
+    return "any";
+}
+
+std::string_view checksum_alg_str(ChecksumAlgorithm a) noexcept {
+    switch (a) {
+        case ChecksumAlgorithm::Xor:   return "xor";
+        case ChecksumAlgorithm::Sum:   return "sum";
+        case ChecksumAlgorithm::Crc8:  return "crc8";
+        case ChecksumAlgorithm::Crc16: return "crc16";
+    }
+    return "unknown";
+}
+
+std::string_view checksum_enc_str(ChecksumEncoding e) noexcept {
+    switch (e) {
+        case ChecksumEncoding::Binary:   return "binary";
+        case ChecksumEncoding::Be:       return "be";
+        case ChecksumEncoding::Le:       return "le";
+        case ChecksumEncoding::HexUpper: return "hex_upper";
+        case ChecksumEncoding::HexLower: return "hex_lower";
+    }
+    return "unknown";
+}
+
+std::string_view time_format_str(TimeFormat f) noexcept {
+    switch (f) {
+        case TimeFormat::Iso8601Utc:    return "iso8601_utc";
+        case TimeFormat::HmsUtc:        return "hms_utc";
+        case TimeFormat::YmdUtc:        return "ymd_utc";
+        case TimeFormat::YmdhmsCompact: return "ymdhms_compact";
+        case TimeFormat::EpochS10:      return "epoch_s_10";
+    }
+    return "unknown";
+}
+
+bool ranges_overlap(size_t a_off, size_t a_len, size_t b_off, size_t b_len) noexcept {
+    if (a_len == 0 || b_len == 0) return false;
+    return a_off < b_off + b_len && b_off < a_off + a_len;
+}
+
+bool checksum_width_ok(ChecksumAlgorithm alg, ChecksumEncoding enc, size_t len) noexcept {
+    const bool is16 = (alg == ChecksumAlgorithm::Crc16);
+    if (!is16) {
+        if (enc == ChecksumEncoding::Binary) return len == 1;
+        if (enc == ChecksumEncoding::HexUpper || enc == ChecksumEncoding::HexLower) return len == 2;
+        return false;
+    }
+    if (enc == ChecksumEncoding::Be || enc == ChecksumEncoding::Le) return len == 2;
+    if (enc == ChecksumEncoding::HexUpper || enc == ChecksumEncoding::HexLower) return len == 4;
+    return false;
+}
+
+bool is_printable_ascii_bytes(std::span<const uint8_t> data) noexcept {
+    for (uint8_t b : data) {
+        if (b < 0x20u || b > 0x7Eu) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+size_t time_format_length(TimeFormat fmt) noexcept {
+    switch (fmt) {
+        case TimeFormat::Iso8601Utc:    return 20;
+        case TimeFormat::HmsUtc:        return 8;
+        case TimeFormat::YmdUtc:        return 10;
+        case TimeFormat::YmdhmsCompact: return 14;
+        case TimeFormat::EpochS10:      return 10;
+    }
+    return 0;
+}
+
+std::string format_utc_time(TimeFormat fmt, int64_t unix_seconds) {
+    constexpr int64_t kMaxTime = 253402300799LL; // 9999-12-31T23:59:59Z
+    const int64_t clamped = std::clamp<int64_t>(unix_seconds, 0, kMaxTime);
+    if (fmt == TimeFormat::EpochS10) {
+        char buf[32];
+        const int64_t mod10 = clamped % 10000000000LL;
+        std::snprintf(buf, sizeof(buf), "%010lld", static_cast<long long>(mod10));
+        return std::string(buf, 10);
+    }
+    std::time_t tt = static_cast<std::time_t>(clamped);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    if (gmtime_s(&tm_utc, &tt) != 0) {
+        tm_utc = std::tm{};
+        tm_utc.tm_year = 70;
+        tm_utc.tm_mday = 1;
+    }
+#else
+    if (gmtime_r(&tt, &tm_utc) == nullptr) {
+        tm_utc = std::tm{};
+        tm_utc.tm_year = 70;
+        tm_utc.tm_mday = 1;
+    }
+#endif
+    const int year = std::clamp(tm_utc.tm_year + 1900, 1970, 9999);
+    const int mon  = std::clamp(tm_utc.tm_mon + 1, 1, 12);
+    const int mday = std::clamp(tm_utc.tm_mday, 1, 31);
+    const int hour = std::clamp(tm_utc.tm_hour, 0, 23);
+    const int min  = std::clamp(tm_utc.tm_min, 0, 59);
+    const int sec  = std::clamp(tm_utc.tm_sec, 0, 59);
+    char buf[32];
+    switch (fmt) {
+        case TimeFormat::Iso8601Utc:
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", year, mon, mday, hour, min, sec);
+            return std::string(buf, 20);
+        case TimeFormat::HmsUtc:
+            std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hour, min, sec);
+            return std::string(buf, 8);
+        case TimeFormat::YmdUtc:
+            std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, mon, mday);
+            return std::string(buf, 10);
+        case TimeFormat::YmdhmsCompact:
+            std::snprintf(buf, sizeof(buf), "%04d%02d%02d%02d%02d%02d", year, mon, mday, hour, min, sec);
+            return std::string(buf, 14);
+        case TimeFormat::EpochS10:
+            break;
+    }
+    return {};
+}
+
+uint8_t compute_xor(std::span<const uint8_t> data, uint8_t init) noexcept {
+    uint8_t acc = init;
+    for (uint8_t b : data) acc ^= b;
+    return acc;
+}
+
+uint8_t compute_sum8(std::span<const uint8_t> data, uint8_t init) noexcept {
+    uint8_t acc = init;
+    for (uint8_t b : data) acc = static_cast<uint8_t>(acc + b);
+    return acc;
+}
+
+uint8_t compute_crc8(std::span<const uint8_t> data,
+                     uint8_t poly,
+                     uint8_t init,
+                     bool ref_in,
+                     bool ref_out,
+                     uint8_t xor_out) noexcept {
+    uint8_t crc = init;
+    for (uint8_t b : data) {
+        const uint8_t x = ref_in ? static_cast<uint8_t>(reflect_bits(b, 8)) : b;
+        crc ^= x;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80u) ? static_cast<uint8_t>((crc << 1) ^ poly) : static_cast<uint8_t>(crc << 1);
+        }
+    }
+    if (ref_out) crc = static_cast<uint8_t>(reflect_bits(crc, 8));
+    return static_cast<uint8_t>(crc ^ xor_out);
+}
+
+uint16_t compute_crc16(std::span<const uint8_t> data,
+                       uint16_t poly,
+                       uint16_t init,
+                       bool ref_in,
+                       bool ref_out,
+                       uint16_t xor_out) noexcept {
+    uint16_t crc = init;
+    for (uint8_t b : data) {
+        const uint8_t x = ref_in ? static_cast<uint8_t>(reflect_bits(b, 8)) : b;
+        crc ^= static_cast<uint16_t>(static_cast<uint16_t>(x) << 8);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ poly) : static_cast<uint16_t>(crc << 1);
+        }
+    }
+    if (ref_out) crc = static_cast<uint16_t>(reflect_bits(crc, 16));
+    return static_cast<uint16_t>(crc ^ xor_out);
+}
+
+std::vector<uint8_t> encode_checksum(const FieldRule& rule, std::span<const uint8_t> payload) {
+    if (rule.cover_offset > payload.size() || rule.cover_length > payload.size() - rule.cover_offset) {
+        return {};
+    }
+    const auto slice = payload.subspan(rule.cover_offset, rule.cover_length);
+    if (rule.checksum_alg == ChecksumAlgorithm::Crc16) {
+        const uint16_t v = compute_crc16(slice, rule.crc_poly, rule.crc_init, rule.crc_ref_in, rule.crc_ref_out, rule.crc_xor_out);
+        if (rule.checksum_encoding == ChecksumEncoding::Be) {
+            return {static_cast<uint8_t>((v >> 8) & 0xFFu), static_cast<uint8_t>(v & 0xFFu)};
+        }
+        if (rule.checksum_encoding == ChecksumEncoding::Le) {
+            return {static_cast<uint8_t>(v & 0xFFu), static_cast<uint8_t>((v >> 8) & 0xFFu)};
+        }
+        const std::array<uint8_t, 2> be{static_cast<uint8_t>((v >> 8) & 0xFFu), static_cast<uint8_t>(v & 0xFFu)};
+        const std::string hex = bytes_to_hex_case(be, rule.checksum_encoding == ChecksumEncoding::HexUpper);
+        return std::vector<uint8_t>(hex.begin(), hex.end());
+    }
+
+    uint8_t v8 = 0;
+    if (rule.checksum_alg == ChecksumAlgorithm::Xor) {
+        v8 = compute_xor(slice, static_cast<uint8_t>(rule.crc_init & 0xFFu));
+    } else if (rule.checksum_alg == ChecksumAlgorithm::Sum) {
+        v8 = compute_sum8(slice, static_cast<uint8_t>(rule.crc_init & 0xFFu));
+    } else {
+        v8 = compute_crc8(slice,
+                          static_cast<uint8_t>(rule.crc_poly & 0xFFu),
+                          static_cast<uint8_t>(rule.crc_init & 0xFFu),
+                          rule.crc_ref_in,
+                          rule.crc_ref_out,
+                          static_cast<uint8_t>(rule.crc_xor_out & 0xFFu));
+    }
+    if (rule.checksum_encoding == ChecksumEncoding::Binary) {
+        return {v8};
+    }
+    const std::array<uint8_t, 1> b1{v8};
+    const std::string hex = bytes_to_hex_case(b1, rule.checksum_encoding == ChecksumEncoding::HexUpper);
+    return std::vector<uint8_t>(hex.begin(), hex.end());
+}
+
+JsonValue FieldRule::to_json() const {
+    JsonValue j = JsonValue::object();
+    j["offset"] = static_cast<int64_t>(offset);
+    j["length"] = static_cast<int64_t>(length);
+    j["kind"] = std::string(rule_kind_str(kind));
+
+    if (kind == RuleKind::Hex && hex_case != HexCase::Any) {
+        j["case"] = std::string(hex_case_str(hex_case));
+    } else if (kind == RuleKind::Values) {
+        const bool use_hex = values_as_hex ||
+            std::ranges::any_of(values, [](const auto& v) { return !is_printable_ascii_bytes(v); });
+        JsonValue arr = JsonValue::array();
+        for (const auto& v : values) {
+            if (use_hex) {
+                arr.push_back(bytes_to_hex(v));
+            } else {
+                arr.push_back(std::string(reinterpret_cast<const char*>(v.data()), v.size()));
+            }
+        }
+        j[use_hex ? "values_hex" : "values"] = std::move(arr);
+    } else if (kind == RuleKind::Checksum) {
+        j["algorithm"] = std::string(checksum_alg_str(checksum_alg));
+        j["encoding"] = std::string(checksum_enc_str(checksum_encoding));
+        j["cover_offset"] = static_cast<int64_t>(cover_offset);
+        j["cover_length"] = static_cast<int64_t>(cover_length);
+        if (checksum_alg == ChecksumAlgorithm::Xor || checksum_alg == ChecksumAlgorithm::Sum) {
+            if (crc_init != 0) j["init"] = static_cast<int64_t>(crc_init);
+        } else {
+            j["poly"] = static_cast<int64_t>(crc_poly);
+            j["init"] = static_cast<int64_t>(crc_init);
+            j["ref_in"] = crc_ref_in;
+            j["ref_out"] = crc_ref_out;
+            j["xor_out"] = static_cast<int64_t>(crc_xor_out);
+        }
+    }
+
+    if (fill == FillKind::Request) {
+        j["fill"] = "request";
+        j["from_offset"] = static_cast<int64_t>(from_offset);
+    } else if (fill == FillKind::Time) {
+        j["fill"] = "time";
+        j["time_format"] = std::string(time_format_str(time_format));
+    }
+    return j;
+}
+
+Result<FieldRule> FieldRule::from_json(const JsonValue& j) {
+    if (!j.is_object()) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Rule must be a JSON object", "recorder", "parse_rule"));
+    }
+    auto* off_v = j.find("offset");
+    auto* len_v = j.find("length");
+    auto* kind_v = j.find("kind");
+    if (!off_v || !off_v->is_int() || off_v->as_int() < 0 ||
+        !len_v || !len_v->is_int() || len_v->as_int() <= 0 ||
+        !kind_v || !kind_v->is_string()) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Rule requires non-negative offset, positive length, and string kind", "recorder", "parse_rule"));
+    }
+
+    FieldRule r;
+    r.offset = static_cast<size_t>(off_v->as_int());
+    r.length = static_cast<size_t>(len_v->as_int());
+    const std::string& ks = kind_v->as_string();
+    if (ks == "any") r.kind = RuleKind::Any;
+    else if (ks == "digits") r.kind = RuleKind::Digits;
+    else if (ks == "hex") r.kind = RuleKind::Hex;
+    else if (ks == "values") r.kind = RuleKind::Values;
+    else if (ks == "checksum") r.kind = RuleKind::Checksum;
+    else {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown rule kind '" + ks + "'", "recorder", "parse_rule"));
+    }
+
+    // Optional fill (disallowed on checksum)
+    if (auto* fv = j.find("fill")) {
+        if (!fv->is_string()) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Rule 'fill' must be a string", "recorder", "parse_rule"));
+        }
+        if (r.kind == RuleKind::Checksum) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum rules cannot specify 'fill'", "recorder", "parse_rule"));
+        }
+        const std::string& fs = fv->as_string();
+        if (fs == "request") {
+            r.fill = FillKind::Request;
+            auto* fo = j.find("from_offset");
+            if (!fo || !fo->is_int() || fo->as_int() < 0) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Rule fill='request' requires non-negative 'from_offset'", "recorder", "parse_rule"));
+            }
+            r.from_offset = static_cast<size_t>(fo->as_int());
+        } else if (fs == "time") {
+            r.fill = FillKind::Time;
+            auto* tf = j.find("time_format");
+            if (!tf || !tf->is_string()) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Rule fill='time' requires string 'time_format'", "recorder", "parse_rule"));
+            }
+            const std::string& tfs = tf->as_string();
+            if (tfs == "iso8601_utc") r.time_format = TimeFormat::Iso8601Utc;
+            else if (tfs == "hms_utc") r.time_format = TimeFormat::HmsUtc;
+            else if (tfs == "ymd_utc") r.time_format = TimeFormat::YmdUtc;
+            else if (tfs == "ymdhms_compact") r.time_format = TimeFormat::YmdhmsCompact;
+            else if (tfs == "epoch_s_10") r.time_format = TimeFormat::EpochS10;
+            else {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown time_format '" + tfs + "'", "recorder", "parse_rule"));
+            }
+            if (r.length != time_format_length(r.time_format)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol,
+                    "Rule length " + std::to_string(r.length) + " does not match time_format '" + tfs + "' length " + std::to_string(time_format_length(r.time_format)),
+                    "recorder", "parse_rule"));
+            }
+        } else {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown fill mode '" + fs + "'", "recorder", "parse_rule"));
+        }
+    } else if (j.contains("from_offset") || j.contains("time_format")) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "'from_offset'/'time_format' require matching 'fill'", "recorder", "parse_rule"));
+    }
+
+    auto allowed_fill_key = [&](std::string_view k) -> bool {
+        if (r.fill == FillKind::Request) return k == "fill" || k == "from_offset";
+        if (r.fill == FillKind::Time) return k == "fill" || k == "time_format";
+        return false;
+    };
+
+    if (r.kind == RuleKind::Any || r.kind == RuleKind::Digits) {
+        for (const auto& [k, _] : j.as_object()) {
+            if (!is_allowed_key(k, {"offset", "length", "kind"}) && !allowed_fill_key(k)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in " + ks + " rule", "recorder", "parse_rule"));
+            }
+        }
+    } else if (r.kind == RuleKind::Hex) {
+        for (const auto& [k, _] : j.as_object()) {
+            if (!is_allowed_key(k, {"offset", "length", "kind", "case"}) && !allowed_fill_key(k)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in hex rule", "recorder", "parse_rule"));
+            }
+        }
+        if (auto* cv = j.find("case")) {
+            if (!cv->is_string()) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Hex rule 'case' must be a string", "recorder", "parse_rule"));
+            }
+            if (cv->as_string() == "any") r.hex_case = HexCase::Any;
+            else if (cv->as_string() == "upper") r.hex_case = HexCase::Upper;
+            else if (cv->as_string() == "lower") r.hex_case = HexCase::Lower;
+            else {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown hex case '" + cv->as_string() + "'", "recorder", "parse_rule"));
+            }
+        }
+    } else if (r.kind == RuleKind::Values) {
+        for (const auto& [k, _] : j.as_object()) {
+            if (!is_allowed_key(k, {"offset", "length", "kind", "values", "values_hex"}) && !allowed_fill_key(k)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in values rule", "recorder", "parse_rule"));
+            }
+        }
+        const auto* vv = j.find("values");
+        const auto* vh = j.find("values_hex");
+        if ((vv != nullptr) == (vh != nullptr)) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Values rule requires exactly one of 'values' or 'values_hex'", "recorder", "parse_rule"));
+        }
+        const JsonValue* arr_v = vv ? vv : vh;
+        if (!arr_v->is_array() || arr_v->as_array().empty() || arr_v->as_array().size() > kMaxValuesPerRule) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Values rule array must have 1..256 items", "recorder", "parse_rule"));
+        }
+        r.values_as_hex = (vh != nullptr);
+        r.values.reserve(arr_v->as_array().size());
+        for (const auto& item : arr_v->as_array()) {
+            if (!item.is_string()) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Values rule entry must be a string", "recorder", "parse_rule"));
+            }
+            std::vector<uint8_t> bytes;
+            if (r.values_as_hex) {
+                if (!hex_to_bytes_strict(item.as_string(), bytes)) {
+                    return std::unexpected(Error::make(ErrorCode::Protocol, "Invalid hex in values_hex", "recorder", "parse_rule"));
+                }
+            } else {
+                const auto& s = item.as_string();
+                bytes.assign(s.begin(), s.end());
+            }
+            if (bytes.size() != r.length) {
+                return std::unexpected(Error::make(ErrorCode::Protocol,
+                    "Values rule entry length " + std::to_string(bytes.size()) + " does not match rule length " + std::to_string(r.length),
+                    "recorder", "parse_rule"));
+            }
+            r.values.push_back(std::move(bytes));
+        }
+    } else if (r.kind == RuleKind::Checksum) {
+        auto* av = j.find("algorithm");
+        auto* ev = j.find("encoding");
+        auto* cov = j.find("cover_offset");
+        auto* clv = j.find("cover_length");
+        if (!av || !av->is_string() || !ev || !ev->is_string() ||
+            !cov || !cov->is_int() || cov->as_int() < 0 ||
+            !clv || !clv->is_int() || clv->as_int() <= 0) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "Checksum rule requires algorithm, encoding, non-negative cover_offset, and positive cover_length",
+                "recorder", "parse_rule"));
+        }
+        const std::string& as = av->as_string();
+        if (as == "xor") {
+            r.checksum_alg = ChecksumAlgorithm::Xor;
+            r.crc_poly = 0; r.crc_init = 0; r.crc_ref_in = false; r.crc_ref_out = false; r.crc_xor_out = 0;
+        } else if (as == "sum") {
+            r.checksum_alg = ChecksumAlgorithm::Sum;
+            r.crc_poly = 0; r.crc_init = 0; r.crc_ref_in = false; r.crc_ref_out = false; r.crc_xor_out = 0;
+        } else if (as == "crc8") {
+            r.checksum_alg = ChecksumAlgorithm::Crc8;
+            r.crc_poly = 0x07; r.crc_init = 0x00; r.crc_ref_in = false; r.crc_ref_out = false; r.crc_xor_out = 0x00;
+        } else if (as == "crc16") {
+            r.checksum_alg = ChecksumAlgorithm::Crc16;
+            r.crc_poly = 0x1021; r.crc_init = 0xFFFF; r.crc_ref_in = false; r.crc_ref_out = false; r.crc_xor_out = 0x0000;
+        } else {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown checksum algorithm '" + as + "'", "recorder", "parse_rule"));
+        }
+
+        const bool is_crc = (r.checksum_alg == ChecksumAlgorithm::Crc8 || r.checksum_alg == ChecksumAlgorithm::Crc16);
+        for (const auto& [k, _] : j.as_object()) {
+            const bool base_ok = is_allowed_key(k, {"offset", "length", "kind", "algorithm", "encoding", "cover_offset", "cover_length", "init"});
+            const bool crc_ok = is_crc && is_allowed_key(k, {"poly", "ref_in", "ref_out", "xor_out"});
+            if (!base_ok && !crc_ok) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in checksum rule", "recorder", "parse_rule"));
+            }
+        }
+
+        const std::string& es = ev->as_string();
+        if (es == "binary") r.checksum_encoding = ChecksumEncoding::Binary;
+        else if (es == "be") r.checksum_encoding = ChecksumEncoding::Be;
+        else if (es == "le") r.checksum_encoding = ChecksumEncoding::Le;
+        else if (es == "hex_upper") r.checksum_encoding = ChecksumEncoding::HexUpper;
+        else if (es == "hex_lower") r.checksum_encoding = ChecksumEncoding::HexLower;
+        else {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown checksum encoding '" + es + "'", "recorder", "parse_rule"));
+        }
+        if (!checksum_width_ok(r.checksum_alg, r.checksum_encoding, r.length)) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "Checksum encoding '" + es + "' with algorithm '" + as + "' does not match rule length " + std::to_string(r.length),
+                "recorder", "parse_rule"));
+        }
+        r.cover_offset = static_cast<size_t>(cov->as_int());
+        r.cover_length = static_cast<size_t>(clv->as_int());
+
+        const int64_t max_param = (r.checksum_alg == ChecksumAlgorithm::Crc16) ? 0xFFFF : 0xFF;
+        auto parse_u16_param = [&](std::string_view pname, uint16_t& dst) -> VoidResult {
+            if (auto* pv = j.find(pname)) {
+                if (!pv->is_int() || pv->as_int() < 0 || pv->as_int() > max_param) {
+                    return std::unexpected(Error::make(ErrorCode::Protocol,
+                        "Invalid checksum parameter '" + std::string(pname) + "'", "recorder", "parse_rule"));
+                }
+                dst = static_cast<uint16_t>(pv->as_int());
+            }
+            return {};
+        };
+        if (auto ok = parse_u16_param("init", r.crc_init); !ok) return std::unexpected(ok.error());
+        if (is_crc) {
+            if (auto ok = parse_u16_param("poly", r.crc_poly); !ok) return std::unexpected(ok.error());
+            if (auto ok = parse_u16_param("xor_out", r.crc_xor_out); !ok) return std::unexpected(ok.error());
+            if (auto* ri = j.find("ref_in")) {
+                if (!ri->is_bool()) return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum 'ref_in' must be bool", "recorder", "parse_rule"));
+                r.crc_ref_in = ri->as_bool();
+            }
+            if (auto* ro = j.find("ref_out")) {
+                if (!ro->is_bool()) return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum 'ref_out' must be bool", "recorder", "parse_rule"));
+                r.crc_ref_out = ro->as_bool();
+            }
+        }
+    }
+    return r;
+}
+
+std::string FieldRule::describe() const {
+    std::string out(rule_kind_str(kind));
+    if (kind == RuleKind::Hex && hex_case != HexCase::Any) {
+        out += " (";
+        out += hex_case_str(hex_case);
+        out += ")";
+    } else if (kind == RuleKind::Values) {
+        out += " {";
+        const size_t shown = std::min<size_t>(values.size(), 6);
+        for (size_t i = 0; i < shown; ++i) {
+            if (i > 0) out += ", ";
+            if (is_printable_ascii_bytes(values[i])) {
+                out.push_back('\'');
+                out.append(reinterpret_cast<const char*>(values[i].data()), values[i].size());
+                out.push_back('\'');
+            } else {
+                out += "0x" + bytes_to_hex(values[i]);
+            }
+        }
+        if (values.size() > shown) out += ", ...";
+        out += "}";
+    } else if (kind == RuleKind::Checksum) {
+        out += " ";
+        out += checksum_alg_str(checksum_alg);
+        out += "/";
+        out += checksum_enc_str(checksum_encoding);
+        out += " over [" + std::to_string(cover_offset) + ".." + std::to_string(cover_offset + cover_length) + ")";
+    }
+    out += " at offset " + std::to_string(offset) + ", length " + std::to_string(length);
+    return out;
+}
+
+Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j) {
+    if (!j.is_array()) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "'rules' must be a JSON array", "recorder", "parse_rules"));
+    }
+    if (j.as_array().size() > kMaxRulesPerEntry) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Too many rules on a single entry (max 256)", "recorder", "parse_rules"));
+    }
+    std::vector<FieldRule> out;
+    out.reserve(j.as_array().size());
+    for (const auto& item : j.as_array()) {
+        auto r = FieldRule::from_json(item);
+        if (!r) return std::unexpected(r.error());
+        out.push_back(std::move(*r));
+    }
+    return out;
+}
+
+VoidResult validate_entry_rules(size_t payload_len, RecordDirection dir, std::span<const FieldRule> rules) {
+    if (rules.size() > kMaxRulesPerEntry) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Too many rules on a single entry (max 256)", "recorder", "validate_rules"));
+    }
+    std::vector<std::pair<size_t, size_t>> spans;
+    spans.reserve(rules.size());
+    for (const auto& r : rules) {
+        if (r.length == 0 || r.offset > payload_len || r.length > payload_len - r.offset) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "Rule range [" + std::to_string(r.offset) + ", +" + std::to_string(r.length) +
+                ") out of bounds for payload of length " + std::to_string(payload_len),
+                "recorder", "validate_rules"));
+        }
+        if (r.fill != FillKind::None) {
+            if (dir != RecordDirection::Rx) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Rule 'fill' is only valid on Rx (reply) entries", "recorder", "validate_rules"));
+            }
+            if (r.kind == RuleKind::Checksum) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum rules cannot specify 'fill'", "recorder", "validate_rules"));
+            }
+            if (r.fill == FillKind::Time && r.length != time_format_length(r.time_format)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Time fill length mismatch", "recorder", "validate_rules"));
+            }
+        }
+        if (r.kind == RuleKind::Values) {
+            if (r.values.empty() || r.values.size() > kMaxValuesPerRule) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Values rule must have 1..256 entries", "recorder", "validate_rules"));
+            }
+            for (const auto& v : r.values) {
+                if (v.size() != r.length) {
+                    return std::unexpected(Error::make(ErrorCode::Protocol, "Values rule member length mismatch", "recorder", "validate_rules"));
+                }
+            }
+        } else if (r.kind == RuleKind::Checksum) {
+            if (!checksum_width_ok(r.checksum_alg, r.checksum_encoding, r.length)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum encoding/length mismatch", "recorder", "validate_rules"));
+            }
+            if (r.cover_length == 0 || r.cover_offset > payload_len || r.cover_length > payload_len - r.cover_offset) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum cover range out of payload bounds", "recorder", "validate_rules"));
+            }
+            if (ranges_overlap(r.offset, r.length, r.cover_offset, r.cover_length)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum cover range overlaps checksum field", "recorder", "validate_rules"));
+            }
+        }
+        spans.emplace_back(r.offset, r.offset + r.length);
+    }
+    std::ranges::sort(spans);
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].first < spans[i - 1].second) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Overlapping rules on the same entry", "recorder", "validate_rules"));
+        }
+    }
+    // Checksum cover range must not overlap any checksum field (prevents circular/order-dependent checksums).
+    for (const auto& r : rules) {
+        if (r.kind != RuleKind::Checksum) continue;
+        for (const auto& other : rules) {
+            if (other.kind != RuleKind::Checksum) continue;
+            if (ranges_overlap(r.cover_offset, r.cover_length, other.offset, other.length)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum cover range overlaps a checksum field", "recorder", "validate_rules"));
+            }
+        }
+    }
+    return {};
+}
+
+RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
+                                          std::span<const FieldRule> rules,
+                                          std::span<const uint8_t> prefix) {
+    RuleCompareResult res;
+    if (prefix.size() > expected.size()) {
+        res.ok = false;
+        res.mismatch_offset = expected.size();
+        return res;
+    }
+
+    auto rule_covering = [&](size_t pos) -> const FieldRule* {
+        for (const auto& r : rules) {
+            if (pos >= r.offset && pos < r.offset + r.length) return &r;
+        }
+        return nullptr;
+    };
+
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        const FieldRule* r = rule_covering(i);
+        if (!r) {
+            if (prefix[i] != expected[i]) {
+                res.ok = false;
+                res.mismatch_offset = i;
+                return res;
+            }
+            continue;
+        }
+        if (prefix[i] != expected[i]) {
+            ++res.allowed_differences;
+        }
+        if (r->kind == RuleKind::Any) {
+            continue;
+        }
+        if (r->kind == RuleKind::Digits) {
+            if (!is_ascii_digit(prefix[i])) {
+                res.ok = false;
+                res.mismatch_offset = i;
+                res.failed_rule = *r;
+                return res;
+            }
+        } else if (r->kind == RuleKind::Hex) {
+            if (!is_ascii_hex(prefix[i], r->hex_case)) {
+                res.ok = false;
+                res.mismatch_offset = i;
+                res.failed_rule = *r;
+                return res;
+            }
+        } else if (r->kind == RuleKind::Values) {
+            if (i + 1 == r->offset + r->length) {
+                const auto slice = prefix.subspan(r->offset, r->length);
+                bool matched = false;
+                for (const auto& candidate : r->values) {
+                    if (candidate.size() == slice.size() && std::equal(candidate.begin(), candidate.end(), slice.begin())) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    res.ok = false;
+                    res.mismatch_offset = r->offset;
+                    res.failed_rule = *r;
+                    return res;
+                }
+            }
+        }
+    }
+
+    // Check any checksum rule whose field AND covered range have fully arrived in prefix.
+    for (const auto& r : rules) {
+        if (r.kind != RuleKind::Checksum) continue;
+        if (r.offset > prefix.size() || r.length > prefix.size() - r.offset) continue;
+        if (r.cover_offset > prefix.size() || r.cover_length > prefix.size() - r.cover_offset) continue;
+        std::vector<uint8_t> want = encode_checksum(r, prefix);
+        const auto got = prefix.subspan(r.offset, r.length);
+        if (want.size() != got.size() || !std::equal(want.begin(), want.end(), got.begin())) {
+            size_t diff_off = r.offset;
+            const size_t mlen = std::min(want.size(), got.size());
+            size_t k = 0;
+            while (k < mlen && want[k] == got[k]) ++k;
+            diff_off = r.offset + k;
+            res.ok = false;
+            res.mismatch_offset = diff_off;
+            res.failed_rule = r;
+            res.expected_checksum = std::move(want);
+            return res;
+        }
+    }
+
+    res.ok = true;
+    res.incomplete = (prefix.size() < expected.size());
+    return res;
+}
+
+RuleCompareResult compare_with_rules(std::span<const uint8_t> expected,
+                                     std::span<const FieldRule> rules,
+                                     std::span<const uint8_t> actual) {
+    const size_t common = std::min(expected.size(), actual.size());
+    RuleCompareResult res = check_prefix_with_rules(expected, rules, actual.subspan(0, common));
+    if (!res.ok) return res;
+    if (actual.size() < expected.size()) {
+        res.ok = false;
+        res.incomplete = true;
+        res.mismatch_offset = actual.size();
+        return res;
+    }
+    if (actual.size() > expected.size()) {
+        res.ok = false;
+        res.incomplete = false;
+        res.mismatch_offset = expected.size();
+        return res;
+    }
+    res.ok = true;
+    res.incomplete = false;
+    return res;
+}
+
+Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
+                                              std::span<const FieldRule> reply_rules,
+                                              std::span<const uint8_t> live_request,
+                                              int64_t unix_seconds) {
+    if (auto valid = validate_entry_rules(recorded_reply.size(), RecordDirection::Rx, reply_rules); !valid) {
+        return std::unexpected(valid.error());
+    }
+    std::vector<uint8_t> out(recorded_reply.begin(), recorded_reply.end());
+    // Pass 1: request slices and UTC time fields.
+    for (const auto& r : reply_rules) {
+        if (r.fill == FillKind::Request) {
+            if (r.from_offset > live_request.size() || r.length > live_request.size() - r.from_offset) {
+                return std::unexpected(Error::make(ErrorCode::Protocol,
+                    "Reply fill='request' range [" + std::to_string(r.from_offset) + ", +" + std::to_string(r.length) +
+                    ") out of bounds for request of length " + std::to_string(live_request.size()),
+                    "recorder", "synthesize_reply"));
+            }
+            std::copy_n(live_request.begin() + static_cast<ptrdiff_t>(r.from_offset),
+                        r.length,
+                        out.begin() + static_cast<ptrdiff_t>(r.offset));
+        } else if (r.fill == FillKind::Time) {
+            const std::string ts = format_utc_time(r.time_format, unix_seconds);
+            if (ts.size() != r.length) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Formatted time length mismatch", "recorder", "synthesize_reply"));
+            }
+            std::copy_n(ts.begin(), r.length, out.begin() + static_cast<ptrdiff_t>(r.offset));
+        }
+    }
+    // Pass 2: checksums over the filled reply buffer.
+    for (const auto& r : reply_rules) {
+        if (r.kind != RuleKind::Checksum) continue;
+        const std::vector<uint8_t> csum = encode_checksum(r, out);
+        if (csum.size() != r.length) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Computed checksum length mismatch", "recorder", "synthesize_reply"));
+        }
+        std::copy_n(csum.begin(), r.length, out.begin() + static_cast<ptrdiff_t>(r.offset));
+    }
+    return out;
+}
 
 JsonValue RecordedEntry::to_json() const {
     JsonValue j = JsonValue::object();
@@ -179,6 +995,11 @@ JsonValue RecordedEntry::to_json() const {
     j["summary"] = summary;
     j["payload_hex"] = bytes_to_hex(payload);
     j["redacted"] = redacted;
+    if (!rules.empty()) {
+        JsonValue arr = JsonValue::array();
+        for (const auto& r : rules) arr.push_back(r.to_json());
+        j["rules"] = std::move(arr);
+    }
     return j;
 }
 
@@ -194,6 +1015,11 @@ Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
     if (auto* v = j.find("summary"); v && v->is_string()) e.summary = v->as_string();
     if (auto* v = j.find("payload_hex"); v && v->is_string()) e.payload = hex_to_bytes(v->as_string());
     if (auto* v = j.find("redacted"); v && v->is_bool()) e.redacted = v->as_bool();
+    if (auto* rv = j.find("rules")) {
+        auto parsed_rules = parse_rules_from_json(*rv);
+        if (!parsed_rules) return std::unexpected(parsed_rules.error());
+        e.rules = std::move(*parsed_rules);
+    }
     return e;
 }
 
@@ -297,47 +1123,52 @@ Result<size_t> TrafficRecorder::import_jsonl(std::string_view file_path) {
     return count;
 }
 
-VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
-                                                  const SessionMetadata& meta,
-                                                  std::string* out_entries_sha256,
-                                                  std::string* out_payload_sha256) const {
-    if (meta.format_version != 1 || meta.target_uri.empty()) {
-        return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid session metadata", "recorder", "export_verified_jsonl"));
+VoidResult TrafficRecorder::write_verified_jsonl(std::string_view file_path,
+                                                 const VerifiedSession& session,
+                                                 std::string* out_entries_sha256,
+                                                 std::string* out_payload_sha256) {
+    if ((session.meta.format_version != 1 && session.meta.format_version != 2) || session.meta.target_uri.empty()) {
+        return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid session metadata", "recorder", "write_verified_jsonl"));
     }
-    std::vector<RecordedEntry> snap;
-    {
-        std::lock_guard lk(mu_);
-        snap.assign(entries_.begin(), entries_.end());
+    bool any_rules = false;
+    for (const auto& e : session.entries) {
+        if (!e.rules.empty()) {
+            any_rules = true;
+            if (auto ok = validate_entry_rules(e.payload.size(), e.direction, e.rules); !ok) {
+                return std::unexpected(ok.error());
+            }
+        }
     }
+    const uint32_t out_ver = any_rules ? 2u : 1u;
 
     JsonValue hdr = JsonValue::object();
     hdr["record_type"] = "pl_session_header";
-    hdr["format_version"] = static_cast<int64_t>(meta.format_version);
-    hdr["target_uri"] = meta.target_uri;
-    hdr["profile_id"] = meta.profile_id;
-    hdr["sim_seed"] = static_cast<int64_t>(meta.sim_seed);
-    hdr["sdk_version"] = meta.sdk_version;
+    hdr["format_version"] = static_cast<int64_t>(out_ver);
+    hdr["target_uri"] = session.meta.target_uri;
+    hdr["profile_id"] = session.meta.profile_id;
+    hdr["sim_seed"] = static_cast<int64_t>(session.meta.sim_seed);
+    hdr["sdk_version"] = session.meta.sdk_version;
 
     std::string body;
     body += hdr.dump();
     body.push_back('\n');
-    for (const auto& e : snap) {
+    for (const auto& e : session.entries) {
         body += e.to_json().dump();
         body.push_back('\n');
     }
 
     std::string entries_sha = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
-    std::string payload_sha = compute_payload_sha256(snap);
+    std::string payload_sha = compute_payload_sha256(session.entries);
 
     JsonValue ftr = JsonValue::object();
     ftr["record_type"] = "pl_session_footer";
-    ftr["entry_count"] = static_cast<int64_t>(snap.size());
+    ftr["entry_count"] = static_cast<int64_t>(session.entries.size());
     ftr["entries_sha256"] = entries_sha;
     ftr["payload_sha256"] = payload_sha;
 
     std::ofstream f{std::string(file_path), std::ios::binary | std::ios::trunc};
     if (!f) {
-        return std::unexpected(Error::make(ErrorCode::Io, "Cannot open verified JSONL file for write", "recorder", "export_verified_jsonl"));
+        return std::unexpected(Error::make(ErrorCode::Io, "Cannot open verified JSONL file for write", "recorder", "write_verified_jsonl"));
     }
     f.write(body.data(), static_cast<std::streamsize>(body.size()));
     std::string ftr_line = ftr.dump();
@@ -345,7 +1176,7 @@ VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
     f.write(ftr_line.data(), static_cast<std::streamsize>(ftr_line.size()));
     f.flush();
     if (!f) {
-        return std::unexpected(Error::make(ErrorCode::Io, "Failed writing verified JSONL file", "recorder", "export_verified_jsonl"));
+        return std::unexpected(Error::make(ErrorCode::Io, "Failed writing verified JSONL file", "recorder", "write_verified_jsonl"));
     }
 
     if (out_entries_sha256) *out_entries_sha256 = entries_sha;
@@ -353,32 +1184,52 @@ VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
     return {};
 }
 
-Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view file_path) {
-    std::ifstream f{std::string(file_path), std::ios::binary};
-    if (!f) {
-        return std::unexpected(Error::make(ErrorCode::NotFound, "Cannot open verified JSONL file for read", "recorder", "import_verified_jsonl"));
+VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
+                                                  const SessionMetadata& meta,
+                                                  std::string* out_entries_sha256,
+                                                  std::string* out_payload_sha256) const {
+    VerifiedSession s;
+    s.meta = meta;
+    {
+        std::lock_guard lk(mu_);
+        s.entries.assign(entries_.begin(), entries_.end());
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::string raw = ss.str();
+    return write_verified_jsonl(file_path, s, out_entries_sha256, out_payload_sha256);
+}
+
+namespace {
+
+Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool seal_mode) {
     if (raw.empty()) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Recording file is empty", "recorder", "import_verified_jsonl"));
     }
-    if (raw.back() == '\n') raw.pop_back();
+    std::string normalized;
+    if (seal_mode) {
+        normalized.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+            normalized.push_back(raw[i]);
+        }
+        raw = normalized;
+    }
+    if (!raw.empty() && raw.back() == '\n') raw.remove_suffix(1);
+    if (raw.empty()) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Recording file is empty", "recorder", "import_verified_jsonl"));
+    }
 
-    std::vector<std::string> lines;
+    std::vector<std::string_view> lines;
     size_t start = 0;
     while (true) {
         size_t nl = raw.find('\n', start);
-        std::string line = (nl == std::string::npos) ? raw.substr(start) : raw.substr(start, nl - start);
+        std::string_view line = (nl == std::string_view::npos) ? raw.substr(start) : raw.substr(start, nl - start);
         if (!line.empty() && line.back() == '\r') {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Unexpected CR line ending in verified JSONL", "recorder", "import_verified_jsonl"));
         }
         if (line.empty()) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Empty line in verified JSONL recording", "recorder", "import_verified_jsonl"));
         }
-        lines.push_back(std::move(line));
-        if (nl == std::string::npos) break;
+        lines.push_back(line);
+        if (nl == std::string_view::npos) break;
         start = nl + 1;
     }
     if (lines.size() < 2) {
@@ -393,9 +1244,18 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
     auto* hdr_ver = hdr_j->find("format_version");
     auto* hdr_uri = hdr_j->find("target_uri");
     if (!hdr_rt || !hdr_rt->is_string() || hdr_rt->as_string() != "pl_session_header" ||
-        !hdr_ver || !hdr_ver->is_int() || hdr_ver->as_int() != 1 ||
+        !hdr_ver || !hdr_ver->is_int() || (hdr_ver->as_int() != 1 && hdr_ver->as_int() != 2) ||
         !hdr_uri || !hdr_uri->is_string() || hdr_uri->as_string().empty()) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed or unsupported session header", "recorder", "import_verified_jsonl"));
+    }
+    const uint32_t fmt_ver = static_cast<uint32_t>(hdr_ver->as_int());
+    if (fmt_ver == 1 && hdr_j->contains("rules")) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "Format 1 recording cannot contain rules", "recorder", "import_verified_jsonl"));
+    }
+    if (fmt_ver == 2) {
+        if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "format 2 session header"); !ok) {
+            return std::unexpected(ok.error());
+        }
     }
 
     auto ftr_j = parse_json(lines.back());
@@ -403,33 +1263,43 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
         return std::unexpected(Error::make(ErrorCode::Protocol, "Invalid session footer JSON", "recorder", "import_verified_jsonl"));
     }
     auto* ftr_rt = ftr_j->find("record_type");
-    auto* ftr_cnt = ftr_j->find("entry_count");
-    auto* ftr_esha = ftr_j->find("entries_sha256");
-    auto* ftr_psha = ftr_j->find("payload_sha256");
-    if (!ftr_rt || !ftr_rt->is_string() || ftr_rt->as_string() != "pl_session_footer" ||
-        !ftr_cnt || !ftr_cnt->is_int() || ftr_cnt->as_int() < 0 ||
-        !ftr_esha || !ftr_esha->is_string() || !is_lower_hex_64(ftr_esha->as_string()) ||
-        !ftr_psha || !ftr_psha->is_string() || !is_lower_hex_64(ftr_psha->as_string())) {
+    if (!ftr_rt || !ftr_rt->is_string() || ftr_rt->as_string() != "pl_session_footer") {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed session footer or SHA-256 field", "recorder", "import_verified_jsonl"));
     }
-
-    std::string body;
-    for (size_t i = 0; i + 1 < lines.size(); ++i) {
-        body += lines[i];
-        body.push_back('\n');
-    }
-    std::string actual_esha = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
-    if (actual_esha != ftr_esha->as_string()) {
-        return std::unexpected(Error::make(ErrorCode::Protocol, "Session entries_sha256 mismatch (tampered recording)", "recorder", "import_verified_jsonl"));
+    if (fmt_ver == 2) {
+        if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "format 2 session footer"); !ok) {
+            return std::unexpected(ok.error());
+        }
     }
 
+    std::string actual_esha;
     size_t entry_lines = lines.size() - 2;
-    if (static_cast<size_t>(ftr_cnt->as_int()) != entry_lines) {
-        return std::unexpected(Error::make(ErrorCode::Protocol, "Session entry_count mismatch", "recorder", "import_verified_jsonl"));
+    if (!seal_mode) {
+        auto* ftr_cnt = ftr_j->find("entry_count");
+        auto* ftr_esha = ftr_j->find("entries_sha256");
+        auto* ftr_psha = ftr_j->find("payload_sha256");
+        if (!ftr_cnt || !ftr_cnt->is_int() || ftr_cnt->as_int() < 0 ||
+            !ftr_esha || !ftr_esha->is_string() || !is_lower_hex_64(ftr_esha->as_string()) ||
+            !ftr_psha || !ftr_psha->is_string() || !is_lower_hex_64(ftr_psha->as_string())) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed session footer or SHA-256 field", "recorder", "import_verified_jsonl"));
+        }
+
+        std::string body;
+        for (size_t i = 0; i + 1 < lines.size(); ++i) {
+            body.append(lines[i].data(), lines[i].size());
+            body.push_back('\n');
+        }
+        actual_esha = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        if (actual_esha != ftr_esha->as_string()) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Session entries_sha256 mismatch (tampered recording)", "recorder", "import_verified_jsonl"));
+        }
+        if (static_cast<size_t>(ftr_cnt->as_int()) != entry_lines) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Session entry_count mismatch", "recorder", "import_verified_jsonl"));
+        }
     }
 
     VerifiedSession out;
-    out.meta.format_version = 1;
+    out.meta.format_version = fmt_ver;
     out.meta.target_uri = hdr_uri->as_string();
     if (auto* v = hdr_j->find("profile_id"); v && v->is_string()) out.meta.profile_id = v->as_string();
     if (auto* v = hdr_j->find("sim_seed"); v && v->is_int() && v->as_int() >= 0) out.meta.sim_seed = static_cast<uint64_t>(v->as_int());
@@ -437,6 +1307,7 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
     out.entries_sha256 = actual_esha;
 
     uint64_t prev_seq = 0;
+    bool any_rules = false;
     out.entries.reserve(entry_lines);
     for (size_t i = 1; i + 1 < lines.size(); ++i) {
         auto ej = parse_json(lines[i]);
@@ -445,6 +1316,17 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
         }
         if (ej->find("record_type") != nullptr) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Unexpected record_type inside entry list", "recorder", "import_verified_jsonl"));
+        }
+        const bool has_rules = ej->contains("rules");
+        if (has_rules && fmt_ver == 1 && !seal_mode) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, "Format 1 recording cannot contain rules", "recorder", "import_verified_jsonl"));
+        }
+        if (fmt_ver == 2 || (seal_mode && has_rules)) {
+            if (auto ok = check_only_keys(*ej,
+                {"seq", "timestamp_ns", "correlation_id", "device_id", "transport", "direction", "summary", "payload_hex", "redacted", "rules"},
+                "format 2 entry"); !ok) {
+                return std::unexpected(ok.error());
+            }
         }
         auto* dv = ej->find("direction");
         if (!dv || !dv->is_int() || dv->as_int() < 0 || dv->as_int() > 3) {
@@ -461,6 +1343,12 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
         auto e = RecordedEntry::from_json(*ej);
         if (!e) return std::unexpected(e.error());
         e->payload = std::move(strict_payload);
+        if (!e->rules.empty()) {
+            any_rules = true;
+            if (auto ok = validate_entry_rules(e->payload.size(), e->direction, e->rules); !ok) {
+                return std::unexpected(ok.error());
+            }
+        }
         if (i > 1 && e->seq <= prev_seq) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Non-monotonic seq in recorded entry", "recorder", "import_verified_jsonl"));
         }
@@ -468,12 +1356,56 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
         out.entries.push_back(std::move(*e));
     }
 
+    if (seal_mode) {
+        if (any_rules) {
+            if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "format 2 session header"); !ok) {
+                return std::unexpected(ok.error());
+            }
+            if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "format 2 session footer"); !ok) {
+                return std::unexpected(ok.error());
+            }
+        }
+        out.meta.format_version = any_rules ? 2u : 1u;
+        JsonValue hdr = JsonValue::object();
+        hdr["record_type"] = "pl_session_header";
+        hdr["format_version"] = static_cast<int64_t>(out.meta.format_version);
+        hdr["target_uri"] = out.meta.target_uri;
+        hdr["profile_id"] = out.meta.profile_id;
+        hdr["sim_seed"] = static_cast<int64_t>(out.meta.sim_seed);
+        hdr["sdk_version"] = out.meta.sdk_version;
+        std::string body = hdr.dump() + "\n";
+        for (const auto& e : out.entries) body += e.to_json().dump() + "\n";
+        out.entries_sha256 = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        out.payload_sha256 = compute_payload_sha256(out.entries);
+        return out;
+    }
+
     std::string actual_psha = compute_payload_sha256(out.entries);
-    if (actual_psha != ftr_psha->as_string()) {
+    if (actual_psha != ftr_j->find("payload_sha256")->as_string()) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Session payload_sha256 mismatch (tampered payload)", "recorder", "import_verified_jsonl"));
     }
     out.payload_sha256 = actual_psha;
     return out;
+}
+
+} // namespace
+
+Result<VerifiedSession> TrafficRecorder::import_verified_jsonl_text(std::string_view raw) {
+    return parse_verified_jsonl_impl(raw, false);
+}
+
+Result<VerifiedSession> TrafficRecorder::seal_verified_jsonl_text(std::string_view raw) {
+    return parse_verified_jsonl_impl(raw, true);
+}
+
+Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view file_path) {
+    std::ifstream f{std::string(file_path), std::ios::binary};
+    if (!f) {
+        return std::unexpected(Error::make(ErrorCode::NotFound, "Cannot open verified JSONL file for read", "recorder", "import_verified_jsonl"));
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return import_verified_jsonl_text(ss.str());
 }
 
 VoidResult TrafficRecorder::export_pcapng(std::string_view file_path, uint16_t link_type,

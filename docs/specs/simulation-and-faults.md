@@ -183,15 +183,52 @@ Every fault activation emits a structured record into both the Diagnostics Bus a
 
 ## 3. Recording & Replay Specification
 
-### 3.1 Primary Event Log Format (`.plrec.jsonl`)
+### 3.1 Verified Session Log Format (`.jsonl`)
 
-Newline-delimited UTF-8 JSON (RFC 8259), strictly one object per line:
-- **Line 1 (Mandatory Header):**
-  `{"record_type":"header","format_version":1,"created_utc":"...","clock_mode":"virtual","seed":42,"fidelity":"V1","platform":"windows-x64","redaction_enabled":true,"payload_logging_enabled":false,"capture_domain":"simulated"}`
-- **Event Records:**
-  `{"record_type":"io|event|fault|marker","seq":1,"timestamp_ns":100000,"correlation_id":"corr-1","request_id":7,"device_id":"ref-printer-01","transport_kind":"serial","direction":"tx|rx|ctrl","op":"stream.write","status":"ok","os_error":0,"byte_len":6,"payload_hex":"4049443F0D0A","redacted":false}`
-- **Footer Record (on graceful close):**
-  `{"record_type":"footer","total_records":420,"dropped_records":0,"sha256_body":"..."}`
+Newline-delimited UTF-8 JSON (RFC 8259), strictly one object per line, LF (`\n`) endings only (CR is refused on load):
+
+#### Format 1 (`format_version: 1`, exact byte-for-byte sessions)
+
+Written whenever a recording has no field rules. Behaves identically across SDK 0.11.0 and 0.12.0+:
+
+- **Line 1 (Header):**
+  `{"record_type":"pl_session_header","format_version":1,"target_uri":"sim-tcp:192.0.2.10:9100","profile_id":"pl-ref-lp1","sim_seed":42,"sdk_version":"0.12.0"}`
+- **Lines 2..N+1 (Entries):**
+  `{"seq":1,"timestamp_ns":1700000000000000000,"correlation_id":"cli-rec-1","device_id":"ref-lp1","transport":"sim-tcp:192.0.2.10:9100","direction":0,"summary":"tx","payload_hex":"4049443f0d0a","redacted":false}`
+  - `direction`: `0` = Tx (host/program to device), `1` = Rx (device to host/program), `2` = Event, `3` = Fault.
+  - `seq`: strictly increasing positive integers.
+  - A `"rules"` field is forbidden in Format 1 and MUST be refused.
+- **Last Line (Footer):**
+  `{"record_type":"pl_session_footer","entry_count":N,"entries_sha256":"<64 lower hex>","payload_sha256":"<64 lower hex>"}`
+  - `entries_sha256`: FIPS 180-4 SHA-256 over the UTF-8 bytes of lines `1..N+1` (each terminated by `\n`).
+  - `payload_sha256`: FIPS 180-4 SHA-256 over the concatenation of `(uint8_t direction, big-endian uint32_t payload_len, payload bytes)` for each entry in order.
+
+#### Format 2 (`format_version: 2`, recordings with field rules)
+
+Written only when at least one entry carries a non-empty `"rules"` array. SDK 0.11.0 refuses `format_version: 2` (exit code `3`, `"tampered": true`).
+
+- **Strict Schema:** Unknown keys in the header, any entry, any rule object, or the footer are refused. Unknown rule `kind`, `algorithm`, `encoding`, `case`, `fill`, or `time_format` values are refused.
+- **Fixed-Length Message Invariant:** The byte length of a recorded message never changes. Every rule covers a fixed byte range `[offset, offset + length)` within its entry (`length >= 1`, `offset + length <= payload.size()`). Rules on the same entry MUST NOT overlap. Up to 256 rules per entry.
+- **Integrity Digests:** `entries_sha256` covers the header and all entry lines (including each entry's `"rules"`). `payload_sha256` continues to cover only the recorded `(direction, len, payload)` bytes. Hand-edited files MUST be validated and re-sealed with `pl-cli recording seal <file>`; unsealed edits fail verification with exit code `3`.
+- **Rule Kinds:**
+  - `{"offset":O,"length":L,"kind":"any"}`: accepts any byte values (`0x00..0xFF`).
+  - `{"offset":O,"length":L,"kind":"digits"}`: accepts ASCII decimal digits `'0'..'9'`.
+  - `{"offset":O,"length":L,"kind":"hex","case":"any|upper|lower"}`: accepts ASCII hexadecimal digits (`case` optional, default `"any"`).
+  - `{"offset":O,"length":L,"kind":"values","values":["..."]}` (or `"values_hex":["..."]`): accepts any member of a non-empty fixed-length set (up to 256 entries; each entry MUST have exact byte length `L`).
+  - `{"offset":O,"length":L,"kind":"checksum","algorithm":"xor|sum|crc8|crc16","encoding":"binary|be|le|hex_upper|hex_lower","cover_offset":C,"cover_length":M,...}`:
+    - Computes the checksum over `[cover_offset, cover_offset + cover_length)` in the **same entry** (`cover_length >= 1`, `cover_offset + cover_length <= payload.size()`). The covered range MUST NOT overlap `[offset, offset + length)` or any other checksum rule's field range.
+    - 8-bit algorithms (`xor`, `sum` mod 256, `crc8`) require `encoding` in `{"binary" (L=1), "hex_upper" (L=2), "hex_lower" (L=2)}`. Optional `"init"` (`0..255`, default `0`); `crc8` also accepts `"poly"` (`0..255`, default `0x07`), `"ref_in"` (default `false`), `"ref_out"` (default `false`), `"xor_out"` (`0..255`, default `0x00`).
+    - 16-bit algorithm (`crc16`) requires `encoding` in `{"be" (L=2), "le" (L=2), "hex_upper" (L=4), "hex_lower" (L=4)}`. Optional `"poly"` (`0..65535`, default `0x1021`), `"init"` (`0..65535`, default `0xFFFF`), `"ref_in"` (default `false`), `"ref_out"` (default `false`), `"xor_out"` (`0..65535`, default `0x0000`).
+- **Reply Synthesis in `serve` (`Rx` entries, non-checksum rules only):**
+  - `"fill":"request","from_offset":K`: copies `L` bytes from the live request `[K, K + L)` into the reply `[O, O + L)`.
+  - `"fill":"time","time_format":"iso8601_utc|hms_utc|ymd_utc|ymdhms_compact|epoch_s_10"`: fills current UTC wall-clock time of exact length (`20`, `8`, `10`, `14`, or `10` bytes).
+  - **Order of Operations:** `serve` applies `"fill":"request"` and `"fill":"time"` first, then computes all `"checksum"` rules over the filled reply buffer, then applies any `--fault` rules (so `byte_corruption` still produces an invalid checksum).
+- **Comparison Semantics (`serve`, `replay`, `recording diff`):**
+  - Over streams (TCP and POSIX terminals), `any`, `digits`, and `hex` are checked byte by byte on arrival; `values` when the last byte of its range arrives; `checksum` when both its field and its covered range have arrived. When consecutive same-direction stream entries are grouped into one exchange, rule offsets and `cover_offset` values are shifted by the entry's byte offset in the grouped message.
+  - Over UDP, each datagram is compared as a complete message. A datagram with the exact bytes of the last answered request is treated as a repetition before any rule is tried (unless the recording's next request has those exact recorded bytes too), and receives the exact previously synthesized reply bytes without regenerating time.
+  - In `replay --json`, when one or more bytes differed under a rule and all rules passed, `"ok"` is `true`, `"byte_exact"` is `false`, and `"allowed_differences"` gives the count of differing bytes.
+- **Synthetic Example (generic bench scale frame, Format 2 entry):**
+  Request `SEQ=0001 W? C=XXXX\r\n` with `digits` on `0001` (`offset: 4, length: 4`) and `crc16`/`hex_upper` on `XXXX` (`offset: 14, length: 4, cover_offset: 0, cover_length: 14`); reply `SEQ=0001 T=12:34:56 W=012.50 C=YYYY\r\n` with `fill: "request", from_offset: 4` on `0001`, `fill: "time", time_format: "hms_utc"` on `12:34:56`, `any` on `012.50`, and `crc16`/`hex_upper` on `YYYY`.
 
 ### 3.2 Industry-Standard Capture Exports
 
@@ -204,13 +241,13 @@ All exported PCAPNG and btsnoop files MUST validate cleanly when parsed by indep
 
 ### 3.3 Privacy, Redaction & Bounded Retention (`REQ-SIM-004`, `REQ-SEC-001`)
 
-1. **Default Off:** Raw payload logging and capture recording are **OFF by default**.
-2. **Physical Traffic Consent:** Recording live traffic to/from physical hardware (`capture_domain == "physical"`) requires explicit operator opt-in (`--allow-physical-capture` / explicit API consent flag).
+1. **Default Off:** Raw payload logging in the diagnostic bus is **OFF by default**.
+2. **Explicit Target Selection:** Recording live traffic requires the caller to pass the target device address explicitly (or `--proxy` with an explicit device address); `pl-cli` never opens physical devices unless named on the command line.
 3. **Mandatory Credential Redaction (Always On Unless Explicit Lab Override):** Before writing any JSONL, PCAPNG, or diagnostic record, the redactor scrubs:
    - BLE Wi-Fi Provisioning `SET_CONFIG` passphrases (`passphrase` Protobuf field zeroed/masked)
    - FTP `PASS <secret>` arguments
    - HTTP `Authorization:`, `Cookie:`, `Set-Cookie:`, and form password fields
    - SNMP community strings when `redact_community == true`
-   - Replaced with `[REDACTED]` (JSONL) or fixed-length `0x2A` (`*`) padding preserving packet framing (PCAPNG/btsnoop) with `redacted: true` flag set.
-4. **Bounded Retention:** Recorder enforces `max_file_bytes` (default `16 MiB`), `max_rotated_files` (default `5`), and `max_total_bytes` (default `80 MiB`). Rotation deletes the oldest segment atomically; disk usage NEVER grows unbounded. `pl-cli record --proxy` ends a recording at 64 MiB of traffic and saves it.
-5. **Filtering & Partial Replay:** Replay CLI/API supports filtering by `time_window_ns`, `device_id`, `transport_kind`, `correlation_id`, or `record_type`, replaying captured stimulus streams against V1/V2 targets and diffing observed responses against recorded expectations.
+   - Replaced with `[REDACTED]` (JSONL) or fixed-length `0x2A` (`*`) padding preserving packet framing (PCAPNG/btsnoop) with `redacted: true` flag set (`pl-cli record --proxy --keep-credentials` disables redaction for lab use).
+4. **Bounded Retention:** `TrafficRecorder` enforces its configured entry ring limit, and `pl-cli record --proxy` ends a recording at 64 MiB of traffic and saves it.
+5. **Diffing & Replay:** `pl-cli replay` verifies recordings against a live or simulated target under Format 1 exact comparison or Format 2 rules; `pl-cli recording diff <old.jsonl> <new.jsonl>` compares two recordings using the old recording's rules (`0` equal, `3` different, `2` invalid/missing file).
