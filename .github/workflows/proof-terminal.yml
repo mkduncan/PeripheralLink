@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   linux:
-    name: Find a load that shows the fault, ${{ matrix.variant }}
+    name: Processors taken away, ${{ matrix.variant }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
@@ -42,8 +42,11 @@ jobs:
           cmake --build "build/$PRESET" --target pl-cli --parallel 4
       - name: Loads
         run: |
-          uname -r
-          for load in "0 2" "5 2" "10 2" "19 2" "10 5" "19 5"; do
-            set -- $load
-            python3 proof-checkout/proof/stress_next_client.py "PeripheralLink/build/$PRESET/pl-cli" --expect any --nice $1 --burners $2 --minutes 0.7 --clients 6000
-          done
+          uname -r; sudo cat /sys/kernel/debug/sched/preempt || true
+          stress() { python3 proof-checkout/proof/stress_next_client.py "PeripheralLink/build/$PRESET/pl-cli" --expect any --burners 0 --thorough --clients 6000 --minutes 1.5 "$@"; }
+          sudo python3 proof-checkout/proof/hold_processor.py 0,1 0.5 3 &
+          stress --name clients_held_often --client-cpus 0,1 --device-cpus 2,3 --workers 8
+          sudo pkill -f hold_processor.py; sleep 1
+          sudo python3 proof-checkout/proof/hold_processor.py 0,1,2,3 5 30 &
+          stress --name all_held --workers 8
+          sudo pkill -f hold_processor.py || true

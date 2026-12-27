@@ -27,6 +27,8 @@ def clients_of(server, said, wait_s, a, out):
     """In a thread of its own, because on Linux the priority is the thread's: the device keeps the normal one."""
     if a.nice:
         os.nice(a.nice)
+    if a.client_cpus:
+        os.sched_setaffinity(0, a.client_cpus)
     for n in range(20):
         if wait_s == "stopped":
             server.proc.send_signal(signal.SIGSTOP)
@@ -50,12 +52,12 @@ def clients_of(server, said, wait_s, a, out):
 
 
 def work(cpu, a, until, results):
-    os.sched_setaffinity(0, [cpu])  # the device is on the processor of its clients, so its waking up stops them
+    os.sched_setaffinity(0, a.device_cpus or [cpu % os.cpu_count()])
     tried, wrong = 0, []
     with tempfile.TemporaryDirectory() as d:
         rec = Path(d) / "r.jsonl"
         t.write_verified_pairs_recording(rec, PAIRS)
-        while tried < a.clients // os.cpu_count() + 1 and time.monotonic() < until:
+        while tried < a.clients // a.workers + 1 and time.monotonic() < until:
             for said in BEFORE:
                 for wait_s in (0.0, 0.0005, 0.02, "stopped"):
                     if time.monotonic() > until:
@@ -77,6 +79,11 @@ def main():
     ap.add_argument("--minutes", type=float, default=7)
     ap.add_argument("--nice", type=int, default=0)
     ap.add_argument("--burners", type=int, default=2, help="for each processor")
+    cpu_list = lambda text: [int(c) for c in text.split(",")]
+    ap.add_argument("--client-cpus", type=cpu_list)
+    ap.add_argument("--device-cpus", type=cpu_list)
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--name", default="")
     ap.add_argument("--thorough", action="store_true")
     ap.add_argument("--expect", choices=("fault", "none", "any"), default="none")
     a = ap.parse_args()
@@ -89,14 +96,14 @@ def main():
     burners = [multiprocessing.Process(target=pinned_burn, args=(n % cpus,), daemon=True) for n in range(a.burners * cpus)]
     [b.start() for b in burners]
     results, began = multiprocessing.Queue(), time.monotonic()
-    workers = [multiprocessing.Process(target=work, args=(cpu, a, began + a.minutes * 60, results)) for cpu in range(cpus)]
+    workers = [multiprocessing.Process(target=work, args=(cpu, a, began + a.minutes * 60, results)) for cpu in range(a.workers)]
     [w.start() for w in workers]
     done = [results.get() for _ in workers]
     [w.join() for w in workers]
     [b.kill() for b in burners]
     tried, wrong = sum(d[0] for d in done), [w for d in done for w in d[1]]
     silent = [w for w in wrong if not any(w[3])]
-    print(f"STRESS clients={tried} without_any_reply={len(silent)} with_a_wrong_reply={len(wrong) - len(silent)} nice={a.nice} "
+    print(f"STRESS {a.name} clients={tried} without_any_reply={len(silent)} with_a_wrong_reply={len(wrong) - len(silent)} nice={a.nice} "
           f"busy_loops_per_cpu={a.burners} cpus={cpus} thorough={a.thorough} seconds={time.monotonic() - began:.0f}", flush=True)
     for w in silent[:12] + [w for w in wrong if any(w[3])][:12]:
         print("  ", w, flush=True)
