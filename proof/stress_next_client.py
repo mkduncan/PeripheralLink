@@ -43,12 +43,9 @@ def clients_of(server, said, wait_s, a, out):
             threading.Timer(0.005, server.proc.send_signal, [signal.SIGCONT]).start()
         else:
             t_flush(client.fd, a.thorough)
-        got, ended = [], []
-        for request, reply in PAIRS:
-            got.append(b"".join(client.ask(request, len(reply), wait_s=2.0)))
-            ended.append(client.ended)
+        right, got, ended = t.ask_right_after_another(client, PAIRS, said)
         client.close()
-        out.append((said, wait_s, n, got, ended))
+        out.append((said, wait_s, n, right, got, ended))
 
 
 def work(cpu, a, until, results):
@@ -68,7 +65,7 @@ def work(cpu, a, until, results):
                         thread.start()
                         thread.join()
                     tried += len(out)
-                    wrong += [o for o in out if o[3] != [reply for _, reply in PAIRS]]
+                    wrong += [o for o in out if o[4] != b"".join(reply for _, reply in PAIRS)]
     results.put((tried, wrong))
 
 
@@ -85,7 +82,7 @@ def main():
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--name", default="")
     ap.add_argument("--thorough", action="store_true")
-    ap.add_argument("--expect", choices=("fault", "none", "any"), default="none")
+    ap.add_argument("--expect", choices=("none", "any"), default="none")
     a = ap.parse_args()
     cpus = os.cpu_count()
 
@@ -102,14 +99,12 @@ def main():
     [w.join() for w in workers]
     [b.kill() for b in burners]
     tried, wrong = sum(d[0] for d in done), [w for d in done for w in d[1]]
-    silent = [w for w in wrong if not any(w[3])]
-    print(f"STRESS {a.name} clients={tried} without_any_reply={len(silent)} with_a_wrong_reply={len(wrong) - len(silent)} nice={a.nice} "
-          f"busy_loops_per_cpu={a.burners} cpus={cpus} thorough={a.thorough} seconds={time.monotonic() - began:.0f}", flush=True)
-    for w in silent[:12] + [w for w in wrong if any(w[3])][:12]:
+    failed, late = [w for w in wrong if not w[3]], [w for w in wrong if w[3]]
+    print(f"STRESS {a.name} clients={tried} failed={len(failed)} without_any_reply={sum(not w[4] for w in failed)} "
+          f"own_replies_after_one_to_the_client_before={len(late)} seconds={time.monotonic() - began:.0f}", flush=True)
+    for w in failed[:12] + late[:6]:
         print("  ", w, flush=True)
-    if a.expect == "fault":
-        return 0 if silent else 1
-    return 0 if a.expect == "any" else 1 if wrong or tried < 5000 else 0
+    return 0 if a.expect == "any" else 1 if failed or tried < 5000 else 0
 
 
 if __name__ == "__main__":

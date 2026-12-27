@@ -9,15 +9,16 @@ permissions:
 
 jobs:
   linux:
-    name: Processors taken away, ${{ matrix.variant }}
+    name: ${{ matrix.variant }}, ${{ matrix.build }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         variant: [ before, repaired ]
+        build: [ release, asan ]
     env:
-      PRESET: linux-x64-modern
+      PRESET: ${{ matrix.build == 'asan' && 'clang-san' || 'linux-x64-modern' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,20 +34,36 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
-      - name: Install Ninja
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 update && timeout 600 sudo apt-get -o Acquire::Retries=3 install -y --no-upgrade ninja-build
+      - name: Install Ninja & Clang 19
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 update && timeout 600 sudo apt-get -o Acquire::Retries=3 install -y --no-upgrade ninja-build clang-19 g++-14
       - name: Build pl-cli
         working-directory: PeripheralLink
         run: |
-          cmake --preset "$PRESET"
+          cmake --preset "$PRESET" ${{ matrix.build == 'asan' && '-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19' || '' }}
           cmake --build "build/$PRESET" --target pl-cli --parallel 4
-      - name: Loads
+      - name: Many Clients under Three Loads
+        env:
+          EXPECT: ${{ matrix.variant == 'before' && 'any' || 'none' }}
         run: |
-          uname -r; sudo cat /sys/kernel/debug/sched/preempt || true
-          stress() { python3 proof-checkout/proof/stress_next_client.py "PeripheralLink/build/$PRESET/pl-cli" --expect any --burners 0 --thorough --clients 6000 --minutes 1.5 "$@"; }
-          sudo python3 proof-checkout/proof/hold_processor.py 0,1 0.5 3 &
-          stress --name clients_held_often --client-cpus 0,1 --device-cpus 2,3 --workers 8
-          sudo pkill -f hold_processor.py; sleep 1
-          sudo python3 proof-checkout/proof/hold_processor.py 0,1,2,3 5 30 &
-          stress --name all_held --workers 8
+          failed=0
+          stress() { python3 proof-checkout/proof/stress_next_client.py "PeripheralLink/build/$PRESET/pl-cli" --expect "$EXPECT" --thorough --clients 8000 --minutes 2.5 "$@" || failed=1; }
+          hold() { sudo python3 proof-checkout/proof/hold_processor.py "$@" & sleep 1; }
+          release() { sudo pkill -f hold_processor.py || true; sleep 1; }
+          stress --name all_processors_busy --burners 3
+          hold 0,1 0.5 3
+          stress --name clients_held_often --burners 0 --client-cpus 0,1 --device-cpus 2,3 --workers 8
+          release
+          hold 0,1,2,3 5 30
+          stress --name all_held --burners 0 --workers 8
+          release
+          exit $failed
+      - name: The Test Itself, Many Times
+        if: matrix.variant == 'repaired'
+        run: |
+          sudo python3 proof-checkout/proof/hold_processor.py 0,1,2,3 5 30 & sleep 1
+          result=0; python3 proof-checkout/proof/repeat_test.py "PeripheralLink/build/$PRESET/pl-cli" 24 8 || result=1
           sudo pkill -f hold_processor.py || true
+          exit $result
+      - name: All Tests of serve
+        if: matrix.variant == 'repaired'
+        run: python3 PeripheralLink/scripts/test_cli_serve.py "PeripheralLink/build/$PRESET/pl-cli"
