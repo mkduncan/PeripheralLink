@@ -1074,7 +1074,7 @@ SHORT_CLIENTS = 300
 class LoopServer:
     """`pl-cli serve --loop` with the lines it prints: one for each client, then a summary."""
 
-    def __init__(self, cli_exe: str, rec: Path, transport: str, *options: str, timeout_ms: int = 5000) -> None:
+    def __init__(self, cli_exe: str, rec: Path, transport: str, *options: str, timeout_ms: int = 5000, env: dict | None = None) -> None:
         where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
         self.proc = subprocess.Popen(
             [cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), *where, "--loop", *options],
@@ -1082,6 +1082,7 @@ class LoopServer:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         self.ready = self.next_line()
@@ -1128,6 +1129,13 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
 
+def build_late_reports(tmp: Path) -> Path:
+    library = tmp / "late_reports.so"
+    source = Path(__file__).resolve().parents[1] / "tests" / "late_reports.c"
+    subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", str(library), str(source), "-ldl"], check=True, timeout=60)
+    return library
+
+
 def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
     """With `--loop`, a client that opens the port in the moment in which another one has left gets its own replies at the first try."""
     import termios
@@ -1154,9 +1162,12 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                     if got != [reply for _, reply in pairs]:
                         wrong.append((said, wait_s, n, got))
                         break
-    # The next one is there before the device has read anything, and says its first word before that, or a while later.
-    for speaks_after_s in (0.0, 0.08, 0.3):
-        with LoopServer(cli_exe, rec, "pty") as server:
+    # The next one is there before the device has read anything, and says its first word before that, or a while later. The
+    # system reports each word when it is said, or later, as on a machine that has stopped the program in the middle of it.
+    late = {**os.environ, "LD_PRELOAD": str(build_late_reports(tmp)), "LATE_US": "60000"}
+    longest_s = 0.0
+    for env, speaks_after_s in ((None, 0.0), (None, 0.08), (None, 0.3), (late, 0.0), (late, 0.08)):
+        with LoopServer(cli_exe, rec, "pty", env=env) as server:
             for said in before:
                 server.proc.send_signal(signal.SIGSTOP)
                 left = FaultClient(server.ready)
@@ -1166,11 +1177,14 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                 client = FaultClient(server.ready)
                 threading.Timer(0.02, server.proc.send_signal, [signal.SIGCONT]).start()
                 time.sleep(speaks_after_s)
+                began = time.monotonic()
                 got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
+                longest_s = max(longest_s, time.monotonic() - began if env and speaks_after_s == 0.0 else 0.0)
                 client.close()
                 if got != [reply for _, reply in pairs]:
-                    wrong.append((said, f"speaks after {speaks_after_s} s", got))
+                    wrong.append((said, f"speaks after {speaks_after_s} s", "reported late" if env else "", got))
     assert not wrong, wrong
+    assert longest_s > 0.05, f"the reports were not late: {longest_s} s"
 
 
 # A client that goes on for three times the limit, with pauses of a tenth of it.
