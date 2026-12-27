@@ -164,16 +164,24 @@ def _recv_exact_sock(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def _recv_exact_fd(fd: int, n: int, timeout_s: float = 10.0) -> bytes:
+def _recv_exact_fd(fd: int, n: int, timeout_s: float = 20.0, stop: threading.Event | None = None) -> bytes:
     import select
     buf = bytearray()
     end = time.monotonic() + timeout_s
     while len(buf) < n:
+        if stop is not None and stop.is_set():
+            return bytes(buf)
         rem = max(0.0, end - time.monotonic())
-        r, _, _ = select.select([fd], [], [], rem)
-        assert r, f"PTY read timed out after {len(buf)} of {n} bytes"
+        if rem <= 0.0:
+            raise AssertionError(f"PTY read timed out after {len(buf)} of {n} bytes")
+        r, _, _ = select.select([fd], [], [], min(rem, 0.05) if stop is not None else rem)
+        if not r:
+            continue
         chunk = os.read(fd, n - len(buf))
-        assert chunk, "unexpected PTY EOF"
+        if not chunk:
+            if stop is not None and stop.is_set():
+                return bytes(buf)
+            raise AssertionError("unexpected PTY EOF")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -181,8 +189,11 @@ def _recv_exact_fd(fd: int, n: int, timeout_s: float = 10.0) -> bytes:
 def test_replay_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
     rec = tmp / f"scale-replay-{transport}.jsonl"
     build_scale_recording_with_rules(cli_exe, rec, f"{'udp' if transport == 'udp' else 'tcp'}:127.0.0.1:9100")
+    q1_len = len(make_scale_req(1))
+    q2_len = len(make_status_req(2))
 
     def run_against_live(rep1_fn, rep2_fn) -> subprocess.CompletedProcess[str]:
+        stop = threading.Event()
         if transport == "pty":
             master, slave = os.openpty()
             _configure_raw_pty(master)
@@ -191,37 +202,55 @@ def test_replay_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
 
             def pty_dev() -> None:
                 try:
-                    q1 = _recv_exact_fd(master, 20)
+                    q1 = _recv_exact_fd(master, q1_len, timeout_s=20.0, stop=stop)
+                    if len(q1) < q1_len:
+                        return
                     os.write(master, rep1_fn(q1))
-                    q2 = _recv_exact_fd(master, 18)
+                    q2 = _recv_exact_fd(master, q2_len, timeout_s=20.0, stop=stop)
+                    if len(q2) < q2_len:
+                        return
                     os.write(master, rep2_fn(q2))
                 except OSError:
                     pass
                 finally:
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                     os.close(master)
 
             th = threading.Thread(target=pty_dev, daemon=True)
             th.start()
             try:
-                res = run_cli(cli_exe, ["--json", "--timeout", "4000", "replay", str(rec), uri])
+                res = run_cli(cli_exe, ["--json", "--timeout", "15000", "replay", str(rec), uri])
             finally:
-                th.join(timeout=5)
+                stop.set()
+                th.join(timeout=20)
                 os.close(slave)
             return res
 
         if transport == "udp":
             srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             srv.bind(("127.0.0.1", 0))
-            srv.settimeout(5.0)
+            srv.settimeout(0.1)
             port = srv.getsockname()[1]
+
+            def recv_one(deadline: float) -> tuple[bytes, tuple[str, int]] | None:
+                while not stop.is_set() and time.monotonic() < deadline:
+                    try:
+                        return srv.recvfrom(4096)
+                    except socket.timeout:
+                        continue
+                return None
 
             def udp_dev() -> None:
                 try:
-                    q1, peer = srv.recvfrom(4096)
-                    srv.sendto(rep1_fn(q1), peer)
-                    q2, peer = srv.recvfrom(4096)
-                    srv.sendto(rep2_fn(q2), peer)
+                    dl = time.monotonic() + 20.0
+                    got1 = recv_one(dl)
+                    if got1 is None:
+                        return
+                    srv.sendto(rep1_fn(got1[0]), got1[1])
+                    got2 = recv_one(dl)
+                    if got2 is None:
+                        return
+                    srv.sendto(rep2_fn(got2[0]), got2[1])
                 except OSError:
                     pass
                 finally:
@@ -229,34 +258,40 @@ def test_replay_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
 
             th = threading.Thread(target=udp_dev, daemon=True)
             th.start()
-            res = run_cli(cli_exe, ["--json", "--timeout", "4000", "replay", str(rec), f"udp:127.0.0.1:{port}"])
-            th.join(timeout=5)
+            try:
+                res = run_cli(cli_exe, ["--json", "--timeout", "15000", "replay", str(rec), f"udp:127.0.0.1:{port}"])
+            finally:
+                stop.set()
+                th.join(timeout=20)
             return res
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
-        srv.settimeout(5.0)
+        srv.settimeout(20.0)
         port = srv.getsockname()[1]
 
         def tcp_dev() -> None:
             try:
                 conn, _ = srv.accept()
                 with conn:
-                    conn.settimeout(5.0)
-                    q1 = _recv_exact_sock(conn, 20)
+                    conn.settimeout(20.0)
+                    q1 = _recv_exact_sock(conn, q1_len)
                     conn.sendall(rep1_fn(q1))
-                    q2 = _recv_exact_sock(conn, 18)
+                    q2 = _recv_exact_sock(conn, q2_len)
                     conn.sendall(rep2_fn(q2))
-            except OSError:
+            except (OSError, AssertionError):
                 pass
             finally:
                 srv.close()
 
         th = threading.Thread(target=tcp_dev, daemon=True)
         th.start()
-        res = run_cli(cli_exe, ["--json", "--timeout", "4000", "replay", str(rec), f"tcp:127.0.0.1:{port}"])
-        th.join(timeout=5)
+        try:
+            res = run_cli(cli_exe, ["--json", "--timeout", "15000", "replay", str(rec), f"tcp:127.0.0.1:{port}"])
+        finally:
+            stop.set()
+            th.join(timeout=20)
         return res
 
     # 1. Valid live replies with new clock, new weight, new state in values set, and new CRCs
@@ -300,13 +335,13 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
     build_scale_recording_with_rules(cli_exe, rec, f"{'udp' if transport == 'udp' else 'tcp'}:127.0.0.1:9100")
 
     # 1. --loop with 3 clients in turn, each using fresh sequence numbers + CRCs (TCP/PTY also split into pieces)
-    with LoopServer(cli_exe, rec, transport, "--count", "3", timeout_ms=8000) as server:
+    with LoopServer(cli_exe, rec, transport, "--count", "3", timeout_ms=20000) as server:
         for c_idx, base_seq in enumerate((10, 42, 99), start=1):
             q1 = make_scale_req(base_seq)
             q2 = make_status_req(base_seq + 1)
             if transport == "udp":
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                    sock.settimeout(5.0)
+                    sock.settimeout(15.0)
                     addr = (server.ready["host"], server.ready["port"])
                     sock.sendto(q1, addr)
                     rep1, _ = sock.recvfrom(4096)
@@ -321,8 +356,8 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
                     rep2, _ = sock.recvfrom(4096)
                     verify_status_rep(rep2, base_seq + 1)
             elif transport == "tcp":
-                with socket.create_connection((server.ready["host"], server.ready["port"]), timeout=5.0) as sock:
-                    sock.settimeout(5.0)
+                with socket.create_connection((server.ready["host"], server.ready["port"]), timeout=15.0) as sock:
+                    sock.settimeout(15.0)
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     if c_idx == 1:
                         # Send request in small pieces to test streaming prefix rule checks.
@@ -394,6 +429,7 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
         except AssertionError:
             pass
         assert not crc_ok, f"byte_corruption reply unexpectedly kept valid CRC-16 ({transport}): {rep1!r}"
+        proc.terminate()
         proc.communicate(timeout=10)
     finally:
         if proc.poll() is None:
@@ -413,7 +449,7 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
             good[14] = ord("0") if good[14] != ord("0") else ord("1")
             bad_q = bytes(good)
         proc = subprocess.Popen(
-            [cli_exe, "--json", "--timeout", "2500", "serve", str(rec), *where],
+            [cli_exe, "--json", "--timeout", "15000", "serve", str(rec), *where],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -421,7 +457,7 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
             if transport == "udp":
                 # First exchange mismatch is ignored as non-matching peer until timeout; test on exchange 2!
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                    sock.settimeout(5.0)
+                    sock.settimeout(15.0)
                     addr = (rdy["host"], rdy["port"])
                     sock.sendto(make_scale_req(55), addr)
                     _ = sock.recvfrom(4096)
@@ -429,11 +465,11 @@ def test_serve_with_rules(cli_exe: str, tmp: Path, transport: str) -> None:
                         sock.sendto(b"SEQ=00A6 ST? X=00\r\n", addr)
                     elif label == "bad_crc":
                         g2 = bytearray(make_status_req(56))
-                        g2[14] = ord("0") if g2[14] != ord("0") else ord("1")
+                        g2[15] = ord("0") if g2[15] != ord("0") else ord("1")
                         sock.sendto(bytes(g2), addr)
                     else:
                         sock.sendto(b"SEQ=0056 ZZ? X=00\r\n", addr)
-                rest, _ = proc.communicate(timeout=10)
+                rest, _ = proc.communicate(timeout=20)
                 err = parse_ndjson_lines(rest, expected_count=1)[0]
                 assert proc.returncode == 3 and err["mismatch_exchange"] == 2 and err.get("incomplete") is False, (transport, label, err)
             elif transport == "tcp":

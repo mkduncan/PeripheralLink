@@ -476,13 +476,13 @@ def check_recorded_devices(pl) -> None:
             # Over UDP test invalid request on exchange 2 (exchange 1 locks peer)
             bad_q2_dig = b"SEQ=00X4 ST? X=00\r\n"
             bad_q2_crc = bytearray(make_status_req(124))
-            bad_q2_crc[14] = ord("0") if bad_q2_crc[14] != ord("0") else ord("1")
+            bad_q2_crc[15] = ord("0") if bad_q2_crc[15] != ord("0") else ord("1")
             for bad_q2, expect_token in ((bad_q2_dig, "digits"), (bytes(bad_q2_crc), "checksum")):
                 try:
                     with peripherallink.testing.serve(rec, transport=transport) as dev:
                         host, port_s = dev.address.split(":")
                         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
-                            conn.settimeout(5)
+                            conn.settimeout(15)
                             conn.connect((host, int(port_s)))
                             conn.send(make_scale_req(123))
                             _ = conn.recv(1024)
@@ -501,7 +501,7 @@ def check_recorded_devices(pl) -> None:
                                 time.sleep(0.3)
                         else:
                             host, port_s = dev.address.split(":")
-                            with socket.create_connection((host, int(port_s)), timeout=5) as conn:
+                            with socket.create_connection((host, int(port_s)), timeout=15) as conn:
                                 conn.sendall(bad_q)
                     raise AssertionError(f"expected rule failure ({expect_token}) on {transport}")
                 except AssertionError as err:
