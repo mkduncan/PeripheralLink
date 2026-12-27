@@ -1136,6 +1136,25 @@ def build_late_reports(tmp: Path) -> Path:
     return library
 
 
+def ask_right_after_another(client: FaultClient, pairs: list[tuple[bytes, bytes]], said: bytes) -> tuple[bool, bytes, list[str]]:
+    """
+    Whether the client gets every reply at the first try, what it got, and how each wait ended. It may get replies to `said`,
+    which the one before has sent, ahead of its own: no device can know that a client leaves while it writes to it.
+    """
+    own, replies_to_said = b"".join(reply for _, reply in pairs), b""
+    for request, reply in pairs:
+        if not said.startswith(request):
+            break
+        said, replies_to_said = said[len(request):], replies_to_said + reply
+    got, ended = b"", []
+    for request, reply in pairs:
+        got += b"".join(client.ask(request, len(reply), wait_s=2.0))
+        ended.append(client.ended)
+    while not got.endswith(own) and (more := b"".join(client.ask(b"", 1, wait_s=2.0))):
+        got += more
+    return got.endswith(own) and got.removesuffix(own) in replies_to_said, got, ended
+
+
 def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
     """With `--loop`, a client that opens the port in the moment in which another one has left gets its own replies at the first try."""
     import termios
@@ -1160,10 +1179,10 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                     termios.tcflush(client.fd, termios.TCIFLUSH)
                     select.select([client.fd], [], [], 0)
                     termios.tcflush(client.fd, termios.TCIFLUSH)
-                    got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
+                    right, *what = ask_right_after_another(client, pairs, said)
                     client.close()
-                    if got != [reply for _, reply in pairs]:
-                        wrong.append((said, wait_s, n, got))
+                    if not right:
+                        wrong.append((said, wait_s, n, *what))
                         break
     # The next one is there before the device has read anything, and says its first word before that, or a while later. The
     # system reports each word when it is said, or later, as on a machine that has stopped the program in the middle of it.
