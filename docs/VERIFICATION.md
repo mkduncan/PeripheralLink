@@ -210,6 +210,12 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #77 Draft (`e910c3c`) - FAIL** | `work/sdk-python-package` | Linux: the test of a Python write's time limit waited in vain, because the device took all 64 MiB in one go. Superseded before Windows ended | Win/Linux | 2026-12-27 | 1/1/9 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52058670033 |
 | **PR #77 terminal check (`e910c3c`)** | `work/sdk-python-package` | Serve, proxy, replay, and serial tests over a terminal, with the repair | macOS | 2026-12-27 | 2/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52058670069 |
 | **Write limit proof (`0191e26`)** | `proof/python-write-limit` | The repaired test 100 times on each system, half of them with busy processors: OK every time; without the limit in the package it fails every time | Win/Linux/macOS | 2026-12-27 | 3/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52059788469 |
+| **PR #77 Draft (`367f707`)** | `work/sdk-python-package` | Quick checks with the repaired test; review without findings | Win/Linux | 2026-12-27 | 3/0/9 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52060370355 |
+| **PR #77 terminal check (`367f707`)** | `work/sdk-python-package` | Serve, proxy, replay, and serial tests over a terminal | macOS | 2026-12-27 | 2/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52060370368 |
+| **PR #77 Full (`367f707`)** | `work/sdk-python-package` | All jobs, first attempt; the wheel built and tested on Windows x64, Linux x64 and ARM64, and macOS | Win/Linux/macOS | 2026-12-27 | 17/0/0 | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52062161280 |
+| **`main` Push (`81aa752`)** | `main` (PR #77) | `hygiene` OK; 11 jobs skipped via `52062161280` | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52066007532 |
+| **`v0.11.0` Dry-Run (`81aa752`) - FAIL** | `main` (`workflow_dispatch`) | The leak test of the wheel failed on Ubuntu 22.04: memory given back by earlier checks took in what the test lost on purpose. Nothing was lost by the package | Win/Linux/macOS | 2026-12-27 | 12/1/1 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/52066018545 |
+| **Leak test proof (`141f9cc`)** | `proof/python-leak-test` | The repaired test with the wheels of that dry run: OK three times each, and it fails when each closed device loses 300 or 600 bytes. No machine for macOS 14 | Win/Linux/macOS | 2026-12-27 | 6/0/0 (1 cancelled) | OK | https://github.com/mkduncan/PeripheralLink/actions/runs/52067620093 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -294,6 +300,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `proof/macos-send-test` | not merged | PR #75 (closed unmerged) | Proof of the repaired `cli_send` on macOS; commits kept at `refs/pull/75/head`; branch deleted |
 | `proof/terminal-next-client` | not merged | PR #78 (closed unmerged) | Proof of the repaired terminal with `serve --loop`; commits kept at `refs/pull/78/head`; branch deleted |
 | `proof/python-write-limit` | not merged | PR #79 (closed unmerged) | Proof of the repaired test of a write's time limit; commits kept at `refs/pull/79/head`; branch deleted |
+| `proof/python-leak-test` | not merged | PR #80 (closed unmerged) | Proof of the repaired leak test of the Python package; commits kept at `refs/pull/80/head`; branch deleted |
+| `work/sdk-recordings-tell-all` | `2e2de98` | none | In PR #77; deleted |
+| `work/sdk-release-0.11.0` | `992619c` | PR #76 (merged with PR #77, `81aa752`) | Merged & deleted |
+| `work/sdk-python-package` | `367f707` | PR #77 (merged `81aa752`) | Merged & deleted; full `52062161280` (`17/17`) |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
