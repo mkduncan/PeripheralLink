@@ -158,6 +158,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #66 (`c594d48`) - FAIL** | `work/sdk-0.9.0-features` | Linux ARM64 ran for the first time: a test got a relative path to `pl-cli`; 15 other jobs passed, macOS stopped | Win/Linux | 2026-12-24 | 15/1/1 | Failed | https://github.com/mkduncan/PeripheralLink/actions/runs/51660412523 |
 | **PR #66 Full (`5729f57`)** | `work/sdk-0.9.0-features` | First full pass with the Linux ARM64 job; UDP serving, vcpkg ports, Java jar | Win/Linux/macOS | 2026-12-24 | 17/0/0 | `v0.9.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/51663111263 |
 | **`main` Push (`d8c63a6`)** | `main` (PR #66) | `hygiene` OK; the other jobs skipped via `51663111263` | `ubuntu-24.04` | 2026-12-24 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51667891594 |
+| **`v0.9.0` Dry-Run (`d8c63a6`)** | `main` (`workflow_dispatch`) | Att1 failed: the changelog said 2026-12-25, and it was still 2026-12-24 in UTC; Att2 OK | Win/Linux/macOS | 2026-12-25 | 14/0/0 (Att2) | `v0.9.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51684826276 |
+| **`v0.9.0` Release (`d8c63a6`)** | `tag v0.9.0` | Published `2026-12-25T03:43:50Z`; the run checked `9/9` files against `SHA256SUMS.txt` | Win/Linux/macOS | 2026-12-25 | 14/0/0 | Release `v0.9.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51716794941 |
 | **PR #67 Full (`08de1ef`)** | `work/sdk-same-tree-check` | `serve --fault` over TCP, UDP, PTY; same-tree check | Win/Linux/macOS | 2026-12-25 | 17/0/0 | Full set | https://github.com/mkduncan/PeripheralLink/actions/runs/51725386147 |
 | **`main` Push (`4efed00`)** | `main` (PR #67) | `hygiene` OK; 11 jobs skipped via `51725386147` | `ubuntu-24.04` | 2026-12-25 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51728030019 |
 | **PR #68 Draft (`5f1f2ee`)** | `work/sdk-serve-loop` | `PACKAGED_SERVE_LOOP_OK`: 20 clients in turn, TCP/UDP, on Linux also PTY | Win/Linux | 2026-12-25 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/51818848657 |
@@ -179,8 +181,14 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **`main` Push (`02ae6d4`)** | `main` (PR #69) | `hygiene` OK; 11 jobs skipped via `51916123532` | `ubuntu-24.04` | 2026-12-26 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51918178219 |
 | **`v0.10.0` Dry-Run (`02ae6d4`)** | `main` (`workflow_dispatch`) | Archives built and verified; the publish step was skipped | Win/Linux/macOS | 2026-12-26 | 14/0/0 | `v0.10.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51918189925 |
 | **`v0.10.0` Release (`02ae6d4`)** | `tag v0.10.0` | Published `2026-12-26T08:36:31Z`; `9/9` digests OK | Win/Linux/macOS | 2026-12-26 | 14/0/0 | Release `v0.10.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51919962229 |
+| **`main` Push (`deec2ce`)** | `main` (PR #71) | Documents only: `hygiene` OK, 11 jobs skipped | `ubuntu-24.04` | 2026-12-26 | 1/0/11 | Documents only | https://github.com/mkduncan/PeripheralLink/actions/runs/51927909579 |
+| **Terminal check, proof (`03452c0`) - FAIL as meant** | `proof/macos-terminal-check` | The fault that `3d98047` repaired is back: `cli_record_proxy` read an altered reply. Att1-2 got no machine | macOS | 2026-12-26 | 1/1/0 (Att3) | The check notices it | https://github.com/mkduncan/PeripheralLink/actions/runs/51989806582 |
+| **PR #72 Full (`4bf6325`) - FAIL** | `work/sdk-send-timeout` | macOS: `cli_send` expected a cut reply, and `send` had it whole | Win/Linux/macOS | 2026-12-26 | 16/1/0 | Test repaired | https://github.com/mkduncan/PeripheralLink/actions/runs/51994576820 |
+| **Send test, proof (`4c2928e`)** | `proof/macos-send-test` | The repaired `cli_send` passes on macOS | macOS | 2026-12-26 | 2/0/0 | Repair shown | https://github.com/mkduncan/PeripheralLink/actions/runs/52001569744 |
 | **PR #73 Full (`89d6cd6`)** | `work/sdk-macos-terminal-check` | Att1 failed (16/1/0), Win7 x86 job: a test asked for 1.5 s and the clock showed 1.4999999999999432 s; Att2 OK | Win/Linux/macOS | 2026-12-26 | 17/0/0 (Att2) | Rounding in the test | https://github.com/mkduncan/PeripheralLink/actions/runs/52001582119 |
+| **`main` Push (`a8cc590`)** | `main` (PR #73) | `hygiene` OK; 11 jobs skipped via `52001582119` | `ubuntu-24.04` | 2026-12-26 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52006945553 |
 | **PR #72 Full (`7f338da`)** | `work/sdk-send-timeout` | `send` waits for `--timeout` over TCP, a terminal, and the RFC 2217 plugin | Win/Linux/macOS | 2026-12-26 | 17/0/0 | Full set | https://github.com/mkduncan/PeripheralLink/actions/runs/52003895956 |
+| **`main` Full (`8b317e3`)** | `main` (PR #72) | Another tree than that of the pull request, so the full set ran. Att1: macOS got no machine; Att2 OK | Win/Linux/macOS | 2026-12-26 | 17/0/0 (Att2) | Full set | https://github.com/mkduncan/PeripheralLink/actions/runs/52007398382 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -245,7 +253,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-item6-serve` | `476fb2d` | PR #61 (merged `69e8394`) | Merged & deleted; draft `51520901823` Att 2 (`3/3`), full `51524817961` Att 2 (`16/16`), `main` `51528597384` skip (`1/0/10`) |
 | `work/sdk-item2-plugin-kit` | `158b1b0` | PR #64 (merged `48f5903`) | Merged & deleted; draft `51540613514` (`3/3`), full `51542077530` (`16/16`); Codex 0 findings `808ad17`, quota limit `158b1b0`, planner-audited |
 | `work/sdk-release-0.8.0` | `272b55c` | PR #65 (merged `0c40ab1`) | Merged & deleted; full `51547557320` (`16/16`), `main` `51567703800` (`1/0/10`), dry `51567719718` Att3 (`10/10`), tagged `v0.8.0` (`51579546267`, `10/10`) |
-| `work/sdk-0.9.0-features` | `5729f57` | PR #66 (merged `d8c63a6`) | Merged & deleted; full `51663111263` (`17/17`) |
+| `work/sdk-0.9.0-features` | `5729f57` | PR #66 (merged `d8c63a6`) | Merged & deleted; full `51663111263` (`17/17`), dry `51684826276` Att2 (`14/14`), tagged `v0.9.0` (`51716794941`, `14/14`) |
 | `work/sdk-item8-serve-udp` | `4cee421` | none | Same commit rebased into PR #66 (`7b5b5e7`); deleted |
 | `item9-vcpkg-port` | `d28d5d4` | none | Same commit rebased into PR #66 (`604e40c`); deleted |
 | `item10-linux-arm64` | `65fa4c5` | none | Rebased into PR #66 (`e4148bc`) and completed there; deleted |
@@ -258,6 +266,11 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-serve-loop` | `e180e98` | PR #68 (merged `2fad02f`) | Merged & deleted; full `51837350085` failed on macOS (`4/1/12`), repaired in PR #69 |
 | `work/sdk-record-proxy` | `99379af` | PR #69 (merged `02ae6d4`) | Merged & deleted; full `51916123532` (`17/17`), tagged `v0.10.0` (`51919962229`, `14/14`) |
 | `proof/pty-next-client` | not merged | PR #70 (closed unmerged) | Proof runs for the terminal and proxy tests; commits kept at `refs/pull/70/head`; branch deleted |
+| `work/readme-recorded-device` | `5d6a8e4` | PR #71 (merged `deec2ce`) | Merged & deleted; documents only, `51926457041` (`1/0/11`) |
+| `work/sdk-macos-terminal-check` | `89d6cd6` | PR #73 (merged `a8cc590`) | Merged & deleted; full `52001582119` Att2 (`17/17`) |
+| `work/sdk-send-timeout` | `7f338da` | PR #72 (merged `8b317e3`) | Merged & deleted; full `52003895956` (`17/17`) |
+| `proof/macos-terminal-check` | not merged | PR #74 (closed unmerged) | Proof for the terminal check on macOS; commits kept at `refs/pull/74/head`; branch deleted |
+| `proof/macos-send-test` | not merged | PR #75 (closed unmerged) | Proof of the repaired `cli_send` on macOS; commits kept at `refs/pull/75/head`; branch deleted |
 
 ### Verified Release Asset Digests (`v0.10.0`)
 
@@ -273,6 +286,21 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `peripherallink-v0.10.0.jar` (`3190244` B) | `a4f03a298616f0fac02fcead28fc08a56a2366eeaac010cad73dbf523504d051` |
 | `sbom-peripherallink.cdx.json` (`16223` B) | `8307212cee5a8b16a6b6dd1668de366f6471c1ea12361996614d6ad99d169da9` |
 | `SHA256SUMS.txt` (`911` B, *GitHub asset digest*) | `19c2c55e56dd77c1fffcf97c0879405d5e3afbdb56c95f7f6677dfa4489d1b0f` |
+
+### Verified Release Asset Digests (`v0.9.0`)
+
+| Asset | SHA-256 (GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` (`1520` B) | `95fb38c3c7206f427cb7fa2abb8f6feef2409f8a8548bf9c8b8872e7ce684ddd` |
+| `peripherallink-v0.9.0-linux-arm64.tar.gz` (`4734759` B) | `68ead9db70069a93c032a88aa305d5ceb5fb07c952de889fec5c81cc0dfb4e86` |
+| `peripherallink-v0.9.0-linux-x64.tar.gz` (`5015115` B) | `4c09b5333132e45b2acfc6001cb8d043e195977d586650d1eae010899423897d` |
+| `peripherallink-v0.9.0-macos-arm64.tar.gz` (`2402458` B) | `fb93d713659e5355b3c20d2745c275cb3e68dfc4ebe245655d72ddcc23efa245` |
+| `peripherallink-v0.9.0-vcpkg-ports.tar.gz` (`222230` B) | `58858e054d6907fc2dce098281ef649b2236053867b6ad9b21e56020d2b1f114` |
+| `peripherallink-v0.9.0-windows-x64-tools.zip` (`1659213` B) | `aaffbf42f81923bc8a57269f3127091c7d627ddbaeb869522dad5dd6b54f0360` |
+| `peripherallink-v0.9.0-windows-x64.zip` (`17694768` B) | `20d523e3bfa8235479c1befe96fcceaedd040644663eee9b82f5903790ca345c` |
+| `peripherallink-v0.9.0.jar` (`3187178` B) | `abb05330cb4b425795a282b41d64dbd9215dda19b63b386ca825c7c76432a92b` |
+| `sbom-peripherallink.cdx.json` (`16195` B) | `33b91f9bc08ca58d62d412ba03fff108075bf5ec33103ad8fd81e179b91964d1` |
+| `SHA256SUMS.txt` (`904` B, *GitHub asset digest*) | `f4c06aca2fd150ece0560f84c07976167a5afd1042ddd76a87dcd28f24310a07` |
 
 ### Verified Release Asset Digests (`v0.8.0`)
 
