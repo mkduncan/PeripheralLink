@@ -1,0 +1,57 @@
+name: Proof (Time Limit of a Python Write)
+
+on:
+  push:
+    branches: [ proof/python-write-limit ]
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2025, macos-15 ]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+          fetch-depth: 0
+      - id: lock
+        run: python3 -c "import json; print('contract_sha=' + next(s['sha'] for s in json.load(open('PeripheralLink/siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Build the Library and the Wheel
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-upgrade ninja-build g++-14; export CC=gcc-14 CXX=g++-14; P=linux-x64; L=libperipherallink_c.so; E=pl-cli ;;
+            Windows) export CC=cl CXX=cl; P=windows-x64; L=peripherallink_c.dll; E=pl-cli.exe ;;
+            macOS) P=macos-arm64; L=libperipherallink_c.dylib; E=pl-cli; export MACOSX_DEPLOYMENT_TARGET=13.3 ;;
+          esac
+          command -v ninja || pip install ninja
+          cmake -S PeripheralLink -B b -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON -DPL_BUILD_TESTS=OFF
+          cmake --build b --parallel 4 --target peripherallink_c pl-cli
+          python3 PeripheralLink/scripts/build_python_wheel.py --library b/$L --cli b/$E --platform $P --out-dir out
+          python3 -m venv v; if [ -d v/Scripts ]; then echo "PY=v/Scripts/python.exe"; else echo "PY=v/bin/python"; fi >> "$GITHUB_ENV"
+      - run: $PY -m pip install --no-index out/*.whl
+      - name: With the Limit
+        run: $PY PeripheralLink/proof/repeat_write_limit.py 100 none
+      - name: Without It
+        run: |
+          set -euo pipefail
+          F=$($PY -c "import peripherallink; print(peripherallink.__file__)")
+          git -C PeripheralLink show d722c9b~1:bindings/python/peripherallink/__init__.py > "$F"
+          $PY PeripheralLink/proof/repeat_write_limit.py 100 fails
