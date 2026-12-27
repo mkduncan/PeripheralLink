@@ -151,9 +151,9 @@ def check_errors(pl) -> None:
 
 def check_a_timeout_covers_the_whole_call(pl) -> None:
     """Also if every try gets something done, or if the provider reports success and has done nothing."""
-    def read_all(connection: socket.socket) -> None:
-        while connection.recv(1 << 20):
-            pass
+    def read_slowly(connection: socket.socket) -> None:
+        while connection.recv(1 << 16):
+            time.sleep(0.002)
 
     def times_out(action, timeout: float) -> str:
         began = time.monotonic()
@@ -165,10 +165,10 @@ def check_a_timeout_covers_the_whole_call(pl) -> None:
             return str(error)
         return ""
 
-    with TcpDevice(read_all) as reader, pl.open(reader.uri) as device:
-        data = bytes(64 << 20)  # far more than goes through in a millisecond
+    with TcpDevice(read_slowly) as reader, pl.open(reader.uri) as device:
+        data = bytes(64 << 20)  # which this reader needs two seconds for
         # Windows can take one such write as a whole, and then the next one has to wait.
-        message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.001), 0.001) for _ in range(5))), "")
+        message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.2), 0.2) for _ in range(5))), "")
         written = re.search(rf"after (\d+) of {len(data)} bytes", message)
         assert written and int(written[1]) < len(data), message or "each write went on until all was written"
 
@@ -178,6 +178,14 @@ def check_a_timeout_covers_the_whole_call(pl) -> None:
             calls.append(time.monotonic())
             assert calls[-1] - calls[0] < 5, "it goes on for ever"
             return 0
+
+        def one_byte_done(_handle, _data, _length, count, _milliseconds) -> int:
+            count._obj.value = 1
+            return nothing_done()
+
+        with mock.patch.object(pl._lib, "pl_stream_write", one_byte_done):
+            message = times_out(lambda: device.write(bytes(1 << 20), timeout=0.2), 0.2)
+        assert re.search(rf"after [1-9]\d* of {1 << 20} bytes", message), message or "it wrote until all was written"
 
         for function, action in (("pl_stream_write", lambda timeout: device.write(b"abc", timeout)), ("pl_stream_read", lambda timeout: device.read(3, timeout))):
             for timeout in (0, 0.2):
