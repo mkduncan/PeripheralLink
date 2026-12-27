@@ -236,21 +236,17 @@ jobs:
               exit 1
             fi
           fi
-          EXTRA_ARGS=()
-          if [ "${{ matrix.part }}" = "rest-python" ] || [ "${{ matrix.part }}" = "python" ]; then
-            EXTRA_ARGS+=(--wheel "${{ steps.unpack.outputs.wheel_dir }}")
-          fi
           python3 scripts/repeat_tests.py \
             --part "${{ matrix.part }}" \
             --cli "${{ steps.unpack.outputs.cli_path }}" \
+            --wheel "${{ steps.unpack.outputs.wheel_dir }}" \
             --repo-root . \
             --duration-minutes "${{ steps.params.outputs.duration_minutes }}" \
             --max-rounds "${{ steps.params.outputs.max_rounds }}" \
             --workers "${{ steps.params.outputs.workers }}" \
             --busy-loops "${{ steps.params.outputs.busy_loops }}" \
             --min-rounds "${{ steps.params.outputs.min_rounds }}" \
-            --json-out "repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json" \
-            "${EXTRA_ARGS[@]}"
+            --json-out "repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json"
 
       - name: Stop Linux Processor Holder
         if: always() && runner.os == 'Linux'
@@ -263,21 +259,17 @@ jobs:
         run: |
           set -euo pipefail
           PY=$(command -v python3 || command -v python)
-          EXTRA_ARGS=()
-          if [ "${{ matrix.part }}" = "rest-python" ] || [ "${{ matrix.part }}" = "python" ]; then
-            EXTRA_ARGS+=(--wheel "${{ steps.unpack.outputs.wheel_dir }}")
-          fi
           "$PY" scripts/repeat_tests.py \
             --part "${{ matrix.part }}" \
             --cli "${{ steps.unpack.outputs.cli_path }}" \
+            --wheel "${{ steps.unpack.outputs.wheel_dir }}" \
             --repo-root . \
             --duration-minutes "${{ steps.params.outputs.duration_minutes }}" \
             --max-rounds "${{ steps.params.outputs.max_rounds }}" \
             --workers "${{ steps.params.outputs.workers }}" \
             --busy-loops "${{ steps.params.outputs.busy_loops }}" \
             --min-rounds "${{ steps.params.outputs.min_rounds }}" \
-            --json-out "repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json" \
-            "${EXTRA_ARGS[@]}"
+            --json-out "repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json"
 
       - name: Setup Java 17 for Live README Verification
         if: steps.params.outputs.run_readme == 'true' && matrix.readme_job
