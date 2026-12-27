@@ -13,6 +13,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "pl/c_api.h"
@@ -451,7 +452,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.10.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.11.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -603,6 +604,51 @@ void test_audit_hardening_regressions() {
     }
 }
 
+/* Says one line when it is first read, and is silent from then on. */
+class OneLineDevice final : public pl::IDevice, public pl::IStream {
+public:
+    const pl::DeviceIdentity& identity() const noexcept override { return identity_; }
+    pl::ConnectionState state() const noexcept override { return pl::ConnectionState::Connected; }
+    std::vector<std::string> capabilities() const override { return {std::string(pl::cap::kStream)}; }
+    pl::VoidResult open(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult close() override { return {}; }
+    pl::VoidResult reset(pl::Deadline) override { return {}; }
+    pl::ICapability* query_capability(std::string_view name) noexcept override {
+        return name == pl::cap::kStream ? static_cast<pl::IStream*>(this) : nullptr;
+    }
+
+    pl::Result<size_t> write(std::span<const std::byte> data, pl::Deadline, std::stop_token) override { return data.size(); }
+    pl::Result<size_t> read(std::span<std::byte> buf, pl::Deadline deadline, std::stop_token) override {
+        static constexpr std::string_view kLine = "READY\r\n";
+        if (!std::exchange(spoken_, true)) {
+            std::memcpy(buf.data(), kLine.data(), kLine.size());
+            return kLine.size();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(deadline.remaining_ms()));
+        return std::unexpected(pl::Error::make(pl::ErrorCode::Timeout, "Silent", "test", "read"));
+    }
+    pl::VoidResult drain(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult flush() override { return {}; }
+    pl::Result<size_t> available_bytes() const override { return size_t{0}; }
+
+private:
+    pl::DeviceIdentity identity_;
+    bool spoken_{false};
+};
+
+/* A pause that the hard cap cuts short does not show that the reply is complete. */
+void test_pause_cut_by_hard_cap() {
+    struct Case { uint32_t idle_gap_ms, hard_cap_ms; pl::ReplyTermination expected; };
+    for (const Case c : {Case{5000, 400, pl::ReplyTermination::HardCap}, Case{30, 5000, pl::ReplyTermination::IdleGap}}) {
+        OneLineDevice dev;
+        pl::DeviceSession session(dev, pl::ProfileSessionConfig{pl::LineEnding::CRLF, c.idle_gap_ms, c.hard_cap_ms});
+        auto r = session.send_command("@STATUS?", true, pl::Deadline::from_ms(10000));
+        CHECK(r.has_value() && r->reply == "READY");
+        CHECK(r->termination == c.expected);
+        CHECK(r->hit_hard_cap == (c.expected == pl::ReplyTermination::HardCap));
+    }
+}
+
 void test_silent_peer_liveness_and_first_byte_timeout() {
     pl::DiagnosticsBus diag;
     auto hub = pl::SimulationHub::create_default(4242);
@@ -721,7 +767,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.10.0";
+    mock.version = "0.11.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -1034,7 +1080,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.10.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.11.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);
@@ -1718,6 +1764,7 @@ int main() {
     test_conformance_kit_and_c_abi();
     test_audit_hardening_regressions();
     test_silent_peer_liveness_and_first_byte_timeout();
+    test_pause_cut_by_hard_cap();
     test_capability_gating_and_fidelity_defaults();
     test_c_abi_close_device_before_session_no_uaf();
     test_security_matcher_and_script_memory_cap();

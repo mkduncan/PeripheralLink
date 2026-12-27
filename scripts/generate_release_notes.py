@@ -108,7 +108,7 @@ def fetch_baseline_coverage(sdk_repo: str, prev_rel: dict, prev_sha: str) -> tup
     return float(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(1)
 
 
-def extract_added(changelog_text: str, target_ver_str: str) -> str:
+def extract_section(changelog_text: str, target_ver_str: str, heading: str) -> str:
     sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
     m_sec = sec_re.search(changelog_text)
     if not m_sec:
@@ -118,10 +118,10 @@ def extract_added(changelog_text: str, target_ver_str: str) -> str:
     start = m_sec.end()
     m_next = re.search(r"^## \[", changelog_text[start:], re.MULTILINE)
     section = changelog_text[start : start + m_next.start()] if m_next else changelog_text[start:]
-    m_add = re.search(r"^### Added\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
-    if not m_add or not m_add.group(1).strip():
+    found = re.search(rf"^### {heading}\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
+    if not found or not found.group(1).strip():
         return ""
-    return m_add.group(1).strip().encode("ascii", errors="replace").decode("ascii")
+    return found.group(1).strip().encode("ascii", errors="replace").decode("ascii")
 
 
 def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, tag_date_utc: str) -> str:
@@ -371,9 +371,11 @@ def run_self_test() -> int:
     cl_tag23 = "## [0.7.1] - 2026-12-23\n\n### Changed behaviour\n- Example change.\n"
     cb = extract_changed_behaviour(cl_tag22, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
     assert "Example change." in cb, cb
-    added = extract_added(cl_tag22, "0.7.1")
+    added = extract_section(cl_tag22, "0.7.1", "Added")
     assert "Windows Debug static libraries" in added, added
-    assert extract_added(cl_tag23, "0.7.1") == "", "Expected empty Added when section missing"
+    assert extract_section(cl_tag23, "0.7.1", "Added") == "", "Expected empty Added when section missing"
+    slower = extract_section(cl_tag23 + "\n### Slower than before\n- Example cost.\n\n### Fixed\n- Other.\n", "0.7.1", "Slower than before")
+    assert slower == "- Example cost.", f"Unexpected cost section: {slower!r}"
     try:
         extract_changed_behaviour(cl_tag23, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
         raise AssertionError("Expected mismatch when CHANGELOG date is next day 2026-12-23 vs tag 2026-12-22")
@@ -572,6 +574,9 @@ def main() -> int:
                 prev_sizes[suffix] = int(asset["size"])
         if aname.endswith(".jar") and aname.startswith("peripherallink-"):
             prev_sizes["java-jar"] = int(asset["size"])
+        for ending in ("win_amd64", "x86_64", "aarch64", "arm64"):
+            if aname.endswith(f"{ending}.whl"):
+                prev_sizes[f"python-{ending}"] = int(asset["size"])
 
     size_parts: list[str] = []
     size_deltas: list[tuple[str, int, int]] = []
@@ -611,6 +616,7 @@ def main() -> int:
     for label, pattern, key in (
         ("vcpkg-ports", "peripherallink-*-vcpkg-ports.tar.gz", "vcpkg-ports.tar.gz"),
         ("java-jar", "peripherallink-*.jar", "java-jar"),
+        *((f"python-{ending}", f"peripherallink-*{ending}.whl", f"python-{ending}") for ending in ("win_amd64", "x86_64", "aarch64", "arm64")),
     ):
         matches = sorted(glob.glob(str(dist_dir / pattern)))
         if len(matches) == 1:
@@ -676,8 +682,11 @@ def main() -> int:
         enforce_date=args.enforce_publish_date,
         tag_date_utc=tag_date_utc,
     )
-    added_text = extract_added(changelog_txt, target_ver_str)
-    added_block = f"### Added\n{added_text}\n\n" if added_text else ""
+    optional_blocks = "".join(
+        f"### {heading}\n{text}\n\n"
+        for heading in ("Slower than before", "Added")
+        if (text := extract_section(changelog_txt, target_ver_str, heading))
+    )
 
     cov_commit_desc = format_ci_commit_desc(sha, ci_sha, ci_event, short=True)
     ci_commit_desc = format_ci_commit_desc(sha, ci_sha, ci_event, short=False)
@@ -754,7 +763,7 @@ def main() -> int:
         "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, CMake config package, and device profiles/schemas.\n\n"
         "### Changed behaviour\n"
         f"{changed_beh}\n\n"
-        + added_block
+        + optional_blocks
         + "### Verified Release Gate & Sibling Pins\n"
         f"- **CI Run ({ci_commit_desc}):** {ci_url}\n"
         "### Pinned Sibling Repositories (`siblings.lock`)\n"

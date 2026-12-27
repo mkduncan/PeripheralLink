@@ -31,6 +31,9 @@ Verifies:
     A client that sends a request in pieces (TCP, POSIX PTY) or reads a long
     reply slowly (POSIX PTY) is served as long as each pause is shorter than
     `--timeout`.
+11. Reports a request after the last recorded exchange over TCP, UDP, and (POSIX)
+    PTY, with exit code `3`, whether it comes together with the last request or
+    after the last reply, and also with `--loop` (TCP, UDP).
 """
 from __future__ import annotations
 
@@ -47,6 +50,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from clock_limits import lasted_at_least
 
 
 def parse_ndjson_lines(raw: str, expected_count: int | None = None) -> list[dict]:
@@ -84,7 +89,7 @@ def write_verified_single_pair_recording(path: Path, tx: bytes, rx: bytes) -> No
         "target_uri": "tcp:127.0.0.1:9100",
         "profile_id": "custom-bulk-test",
         "sim_seed": 0,
-        "sdk_version": "0.10.0",
+        "sdk_version": "0.11.0",
     }
     e_tx = {
         "seq": 1,
@@ -490,7 +495,7 @@ def write_verified_pairs_recording(
         "target_uri": target_uri,
         "profile_id": profile_id,
         "sim_seed": 0,
-        "sdk_version": "0.10.0",
+        "sdk_version": "0.11.0",
     }
     body_lines = [json.dumps(hdr, separators=(",", ":"))]
     ph = hashlib.sha256()
@@ -900,7 +905,7 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
         for (request, _), reply in zip(FAULT_PAIRS, corrupted):
             t0 = time.monotonic()
             assert b"".join(c.ask(request, len(reply), wait_s=5.0)) == reply
-            assert time.monotonic() - t0 >= 0.28, transport
+            assert lasted_at_least(t0, time.monotonic(), 0.3), transport
 
     run(["--fault", "delayed_completion", "--fault", "byte_corruption", "--delay-ms", "300"], late,
         complete=True, served=3, shown=["delayed_completion", "byte_corruption"] * 3)
@@ -976,6 +981,92 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
     return len(checked)
 
 
+def check_what_a_closed_terminal_keeps() -> None:
+    """The README says when `serve --pty` cannot see a last request: macOS drops it if a port opened with O_NONBLOCK is closed."""
+    for flag, kept in ((0, True), (os.O_NONBLOCK, sys.platform != "darwin")):
+        master, slave = os.openpty()
+        _configure_raw_pty(slave)
+        got = []
+
+        def read_later() -> None:
+            time.sleep(0.2)
+            try:
+                got.append(os.read(master, 100))
+            except OSError:  # Linux reports a closed port so
+                got.append(b"")
+
+        port = os.open(os.ttyname(slave), os.O_RDWR | os.O_NOCTTY | flag)
+        os.close(slave)
+        reader = threading.Thread(target=read_later)
+        reader.start()
+        os.write(port, b"LAST\r\n")
+        os.close(port)
+        reader.join()
+        os.close(master)
+        assert got == [b"LAST\r\n" if kept else b""], (flag, got)
+
+
+def test_extra_request(cli_exe: str, tmp: Path, transport: str) -> None:
+    """A program that sends one command too many fails, also if it has every reply by then."""
+    rec = tmp / f"extra-{transport}.jsonl"
+    write_verified_pairs_recording(rec, FAULT_PAIRS)
+    *first, (last_request, last_reply) = FAULT_PAIRS
+    extra = b"ONE MORE\r\n"
+    took = 0.0  # from the last request until the extra one was sent
+
+    def ask_all(client: FaultClient, more: bytes, together: bool) -> None:
+        nonlocal took
+        for request, reply in first:
+            assert b"".join(client.ask(request, len(reply), wait_s=5.0)) == reply, transport
+        began = time.monotonic()
+        got = b"".join(client.ask(last_request + (more if together else b""), len(last_reply), wait_s=5.0))
+        assert got == last_reply, (transport, got)
+        if more and not together:
+            os.write(client.fd, more) if transport == "pty" else client.sock.send(more)
+        took = time.monotonic() - began
+        if transport == "pty":
+            import termios
+
+            termios.tcdrain(client.fd)  # see check_what_a_closed_terminal_keeps
+
+    def serve(more: bytes, *options: str, together: bool = False) -> tuple[int, dict]:
+        # After its last reply, the device listens for 150 ms over TCP and for a second over UDP.
+        for _ in range(10):
+            result = run_with_faults(cli_exe, rec, transport, list(options), lambda client: ask_all(client, more, together))
+            if together or took < 0.15:
+                return result
+        raise AssertionError(f"this machine is too slow: {took} s for one exchange")
+
+    def check_failed(result: tuple[int, dict], sent: bytes) -> None:
+        rc, err = result
+        assert rc == 3 and err["ok"] is False and err.get("extra_request") is True, (transport, sent, rc, err)
+        assert (err["mismatch_exchange"], err["mismatch_byte_offset"]) == (len(FAULT_PAIRS) + 1, 0), (transport, err)
+        assert (err["expected_hex"], err["actual_hex"]) == ("", sent.hex()), (transport, err)
+
+    check_failed(serve(extra), extra)
+    if transport == "udp":
+        # The last request once more: the client may not have got the reply.
+        rc, done = serve(last_request)
+        assert rc == 0 and done["ok"] is True and done["repeated_requests_answered"] == 1, (rc, done)
+    else:
+        check_failed(serve(extra, together=True), extra)
+        check_failed(serve(last_request), last_request)
+    # Not after a fault: the client may try again, or give up in its own way. A fault that was not shown changes nothing.
+    rc, done = serve(extra, "--fault", "delayed_completion", "--delay-ms", "10", "--max-activations", "1")
+    assert rc == 0 and len(done["fault_activations"]) == 1, (transport, rc, done)
+    check_failed(serve(extra, "--fault", "byte_corruption", "--probability-ppm", "0"), extra)
+
+    if transport != "pty":  # there, with --loop, it is the first request of the next client
+        with LoopServer(cli_exe, rec, transport, "--count", "2") as server:
+            for more in (extra, b""):
+                client = FaultClient(server.ready)
+                ask_all(client, more, together=transport == "tcp")
+                client.close()
+            rc, lines, summary = server.finish()
+            assert rc == 3 and summary["clients_complete"] == 1, (transport, rc, summary)
+            assert [(l["ok"], l.get("extra_request", False)) for l in lines] == [(False, True), (True, False)], (transport, lines)
+
+
 LOOP_CLIENTS = 20
 SHORT_CLIENTS = 300
 
@@ -983,13 +1074,15 @@ SHORT_CLIENTS = 300
 class LoopServer:
     """`pl-cli serve --loop` with the lines it prints: one for each client, then a summary."""
 
-    def __init__(self, cli_exe: str, rec: Path, transport: str, *options: str, timeout_ms: int = 5000) -> None:
+    def __init__(self, cli_exe: str, rec: Path, transport: str, *options: str, timeout_ms: int = 5000, env: dict | None = None) -> None:
         where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
         self.proc = subprocess.Popen(
             [cli_exe, "--json", "--timeout", str(timeout_ms), "serve", str(rec), *where, "--loop", *options],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         self.ready = self.next_line()
@@ -1036,6 +1129,86 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
 
+def build_late_reports(tmp: Path) -> Path:
+    library = tmp / "late_reports.so"
+    source = Path(__file__).resolve().parents[1] / "tests" / "late_reports.c"
+    subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", str(library), str(source), "-ldl"], check=True, timeout=60)
+    return library
+
+
+def ask_right_after_another(client: FaultClient, pairs: list[tuple[bytes, bytes]], said: bytes) -> tuple[bool, bytes, list[str]]:
+    """
+    Whether the client gets every reply at the first try, what it got, and how each wait ended. It may get replies to `said`,
+    which the one before has sent, ahead of its own: no device can know that a client leaves while it writes to it.
+    """
+    own, replies_to_said = b"".join(reply for _, reply in pairs), b""
+    for request, reply in pairs:
+        if not said.startswith(request):
+            break
+        said, replies_to_said = said[len(request):], replies_to_said + reply
+    got, ended = b"", []
+    for request, reply in pairs:
+        got += b"".join(client.ask(request, len(reply), wait_s=2.0))
+        ended.append(client.ended)
+    while not got.endswith(own) and (more := b"".join(client.ask(b"", 1, wait_s=2.0))):
+        got += more
+    return got.endswith(own) and got.removesuffix(own) in replies_to_said, got, ended
+
+
+def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
+    """With `--loop`, a client that opens the port in the moment in which another one has left gets its own replies at the first try."""
+    import termios
+
+    pairs = [(b"ID?\r\n", b"DEVICE\r\n"), (b"BYE\r\n", b"CLOSED\r\n")]
+    # What the one before sends before it leaves, without reading a reply. One that only opens the port is no client.
+    before = [b"", b"I", b"ID?\r", b"ID?\r\n", b"WHO?\r\n", b"ID?\r\nID?\r\n", b"ID?\r\nBYE\r\n"]
+    rec = tmp / "loop-right-after.jsonl"
+    write_verified_pairs_recording(rec, pairs)
+    wrong = []
+    for said in before:
+        for wait_s in (0.0, 0.0005, 0.02):  # the device has read it, or has even answered it, before the next one comes
+            with LoopServer(cli_exe, rec, "pty") as server:
+                for n in range(20):
+                    left = FaultClient(server.ready)
+                    if said:
+                        os.write(left.fd, said)
+                    time.sleep(wait_s)
+                    left.close()
+                    client = FaultClient(server.ready)
+                    # What waits there is not for this client. Linux can still be about to deliver a part of it; a look makes it do so.
+                    termios.tcflush(client.fd, termios.TCIFLUSH)
+                    select.select([client.fd], [], [], 0)
+                    termios.tcflush(client.fd, termios.TCIFLUSH)
+                    right, *what = ask_right_after_another(client, pairs, said)
+                    client.close()
+                    if not right:
+                        wrong.append((said, wait_s, n, *what))
+                        break
+    # The next one is there before the device has read anything, and says its first word before that, or a while later. The
+    # system reports each word when it is said, or later, as on a machine that has stopped the program in the middle of it.
+    late = {**os.environ, "LD_PRELOAD": str(build_late_reports(tmp)), "LATE_US": "60000"}
+    longest_s = 0.0
+    for env, speaks_after_s in ((None, 0.0), (None, 0.08), (None, 0.3), (late, 0.0), (late, 0.08)):
+        with LoopServer(cli_exe, rec, "pty", env=env) as server:
+            for said in before:
+                server.proc.send_signal(signal.SIGSTOP)
+                left = FaultClient(server.ready)
+                if said:
+                    os.write(left.fd, said)
+                left.close()
+                client = FaultClient(server.ready)
+                threading.Timer(0.02, server.proc.send_signal, [signal.SIGCONT]).start()
+                time.sleep(speaks_after_s)
+                began = time.monotonic()
+                got = [b"".join(client.ask(request, len(reply), wait_s=2.0)) for request, reply in pairs]
+                longest_s = max(longest_s, time.monotonic() - began if env and speaks_after_s == 0.0 else 0.0)
+                client.close()
+                if got != [reply for _, reply in pairs]:
+                    wrong.append((said, f"speaks after {speaks_after_s} s", "reported late" if env else "", got))
+    assert not wrong, wrong
+    assert longest_s > 0.05, f"the reports were not late: {longest_s} s"
+
+
 # A client that goes on for three times the limit, with pauses of a tenth of it.
 SLOW_TIMEOUT_MS, SLOW_GAP_S, SLOW_PIECES = 1500, 0.15, 32
 
@@ -1056,10 +1229,10 @@ def test_late_replies_and_the_limit(cli_exe: str, tmp: Path, transport: str) -> 
             client = FaultClient(server.ready)
             began = time.monotonic()
             got = b"".join(client.ask(question, len(wanted), wait_s=3.0))
-            took = time.monotonic() - began
+            ended = time.monotonic()
             client.close()
             rc, lines, _ = server.finish()
-        assert got == wanted and took >= delay_ms * times / 1000 - 0.05, (case, got, took, client.ended, rc, lines)
+        assert got == wanted and lasted_at_least(began, ended, delay_ms * times / 1000), (case, got, ended - began, client.ended, rc, lines)
         assert rc == 0 and lines[0]["complete"] is True and len(lines[0]["fault_activations"]) == times, (case, rc, lines)
 
     where = ["--pty"] if transport == "pty" else [f"--{transport}", "127.0.0.1:0"]
@@ -1100,7 +1273,7 @@ def test_request_in_pieces(cli_exe: str, tmp: Path, transport: str) -> None:
         for n in range(pieces - 1):
             send(steady, request[n * size:(n + 1) * size])
             time.sleep(gap_s)
-        assert time.monotonic() - began >= 3 * timeout_ms / 1000
+        assert lasted_at_least(began, time.monotonic(), 3 * timeout_ms / 1000)
         ask_all(steady, request[(pieces - 1) * size:])
         steady.close()
         quick = FaultClient(server.ready)
@@ -1169,7 +1342,7 @@ def test_terminal_reply_read_slowly(cli_exe: str, tmp: Path) -> None:
             got += piece
             time.sleep(SLOW_GAP_S)
         assert bytes(got) == long_reply, (len(got), len(long_reply))
-        assert time.monotonic() - began >= 3 * SLOW_TIMEOUT_MS / 1000
+        assert lasted_at_least(began, time.monotonic(), 3 * SLOW_TIMEOUT_MS / 1000)
         assert b"".join(slow.ask(b"BYE", 2, wait_s=5.0)) == b"ok"
         slow.close()
         rc, lines, summary = server.finish()
@@ -1198,6 +1371,9 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
                 assert got == reply, (transport, idx + 1, got, reply)
         finally:
             client.close()
+
+    # Over UDP nothing tells that a client has left, and on macOS nothing that a terminal's port was closed in between.
+    tries_after_another = 10 if transport == "udp" or (transport == "pty" and sys.platform == "darwin") else 1
 
     # One client after another, without a pause between them. Nobody reads what the server prints meanwhile, and
     # twenty results are more than a pipe holds on Windows: the device must go on answering all the same.
@@ -1236,8 +1412,8 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         wrong.close()
         assert failed["ok"] is False and failed["client"] == 1 and failed["mismatch_exchange"] == 2, (transport, failed)
         session(server, count=1)
-        # Over UDP nothing tells that a client has left: it gives way once it has been quiet for a second.
-        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=10)
+        # Over UDP a client gives way once it has been quiet for a second.
+        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=tries_after_another)
         rc, lines, summary = server.finish()
         assert rc == 3 and summary["ok"] is False, (transport, rc, summary)
         assert [(l["client"], l["ok"]) for l in lines] == [(2, False), (3, True)], (transport, lines)
@@ -1251,7 +1427,7 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
         assert unlucky.ask(pairs[0][0], 1, wait_s=5.0 if transport == "tcp" else 0.3) == [], transport
         assert unlucky.lost is (transport == "tcp"), transport
         unlucky.close()
-        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=10)
+        session(server, first_wait_s=0.3 if transport == "udp" else 5.0, tries=tries_after_another)
         rc, lines, summary = server.finish()
         assert rc == 0 and summary["faults_shown"] == 1, (transport, rc, summary)
         assert [(l["client"], l["complete"], len(l["fault_activations"])) for l in lines] == [(1, False, 1), (2, True, 0)], (transport, lines)
@@ -1386,6 +1562,39 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             assert rc == 3 and [(l["client"], l["ok"]) for l in lines] == [(2, True)], (rc, lines, summary)
 
 
+def test_until_stdin_ends(cli_exe: str, tmp: Path, transport: str) -> None:
+    """The device ends with the test that has started it, however that one ends."""
+    request, reply = b"ID?\r\n", b"LOOP-DEVICE\r\n"
+    rec = tmp / f"stdin-{transport}.jsonl"
+    write_verified_pairs_recording(rec, [(request, reply), (b"NEXT\r\n", b"DONE\r\n")])
+
+    with LoopServer(cli_exe, rec, transport, "--until-stdin-ends") as server:
+        server.proc.stdin.write("only the end of it counts\n")
+        server.proc.stdin.flush()
+        time.sleep(0.3)
+        assert server.proc.poll() is None
+        rc, lines, summary = server.finish()  # closes it
+        assert rc == 0 and lines == [] and summary["clients"] == 0, (rc, lines, summary)
+
+    with LoopServer(cli_exe, rec, transport, "--until-stdin-ends") as server:
+        client = FaultClient(server.ready)
+        assert b"".join(client.ask(request, len(reply), wait_s=5.0)) == reply
+        rc, lines, summary = server.finish()
+        client.close()
+        assert rc == 3 and [l["mismatch_exchange"] for l in lines] == [2], (rc, lines, summary)
+        assert "stopped" in lines[0]["error"] and lines[0]["actual_hex"] == "", lines
+
+    with LoopServer(cli_exe, rec, transport) as server:  # a device in the background has no input
+        server.proc.stdin.close()
+        time.sleep(0.3)
+        assert server.proc.poll() is None
+        server.proc.stdin = None
+
+    r = subprocess.run([cli_exe, "--json", "serve", str(rec), "--tcp", "127.0.0.1:0", "--until-stdin-ends"],
+                       stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10)
+    assert r.returncode == 2 and "--loop" in parse_ndjson_lines(r.stdout, expected_count=1)[0]["error"], (r.returncode, r.stdout)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_serve.py <path-to-pl-cli>", file=sys.stderr)
@@ -1419,17 +1628,23 @@ def main() -> int:
         test_udp_boundaries_and_second_sender(cli_exe, tmp)
         test_udp_boundary_mismatch(cli_exe, tmp)
         test_udp_arg_and_tamper_guards(cli_exe, nonsim_udp_rec, tmp)
+        if os.name == "posix":
+            check_what_a_closed_terminal_keeps()
         fault_transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:
+            test_extra_request(cli_exe, tmp, transport)
             test_serve_loop(cli_exe, tmp, transport)
             test_late_replies_and_the_limit(cli_exe, tmp, transport)
+            test_until_stdin_ends(cli_exe, tmp, transport)
             if transport != "udp":
                 test_request_in_pieces(cli_exe, tmp, transport)
         faults_ok += f" loop_clients={LOOP_CLIENTS} loop_transports={','.join(fault_transports)}"
         if os.name == "posix":
             test_terminal_clients_at_once(cli_exe, tmp)
             test_terminal_reply_read_slowly(cli_exe, tmp)
+            if sys.platform == "linux":
+                test_terminal_client_right_after_another(cli_exe, tmp)
             test_pty_happy_and_slow_final_reply(cli_exe, rec_path, pairs, final_delay_s=0.0)
             test_pty_happy_and_slow_final_reply(cli_exe, nonsim_rec, nonsim_pairs, final_delay_s=2.1)
             test_pty_stalled_client_timeout(cli_exe, tmp)

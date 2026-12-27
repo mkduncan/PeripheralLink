@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.10.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.11.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
 option(PL_BUILD_GUI           "Build PeripheralLink Studio GUI (Windows)" OFF)
 option(PL_BUILD_JAVA          "Build Java 8+ JNI binding" OFF)
+option(PL_BUILD_PYTHON        "Build the shared library of the C interface for the Python package" OFF)
 option(PL_BUILD_MCP           "Build MCP virtual-lab server" OFF)
 option(PL_BUILD_FUZZ          "Build Clang libFuzzer targets" OFF)
 option(PL_ENABLE_SERIAL       "Enable serial transport provider" ON)
@@ -28,7 +29,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(PL_BUILD_JAVA)
+if(PL_BUILD_JAVA OR PL_BUILD_PYTHON)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -275,6 +276,8 @@ if(PL_BUILD_TESTS)
         add_test(NAME schema_validation
                  COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/validate_schemas.py"
                          --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME clock_limits_self_test
+                 COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/clock_limits.py" --self-test)
         if(PL_BUILD_CLI)
             add_test(NAME cli_active_probe
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_probe.py"
@@ -344,6 +347,25 @@ if(PL_BUILD_JAVA)
         endif()
         if(PL_STATIC_RUNTIME AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
             target_link_options(peripherallink_jni PRIVATE -static-libgcc -static-libstdc++)
+        endif()
+    endif()
+endif()
+
+if(PL_BUILD_PYTHON)
+    # scripts/build_python_wheel.py puts it into the wheel. It exports the C interface and nothing else.
+    add_library(peripherallink_c SHARED src/core/c_api.cpp)
+    target_link_libraries(peripherallink_c PRIVATE peripherallink)
+    target_compile_definitions(peripherallink_c PRIVATE PL_BUILD_SHARED)
+    pl_apply_flags(peripherallink_c)
+    if(WIN32)
+        target_compile_definitions(peripherallink_c PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    elseif(APPLE)
+        target_link_options(peripherallink_c PRIVATE "LINKER:-exported_symbol,_pl_*")
+    else()
+        target_link_options(peripherallink_c PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/peripherallink_c.map" "LINKER:--no-undefined")
+        set_target_properties(peripherallink_c PROPERTIES LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/peripherallink_c.map")
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_link_options(peripherallink_c PRIVATE -static-libgcc -static-libstdc++)
         endif()
     endif()
 endif()

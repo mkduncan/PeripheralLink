@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""
+Test the wheel of the Python package as a user gets it: outside any checkout, installed into a fresh virtual environment
+with the commands of the README, and without a package index.
+
+1. The README's Python example, taken out of the file and run as printed, talks to the simulated printer and to a TCP device.
+2. In that environment (this file again, with --inside): every byte arrives unchanged; strings and bytes are kept apart;
+   errors carry the SDK's codes, all of them; every call ends in time; devices are listed; a plugin is loaded (--plugin).
+3. A recorded device takes the place of a real one over every transport: a right program passes, and a wrong one fails with
+   the exchange named. The README's test does the same with pytest, and leaves no process behind when it is interrupted.
+4. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
+   device each, leak neither memory nor handles. A planted leak of either kind is noticed.
+
+Usage: test_python_package.py --wheel <file or folder> [--plugin <library>] [--heavy]
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from unittest import mock
+
+PRINTER = "sim-tcp:192.0.2.10:9100"
+OPENS = 10_000
+# What the process may grow by in 10,000 opens: less than 200 bytes each. One lost object of a device is more.
+MOST_GROWTH = 2_000_000
+
+
+# ---------------------------------------------------------------- inside the virtual environment
+
+class TcpDevice:
+    """Serves one client after another: `serve(connection)` for each."""
+
+    def __init__(self, serve) -> None:
+        self.server = socket.create_server(("127.0.0.1", 0), backlog=16)
+        self.uri = f"tcp:127.0.0.1:{self.server.getsockname()[1]}"
+        self.received = b""
+        self._serve = serve
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            with connection:
+                try:
+                    self._serve(connection)
+                except OSError:
+                    pass
+
+    def echo(self, connection: socket.socket) -> None:
+        while data := connection.recv(65536):
+            self.received += data
+            connection.sendall(data)
+
+    def __enter__(self) -> TcpDevice:
+        return self
+
+    def __exit__(self, *_exception: object) -> None:
+        self.server.close()
+
+
+def echo_device() -> TcpDevice:
+    device = TcpDevice(lambda connection: device.echo(connection))
+    return device
+
+
+def read_exactly(device, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        data += device.read(size - len(data))
+    return data
+
+
+def check_talks(pl) -> None:
+    with pl.open(PRINTER) as printer:
+        printer.write(b"@ID?\r\n")
+        reply = printer.read()
+        assert isinstance(reply, bytes) and reply.endswith(b"\r\n") and len(reply) > 4, reply
+    every_byte = bytes(range(256)) * 8
+    with echo_device() as echo, pl.open(echo.uri) as device:
+        for data in (every_byte, bytearray(every_byte), memoryview(every_byte)):
+            device.write(data)
+            assert read_exactly(device, len(every_byte)) == every_byte
+        device.write(b"abc")
+        assert device.read(1) == b"a" and read_exactly(device, 2) == b"bc", "a short read lost what was left"
+
+
+def expect_error(pl, code, action) -> None:
+    try:
+        result = action()
+    except pl.Error as error:
+        assert error.code == code and isinstance(error.code, pl.ErrorCode) and code.name in str(error), repr(error)
+        return
+    raise AssertionError(f"no {code!r}, but {result!r}")
+
+
+def expect(kind: type[Exception], action) -> None:
+    try:
+        result = action()
+    except kind as error:
+        assert type(error) is kind, repr(error)
+        return
+    raise AssertionError(f"no {kind.__name__}, but {result!r}")
+
+
+def check_errors(pl) -> None:
+    code = pl.ErrorCode
+    expect_error(pl, code.INVALID_ARG, lambda: pl.open("tcp:"))
+    unused = socket.create_server(("127.0.0.1", 0))
+    port = unused.getsockname()[1]
+    unused.close()
+    try:
+        pl.open(f"tcp:127.0.0.1:{port}")
+        raise AssertionError("nobody listens there")
+    except pl.Error as error:
+        assert error.code in (code.DISCONNECTED, code.IO, code.TIMEOUT) and str(port) in str(error), repr(error)
+    expect_error(pl, code.NOT_FOUND, lambda: pl.load_plugin("no-such-plugin"))
+
+    with TcpDevice(lambda connection: connection.recv(1)) as silent:
+        device = pl.open(silent.uri)
+        for timeout in (0, 0.3):  # 0 is no wait; for the library alone it means 5 seconds
+            began = time.monotonic()
+            expect_error(pl, code.TIMEOUT, lambda: device.read(timeout=timeout))
+            took = time.monotonic() - began
+            assert timeout - 0.016 <= took < timeout + 2, (timeout, took)
+        device.close()
+        device.close()  # twice does no harm
+        expect_error(pl, code.NOT_OPEN, device.read)
+        expect_error(pl, code.NOT_OPEN, lambda: device.write(b"x"))
+    with TcpDevice(lambda connection: None) as leaves, pl.open(leaves.uri) as device:
+        expect_error(pl, code.DISCONNECTED, device.read)
+    assert pl.Error(-12345, "a plugin's own").code == -12345
+
+
+def check_a_timeout_covers_the_whole_call(pl) -> None:
+    """Also if every try gets something done, or if the provider reports success and has done nothing."""
+    def read_slowly(connection: socket.socket) -> None:
+        while connection.recv(1 << 16):
+            time.sleep(0.002)
+
+    def times_out(action, timeout: float) -> str:
+        began = time.monotonic()
+        try:
+            action()
+        except pl.Error as error:
+            took = time.monotonic() - began
+            assert error.code == pl.ErrorCode.TIMEOUT and timeout - 0.016 <= took < timeout + 2, (repr(error), timeout, took)
+            return str(error)
+        return ""
+
+    with TcpDevice(read_slowly) as reader, pl.open(reader.uri) as device:
+        data = bytes(64 << 20)  # which this reader needs two seconds for
+        # Windows can take one such write as a whole, and then the next one has to wait.
+        message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.2), 0.2) for _ in range(5))), "")
+        written = re.search(rf"after (\d+) of {len(data)} bytes", message)
+        assert written and int(written[1]) < len(data), message or "each write went on until all was written"
+
+        calls = []
+
+        def nothing_done(*_arguments: object) -> int:
+            calls.append(time.monotonic())
+            assert calls[-1] - calls[0] < 5, "it goes on for ever"
+            return 0
+
+        def one_byte_done(_handle, _data, _length, count, _milliseconds) -> int:
+            count._obj.value = 1
+            return nothing_done()
+
+        with mock.patch.object(pl._lib, "pl_stream_write", one_byte_done):
+            message = times_out(lambda: device.write(bytes(1 << 20), timeout=0.2), 0.2)
+        assert re.search(rf"after [1-9]\d* of {1 << 20} bytes", message), message or "it wrote until all was written"
+
+        for function, action in (("pl_stream_write", lambda timeout: device.write(b"abc", timeout)), ("pl_stream_read", lambda timeout: device.read(3, timeout))):
+            for timeout in (0, 0.2):
+                calls.clear()
+                with mock.patch.object(pl._lib, function, nothing_done):
+                    message = times_out(lambda: action(timeout), timeout)
+                assert calls and message, (function, timeout, len(calls))
+                assert function != "pl_stream_write" or "after 0 of 3 bytes" in message, message
+
+
+def check_strings_and_bytes_are_kept_apart(pl) -> None:
+    with echo_device() as echo, pl.open(echo.uri) as device:
+        for wrong in ("text", 5, None, ["a"]):
+            expect(TypeError, lambda: device.write(wrong))
+        device.write(b"")
+        expect(ValueError, lambda: device.read(0))
+        for wrong_time in (-1, 301, float("nan")):
+            expect(ValueError, lambda: device.read(timeout=wrong_time))
+        device.write(b"only this")
+        assert read_exactly(device, 9) == b"only this" and echo.received == b"only this", echo.received
+    for action in (pl.open, pl.load_plugin):
+        expect(TypeError, lambda: action(b"tcp:127.0.0.1:1"))
+        expect(ValueError, lambda: action("tcp:127.0.0.1:1\0"))
+
+
+def check_lists_devices(pl) -> None:
+    found = pl.discover()
+    assert isinstance(found, list) and all(isinstance(entry, dict) for entry in found), found
+    # The devices of the machine that runs this test are left alone.
+    simulated = [f"{binding['scheme']}:{binding['locator']}" for entry in found for binding in entry["bindings"]
+                 if binding["is_virtual"] and "stream" in binding["capabilities"]]
+    assert PRINTER in simulated, found
+    for address in simulated:
+        pl.open(address).close()
+
+
+def check_all_codes(pl, codes: str) -> None:
+    ours = {code.name: int(code) for code in pl.ErrorCode}
+    theirs = {name: int(value) for name, value in (pair.split("=") for pair in codes.split(","))}
+    assert ours == theirs, f"the package and the SDK differ in {sorted(set(ours.items()) ^ set(theirs.items()))}"
+
+
+def check_plugin(pl, plugin: str) -> None:
+    uri = "rfc2217:127.0.0.1:1@9600,8N1,none"
+    before, after = "", ""
+    try:
+        pl.open(uri)
+    except pl.Error as error:
+        before = str(error)
+    pl.load_plugin(plugin)
+    try:
+        pl.open(uri, timeout=2)
+    except pl.Error as error:
+        after = str(error)
+    assert "scheme" in before.lower() and after and "scheme" not in after.lower(), (before, after)
+
+
+def check_long_reply(pl) -> None:
+    block = random.Random(1).randbytes(1024 * 1024)
+
+    def send_all(connection: socket.socket) -> None:
+        connection.recv(4)
+        connection.sendall(block)
+        connection.recv(1)
+
+    with TcpDevice(send_all) as device_side, pl.open(device_side.uri) as device:
+        device.write(b"ALL?")
+        assert hashlib.sha256(read_exactly(device, len(block))).digest() == hashlib.sha256(block).digest()
+
+
+def handles() -> int:
+    if sys.platform == "win32":
+        count = ctypes.c_uint32()
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        assert kernel32.GetProcessHandleCount(ctypes.c_void_p(kernel32.GetCurrentProcess()), ctypes.byref(count))
+        return count.value
+    return len(os.listdir("/proc/self/fd" if sys.platform == "linux" else "/dev/fd"))
+
+
+def memory() -> int:
+    """The bytes that belong to this process alone, as far as the system tells."""
+    if sys.platform == "win32":
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32), *((f"size{n}", ctypes.c_size_t) for n in range(8)), ("private", ctypes.c_size_t)]
+        counters = Counters(cb=ctypes.sizeof(Counters))
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        assert kernel32.K32GetProcessMemoryInfo(ctypes.c_void_p(kernel32.GetCurrentProcess()), ctypes.byref(counters), counters.cb)
+        return counters.private
+    if sys.platform == "linux":
+        return int(re.search(r"RssAnon:\s+(\d+) kB", Path("/proc/self/status").read_text()).group(1)) * 1024
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())], text=True)) * 1024
+
+
+def growth(action, times: int) -> tuple[int, int]:
+    for _ in range(1000):
+        action()  # caches fill, and the system's allocator takes what it keeps
+    before = memory(), handles()
+    for _ in range(times):
+        action()
+    return memory() - before[0], handles() - before[1]
+
+
+def reset_after_the_client(connection: socket.socket) -> None:
+    connection.recv(1)
+    # Without a reset, 10,000 connections would use up the ports of the machine for some minutes.
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+
+
+def check_nothing_leaks(pl) -> None:
+    kept = []
+    lost_memory, lost_handles = growth(lambda: kept.append(bytearray(500)), OPENS)
+    assert lost_memory > MOST_GROWTH, f"500 bytes lost {OPENS} times are not noticed: {lost_memory}"
+    with TcpDevice(reset_after_the_client) as device_side:
+        with TcpDevice(lambda connection: connection.recv(1)) as waiting:
+            open_ones = []
+            before = handles()
+            for _ in range(5):
+                open_ones.append(pl.open(waiting.uri))
+            assert handles() - before >= 5, "five open devices are not noticed"
+            for device in open_ones:
+                device.close()
+        for uri in (PRINTER, device_side.uri):
+            lost_memory, lost_handles = growth(lambda: pl.open(uri).close(), OPENS)
+            print(f"  {uri}: {OPENS} opens and closes, memory {lost_memory:+} bytes, handles {lost_handles:+}", flush=True)
+            assert lost_memory < MOST_GROWTH and lost_handles <= 3, (uri, lost_memory, lost_handles)
+
+
+def inside(args: argparse.Namespace) -> None:
+    import peripherallink as pl
+
+    assert Path(pl.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), f"not the installed package: {pl.__file__}"
+    from importlib.metadata import version
+    assert pl.sdk_version() == version("peripherallink"), (pl.sdk_version(), version("peripherallink"))
+    checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
+    if args.plugin:
+        checks.append(lambda pl: check_plugin(pl, args.plugin))
+    checks.append(check_recorded_devices)
+    if args.heavy:
+        checks += [check_long_reply, check_nothing_leaks]
+    for check in checks:
+        check(pl)
+
+
+def check_recorded_devices(pl) -> None:
+    import peripherallink.testing
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_cli_serve import write_verified_pairs_recording
+
+    pairs = [(b"ID?\r\n", b"A DEVICE\r\n"), (b"WEIGH\r\n", b"12.5 kg\r\n"), (b"BYE\r\n", b"OK\r\n")]
+    write_verified_pairs_recording(Path("device.jsonl"), pairs)
+    replies = dict(pairs)
+    identify, weigh, bye = replies
+
+    def reply_to(request: bytes) -> bytes | None:
+        return next((reply for known, reply in replies.items() if request.startswith(known)), None)
+
+    def program(transport: str, device, requests: list[bytes]) -> None:
+        """Sends the requests, and waits for the reply to each that begins like one in the recording."""
+        if transport == "terminal":
+            with pl.open(device.uri) as port:
+                for request in requests:
+                    port.write(request)
+                    got, reply = b"", reply_to(request) or b""
+                    while len(got) < len(reply):
+                        got += port.read()
+                    assert got == reply
+                time.sleep(0.5)  # macOS drops what the device has not read yet when the port is closed
+            return
+        host, port = device.address.split(":")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM) as connection:
+            connection.settimeout(10)
+            connection.connect((host, int(port)))
+            for request in requests:
+                connection.send(request)
+                if reply := reply_to(request):
+                    assert connection.recv(100) == reply
+
+    def failure(transport: str, requests: list[bytes], fault: str | None = None) -> str | None:
+        try:
+            with peripherallink.testing.serve("device.jsonl", transport=transport, fault=fault) as device:
+                if requests:
+                    program(transport, device, requests)
+        except AssertionError as error:
+            return str(error)
+        return None
+
+    transports = ["tcp", "udp", *(["terminal"] if os.name == "posix" else [])]
+    for transport in transports:
+        # Over TCP the device listens for only 150 ms after its last reply.
+        one_too_many = [bye, b"MORE\r\n"] if transport == "udp" else [bye + b"MORE\r\n"]
+        for requests, expected in (
+            ([identify, weigh, bye], None),
+            ([identify, b"WHO?\r\n"], "exchange 2: the program has sent b'WHO?\\r\\n' instead of b'WEIGH\\r\\n'"),
+            ([identify, weigh], "exchange 3: the program has sent nothing instead of b'BYE\\r\\n'"),
+            ([], "exchange 1: the program has not sent anything"),
+            ([identify, weigh, *one_too_many], "exchange 4 is not in the recording: the program has sent b'MORE\\r\\n'"),
+        ):
+            got = failure(transport, requests)
+            assert got == expected, (transport, requests, got)
+        # A program that gives up after a fault is no failure, and one that never meets the fault is.
+        with peripherallink.testing.serve("device.jsonl", transport=transport, fault="accept_never_reply") as device:
+            replies.clear()  # it does not wait for one
+            program(transport, device, [identify])
+            time.sleep(0.5)
+        replies.update(pairs)
+        assert failure(transport, [], "accept_never_reply") == "exchange 1: the program has not sent anything"
+
+    # The test's own failure stays the one that is reported, unless the program has sent something wrong before it.
+    for requests, expected in (([identify], ZeroDivisionError), ([b"WHO?\r\n"], AssertionError)):
+        try:
+            with peripherallink.testing.serve("device.jsonl") as device:
+                program("tcp", device, requests)
+                raise ZeroDivisionError
+        except (ZeroDivisionError, AssertionError) as error:
+            assert type(error) is expected, repr(error)
+            assert expected is ZeroDivisionError or isinstance(error.__cause__, ZeroDivisionError), repr(error.__cause__)
+        else:
+            raise AssertionError("the test's own failure is lost")
+    for recording, options in (("missing.jsonl", {}), ("device.jsonl", {"transport": "usb"}), ("device.jsonl", {"fault": "no_such_fault"})):
+        try:
+            with peripherallink.testing.serve(recording, **options):
+                raise AssertionError(f"served {recording} {options}")
+        except ValueError:
+            pass
+
+
+# ---------------------------------------------------------------- outside
+
+def readme_block(readme: str, marker: str) -> str:
+    found = re.findall(rf"<!-- {re.escape(marker)} -->\s*```\w*\n(.*?)```", readme, re.DOTALL)
+    assert len(found) == 1, f"README.md has {len(found)} blocks {marker}"
+    return found[0]
+
+
+def shell(readme: str, marker: str) -> list[str]:
+    """The README's commands for this system."""
+    if os.name == "nt":
+        return ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'\n" + readme_block(readme, f"{marker}-powershell")]
+    return ["bash", "-euc", readme_block(readme, f"{marker}-bash")]
+
+
+def sdk_codes(repo_root: Path) -> str:
+    """The codes of the C interface, and those that only the C++ interface names."""
+    codes = dict(re.findall(r"PL_ERR_(\w+)\s*=\s*(-\d+)", (repo_root / "include/pl/extension_abi.h").read_text(encoding="utf-8")))
+    cpp = (repo_root / "include/pl/error.hpp").read_text(encoding="utf-8")
+    for name, value in re.findall(r"^\s+(\w+)\s*=\s*(-\d+)", cpp, re.MULTILINE):
+        codes[re.search(rf'case ErrorCode::{name}:\s*return "(\w+)"', cpp).group(1)] = value
+    assert len(codes) > 20 and "DELIVERY_INDETERMINATE" in codes, codes
+    return ",".join(f"{name}={value}" for name, value in codes.items())
+
+
+def run(command: list[str], folder: Path, environment: dict[str, str]) -> str:
+    result = subprocess.run(command, cwd=folder, env=environment, text=True, capture_output=True, timeout=900)
+    assert result.returncode == 0, f"{command[:3]} ended with {result.returncode}:\n{result.stdout}\n{result.stderr}"
+    return result.stdout
+
+
+# A test that is interrupted while its device waits. What pl-cli inherits of the output stays open as long as it lives.
+INTERRUPTED_TEST = """\
+import sys, time
+import peripherallink.testing
+
+def test_waits():
+    with peripherallink.testing.serve("printer.jsonl"):
+        print("WAITS", file=sys.__stderr__, flush=True)
+        time.sleep(60)
+"""
+LEFT_BEHIND = """\
+import subprocess, time
+from peripherallink.testing import _PL_CLI
+device = subprocess.Popen([_PL_CLI, "serve", "printer.jsonl", "--tcp", "127.0.0.1:0", "--loop"], stdout=subprocess.DEVNULL)
+print("WAITS", device.pid, flush=True)
+time.sleep(60)
+"""
+
+
+def ends_with_everything(command: list[str], folder: Path, environment: dict[str, str], stop, wait_s: float) -> tuple[bool, str]:
+    """Starts the command, stops it when it says WAITS, and tells whether every process that has its output then ends."""
+    process = subprocess.Popen(command, cwd=folder, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    printed = ""
+    while "WAITS" not in printed:
+        line = process.stdout.readline()
+        assert line, f"{command} ended too early: {printed}"
+        printed += line
+    stop(process)
+    try:
+        process.communicate(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        return False, printed
+    return True, printed
+
+
+def check_nothing_is_left(python: Path, folder: Path, environment: dict[str, str]) -> None:
+    (folder / "interrupted.py").write_text(INTERRUPTED_TEST, encoding="utf-8")
+    (folder / "left_behind.py").write_text(LEFT_BEHIND, encoding="utf-8")
+    press_ctrl_c = lambda process: process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+    for stop in (press_ctrl_c, subprocess.Popen.kill):
+        ended, printed = ends_with_everything([str(python), "-m", "pytest", "-s", "interrupted.py"], folder, environment, stop, 15)
+        assert ended, f"a process is left: {printed}"
+    ended, printed = ends_with_everything([str(python), "left_behind.py"], folder, environment, subprocess.Popen.kill, 2)
+    os.kill(int(re.search(r"WAITS (\d+)", printed).group(1)), signal.SIGTERM)
+    assert not ended, "a device that was left behind on purpose is not noticed"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wheel", type=Path)
+    ap.add_argument("--plugin", default="")
+    ap.add_argument("--heavy", action="store_true")
+    ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--codes", default="", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if args.inside:
+        inside(args)
+        return 0
+
+    repo_root = Path(__file__).resolve().parent.parent
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    wheels = sorted(args.wheel.glob("peripherallink-*.whl")) if args.wheel.is_dir() else [args.wheel]
+    assert len(wheels) == 1, f"expected one wheel, got {wheels}"
+    # pip gets no index, so the wheel has to be enough.
+    environment = {**os.environ, "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    environment.pop("PYTHONPATH", None)
+    with tempfile.TemporaryDirectory(prefix="pl_wheel_") as td:
+        folder = Path(td)
+        shutil.copy(wheels[0], folder)
+        (folder / "example.py").write_text(readme_block(readme, "pl-example:python"), encoding="utf-8")
+        printed = run(shell(readme, "pl-example:python"), folder, environment)
+        python = folder / "pl-venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        assert "PL-REF-LP1" in printed.splitlines()[-1], f"the README's example printed {printed!r}"
+
+        def answer(connection: socket.socket) -> None:
+            assert connection.recv(100) == b"@ID?\r\n"
+            connection.sendall(b"A DEVICE OF MY OWN\r\n")
+            connection.recv(1)
+
+        with TcpDevice(answer) as device:
+            printed = run([str(python), "example.py", device.uri], folder, environment)
+        assert printed.strip() == "A DEVICE OF MY OWN", printed
+
+        command = [str(python), "-I", str(Path(__file__).resolve()), "--inside", "--codes", sdk_codes(repo_root)]
+        if args.plugin:
+            command += ["--plugin", str(Path(args.plugin).resolve())]
+        if args.heavy:
+            command.append("--heavy")
+        print(run(command, folder, environment), end="")
+
+        # The README's test of the program above. pytest comes from the package index.
+        environment.pop("PIP_NO_INDEX")
+        (folder / "test_example.py").write_text(readme_block(readme, "pl-example:python-test"), encoding="utf-8")
+        printed = run(shell(readme, "pl-example:python-test"), folder, environment)
+        assert "1 passed" in printed, printed
+        example = folder / "example.py"
+        example.write_text(example.read_text(encoding="utf-8").replace("@ID?", "@WHO?"), encoding="utf-8")
+        wrong = subprocess.run([str(python), "-m", "pytest"], cwd=folder, env=environment, text=True, capture_output=True, timeout=120)
+        assert wrong.returncode == 1 and "exchange 1: the program has sent b'@WHO?" in wrong.stdout, wrong
+        check_nothing_is_left(python, folder, environment)
+        version = run([str(python), "--version"], folder, environment).strip()
+    print(f"PYTHON_PACKAGE_OK {wheels[0].name} python={version.split()[-1]} plugin={'loaded' if args.plugin else 'none'} heavy={str(args.heavy).lower()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

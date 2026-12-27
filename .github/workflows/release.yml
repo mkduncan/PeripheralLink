@@ -271,7 +271,7 @@ jobs:
             -DPython3_EXECUTABLE="$PYBIN" \
             ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
             ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"} \
-            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
           cmake --build build-sdk --parallel 4
           if [ "$PLANT_FAULT_DISABLE" != "true" ]; then
             ctest --test-dir build-sdk --output-on-failure
@@ -339,6 +339,9 @@ jobs:
           PY
           SAFE_TAG="${TAG//\//-}"
           tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
+          C_LIB="build-sdk/libperipherallink_c.so"
+          if [ "$(uname -s)" = "Darwin" ]; then C_LIB="build-sdk/libperipherallink_c.dylib"; fi
+          python3 PeripheralLink/scripts/build_python_wheel.py --library "$C_LIB" --cli build-sdk/pl-cli --platform "$PLAT" --out-dir out
 
           # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
           PLUGIN_STAGE="$PWD/plugin-stage"
@@ -405,6 +408,7 @@ jobs:
               --repo-root PeripheralLink \
               --self-test-missing-native
             rm -f "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar"
+            python3 PeripheralLink/scripts/test_python_package.py --wheel out --plugin "$PLUGIN_STAGE/lib/pl_provider_rfc2217.dylib" --heavy
           fi
       - name: Build, Test, Install & Archive (Windows)
         if: runner.os == 'Windows'
@@ -455,7 +459,7 @@ jobs:
             -DCMAKE_INSTALL_LIBDIR=lib `
             "-DCMAKE_PREFIX_PATH=$stage" `
             -DPL_STATIC_RUNTIME=ON `
-            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
           cmake --build build-sdk-mt --parallel 4
           if ($env:PLANT_FAULT_DISABLE -ne 'true') {
             ctest --test-dir build-sdk-mt --output-on-failure
@@ -617,6 +621,7 @@ jobs:
           $safeTag = $env:TAG -replace '/', '-'
           $fullZip = "out/peripherallink-$safeTag-$($env:PLAT).zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $fullZip
+          python PeripheralLink/scripts/build_python_wheel.py --library build-sdk-mt/peripherallink_c.dll --cli build-sdk-mt/pl-cli.exe --platform $env:PLAT --out-dir out
 
           # Create small Windows tools-only zip (CLI, MCP server, JNI DLL + Java sources, profiles/schemas/models, metadata; no libs/headers/scripts)
           $toolsStage = Join-Path $PWD "stage-tools"
@@ -858,6 +863,9 @@ jobs:
           JARS=(jar-dl/*.jar)
           test "${#JARS[@]}" -eq 1
           python3 repo-scripts/scripts/test_java_jar.py --jar "${JARS[0]}" --repo-root repo-scripts --self-test-missing-native
+          mkdir plugin
+          tar -xzf "${P_ARCHIVES[0]}" -C plugin
+          python3 repo-scripts/scripts/test_python_package.py --wheel pkg-dl/out --plugin plugin/lib/pl_provider_rfc2217.so --heavy
       - name: Verify Unpacked Release Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -883,6 +891,8 @@ jobs:
           $jars = @(Get-ChildItem -Path "jar-dl" -Filter "*.jar")
           if ($jars.Count -ne 1) { throw "Expected exactly 1 .jar in jar-dl, got $($jars.Count)" }
           python repo-scripts/scripts/test_java_jar.py --jar $jars[0].FullName --repo-root repo-scripts --self-test-missing-native
+          Expand-Archive -Path (Get-ChildItem -Path "plugin-dl" -Filter "*.zip").FullName -DestinationPath plugin
+          python repo-scripts/scripts/test_python_package.py --wheel pkg-dl/out --plugin plugin/bin/pl_provider_rfc2217.dll --heavy
 
   publish-release:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
@@ -910,7 +920,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist meta
-          find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.whl' \) -exec mv {} dist/ \;
           find staged-vcpkg -maxdepth 1 -type f -name '*.tar.gz' -exec mv {} dist/ \;
           find staged-jar -maxdepth 1 -type f -name '*.jar' -exec mv {} dist/ \;
           find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
@@ -940,6 +950,10 @@ jobs:
           print("SBOM_COMPONENTS_COMPLETE_OK")
           PY
           (cd dist && sha256sum -c SHA256SUMS.txt)
+          for ending in win_amd64 x86_64 aarch64 arm64; do
+            test "$(grep -c "  peripherallink-.*[-_]${ending}\.whl$" dist/SHA256SUMS.txt)" -eq 1
+          done
+          echo "PYTHON_WHEELS_COMPLETE_OK"
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -1033,7 +1047,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/*.jar dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/*.jar dist/*.whl dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
             -R "${{ github.repository }}" \
             --prerelease \
             --verify-tag \

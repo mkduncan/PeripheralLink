@@ -36,6 +36,8 @@ public:
     [[nodiscard]] virtual std::string write_error() const { return {}; }
     /* False as long as the program is not there. What the device says meanwhile waits in the system's buffers. */
     [[nodiscard]] virtual bool reachable() const { return true; }
+    /* After Closed: what has come is all that the program has sent, so the device has to be told that nothing more comes. */
+    [[nodiscard]] virtual bool has_sent_all() const { return true; }
     /* Nothing more will come. Gives the program time to read what it has been sent. Returns how much it still sent meanwhile. */
     virtual size_t finish(std::chrono::milliseconds /*limit*/) { return 0; }
 };
@@ -67,6 +69,8 @@ public:
 
     /* The program closed its port without reading all. The system may then drop what the program sent last. */
     [[nodiscard]] bool was_reset() const noexcept { return reset_; }
+
+    [[nodiscard]] bool has_sent_all() const override { return !reset_; }
 
     size_t finish(std::chrono::milliseconds limit) override {
         finish_sending(s_);
@@ -192,7 +196,8 @@ private:
 class DevicePort {
 public:
     DevicePort(IDevice& device, uint32_t timeout_ms)
-        : stream_(device.as_stream()), datagram_(stream_ ? nullptr : device.as_datagram()), timeout_ms_(timeout_ms) {
+        : stream_(device.as_stream()), datagram_(stream_ ? nullptr : device.as_datagram()), management_(device.as_management()),
+          timeout_ms_(timeout_ms) {
         const std::string& kind = device.identity().transport_kind;
         // Only the TCP provider promises that a write that timed out has written nothing, so that it can be repeated.
         // Other writes get the whole time, and on a slow line that is not much data.
@@ -239,9 +244,15 @@ public:
         return -1;
     }
 
+    /* Tells the device that nothing more comes, as a program does that finishes sending. Not every provider can. */
+    void finish_sending() {
+        if (management_) (void)management_->query("finish_sending", JsonValue::object(), Deadline::from_ms(timeout_ms_));
+    }
+
 private:
     IStream* stream_;
     IDatagram* datagram_;
+    IManagement* management_;
     uint32_t timeout_ms_;
     bool can_repeat_write_{false};
     size_t largest_write_{0};
@@ -307,6 +318,7 @@ struct ProxyEnd {
     std::string error;
     bool device_still_sends{false}; // it did not fall silent after one side had left
     bool program_has_all{true};     // what the device said has been passed on to the program
+    bool device_open{true};
 };
 
 /*
@@ -317,6 +329,7 @@ struct ProxyEnd {
  * without delay, and neither side can block the other for more than a few milliseconds.
  *
  * A side that takes nothing more may still have sent something before it left. That is read to its end and passed on.
+ * A program that has only finished sending still listens. The device is told so when it has all that was sent before.
  *
  * As long as a side takes data, a full queue holds the other one back: it must not believe that a slow side has it all. A
  * side that has taken nothing for --timeout may never do so again, and only reading on tells that the other one has left.
@@ -352,6 +365,8 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     bool program_listens = true;
     bool device_open = true;
     bool device_listens = true;
+    bool device_must_be_told = false; // that the program has finished sending
+    std::string_view left_first;
     bool last_was_device = false;
     bool moved = false;
     bool enough = false; // one side has left, and what the device says is no longer waited for
@@ -365,12 +380,15 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         moved = true;
         last_moved = Clock::now();
     };
+    const auto left = [&](std::string_view side) {
+        if (left_first.empty()) left_first = side;
+    };
     /* What the program has sent is in the recording. If the device did not get all of it, the session was no success. */
     const auto end = [&](std::string_view by, std::string error = {}) -> ProxyEnd {
         if (error.empty() && !to_device.parts.empty()) {
             error = "The last " + std::to_string(to_device.bytes) + " bytes or more that the program sent did not reach the device";
         }
-        return {by, std::move(error), device_still_sends, to_program.parts.empty()};
+        return {by, std::move(error), device_still_sends, to_program.parts.empty(), device_open};
     };
     const auto not_read = [&](std::chrono::milliseconds limit, const char* option) {
         return (to_program.parts.empty() ? "The device did not read the program's data for " : "The program did not read the device's data for ") +
@@ -401,6 +419,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
             if (n < 0 && !device.hung_up()) return end("device", "The device did not take the program's data: " + device.error());
             device_busy = n == 0 && !to_device.parts.front().empty();
             if (n < 0) {
+                left("device");
                 device_listens = false;
                 something_moved();
                 rest_since = last_moved;
@@ -410,10 +429,15 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 rest_since = last_moved;
             }
         }
+        if (device_must_be_told && device_listens && to_device.parts.empty()) {
+            device_must_be_told = false;
+            device.finish_sending();
+        }
         if (!to_program.parts.empty()) {
             const int n = program.write(to_program.parts.front());
             if (n < 0) {
                 if (std::string error = program.write_error(); !error.empty()) return end("program", std::move(error));
+                left("program");
                 program_listens = false;
                 to_program = {};
                 something_moved();
@@ -439,7 +463,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         }
         const bool all_sent = device_has_all && to_program.parts.empty();
         if (all_sent) {
-            if (!device_open || enough) return end(device_open && device_listens ? "program" : "device");
+            if (!device_open || enough) return end(left_first);
             if (idle_timeout_ms > 0 && quiet >= idle_timeout) return end("idle");
         } else if (both_here) {
             // Something is left over for a side that is there and does not read. It may never read again.
@@ -448,7 +472,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 return end("idle", not_read(idle_timeout, "--idle-timeout-ms"));
             }
         } else if ((device_has_all ? quiet : waited) >= timeout) {
-            return end(device_open && device_listens ? "program" : "device", not_read(timeout, "--timeout"));
+            return end(left_first, not_read(timeout, "--timeout"));
         }
         if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
 
@@ -465,7 +489,9 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 if (has_room) something_moved();
                 else moved = true; // for --idle-timeout-ms the session stands still
             } else if (r.state == ReadResult::Closed) {
+                left("program");
                 program_open = false;
+                device_must_be_told = program.has_sent_all();
                 something_moved();
                 rest_since = last_moved;
             } else if (r.state == ReadResult::Failed) {
@@ -491,6 +517,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
                 if (program_has_room) something_moved();
                 else moved = true;
             } else if (r.state == ReadResult::Closed) {
+                left("device");
                 device_open = device_listens = false;
                 something_moved();
             } else if (r.state == ReadResult::Failed) {

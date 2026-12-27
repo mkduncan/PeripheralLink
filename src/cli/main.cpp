@@ -124,6 +124,7 @@ struct CliOptions {
     std::string serve_udp_addr;
     bool serve_pty{false};
     bool loop{false};
+    bool until_stdin_ends{false};
     bool proxy{false};
     bool keep_credentials{false};
     bool has_probe{false};
@@ -312,6 +313,8 @@ CliOptions parse_args(int argc, char** argv) {
             opt.serve_pty = true;
         } else if (a == "--loop") {
             opt.loop = true;
+        } else if (a == "--until-stdin-ends") {
+            opt.until_stdin_ends = true;
         } else if (a == "--proxy") {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
@@ -378,7 +381,7 @@ void print_usage() {
               << "                               with an error when it takes nothing for --timeout; give a longer one if it can pause.\n"
               << "                               What the device says before the program is there waits in the system's buffers (a few\n"
               << "                               KB on a serial port).\n"
-              << "                               The device is not told that the program has only finished sending (a TCP half-close)\n"
+              << "                               A tcp: device is told when the program has finished sending or has closed its port.\n"
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
               << "                               what such a program sends before that has CR LF in place of LF\n"
@@ -390,6 +393,8 @@ void print_usage() {
               << "                               request, or for the client to take more of a reply, not the whole session.\n"
               << "                               What the system has buffered counts as taken: if a client reads a large\n"
               << "                               reply slowly, --timeout has to be longer than the reading takes\n"
+              << "        [--until-stdin-ends]   With --loop: also end when the standard input does, so that a test which holds\n"
+              << "                               the other end of a pipe leaves no device behind, even if it is killed\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
               << "                               delayed_completion, malformed_frame, truncated_reply; over TCP and PTY also\n"
               << "                               partial_read and surprise_removal, over UDP packet_loss (tune them with\n"
@@ -471,33 +476,48 @@ static bool more_has_come(const pl::IStream* stream) {
 }
 
 /*
- * Reads until the device is silent, or until a line ends and no more has come: a reply can have several lines. A known
+ * Reads until the device is silent, after a line end for half as long: a reply can have several lines. A known
  * reply is read to its end as long as what comes is its beginning; the time then counts from the last bytes, because a
- * long reply over a slow line takes longer than that.
+ * long reply over a slow line takes longer than that. Where the next reply can be early, `beyond` holds what has come of
+ * it: it is read first, and what goes beyond the known reply is kept there.
  */
-std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr) {
+std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
+                                      std::vector<uint8_t>* beyond = nullptr) {
     std::vector<uint8_t> out;
+    if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
     auto end = std::chrono::steady_clock::now() + limit;
     bool as_known = known != nullptr;
+    size_t compared = 0;
+    const auto known_is_complete = [&]() {
+        const size_t common = std::min(out.size(), known->size());
+        as_known = as_known && (beyond || out.size() <= known->size()) &&
+                   std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
+                              known->begin() + static_cast<ptrdiff_t>(compared));
+        compared = common;
+        if (!as_known || out.size() < known->size()) return false;
+        if (beyond) beyond->assign(out.begin() + static_cast<ptrdiff_t>(common), out.end());
+        out.resize(common);
+        return true;
+    };
+    if (!out.empty() && known_is_complete()) return out;
     uint8_t chunk[512];
+    uint32_t pause_ms = 100;
     while (std::chrono::steady_clock::now() < end) {
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
-        auto rr = stream->read(rx_span, pl::Deadline::from_ms(100));
+        auto rr = stream->read(rx_span, pl::Deadline::from_ms(pause_ms));
         if (!rr) {
             if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || (as_known && out.size() < known->size()))) continue;
             break;
         }
         if (*rr == 0) continue;
-        const auto before = static_cast<ptrdiff_t>(out.size());
         out.insert(out.end(), chunk, chunk + *rr);
-        as_known = as_known && out.size() <= known->size() && std::equal(out.begin() + before, out.end(), known->begin() + before);
+        if (as_known && known_is_complete()) break;
         if (as_known) {
-            if (out.size() == known->size()) break;
             end = std::chrono::steady_clock::now() + limit;
             continue;
         }
-        if (out.back() == static_cast<uint8_t>('\n') && *rr < sizeof(chunk) && !more_has_come(stream)) break;
+        pause_ms = out.back() == static_cast<uint8_t>('\n') ? 50 : 100;
     }
     return out;
 }
@@ -583,7 +603,14 @@ struct RecordedExchange {
     std::vector<uint8_t> request; // empty if the device spoke first
     std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
     uint64_t last_seq{0}; // of its last entry
+    bool several_requests{false}; // over a stream: the request has several entries, or several lines
 };
+
+static bool has_several_lines(const std::vector<uint8_t>& data) {
+    const auto ends_line = [](uint8_t b) { return b == '\r' || b == '\n'; };
+    const auto end = std::find_if(data.begin(), data.end(), ends_line);
+    return std::find_if_not(end, data.end(), ends_line) != data.end();
+}
 
 /* Over a stream, pieces that follow each other in the same direction belong together. */
 static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagrams, std::vector<RecordedExchange>& out, std::string& error) {
@@ -603,6 +630,7 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
         RecordedExchange& ex = out.back();
         ex.last_seq = e.seq;
         if (request) {
+            ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
@@ -1870,16 +1898,14 @@ int main(int argc, char** argv) {
                 print_result(err, opt.json_output, "ERROR: " + msg);
                 return 1;
             }
-            /* The session takes the pause that --timeout cuts short for the end of the reply, and a system timer can end it up to 16 ms early. */
-            const bool cut = res->hit_hard_cap || wall_ms + 16 >= limit_ms;
-            if (cut && !opt.json_output) {
+            if (res->hit_hard_cap && !opt.json_output) {
                 std::cerr << "WARNING: the reply was still coming, or had only just ended, after " << wall_ms << " ms; it can be incomplete.\n";
             }
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
             if (rv.is_named) out["device"] = rv.name;
             out["reply"] = res->reply;
-            out["termination"] = termination_name(cut ? pl::ReplyTermination::HardCap : res->termination);
+            out["termination"] = termination_name(res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
             print_result(out, opt.json_output, res->reply);
@@ -2463,7 +2489,7 @@ int main(int argc, char** argv) {
             log.finish_turn();
             // After the device has left, the program has as long to take the rest as the device has when the program leaves first.
             constexpr std::chrono::milliseconds kSecond{1000};
-            const bool device_left = end.by == "device" && end.program_has_all;
+            const bool device_left = !end.device_open && end.program_has_all;
             const auto to_take_the_rest = device_left ? std::max(kSecond, std::chrono::milliseconds(opt.timeout_ms)) : kSecond;
             const size_t sent_too_late = end.by == "program" ? 0 : program->finish(to_take_the_rest);
             (void)(*dev)->close();
@@ -2715,13 +2741,16 @@ int main(int argc, char** argv) {
             return mismatch(index, reply, live_rx);
         };
         // A program can send several requests at once. The recording then holds one without a reply, and its answer among
-        // those to a later one. From there on, what is there early can be right, and only the next reply shows it.
-        bool all_answered = true;
+        // those to a later one, or over a stream several requests before a reply. From there on, what is there early can
+        // be right, and only the next reply shows it.
+        bool can_be_early = false;
+        std::vector<uint8_t> early; // over a stream: what has come of the next reply together with the one before
         for (const auto& ex : exchanges) {
             if (exchange_idx > 0) {
-                all_answered = all_answered && !exchanges[exchange_idx - 1].replies.empty();
-                if (const auto more = all_answered ? surplus(false) : std::nullopt) return surplus_after(exchange_idx, *more);
+                can_be_early = can_be_early || exchanges[exchange_idx - 1].replies.empty();
+                if (const auto more = can_be_early ? std::nullopt : surplus(false)) return surplus_after(exchange_idx, *more);
             }
+            can_be_early = can_be_early || ex.several_requests;
             ++exchange_idx;
             const auto tx = std::as_bytes(std::span(ex.request));
             if (stream && !tx.empty()) {
@@ -2754,8 +2783,10 @@ int main(int argc, char** argv) {
             if (silence) expected.emplace_back();
             for (const auto& reply : expected) {
                 std::vector<uint8_t> live_rx;
-                if (stream) {
-                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply);
+                if (stream && silence && !early.empty()) {
+                    live_rx = early;
+                } else if (stream) {
+                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply, can_be_early && !silence ? &early : nullptr);
                 } else {
                     live_rx.resize(65536u);
                     auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
@@ -2775,6 +2806,7 @@ int main(int argc, char** argv) {
                 if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
             }
         }
+        if (!early.empty()) return surplus_after(exchanges.size(), early);
         // After the last reply nothing follows that would show what comes late, and the recording holds no answer that could
         // still be early. Over a stream, a line end ends the reply.
         if (const auto& last = exchanges.back().replies; !last.empty()) {
@@ -2840,6 +2872,14 @@ int main(int argc, char** argv) {
             err["command"] = "serve";
             err["error"] = "Specify exactly one of --tcp <host:port>, --udp <host:port>, or --pty";
             emit_serve_result(err, "ERROR: specify exactly one of --tcp <host:port>, --udp <host:port>, or --pty");
+            return 2;
+        }
+        if (opt.until_stdin_ends && !opt.loop) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "serve";
+            err["error"] = "--until-stdin-ends needs --loop";
+            emit_serve_result(err, "ERROR: --until-stdin-ends needs --loop");
             return 2;
         }
         const std::string& in_path = opt.positional[1];
@@ -3035,6 +3075,20 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: " + msg);
             return 3;
         };
+        /* The client has every reply of the recording, and asks for more. */
+        auto emit_extra_request = [&](pl::JsonValue& err, const std::string& endpoint, const std::vector<uint8_t>& received) -> int {
+            const std::string msg = "Unexpected request after the last exchange (" + std::to_string(exchanges.size()) + ")";
+            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+            err["transport"] = serve_transport; err["endpoint"] = endpoint;
+            err["extra_request"] = true;
+            err["mismatch_exchange"] = static_cast<int64_t>(exchanges.size() + 1u);
+            err["mismatch_byte_offset"] = int64_t{0};
+            err["expected_hex"] = "";
+            err["actual_hex"] = bytes_to_hex_cli(received);
+            err["error"] = msg;
+            return emit_mismatch(err, msg);
+        };
+        constexpr size_t kShownBytes = 256; // of an unexpected request
 
         bool write_timed_out = false;
         bool device_removed = false;
@@ -3045,6 +3099,7 @@ int main(int argc, char** argv) {
         auto serve_clients = [&](const std::string& endpoint, auto&& serve_client) -> int {
             if (!opt.loop) return serve_client(true);
             finish_on_ctrl_c();
+            if (opt.until_stdin_ends) finish_when_stdin_ends();
 #ifndef _WIN32
             // Whoever reads the results may leave before the device does.
             (void)std::signal(SIGPIPE, SIG_IGN);
@@ -3080,12 +3135,26 @@ int main(int argc, char** argv) {
             if (!loop_results.finish()) std::_Exit(worst);
             return worst;
         };
-        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& transport, const std::string& endpoint) -> int {
+        /* after_last() returns what the client sends after the last exchange, as long as the device still listens. */
+        auto serve_exchanges = [&](auto&& read_some, auto&& write_all, auto&& client_left, auto&& after_last, const std::string& transport, const std::string& endpoint) -> int {
             size_t tx_bytes = 0;
             size_t rx_bytes = 0;
             auto finish = [&](size_t served) {
                 pl::JsonValue out = pl::JsonValue::object();
                 return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
+            };
+            // Best-effort brief drain so error message shows full unexpected frame.
+            // A terminal hands what is left of it to the next client, so with --loop it is read to its end.
+            const auto read_rest = [&](std::vector<uint8_t>& received) {
+                const bool read_all = opt.loop && transport == "pty";
+                while ((read_all || received.size() < kShownBytes) && remaining_ms() > 0) {
+                    uint8_t extra[64];
+                    const size_t room = kShownBytes - std::min(received.size(), kShownBytes);
+                    const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
+                    int en = read_some(extra, read_all ? sizeof(extra) : std::min(sizeof(extra), room), drain_until);
+                    if (en <= 0) break;
+                    received.insert(received.end(), extra, extra + std::min(static_cast<size_t>(en), room));
+                }
             };
             for (size_t idx = 0; idx < exchanges.size(); ++idx) {
                 renew_deadline();
@@ -3141,17 +3210,7 @@ int main(int argc, char** argv) {
                     received.insert(received.end(), buf, buf + n);
                     for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
                         if (received[k] != expected[k]) {
-                            // Best-effort brief drain so error message shows full unexpected frame.
-                            // A terminal hands what is left of it to the next client, so with --loop it is read to its end.
-                            const bool read_all = opt.loop && transport == "pty";
-                            while ((read_all || received.size() < 256u) && remaining_ms() > 0) {
-                                uint8_t extra[64];
-                                const size_t room = 256u - std::min<size_t>(received.size(), 256u);
-                                const auto drain_until = std::min(deadline_end, Clock::now() + std::chrono::milliseconds(30));
-                                int en = read_some(extra, read_all ? sizeof(extra) : std::min(sizeof(extra), room), drain_until);
-                                if (en <= 0) break;
-                                received.insert(received.end(), extra, extra + std::min(static_cast<size_t>(en), room));
-                            }
+                            read_rest(received);
                             const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
                                                     ", byte offset " + std::to_string(k);
                             pl::JsonValue err = pl::JsonValue::object();
@@ -3205,6 +3264,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 rx_bytes += reply.size();
+            }
+            // After a fault the client may try again, or give up in its own way.
+            if (std::vector<uint8_t> more = after_last(); !more.empty() && !faults.shown()) {
+                read_rest(more);
+                pl::JsonValue err = pl::JsonValue::object();
+                return emit_extra_request(err, endpoint, more);
             }
             return finish(exchanges.size());
         };
@@ -3463,6 +3528,11 @@ int main(int argc, char** argv) {
                         quiet_at = Clock::now() + kQuiet;
                     } else if (!from_peer()) {
                         ++ignored_other_sender;
+                    } else if (!faults.shown()) {
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
+                        const auto shown = static_cast<ptrdiff_t>(std::min(static_cast<size_t>(dgram_len), kShownBytes));
+                        return emit_extra_request(err, endpoint, {dgram_buf.begin(), dgram_buf.begin() + shown});
                     }
                 }
 
@@ -3505,6 +3575,16 @@ int main(int argc, char** argv) {
                 // The pieces of a partial read leave at once.
                 if (faults.active()) set_option(cli, IPPROTO_TCP, TCP_NODELAY, int{1});
 
+                /* Tells the client that nothing more will come, and gives it a moment to leave. Returns what it sends instead. */
+                bool finished = false;
+                const auto finish_connection = [&]() {
+                    finished = true;
+                    finish_sending(cli);
+                    std::vector<uint8_t> more(kShownBytes);
+                    const int n = receive_some(cli, more.data(), more.size(), std::min(deadline_end, Clock::now() + std::chrono::milliseconds(150)));
+                    more.resize(static_cast<size_t>(std::max(n, 0)));
+                    return more;
+                };
                 const int rc = serve_exchanges(
                     [&](uint8_t* buf, size_t max_len, Clock::time_point until) { return receive_some(cli, buf, max_len, until); },
                     [&](const uint8_t* data, size_t len) -> bool {
@@ -3512,13 +3592,11 @@ int main(int argc, char** argv) {
                         write_timed_out = sent == Sent::TimedOut;
                         return sent == Sent::All;
                     },
-                    only_wait, "tcp", endpoint);
+                    only_wait, finish_connection, "tcp", endpoint);
                 if (device_removed) {
                     reset_on_close(cli);
-                } else if (rc == 0) {
-                    finish_sending(cli);
-                    uint8_t drain[64];
-                    (void)receive_some(cli, drain, sizeof(drain), std::min(deadline_end, Clock::now() + std::chrono::milliseconds(150)));
+                } else if (rc == 0 && !finished) {
+                    (void)finish_connection();
                 }
                 return rc;
             });
@@ -3534,54 +3612,108 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: " + open_error);
             return 1;
         }
+        PortWatch port_watch{slave_path};
         emit_ready("pty", slave_path, 0);
 
         RawPort raw_port{slave_path};
+        VisitorInput input{port_watch, mfd, exchanges.empty() ? 0 : exchanges.front().request.size(), [&](std::span<const uint8_t> data) {
+            for (const auto& ex : exchanges) {
+                const size_t n = std::min(data.size(), ex.request.size());
+                if (!std::equal(ex.request.begin(), ex.request.begin() + static_cast<ptrdiff_t>(n), data.begin())) return false;
+                data = data.subspan(n);
+            }
+            return data.empty();
+        }};
+        const auto next_is_here = [&]() { return opt.loop && input.next_is_here(); };
         bool unread_replies = false;
         // The client has closed the port. What it did not read is lost, as on a real port, and must not reach the next one.
         const auto forget_unread_replies = [&]() {
             if (!opt.loop || !std::exchange(unread_replies, false)) return;
-#ifdef __linux__
-            // Also what the terminal has not taken over yet. Elsewhere this would drop what the next client has already sent.
-            (void)::tcflush(mfd, TCOFLUSH);
-#endif
-            if (const int slave = ::open(slave_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK); slave >= 0) {
-                drop_unread(slave);
-                ::close(slave);
-            }
+            port_watch.not_a_visit(mfd, [&] {
+                if (const int slave = ::open(slave_path.c_str(), O_RDONLY | O_NOCTTY | O_NONBLOCK); slave >= 0) {
+                    drop_unread(slave);
+                    ::close(slave);
+                }
+            });
         };
+        std::vector<uint8_t> arrived; // with --loop: what the client being served has sent and the device has not taken yet
         // Neither must the requests that it sent and that were not answered.
         const auto forget_unanswered_requests = [&]() {
-            uint8_t ignored[256];
-            // More than a terminal holds, so a client that never stops sending does not keep the device here.
-            for (int i = 0; opt.loop && i < 256 && ::read(mfd, ignored, sizeof(ignored)) > 0; ++i) {}
+            if (!opt.loop) return;
+            arrived.clear();
+            (void)input.read();
+            (void)input.rest();
         };
         return serve_clients(slave_path, [&](bool last) -> int {
+            // Keep the PTY master open until the client closes the slave (or the session deadline
+            // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
+            // With --loop it stays open for the next client anyway.
+            // Returns what the client sends instead; after a fault that is ignored.
+            bool closed = false;
+            const auto wait_for_close = [&]() {
+                std::vector<uint8_t> more = std::exchange(arrived, {});
+                if (more.empty() && opt.loop) more = input.rest();
+                if (!more.empty() && !faults.shown()) return more;
+                more.clear();
+                while (remaining_ms() > 0) {
+                    struct pollfd pfd{mfd, POLLIN, 0};
+                    const int r = ::poll(&pfd, 1, std::min(remaining_ms(), 100));
+                    if (r < 0 && errno != EINTR) break;
+                    if (r <= 0) continue;
+                    if (pfd.revents & POLLIN) {
+                        more.resize(kShownBytes);
+                        const ssize_t n = ::read(mfd, more.data(), more.size());
+                        more.resize(static_cast<size_t>(std::max<ssize_t>(n, 0)));
+                        if (n > 0 && !faults.shown()) return more;
+                        more.clear();
+                        if (n > 0 || (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))) continue;
+                        break;
+                    }
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+                }
+                closed = true;
+                return more;
+            };
             const int rc = serve_exchanges(
                 [&](uint8_t* buf, size_t max_len, Clock::time_point until) -> int {
                     while (!stop_requested()) {
-                        // With --loop the next client may come at any time. Nothing tells when it opens the port, only its first bytes do.
+                        // With --loop the next client may come at any time. Only its first bytes tell that it asks something.
                         const bool nobody_yet = !client_here;
+                        if (opt.loop && arrived.empty()) {
+                            if (nobody_yet && next_is_here()) forget_unread_replies();
+                            arrived = nobody_yet ? input.next() : input.rest();
+                        }
+                        if (!arrived.empty()) {
+                            if (nobody_yet) renew_deadline();
+                            const size_t n = std::min(max_len, arrived.size());
+                            std::copy_n(arrived.begin(), n, buf);
+                            arrived.erase(arrived.begin(), arrived.begin() + static_cast<ptrdiff_t>(n));
+                            client_here = true;
+                            unread_replies = true;
+                            return static_cast<int>(n);
+                        }
+                        if (!nobody_yet && next_is_here()) {
+                            forget_unread_replies();
+                            return 0;
+                        }
                         (void)raw_port.look(mfd);
                         int slice_ms = wait_slice_ms(opt.loop && nobody_yet ? Clock::time_point::max() : until);
                         // Only a look tells that a client has opened the port.
                         if (RawPort::kOpeningResetsMode && nobody_yet) slice_ms = std::min(slice_ms, 5);
                         struct pollfd pfd{mfd, POLLIN, 0};
-                        const int r = ::poll(&pfd, 1, slice_ms);
+                        const int r = port_watch.wait(pfd, slice_ms);
                         if (r < 0 && errno != EINTR) return -1;
-                        if (r > 0 && (pfd.revents & POLLIN)) {
+                        if (opt.loop && (input.read() || (!nobody_yet && next_is_here()))) continue;
+                        if (!opt.loop && r > 0 && (pfd.revents & POLLIN)) {
                             const ssize_t n = ::read(mfd, buf, max_len);
                             if (n > 0) {
                                 if (nobody_yet) renew_deadline();
                                 client_here = true;
-                                unread_replies = true;
                                 return static_cast<int>(n);
                             }
-                            const bool closed = n == 0 || errno == EIO;
-                            if (closed && !nobody_yet) forget_unread_replies();
-                            if (n == 0 && !(opt.loop && nobody_yet)) return 0;
-                            if (n < 0 && !try_again(errno) && !(closed && nobody_yet)) return -1;
-                        } else if (r > 0 && !nobody_yet) {
+                            if (n == 0) return 0;
+                            if (!try_again(errno) && !(errno == EIO && nobody_yet)) return -1;
+                        } else if (r > 0 && !nobody_yet && (!(pfd.revents & POLLIN) || input.at_end())) {
                             forget_unread_replies();
                             return 0;
                         }
@@ -3597,15 +3729,16 @@ int main(int argc, char** argv) {
                 [&](const uint8_t* data, size_t len) -> bool {
                     size_t off = 0;
                     bool client_left = false;
-                    while (off < len) {
+                    while (off < len && !client_left) {
                         if (remaining_ms() <= 0) {
                             write_timed_out = true;
                             break;
                         }
                         struct pollfd pfd{mfd, POLLOUT, 0};
-                        const int r = ::poll(&pfd, 1, wait_slice_ms(deadline_end));
+                        const int r = port_watch.wait(pfd, wait_slice_ms(deadline_end));
                         if (r < 0 && errno != EINTR) break;
-                        if (r <= 0) continue;
+                        client_left = next_is_here();
+                        if (r <= 0 || client_left) continue;
                         if (!(pfd.revents & POLLOUT)) {
                             client_left = true;
                             break;
@@ -3630,8 +3763,8 @@ int main(int argc, char** argv) {
                 },
                 [&](int wait_ms) {
                     struct pollfd pfd{mfd, POLLHUP, 0};
-                    const int r = ::poll(&pfd, 1, wait_ms);
-                    if (r > 0 && client_here && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                    const int r = port_watch.wait(pfd, wait_ms);
+                    if (client_here && (next_is_here() || (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))))) {
                         forget_unanswered_requests();
                         forget_unread_replies();
                         return true;
@@ -3639,31 +3772,9 @@ int main(int argc, char** argv) {
                     if (r > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     return false;
                 },
+                [&]() { return last ? wait_for_close() : std::vector<uint8_t>{}; },
                 "pty", slave_path);
-            // Keep the PTY master open until the client closes the slave (or the session deadline
-            // expires) so unread final reply bytes in the kernel PTY buffer are not discarded.
-            // With --loop it stays open for the next client anyway.
-            if (last && rc == 0 && !device_removed) {
-                while (remaining_ms() > 0) {
-                    const int slice = std::min(remaining_ms(), 100);
-                    struct pollfd pfd{};
-                    pfd.fd = mfd;
-                    pfd.events = POLLIN;
-                    int r = ::poll(&pfd, 1, slice);
-                    if (r < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (r == 0) continue;
-                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
-                    if (pfd.revents & POLLIN) {
-                        uint8_t extra[64];
-                        ssize_t rn = ::read(mfd, extra, sizeof(extra));
-                        if (rn == 0) break;
-                        if (rn < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
-                    }
-                }
-            }
+            if (last && rc == 0 && !device_removed && !closed) (void)wait_for_close();
             return rc;
         });
 #endif

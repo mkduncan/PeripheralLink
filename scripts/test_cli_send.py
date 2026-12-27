@@ -33,7 +33,7 @@ import test_real_record_replay
 
 COMMAND = "@ID?"
 FRAMED = b"@ID?\r\n"
-REPLY = "PL-REF-LP1,REAL-RECORD-REPLAY,0.10.0"
+REPLY = "PL-REF-LP1,REAL-RECORD-REPLAY,0.11.0"
 NEVER = None
 TRIES = 5
 IDLE_GAP_S = 0.05  # of the default profile: a pause of this length ends a reply
@@ -161,12 +161,12 @@ def plugin_device(plugin: str):
     return device_with
 
 
-def send(cli: str, device_with, void, *options: str) -> subprocess.CompletedProcess[str]:
-    """`void(device, began, ended)` says why a try says nothing about pl-cli, or returns None. The times are those of pl-cli."""
+def first_valid_try(name: str, device_with, void, run) -> subprocess.CompletedProcess[str]:
+    """`run(device)` runs the program. `void(device, began, ended)` says why a try says nothing about it, or returns None. The times are those of the program."""
     for _ in range(TRIES):
         with device_with() as device:
             began = time.monotonic()
-            r = subprocess.run([cli, *device.options, *options, "send", device.uri, COMMAND], text=True, capture_output=True, timeout=20)
+            r = run(device)
             ended = time.monotonic()
             device.wait_for(FRAMED)
         reason = void(device, began, ended)
@@ -174,7 +174,12 @@ def send(cli: str, device_with, void, *options: str) -> subprocess.CompletedProc
             assert device.received() == FRAMED, f"{device.uri}: the device received {device.received()!r}, expected {FRAMED!r}: {r}"
             return r
         void_tries.append(reason)
-    raise AssertionError(f"send {' '.join(options)}: {TRIES} of {TRIES} tries are void. In the last one, {reason}: {r}")
+    raise AssertionError(f"{name}: {TRIES} of {TRIES} tries are void. In the last one, {reason}: {r}")
+
+
+def send(cli: str, device_with, void, *options: str) -> subprocess.CompletedProcess[str]:
+    return first_valid_try(f"send {' '.join(options)}", device_with, void, lambda device: subprocess.run(
+        [cli, *device.options, *options, "send", device.uri, COMMAND], text=True, capture_output=True, timeout=20))
 
 
 def never_void(device: Device, began: float, ended: float) -> None:

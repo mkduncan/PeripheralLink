@@ -39,7 +39,7 @@ SOURCES = (
 )
 TERMINAL = re.compile(
     r"\b(?:termios|tc[gs]etattr|tcflush|tcdrain|tcsendbreak|TIOC\w+|posix_openpt|posix_fd|open_pty|make_raw|drop_unread"
-    r"|RawPort|raw_port|PtyProgramPort|serve_pty|use_pty)\b"
+    r"|RawPort|raw_port|PortWatch|port_watch|VisitorInput|PtyProgramPort|serve_pty|use_pty)\b"
 )
 DIRECTIVE = re.compile(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")

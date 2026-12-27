@@ -10,9 +10,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include "pl/win_compat.hpp"
@@ -29,6 +33,9 @@
 #include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 #endif
 
 namespace pl::cli {
@@ -54,6 +61,26 @@ inline void finish_on_ctrl_c() {
     (void)::sigaction(SIGINT, &action, nullptr);
     (void)::sigaction(SIGTERM, &action, nullptr);
 #endif
+}
+
+/* From now on the end of the standard input asks the command to finish, as Ctrl+C does. What comes before is ignored.
+ * If the program that has started the command holds the other end of a pipe, the command ends with it, even if that
+ * program is killed. */
+inline void finish_when_stdin_ends() {
+    std::thread([] {
+        char ignored[256];
+#ifdef _WIN32
+        const HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
+        DWORD got = 0;
+        while (::ReadFile(input, ignored, sizeof(ignored), &got, nullptr) && got > 0) {}
+#else
+        ssize_t got = 0;
+        do {
+            got = ::read(STDIN_FILENO, ignored, sizeof(ignored));
+        } while (got > 0 || (got < 0 && errno == EINTR));
+#endif
+        g_stop_requested.store(true);
+    }).detach();
 }
 
 #ifdef _WIN32
@@ -244,6 +271,9 @@ inline void drop_unread(int port) {
 #ifdef __linux__
     struct termios tio{};
     int unread = 0;
+    // What is still on its way is counted only once somebody has looked for it.
+    struct pollfd pfd{port, POLLIN, 0};
+    (void)::poll(&pfd, 1, 0);
     // In canonical mode the system counts only complete lines.
     if (::tcgetattr(port, &tio) == 0 && !(tio.c_lflag & ICANON) && ::ioctl(port, FIONREAD, &unread) == 0 && unread == 0) return;
 #endif
@@ -316,6 +346,292 @@ public:
 private:
     [[maybe_unused]] std::string port_path_;
     [[maybe_unused]] std::optional<Clock::time_point> not_raw_since_;
+};
+
+/*
+ * Counts the visits of a pseudo terminal's port on Linux: one lasts from when a program opens the port until nobody has it
+ * open any more. The terminal itself tells only that nobody has it open now, so a client that left and one that came in
+ * the same moment look like one. It also tells whether the last visitor has sent something yet.
+ *
+ * Linux reports that a program has opened the port or written to it after that has happened, and that it has closed the
+ * port before. On a busy machine a program can be stopped in between, so the report can come any time later. A program
+ * does nothing else in the meantime, so its reports come in order, and all from one visit before those of the next.
+ *
+ * Elsewhere, and if the system refuses to watch the port, there are no visits.
+ */
+class PortWatch {
+public:
+    explicit PortWatch([[maybe_unused]] std::string port_path) {
+#ifdef __linux__
+        port_path_ = std::move(port_path);
+        reports_ = Socket{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
+        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE | IN_MODIFY)) reports_.close();
+#endif
+    }
+
+    /* How many visits have begun, and how many have ended: all, or all but the last. */
+    [[nodiscard]] uint64_t begun() const noexcept { return begun_; }
+    [[nodiscard]] uint64_t ended() const noexcept { return ended_; }
+    /* Whether the visitor who came last is known to have sent something. */
+    [[nodiscard]] bool last_has_spoken() const noexcept { return last_spoke_; }
+
+    /* Waits for the terminal, or for a report about its port. Returns what poll() says about the terminal. */
+    int wait(struct pollfd& terminal, int wait_ms) {
+        struct pollfd both[2] = {terminal, {reports_, POLLIN, 0}};
+        const int r = ::poll(both, reports_.is_open() ? 2 : 1, wait_ms);
+        if (r <= 0) return r;
+        terminal.revents = both[0].revents;
+        look(terminal.fd);
+        return terminal.revents != 0 ? 1 : 0;
+    }
+
+    void look([[maybe_unused]] socket_t master) {
+#ifdef __linux__
+        while (reports_.is_open()) {
+            (void)read_reports();
+            struct pollfd terminal{master, 0, 0};
+            const bool open = ::poll(&terminal, 1, 0) == 0;
+            if (read_reports()) continue;
+            if (!open) { // two who closed it in a row are reported as one
+                open_ = 0;
+                open_report_may_come_ = false;
+                ended_ = begun_;
+            } else if (open_ == 0 && some_not_reported_) {
+                begin();
+                open_ = 1;
+                open_report_may_come_ = true;
+            }
+            return;
+        }
+#endif
+    }
+
+    /* What the device itself opens and closes in act() is no visit. It has to open the port only for reading. */
+    void not_a_visit([[maybe_unused]] socket_t master, auto&& act) {
+#ifdef __linux__
+        look(master);
+        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE | IN_MODIFY);
+        act();
+        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE | IN_MODIFY);
+        some_not_reported_ = true;
+        look(master);
+        some_not_reported_ = false;
+#else
+        act();
+#endif
+    }
+
+private:
+#ifdef __linux__
+    bool report(uint32_t what) { return ::inotify_add_watch(reports_, port_path_.c_str(), what) >= 0; }
+
+    void begin() {
+        ended_ = begun_++;
+        last_spoke_ = false;
+    }
+
+    /* Something is reported of a program whose opening was not. */
+    void somebody_is_here() {
+        // Two who opened the port in a row are reported as one: this is the one that has stayed, and it is the same visit.
+        if (some_not_reported_ || begun_ == 0) begin();
+        else ended_ = begun_ - 1u;
+        open_ = 1;
+    }
+
+    bool read_reports() {
+        alignas(struct inotify_event) char buf[4096];
+        bool any = false;
+        for (ssize_t n; (n = ::read(reports_, buf, sizeof(buf))) > 0;) {
+            for (ssize_t at = 0; at < n;) {
+                const auto* event = reinterpret_cast<const struct inotify_event*>(buf + at);
+                at += static_cast<ssize_t>(sizeof(*event) + event->len);
+                any = true;
+                if (event->mask & IN_OPEN) {
+                    if (std::exchange(open_report_may_come_, false)) continue; // that of the one whom look() has found
+                    if (open_++ == 0) begin();
+                } else if (event->mask & (IN_MODIFY | IN_CLOSE)) {
+                    open_report_may_come_ = false;
+                    if (open_ == 0) somebody_is_here();
+                    if (event->mask & IN_MODIFY) last_spoke_ = true;
+                    else if (--open_ == 0) ended_ = begun_;
+                }
+            }
+        }
+        return any;
+    }
+
+    std::string port_path_;
+    int open_{0}; // how often it is open now
+    bool some_not_reported_{false};
+    bool open_report_may_come_{false};
+#endif
+
+    Socket reports_;
+    bool last_spoke_{false};
+    uint64_t begun_{0};
+    uint64_t ended_{0};
+};
+
+/*
+ * Divides what comes from a pseudo terminal among the visits of its port. The terminal hands over in one piece what a
+ * client that has left and the next one have sent. Whether the next one is among them is known only when its writing is
+ * reported, and that can be later. So what may be from the visitor who came last is kept until it is known where that
+ * visitor begins: with the first request of the recording.
+ *
+ * Positions count all bytes that have ever come. Without reports there is only one visit, and everything is from it.
+ */
+class VisitorInput {
+public:
+    /* Whether a recorded conversation can begin with these bytes, also if they are only the beginning of a request. */
+    using Begins = std::function<bool(std::span<const uint8_t>)>;
+
+    VisitorInput(PortWatch& watch, socket_t master, size_t first_request, Begins begins)
+        : watch_(watch), master_(master), first_request_(first_request), begins_(std::move(begins)) {}
+
+    /* Whether somebody has come after the client being served, or served last. That one has left then. */
+    [[nodiscard]] bool next_is_here() const noexcept { return watch_.begun() > visit_; }
+
+    /* Whether the last read() found that nobody has the port open. */
+    [[nodiscard]] bool at_end() const noexcept { return at_end_; }
+
+    /* Reads all that has come. False if that was nothing. */
+    bool read() {
+        const uint64_t before = end();
+        uint64_t had_spoken = 0;
+        do {
+            watch_.look(master_);
+            const uint64_t had_ended = watch_.ended();
+            had_spoken = watch_.last_has_spoken() ? watch_.begun() : 0;
+            read_once();
+            if (had_ended > all_from_) {
+                all_from_ = had_ended;
+                all_from_at_ = end();
+            }
+            watch_.look(master_);
+            if (watch_.begun() != newest_) {
+                newest_ = watch_.begun();
+                newest_not_before_ = looked_at_;
+                newest_begins_.reset();
+            }
+            looked_at_ = end();
+        } while (watch_.last_has_spoken() && had_spoken != newest_); // what is reported now may not have been read
+        find_newest(had_spoken == newest_);
+        return end() > before;
+    }
+
+    /* What else there is from the client being served. If somebody has come after it, that is all there will be. */
+    std::vector<uint8_t> rest() {
+        if (!next_is_here()) return take(end());
+        settle();
+        return take(newest_begins_ ? *newest_begins_ : newest_has_left() ? end() : all_from_at_);
+    }
+
+    /* What there is from the next client. It is then the one being served. */
+    std::vector<uint8_t> next() {
+        if (!next_is_here()) return take(end());
+        settle();
+        const bool left = newest_has_left();
+        const uint64_t others_end = newest_begins_ ? *newest_begins_ : left ? told_ : all_from_at_;
+        if (told_ < others_end) {
+            visit_ = newest_ - 1u;
+            return take(others_end);
+        }
+        if (left || (newest_begins_ && told_ < end())) {
+            visit_ = newest_;
+            return take(end());
+        }
+        return {}; // it has sent nothing yet, as far as is known
+    }
+
+private:
+    static constexpr size_t kMost = 65536;
+
+    [[nodiscard]] uint64_t end() const noexcept { return begin_ + kept_.size(); }
+    [[nodiscard]] bool newest_has_left() const noexcept { return all_from_ >= newest_; }
+
+    void read_once() {
+        uint8_t buf[256];
+        // More than a terminal holds, so a client that never stops sending does not keep the device here.
+        for (int i = 0; i < 512; ++i) {
+            const ssize_t n = ::read(master_, buf, sizeof(buf));
+            at_end_ = n == 0 || (n < 0 && errno == EIO);
+            if (n <= 0) return;
+            kept_.insert(kept_.end(), buf, buf + n);
+        }
+    }
+
+    /* Hands over what has not been handed over yet, and forgets what cannot turn out to be from the newest visitor. */
+    std::vector<uint8_t> take(uint64_t to) {
+        std::vector<uint8_t> taken;
+        if (to > told_) taken.assign(kept_.begin() + static_cast<ptrdiff_t>(told_ - begin_), kept_.begin() + static_cast<ptrdiff_t>(to - begin_));
+        told_ = std::max(told_, to);
+        uint64_t needed_from = told_;
+        if (next_is_here() && !newest_has_left()) needed_from = std::min(needed_from, newest_begins_.value_or(newest_not_before_));
+        if (needed_from > begin_) {
+            kept_.erase(kept_.begin(), kept_.begin() + static_cast<ptrdiff_t>(needed_from - begin_));
+            begin_ = needed_from;
+        }
+        return taken;
+    }
+
+    /* The first place where the newest visitor can begin and the recording begins as well. */
+    [[nodiscard]] std::optional<uint64_t> beginning(bool also_in_part) const {
+        const uint64_t first = std::max(newest_not_before_, begin_);
+        for (uint64_t at = first; at <= all_from_at_ && at < end(); ++at) {
+            // A part of the first request can as well be the end of what another one has sent.
+            if (!also_in_part && at != first && at != all_from_at_ && end() - at < first_request_) continue;
+            if (begins_(std::span(kept_).subspan(static_cast<size_t>(at - begin_)))) return at;
+        }
+        return std::nullopt;
+    }
+
+    void newest_begins_at(uint64_t at) {
+        newest_begins_ = at;
+        told_ = std::min(told_, at); // it was taken for that of another one, and it was kept
+    }
+
+    void find_newest(bool has_spoken) {
+        if (newest_begins_ || !next_is_here() || newest_has_left() || all_from_ + 1u < newest_) return;
+        if (newest_not_before_ >= all_from_at_) return newest_begins_at(newest_not_before_);
+        if (!has_spoken && end() == all_from_at_) return;
+        if (const auto at = beginning(false)) return newest_begins_at(*at);
+        if (end() - all_from_at_ >= kMost) newest_begins_at(all_from_at_);
+    }
+
+    /* Waits until it is known where the newest visitor begins, at most until nothing has come for 20 ms. */
+    void settle() {
+        const auto is_settled = [&] {
+            return newest_begins_ || newest_has_left() || (all_from_ + 1u >= newest_ && told_ == end());
+        };
+        auto until = Clock::now() + std::chrono::milliseconds(20);
+        while (!is_settled() && next_is_here() && Clock::now() < until) {
+            if (read()) until = Clock::now() + std::chrono::milliseconds(20);
+            if (is_settled()) return;
+            struct pollfd pfd{master_, POLLIN, 0};
+            if (watch_.wait(pfd, 1) > 0 && !(pfd.revents & POLLIN)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // It has sent something that the recording does not begin with. It is told so.
+        if (!is_settled() && end() > all_from_at_ && !beginning(true)) newest_begins_at(all_from_at_);
+    }
+
+    PortWatch& watch_;
+    socket_t master_;
+    size_t first_request_;
+    Begins begins_;
+
+    bool at_end_{false};
+    std::vector<uint8_t> kept_;
+    uint64_t begin_{0}; // the position of the first byte in kept_
+    uint64_t told_{0};  // up to here it has been handed over
+    uint64_t visit_{0}; // that of the client being served, or served last
+
+    uint64_t looked_at_{0};    // what was read up to here is from those who were there then
+    uint64_t all_from_{0};     // everything from this visit and those before it has been read,
+    uint64_t all_from_at_{0};  // and it ends here at the latest
+
+    uint64_t newest_{0};
+    uint64_t newest_not_before_{0};
+    std::optional<uint64_t> newest_begins_;
 };
 #endif
 
