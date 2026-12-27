@@ -297,9 +297,12 @@ def reset_after_the_client(connection: socket.socket) -> None:
 
 
 def check_nothing_leaks(pl) -> None:
+    # Memory that the checks before gave back would take in what is lost here, and hide it. Python has a store of
+    # its own for objects of up to 512 bytes.
+    taken = [bytearray(size) for size in (500, 600) for _ in range(20_000)]
     kept = []
-    lost_memory, lost_handles = growth(lambda: kept.append(bytearray(500)), OPENS)
-    assert lost_memory > MOST_GROWTH, f"500 bytes lost {OPENS} times are not noticed: {lost_memory}"
+    lost_memory, lost_handles = growth(lambda: kept.append(bytearray(600)), OPENS)
+    assert lost_memory > MOST_GROWTH, f"600 bytes lost {OPENS} times are not noticed: {lost_memory}"
     with TcpDevice(reset_after_the_client) as device_side:
         with TcpDevice(lambda connection: connection.recv(1)) as waiting:
             open_ones = []
@@ -313,6 +316,7 @@ def check_nothing_leaks(pl) -> None:
             lost_memory, lost_handles = growth(lambda: pl.open(uri).close(), OPENS)
             print(f"  {uri}: {OPENS} opens and closes, memory {lost_memory:+} bytes, handles {lost_handles:+}", flush=True)
             assert lost_memory < MOST_GROWTH and lost_handles <= 3, (uri, lost_memory, lost_handles)
+    del taken
 
 
 def inside(args: argparse.Namespace) -> None:
