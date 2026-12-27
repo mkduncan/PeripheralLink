@@ -242,6 +242,7 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 "-Wextra",
                 f"-I{ROOT / 'include'}",
                 f"-I{ROOT / 'src'}",
+                f'-DPL_SOURCE_DIR="{ROOT.resolve().as_posix()}"',
             ]
             if contract_inc.is_dir():
                 cmd.append(f"-I{contract_inc}")
@@ -261,6 +262,7 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 "-Wextra",
                 f"-I{windows_to_wsl_path(ROOT / 'include')}",
                 f"-I{windows_to_wsl_path(ROOT / 'src')}",
+                f'-DPL_SOURCE_DIR="{windows_to_wsl_path(ROOT)}"',
             ]
             if contract_inc.is_dir():
                 cmd.append(f"-I{windows_to_wsl_path(contract_inc)}")
@@ -278,6 +280,7 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 "/W4",
                 "/D_CRT_SECURE_NO_WARNINGS",
                 "/DNOMINMAX",
+                f'/DPL_SOURCE_DIR="{ROOT.resolve().as_posix()}"',
                 f"/I{ROOT / 'include'}",
                 f"/I{ROOT / 'src'}",
             ]
@@ -363,9 +366,9 @@ def run_self_test(requested_compiler: str) -> int:
         bad_ctrl.write_bytes(b"hello\x07world\n")
         assert check_text_encoding(bad_ctrl), "expected control character detection"
 
-        # Syntax check: valid C++23 file passes, broken C++ file fails
+        # Syntax check: valid C++23 file using PL_SOURCE_DIR passes, broken C++ file fails
         good_cpp = tmp / "good.cpp"
-        good_cpp.write_text("#include <expected>\nint f(int x) { return x + 1; }\n", encoding="utf-8")
+        good_cpp.write_text("#include <expected>\n#include <string_view>\nconstexpr std::string_view kDir = PL_SOURCE_DIR;\nint f(int x) { return x + static_cast<int>(kDir.size()); }\n", encoding="utf-8")
         bad_cpp = tmp / "bad.cpp"
         bad_cpp.write_text("int broken( { return ;\n", encoding="utf-8")
         syntax_check_files([good_cpp], requested_compiler)

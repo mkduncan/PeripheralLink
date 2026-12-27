@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 SERVE_PROXY_SCRIPTS = ("test_cli_serve.py", "test_cli_record_proxy.py")
@@ -128,6 +130,79 @@ def tail_lines(text: str, limit: int = 40) -> str:
     return "\n".join(lines[-limit:])
 
 
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a spawned test process and all of its descendants."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def run_isolated_test(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_s: float,
+) -> tuple[int, str]:
+    """Run one test invocation in its own process group/session and clean up its full process tree."""
+    popen_kwargs: dict = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        rc = proc.returncode if proc.returncode is not None else -1
+        combined = (out or "") + ("\n" + err if err else "")
+    except subprocess.TimeoutExpired:
+        terminate_process_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        rc = -1
+        combined = f"TIMEOUT after {timeout_s}s\n{out or ''}\n{err or ''}"
+    finally:
+        # Reap any orphaned descendants even if the parent exited on its own.
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        elif proc.poll() is None:
+            terminate_process_tree(proc)
+    return rc, combined
+
+
 def run_repeat_suite(
     tests: list[tuple[str, list[str]]],
     part: str,
@@ -156,6 +231,7 @@ def run_repeat_suite(
     lock = threading.Lock()
     claimed_rounds = 0
     max_round_s = 0.0
+    worker_errors: list[dict] = []
     stats: dict[str, dict] = {
         name: {
             "rounds": 0,
@@ -173,81 +249,73 @@ def run_repeat_suite(
 
     def worker_fn(worker_id: int) -> None:
         nonlocal claimed_rounds, max_round_s
-        # Slight stagger reduces artificial lockstep on ephemeral port probes.
-        if effective_workers > 1 and worker_id > 0 and max_rounds == 0 and duration_s > 30.0:
-            time.sleep(min(float(worker_id), 3.0))
+        try:
+            # Slight stagger reduces artificial lockstep on ephemeral port probes.
+            if effective_workers > 1 and worker_id > 0 and max_rounds == 0 and duration_s > 30.0:
+                time.sleep(min(float(worker_id), 3.0))
 
-        rotated = tests[worker_id % len(tests):] + tests[:worker_id % len(tests)]
-        with tempfile.TemporaryDirectory(prefix=f"pl_repeat_w{worker_id}_") as wdir:
-            worker_tmp = Path(wdir)
-            base_env = os.environ.copy()
-            base_env["PYTHONUTF8"] = "1"
-            base_env["PIP_RETRIES"] = "5"
-            base_env["PIP_DEFAULT_TIMEOUT"] = "30"
-            base_env["TMPDIR"] = str(worker_tmp)
-            base_env["TEMP"] = str(worker_tmp)
-            base_env["TMP"] = str(worker_tmp)
-            base_env.pop("PL_VIRTUAL_STATE", None)
+            rotated = tests[worker_id % len(tests):] + tests[:worker_id % len(tests)]
+            with tempfile.TemporaryDirectory(prefix=f"pl_repeat_w{worker_id}_") as wdir:
+                worker_tmp = Path(wdir)
+                base_env = os.environ.copy()
+                base_env["PYTHONUTF8"] = "1"
+                base_env["PIP_RETRIES"] = "5"
+                base_env["PIP_DEFAULT_TIMEOUT"] = "30"
+                base_env["TMPDIR"] = str(worker_tmp)
+                base_env["TEMP"] = str(worker_tmp)
+                base_env["TMP"] = str(worker_tmp)
+                base_env.pop("PL_VIRTUAL_STATE", None)
 
-            while True:
-                with lock:
-                    if max_rounds > 0 and claimed_rounds >= max_rounds:
-                        return
-                    now = time.monotonic()
-                    if max_rounds == 0:
-                        if max_round_s > 0.0:
-                            reserve_s = max(max_round_s * 1.25, safety_floor_s)
-                        else:
-                            reserve_s = min(default_est_s, duration_s * 0.5)
-                        if now + reserve_s > deadline:
-                            return
-                    claimed_rounds += 1
-                    round_idx = claimed_rounds
-
-                round_start = time.monotonic()
-                for name, cmd in rotated:
-                    run_dir = worker_tmp / f"r{round_idx}_{Path(name).stem}"
-                    run_dir.mkdir(parents=True, exist_ok=True)
-                    t0 = time.monotonic()
-                    try:
-                        proc = subprocess.run(
-                            cmd,
-                            cwd=str(run_dir),
-                            env=base_env,
-                            text=True,
-                            capture_output=True,
-                            timeout=per_test_timeout_s,
-                        )
-                        rc = proc.returncode
-                        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-                    except subprocess.TimeoutExpired as exc:
-                        rc = -1
-                        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                        combined = f"TIMEOUT after {per_test_timeout_s}s\n{out}\n{err}"
-                    elapsed_s = time.monotonic() - t0
-
+                while True:
                     with lock:
-                        st = stats[name]
-                        st["rounds"] += 1
-                        st["durations_s"].append(round(elapsed_s, 3))
-                        if rc == 0:
-                            st["passed"] += 1
-                        else:
-                            st["failed"] += 1
-                            if len(st["failures"]) < 10:
-                                st["failures"].append({
-                                    "worker": worker_id,
-                                    "round": round_idx,
-                                    "returncode": rc,
-                                    "elapsed_s": round(elapsed_s, 2),
-                                    "output_tail": tail_lines(combined, 40),
-                                })
+                        if max_rounds > 0 and claimed_rounds >= max_rounds:
+                            return
+                        now = time.monotonic()
+                        if max_rounds == 0:
+                            if max_round_s > 0.0:
+                                reserve_s = max(max_round_s * 1.25, safety_floor_s)
+                            else:
+                                reserve_s = min(default_est_s, duration_s * 0.5)
+                            if now + reserve_s > deadline:
+                                return
+                        claimed_rounds += 1
+                        round_idx = claimed_rounds
 
-                round_elapsed = time.monotonic() - round_start
-                with lock:
-                    if round_elapsed > max_round_s:
-                        max_round_s = round_elapsed
+                    round_start = time.monotonic()
+                    for name, cmd in rotated:
+                        run_dir = worker_tmp / f"r{round_idx}_{Path(name).stem}"
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        t0 = time.monotonic()
+                        rc, combined = run_isolated_test(cmd, run_dir, base_env, per_test_timeout_s)
+                        elapsed_s = time.monotonic() - t0
+
+                        with lock:
+                            st = stats[name]
+                            st["rounds"] += 1
+                            st["durations_s"].append(round(elapsed_s, 3))
+                            if rc == 0:
+                                st["passed"] += 1
+                            else:
+                                st["failed"] += 1
+                                if len(st["failures"]) < 10:
+                                    st["failures"].append({
+                                        "worker": worker_id,
+                                        "round": round_idx,
+                                        "returncode": rc,
+                                        "elapsed_s": round(elapsed_s, 2),
+                                        "output_tail": tail_lines(combined, 40),
+                                    })
+
+                    round_elapsed = time.monotonic() - round_start
+                    with lock:
+                        if round_elapsed > max_round_s:
+                            max_round_s = round_elapsed
+        except BaseException:
+            with lock:
+                worker_errors.append({
+                    "worker": worker_id,
+                    "error": traceback.format_exc()[-2000:],
+                })
 
     try:
         threads = [
@@ -284,7 +352,7 @@ def run_repeat_suite(
         }
 
     min_completed = min_completed or 0
-    ok = (total_failed == 0) and (min_completed >= min_rounds)
+    ok = (total_failed == 0) and (len(worker_errors) == 0) and (min_completed >= min_rounds)
     return {
         "part": part,
         "ok": ok,
@@ -297,6 +365,7 @@ def run_repeat_suite(
         "max_round_s": round(max_round_s, 2),
         "min_completed_rounds": min_completed,
         "total_failed": total_failed,
+        "worker_errors": worker_errors,
         "tests": summary_tests,
     }
 
@@ -319,10 +388,15 @@ def print_report(report: dict) -> None:
             )
             for line in fail["output_tail"].splitlines():
                 print(f"      | {line}")
+    for werr in report.get("worker_errors", []):
+        print(f"  WORKER ERROR worker={werr['worker']}:")
+        for line in werr["error"].splitlines():
+            print(f"    | {line}")
     print(
         f"REPEAT_TESTS_SUMMARY part={report['part']} ok={str(report['ok']).lower()} "
         f"min_rounds_completed={report['min_completed_rounds']} "
-        f"min_rounds_required={report['min_rounds']} total_failed={report['total_failed']}"
+        f"min_rounds_required={report['min_rounds']} total_failed={report['total_failed']} "
+        f"worker_errors={len(report.get('worker_errors', []))}"
     )
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
@@ -417,6 +491,63 @@ def run_self_test() -> int:
             initial_estimate_s=0.1,
         )
         assert r4["ok"] is False, r4
+
+        # 5. Worker exceptions (e.g. missing executable -> OSError) must fail the suite even when min_rounds=0
+        r5 = run_repeat_suite(
+            tests=[("missing_exe", [str(tmp / "no_such_executable_xyz")])],
+            part="self-test",
+            duration_minutes=1.0,
+            max_rounds=1,
+            workers=1,
+            busy_loops=0,
+            min_rounds=0,
+            per_test_timeout_s=10.0,
+            safety_floor_s=0.1,
+            initial_estimate_s=0.1,
+        )
+        assert r5["ok"] is False and len(r5["worker_errors"]) == 1, r5
+
+        # 6. Timeout must terminate descendant processes in the test process tree
+        child_pid_file = tmp / "child.pid"
+        tree_script = tmp / "tree_hang.py"
+        tree_script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        r6 = run_repeat_suite(
+            tests=[("tree_hang.py", [sys.executable, str(tree_script)])],
+            part="self-test",
+            duration_minutes=1.0,
+            max_rounds=1,
+            workers=1,
+            busy_loops=0,
+            min_rounds=1,
+            per_test_timeout_s=1.5,
+            safety_floor_s=0.1,
+            initial_estimate_s=0.1,
+        )
+        assert r6["ok"] is False and r6["tests"]["tree_hang.py"]["failed"] == 1, r6
+        assert child_pid_file.is_file(), "child process did not start before timeout"
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Verify the descendant process is no longer alive.
+        time.sleep(0.2)
+        if os.name == "nt":
+            chk = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {child_pid}", "/NH"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert str(child_pid) not in chk.stdout, f"orphaned Windows child PID {child_pid} still running: {chk.stdout}"
+        else:
+            try:
+                os.kill(child_pid, 0)
+                raise AssertionError(f"orphaned POSIX child PID {child_pid} still running")
+            except ProcessLookupError:
+                pass
 
     print("REPEAT_TESTS_SELF_TEST_OK")
     return 0
