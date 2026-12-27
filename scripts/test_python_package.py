@@ -5,7 +5,7 @@ with the commands of the README, and without a package index.
 
 1. The README's Python example, taken out of the file and run as printed, talks to the simulated printer and to a TCP device.
 2. In that environment (this file again, with --inside): every byte arrives unchanged; strings and bytes are kept apart;
-   errors carry the SDK's codes, all of them; a wait ends in time; devices are listed; a plugin is loaded (--plugin).
+   errors carry the SDK's codes, all of them; every call ends in time; devices are listed; a plugin is loaded (--plugin).
 3. A recorded device takes the place of a real one over every transport: a right program passes, and a wrong one fails with
    the exchange named. The README's test does the same with pytest, and leaves no process behind when it is interrupted.
 4. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 PRINTER = "sim-tcp:192.0.2.10:9100"
 OPENS = 10_000
@@ -146,6 +147,45 @@ def check_errors(pl) -> None:
     with TcpDevice(lambda connection: None) as leaves, pl.open(leaves.uri) as device:
         expect_error(pl, code.DISCONNECTED, device.read)
     assert pl.Error(-12345, "a plugin's own").code == -12345
+
+
+def check_a_timeout_covers_the_whole_call(pl) -> None:
+    """Also if every try gets something done, or if the provider reports success and has done nothing."""
+    def read_all(connection: socket.socket) -> None:
+        while connection.recv(1 << 20):
+            pass
+
+    def times_out(action, timeout: float) -> str:
+        began = time.monotonic()
+        try:
+            action()
+        except pl.Error as error:
+            took = time.monotonic() - began
+            assert error.code == pl.ErrorCode.TIMEOUT and timeout - 0.016 <= took < timeout + 2, (repr(error), timeout, took)
+            return str(error)
+        return ""
+
+    with TcpDevice(read_all) as reader, pl.open(reader.uri) as device:
+        data = bytes(64 << 20)  # far more than goes through in a millisecond
+        # Windows can take one such write as a whole, and then the next one has to wait.
+        message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.001), 0.001) for _ in range(5))), "")
+        written = re.search(rf"after (\d+) of {len(data)} bytes", message)
+        assert written and int(written[1]) < len(data), message or "each write went on until all was written"
+
+        calls = []
+
+        def nothing_done(*_arguments: object) -> int:
+            calls.append(time.monotonic())
+            assert calls[-1] - calls[0] < 5, "it goes on for ever"
+            return 0
+
+        for function, action in (("pl_stream_write", lambda timeout: device.write(b"abc", timeout)), ("pl_stream_read", lambda timeout: device.read(3, timeout))):
+            for timeout in (0, 0.2):
+                calls.clear()
+                with mock.patch.object(pl._lib, function, nothing_done):
+                    message = times_out(lambda: action(timeout), timeout)
+                assert calls and message, (function, timeout, len(calls))
+                assert function != "pl_stream_write" or "after 0 of 3 bytes" in message, message
 
 
 def check_strings_and_bytes_are_kept_apart(pl) -> None:
@@ -273,7 +313,7 @@ def inside(args: argparse.Namespace) -> None:
     assert Path(pl.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), f"not the installed package: {pl.__file__}"
     from importlib.metadata import version
     assert pl.sdk_version() == version("peripherallink"), (pl.sdk_version(), version("peripherallink"))
-    checks = [check_talks, check_errors, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
+    checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
     checks.append(check_recorded_devices)

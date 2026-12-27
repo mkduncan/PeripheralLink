@@ -148,6 +148,8 @@ class Device:
                 status = _lib.pl_stream_write(self._open_handle(), data[written:], len(data) - written, ctypes.byref(count), _milliseconds(left))
                 _check(status, f"writing to {self.uri}, after {written} of {len(data)} bytes")
                 written += count.value
+                if written < len(data) and time.monotonic() >= until:
+                    raise Error(ErrorCode.TIMEOUT, f"writing to {self.uri}, after {written} of {len(data)} bytes")
 
     def read(self, size: int = 65536, timeout: float = 5.0) -> bytes:
         """Returns what has come, at most `size` bytes, as soon as there is something. A reply can come in several pieces."""
@@ -159,6 +161,8 @@ class Device:
             while not count.value:
                 left = min(max(until - time.monotonic(), 0), 300)
                 _check(_lib.pl_stream_read(self._open_handle(), buffer, size, ctypes.byref(count), _milliseconds(left)), f"reading from {self.uri}")
+                if not count.value and time.monotonic() >= until:
+                    raise Error(ErrorCode.TIMEOUT, f"reading from {self.uri}")
         return buffer.raw[: count.value]
 
     def close(self) -> None:
