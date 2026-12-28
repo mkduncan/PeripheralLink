@@ -585,6 +585,15 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
             CHECK(ok_p.ok && ok_p.incomplete);
             auto bad_p = pl::check_prefix_with_rules(exp_b, vrules, std::span(reinterpret_cast<const uint8_t*>(bad_pref.data()), bad_pref.size()));
             CHECK(!bad_p.ok && bad_p.mismatch_offset == 3 && bad_p.failed_rule.has_value() && bad_p.failed_rule->kind == pl::RuleKind::Values);
+            // Large Values field compares in linear time (once per check_prefix_with_rules invocation)
+            std::vector<uint8_t> big_exp(65536, static_cast<uint8_t>('A'));
+            std::vector<uint8_t> big_alt(65536, static_cast<uint8_t>('B'));
+            pl::FieldRule big_vr;
+            big_vr.offset = 0; big_vr.length = big_exp.size(); big_vr.kind = pl::RuleKind::Values;
+            big_vr.values = {big_exp, big_alt};
+            const std::vector<pl::FieldRule> big_rules = {big_vr};
+            auto big_ok = pl::compare_with_rules(big_exp, big_rules, big_alt);
+            CHECK(big_ok.ok && big_ok.allowed_differences == big_exp.size());
         }
 
         // Synthesize reply fills sequence from request, UTC time, and recomputes CRC-16

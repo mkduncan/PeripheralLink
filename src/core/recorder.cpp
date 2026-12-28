@@ -841,15 +841,21 @@ RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
         return res;
     }
 
-    auto rule_covering = [&](size_t pos) -> const FieldRule* {
-        for (const auto& r : rules) {
-            if (pos >= r.offset && pos < r.offset + r.length) return &r;
-        }
-        return nullptr;
-    };
+    std::vector<const FieldRule*> sorted_rules;
+    sorted_rules.reserve(rules.size());
+    for (const auto& r : rules) sorted_rules.push_back(&r);
+    std::ranges::sort(sorted_rules, {}, &FieldRule::offset);
+    size_t ri = 0;
 
     for (size_t i = 0; i < prefix.size(); ++i) {
-        const FieldRule* r = rule_covering(i);
+        while (ri < sorted_rules.size() && sorted_rules[ri]->offset <= i &&
+               i - sorted_rules[ri]->offset >= sorted_rules[ri]->length) {
+            ++ri;
+        }
+        const FieldRule* r = (ri < sorted_rules.size() && i >= sorted_rules[ri]->offset &&
+                              i - sorted_rules[ri]->offset < sorted_rules[ri]->length)
+                                 ? sorted_rules[ri]
+                                 : nullptr;
         if (!r) {
             if (prefix[i] != expected[i]) {
                 res.ok = false;
@@ -879,20 +885,24 @@ RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                 return res;
             }
         } else if (r->kind == RuleKind::Values) {
-            const size_t seen = i - r->offset + 1;
-            const auto slice = prefix.subspan(r->offset, seen);
-            bool matched_prefix = false;
-            for (const auto& candidate : r->values) {
-                if (candidate.size() == r->length && std::equal(slice.begin(), slice.end(), candidate.begin())) {
-                    matched_prefix = true;
-                    break;
+            const size_t r_end = (r->offset <= prefix.size() && r->length <= prefix.size() - r->offset)
+                                     ? (r->offset + r->length)
+                                     : prefix.size();
+            if (i + 1 == r_end) {
+                const auto slice = prefix.subspan(r->offset, r_end - r->offset);
+                bool matched_prefix = false;
+                for (const auto& candidate : r->values) {
+                    if (candidate.size() == r->length && std::equal(slice.begin(), slice.end(), candidate.begin())) {
+                        matched_prefix = true;
+                        break;
+                    }
                 }
-            }
-            if (!matched_prefix) {
-                res.ok = false;
-                res.mismatch_offset = r->offset;
-                res.failed_rule = *r;
-                return res;
+                if (!matched_prefix) {
+                    res.ok = false;
+                    res.mismatch_offset = r->offset;
+                    res.failed_rule = *r;
+                    return res;
+                }
             }
         }
     }
