@@ -665,7 +665,8 @@ static bool more_has_come(const pl::IStream* stream) {
  */
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
                                       std::vector<uint8_t>* beyond = nullptr,
-                                      const std::vector<pl::FieldRule>* known_rules = nullptr) {
+                                      const std::vector<pl::FieldRule>* known_rules = nullptr,
+                                      uint32_t idle_gap_ms = 50) {
     std::vector<uint8_t> out;
     if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
@@ -693,10 +694,16 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
     };
     if (!out.empty() && known_is_complete()) return out;
     uint8_t chunk[512];
-    uint32_t pause_ms = 100;
-    while (std::chrono::steady_clock::now() < end) {
+    const uint32_t eol_pause_ms = idle_gap_ms == 0 ? 50u : idle_gap_ms;
+    const uint32_t mid_pause_ms = std::max(eol_pause_ms, 100u);
+    uint32_t pause_ms = mid_pause_ms;
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= end) break;
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+        const uint32_t slice_ms = std::min<uint32_t>(pause_ms, static_cast<uint32_t>(std::max<int64_t>(1, rem_ms)));
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
-        auto rr = stream->read(rx_span, pl::Deadline::from_ms(pause_ms));
+        auto rr = stream->read(rx_span, pl::Deadline::from_ms(slice_ms));
         if (!rr) {
             if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || (as_known && out.size() < known->size()))) continue;
             break;
@@ -708,7 +715,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             end = std::chrono::steady_clock::now() + limit;
             continue;
         }
-        pause_ms = out.back() == static_cast<uint8_t>('\n') ? 50 : 100;
+        pause_ms = out.back() == static_cast<uint8_t>('\n') ? eol_pause_ms : mid_pause_ms;
     }
     return out;
 }
@@ -2820,7 +2827,9 @@ int main(int argc, char** argv) {
                 recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
                                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
 
-                rx = read_reply_bytes(stream, opt.timeout_ms);
+                auto rec_prof = profiles.get(opt.profile_id);
+                const uint32_t rec_idle_gap = (rec_prof && rec_prof->session.idle_gap_ms > 0) ? rec_prof->session.idle_gap_ms : 50u;
+                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap);
             } else {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {

@@ -954,7 +954,8 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
             assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1]
             assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2]
 
-        run(["--fault", "partial_read", "--limit-bytes", "5", "--max-activations", "1"], pieces,
+        # 1-byte pieces over 23 bytes span ~110 ms, well above a single 25 ms scheduler preemption.
+        run(["--fault", "partial_read", "--limit-bytes", "1", "--max-activations", "1"], pieces,
             complete=True, served=3, shown=["partial_read"])
 
         def removed(c: FaultClient) -> None:
@@ -1094,7 +1095,10 @@ class LoopServer:
     def __exit__(self, *_exc: object) -> None:
         if self.proc.poll() is None:
             self.proc.kill()
-        self.proc.communicate()
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        self.proc.wait(timeout=5)
 
     def next_line(self) -> dict:
         return parse_ndjson_lines(self.proc.stdout.readline(), expected_count=1)[0]
@@ -1104,7 +1108,24 @@ class LoopServer:
 
     def finish(self) -> tuple[int, list[dict], dict]:
         """The exit code, the lines of the clients not read yet, and the summary."""
-        rest, stderr = self.proc.communicate(timeout=15)
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(stream, dest: list[str]) -> None:
+            if stream is not None:
+                dest.append(stream.read())
+
+        t_out = threading.Thread(target=_drain, args=(self.proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(self.proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        self.proc.wait(timeout=15)
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        rest = "".join(out_chunks)
+        stderr = "".join(err_chunks)
         lines = parse_ndjson_lines(rest)
         assert lines[-1]["event"] == "loop_done", (lines[-1], stderr)
         return self.proc.returncode, lines[:-1], lines[-1]
@@ -1124,7 +1145,9 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
                 time.sleep(0.5)
                 server.press_ctrl_c()
                 printed = parse_ndjson_lines(server.proc.communicate(timeout=5)[0])
-                raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed[n - 1 :]}")
+                raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed}")
+            done = server.next_line()
+            assert done["ok"] is True and done["client"] == n, (n, done)
         rc, _, summary = server.finish()
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
