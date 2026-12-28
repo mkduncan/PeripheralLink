@@ -85,6 +85,8 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
             DUR="10"
             MAXR="1"
+          elif [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" =~ ^repeat/run-([0-9]+)$ ]]; then
+            RUN_ID="${BASH_REMATCH[1]}"
           fi
           WORKERS="${{ matrix.workers }}"
           BUSY="auto"
@@ -212,6 +214,17 @@ jobs:
           print(f"wheel_dir={wheel_dir.resolve().as_posix()}")
           PY
 
+      - name: Pre-fetch pytest Wheels for Repeated Python Rounds
+        if: matrix.part == 'python' || matrix.part == 'rest-python'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          mkdir -p pip-wheelhouse
+          "$PY" -m pip download --retries 5 -d pip-wheelhouse pytest
+          echo "PIP_FIND_LINKS=$("$PY" -c 'import pathlib; print(pathlib.Path("pip-wheelhouse").resolve())')" >> "$GITHUB_ENV"
+
       - name: Run Repeated Tests Under Load (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -227,7 +240,7 @@ jobs:
           if [ "${{ steps.params.outputs.busy_loops }}" != "0" ]; then
             CPUS="$(python3 -c 'import os; print(",".join(str(i) for i in range(os.cpu_count() or 2)))')"
             echo "Starting hold_processor.py on CPUs ${CPUS}"
-            sudo python3 scripts/hold_processor.py "$CPUS" 5 30 </dev/null >/tmp/hold_processor.log 2>&1 &
+            sudo python3 scripts/hold_processor.py "$CPUS" 25 75 </dev/null >/tmp/hold_processor.log 2>&1 &
             HOLD_STARTED=1
             sleep 1
             if ! pgrep -f '[s]cripts/hold_processor.py' >/dev/null; then

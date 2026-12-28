@@ -84,7 +84,7 @@ def echo_device() -> TcpDevice:
 def read_exactly(device, size: int) -> bytes:
     data = b""
     while len(data) < size:
-        data += device.read(size - len(data))
+        data += device.read(size - len(data), timeout=30)
     return data
 
 

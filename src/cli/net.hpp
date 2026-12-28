@@ -598,18 +598,19 @@ private:
         if (end() - all_from_at_ >= kMost) newest_begins_at(all_from_at_);
     }
 
-    /* Waits until it is known where the newest visitor begins, at most until nothing has come for 20 ms. */
+    /* Waits until it is known where the newest visitor begins, at most until nothing has come for 80 ms. */
     void settle() {
         const auto is_settled = [&] {
             return newest_begins_ || newest_has_left() || (all_from_ + 1u >= newest_ && told_ == end());
         };
-        auto until = Clock::now() + std::chrono::milliseconds(20);
+        auto until = Clock::now() + std::chrono::milliseconds(80);
         while (!is_settled() && next_is_here() && Clock::now() < until) {
-            if (read()) until = Clock::now() + std::chrono::milliseconds(20);
+            if (read()) until = Clock::now() + std::chrono::milliseconds(80);
             if (is_settled()) return;
             struct pollfd pfd{master_, POLLIN, 0};
             if (watch_.wait(pfd, 1) > 0 && !(pfd.revents & POLLIN)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (!is_settled() && next_is_here()) (void)read();
         // It has sent something that the recording does not begin with. It is told so.
         if (!is_settled() && end() > all_from_at_ && !beginning(true)) newest_begins_at(all_from_at_);
     }

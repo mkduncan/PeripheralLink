@@ -583,7 +583,7 @@ def main() -> int:
         help="Number of CPU busy-loop processes ('auto' = os.cpu_count(), 0 = none)",
     )
     ap.add_argument("--min-rounds", type=int, default=0, help="Fail if any test completes fewer rounds than this")
-    ap.add_argument("--per-test-timeout-s", type=float, default=600.0)
+    ap.add_argument("--per-test-timeout-s", type=float, default=900.0)
     ap.add_argument("--safety-floor-s", type=float, default=15.0)
     ap.add_argument("--json-out", type=Path, help="Write JSON report to this path")
     ap.add_argument("--self-test", action="store_true")

@@ -57,15 +57,17 @@ MultiInterfaceScenarioReport run_multi_interface_scenario(ProviderRegistry& regi
             return;
         }
         auto dev = registry.create_from_uri(uri);
-        if (!dev || !(*dev)->open(Deadline::from_ms(1500))) {
+        if (!dev || !(*dev)->open(Deadline::from_ms(3000))) {
             r.outcome = InterfaceOutcome::Fail;
             r.detail = dev ? "Failed to open" : dev.error().message;
             add_result(std::move(r));
             return;
         }
-        DeviceSession sess(**dev, ProfileSessionConfig{LineEnding::CRLF, 20, 500});
-        auto r1 = sess.send_command("@SET scenario.last=" + marker, false, Deadline::from_ms(1000));
-        auto r2 = sess.send_command("@GET scenario.last", true, Deadline::from_ms(1000));
+        ProfileSessionConfig scfg{LineEnding::CRLF, 20, 1500};
+        scfg.first_byte_timeout_ms = 1500;
+        DeviceSession sess(**dev, scfg);
+        auto r1 = sess.send_command("@SET scenario.last=" + marker, false, Deadline::from_ms(2000));
+        auto r2 = sess.send_command("@GET scenario.last", true, Deadline::from_ms(2000));
         (void)(*dev)->close();
         r.duration_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
         if (r1 && r2 && r2->reply == ("scenario.last=" + marker)) {

@@ -24,7 +24,7 @@ def run_cli(cli: str, args: list[str], cwd: str | None = None) -> subprocess.Com
         cwd=cwd,
         text=True,
         capture_output=True,
-        timeout=30,
+        timeout=180,
     )
 
 

@@ -296,7 +296,24 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
         run_step(label, cmd, timeout_s=90.0)
 
 
-def changed_cpp_files(base_ref: str) -> list[Path]:
+def should_syntax_check(rel_posix: str, compiler: str) -> bool:
+    """Return True if a repository C++ file is compatible with the chosen syntax compiler."""
+    norm = rel_posix.replace("\\", "/").lstrip("./")
+    base = Path(norm).name.lower()
+    if "fuzz/" in norm or "fuzz_targets/" in norm:
+        return False
+    if compiler == "clang-cl":
+        if base.startswith(("test_linux_", "linux_", "test_posix_")):
+            return False
+        if "/linux/" in f"/{norm}":
+            return False
+    else:
+        if norm.startswith(("src/gui/", "src/studio/")) or base.startswith(("win32_", "windows_")):
+            return False
+    return True
+
+
+def changed_cpp_files(base_ref: str, compiler: str) -> list[Path]:
     res = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD"],
         text=True,
@@ -310,8 +327,7 @@ def changed_cpp_files(base_ref: str) -> list[Path]:
             continue
         p = ROOT / rel
         if p.suffix.lower() in (".cpp", ".cc", ".cxx") and p.is_file():
-            # Skip libFuzzer targets and Windows-only Win32 GUI when checking with POSIX g++.
-            if "fuzz/" in rel.replace("\\", "/") or "src/gui/" in rel.replace("\\", "/"):
+            if not should_syntax_check(rel, compiler):
                 continue
             out.append(p)
     return out
@@ -365,6 +381,15 @@ def run_self_test(requested_compiler: str) -> int:
         bad_ctrl = tmp / "bad_ctrl.md"
         bad_ctrl.write_bytes(b"hello\x07world\n")
         assert check_text_encoding(bad_ctrl), "expected control character detection"
+
+        # Platform-specific source filtering
+        assert not should_syntax_check("tests/test_linux_usbfs_gadget_v4.cpp", "clang-cl")
+        assert should_syntax_check("tests/test_linux_usbfs_gadget_v4.cpp", "g++")
+        assert should_syntax_check("tests/test_linux_usbfs_gadget_v4.cpp", "wsl-g++")
+        assert not should_syntax_check("src/studio/main.cpp", "g++")
+        assert should_syntax_check("src/studio/main.cpp", "clang-cl")
+        assert not should_syntax_check("tests/fuzz_targets/fuzz_recording_rules.cpp", "g++")
+        assert should_syntax_check("src/core/session.cpp", "clang-cl")
 
         # Syntax check: valid C++23 file using PL_SOURCE_DIR passes, broken C++ file fails
         good_cpp = tmp / "good.cpp"
@@ -439,8 +464,9 @@ def main() -> int:
         run_step(f"{Path(script_rel).name} {flag}", [sys.executable, str(ROOT / script_rel), flag], env=env)
 
     # 5. Syntax-only check of changed C++ files
-    cpp_files = changed_cpp_files(args.base)
-    syntax_check_files(cpp_files, args.syntax_compiler)
+    compiler = detect_syntax_compiler(args.syntax_compiler)
+    cpp_files = changed_cpp_files(args.base, compiler)
+    syntax_check_files(cpp_files, compiler)
 
     if args.no_push:
         print("CHECK_AND_PUSH_OK (no-push)")

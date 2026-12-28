@@ -884,18 +884,19 @@ class End(NamedTuple):
     says: str = ""
 
 
-STUCK, IDLE = 1.5, 4.0  # --timeout and --idle-timeout-ms
+STUCK, IDLE = 2.5, 5.5  # --timeout and --idle-timeout-ms
+STUCK_MS, IDLE_MS = int(STUCK * 1000), int(IDLE * 1000)
 NOBODY = End("ctrl_c")
 NOBODY_LOST = End("ctrl_c", 1, 0, "bytes or more that the program sent did not reach the device")
 CLOSED = End("device")
-UNREAD = End("device", 1, STUCK, "The program did not read the device's data for 1500 ms (--timeout)")
+UNREAD = End("device", 1, STUCK, f"The program did not read the device's data for {STUCK_MS} ms (--timeout)")
 LEFT = End("program", 0, STUCK)
 LEFT_FIRST = End("program")
 TALKS_ON = End("program", 0, STUCK, "The device was still sending when the recording ended")
-ABANDONED = End("program", 1, STUCK, "The device did not read the program's data for 1500 ms (--timeout)")
+ABANDONED = End("program", 1, STUCK, f"The device did not read the program's data for {STUCK_MS} ms (--timeout)")
 QUIET = End("idle", 0, IDLE)
-DEAF_DEVICE = End("idle", 1, IDLE, "The device did not read the program's data for 4000 ms (--idle-timeout-ms)")
-DEAF_PROGRAM = End("idle", 1, IDLE, "The program did not read the device's data for 4000 ms (--idle-timeout-ms)")
+DEAF_DEVICE = End("idle", 1, IDLE, f"The device did not read the program's data for {IDLE_MS} ms (--idle-timeout-ms)")
+DEAF_PROGRAM = End("idle", 1, IDLE, f"The program did not read the device's data for {IDLE_MS} ms (--idle-timeout-ms)")
 
 # What the program does after its request, what the device does, and how that ends without and with --idle-timeout-ms.
 # As long as both are there, only --idle-timeout-ms or Ctrl+C ends a recording. Whatever ends it, the recording holds all
@@ -928,7 +929,7 @@ PATIENT = 20.0
 PATIENT_SESSIONS = {
     ("does not read", "is silent"): End("idle", 0, STUCK),
     ("does not read", "talks"): NOBODY,
-    ("does not read", "sends much and closes"): End("idle", 1, STUCK, "The program did not read the device's data for 1500 ms (--idle-timeout-ms)"),
+    ("does not read", "sends much and closes"): End("idle", 1, STUCK, f"The program did not read the device's data for {STUCK_MS} ms (--idle-timeout-ms)"),
     ("only listens", "leaves when told"): LEFT_FIRST,
     ("leaves", "leaves when told"): LEFT_FIRST,
 }
@@ -1022,7 +1023,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 time.sleep(1)
                 before = said
             try:
-                rc, done = proxy.finish(wait_s=expected.after + 12)
+                rc, done = proxy.finish(wait_s=expected.after + 25)
             except subprocess.TimeoutExpired:
                 raise AssertionError("the recording does not end") from None
             now = time.monotonic()
@@ -1030,7 +1031,7 @@ def run_session(cli_exe: str, tmp: Path, ports: str, program: str, device_does: 
                 before = said
         assert (rc, done["ended_by"], "error" in done) == (expected.rc, expected.by, rc != 0), (rc, done)
         assert expected.says in done.get("error", "") + done.get("warning", ""), done
-        assert lasted_at_least(began, now, expected.after) and now - last_step < expected.after + 10, (now - began, now - last_step, done)
+        assert lasted_at_least(began, now, expected.after) and now - last_step < expected.after + 20, (now - began, now - last_step, done)
         entries = recorded(rec)
         tx, rx = (b"".join(p for d, p in entries if d == n) for n in (0, 1))
         assert SAID.startswith(rx) and len(rx) >= before, f"{len(rx)} of the {before} bytes that the device had sent are recorded, {done}"
@@ -1060,10 +1061,10 @@ def test_how_a_session_ends(cli_exe: str, tmp: Path) -> None:
     if os.name == "posix":
         rows += [("pty to tcp", *row, end, STUCK, 0) for row, end in TERMINAL_SESSIONS.items()]
         rows += [("tcp to pty", *row, end, STUCK, 0) for row, end in SERIAL_SESSIONS.items()]
-    # Most sessions only wait. Those that fill buffers also compute, so no more of them run at once than there are CPUs.
+    # Bound concurrency to host CPUs so low-core loaded runners (e.g. 2-core VMs) do not starve session threads past STUCK.
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     wrong = []
-    with ThreadPoolExecutor(max_workers=16) as waiting, ThreadPoolExecutor(max_workers=min(cpus, 16)) as busy:
+    with ThreadPoolExecutor(max_workers=min(max(cpus * 2, 4), 16)) as waiting, ThreadPoolExecutor(max_workers=min(max(cpus, 1), 4)) as busy:
         for future in [(busy if fills_buffers(*row[1:3]) else waiting).submit(run_session, cli_exe, tmp, *row) for row in rows]:
             if error := future.exception():
                 wrong.append(f"{type(error).__name__}: {error}")

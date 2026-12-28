@@ -482,7 +482,7 @@ static bool more_has_come(const pl::IStream* stream) {
  * it: it is read first, and what goes beyond the known reply is kept there.
  */
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
-                                      std::vector<uint8_t>* beyond = nullptr) {
+                                      std::vector<uint8_t>* beyond = nullptr, uint32_t idle_gap_ms = 50) {
     std::vector<uint8_t> out;
     if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
@@ -502,7 +502,9 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
     };
     if (!out.empty() && known_is_complete()) return out;
     uint8_t chunk[512];
-    uint32_t pause_ms = 100;
+    const uint32_t eol_pause_ms = idle_gap_ms == 0 ? 50u : idle_gap_ms;
+    const uint32_t mid_pause_ms = std::max(eol_pause_ms, 100u);
+    uint32_t pause_ms = mid_pause_ms;
     while (std::chrono::steady_clock::now() < end) {
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
         auto rr = stream->read(rx_span, pl::Deadline::from_ms(pause_ms));
@@ -517,7 +519,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             end = std::chrono::steady_clock::now() + limit;
             continue;
         }
-        pause_ms = out.back() == static_cast<uint8_t>('\n') ? 50 : 100;
+        pause_ms = out.back() == static_cast<uint8_t>('\n') ? eol_pause_ms : mid_pause_ms;
     }
     return out;
 }
@@ -2562,7 +2564,9 @@ int main(int argc, char** argv) {
                 recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Tx, "tx",
                                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(c.data()), c.size()));
 
-                rx = read_reply_bytes(stream, opt.timeout_ms);
+                auto rec_prof = profiles.get(opt.profile_id);
+                const uint32_t rec_idle_gap = (rec_prof && rec_prof->session.idle_gap_ms > 0) ? rec_prof->session.idle_gap_ms : 50u;
+                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, rec_idle_gap);
             } else {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {

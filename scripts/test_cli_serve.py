@@ -954,7 +954,8 @@ def test_serve_faults(cli_exe: str, tmp: Path, transport: str) -> int:
             assert b"".join(c.ask(FAULT_PAIRS[1][0], len(replies[1]))) == replies[1]
             assert b"".join(c.ask(FAULT_PAIRS[2][0], len(replies[2]))) == replies[2]
 
-        run(["--fault", "partial_read", "--limit-bytes", "5", "--max-activations", "1"], pieces,
+        # 1-byte pieces over 23 bytes span ~110 ms, well above a single 25 ms scheduler preemption.
+        run(["--fault", "partial_read", "--limit-bytes", "1", "--max-activations", "1"], pieces,
             complete=True, served=3, shown=["partial_read"])
 
         def removed(c: FaultClient) -> None:
@@ -1124,7 +1125,9 @@ def test_terminal_clients_at_once(cli_exe: str, tmp: Path) -> None:
                 time.sleep(0.5)
                 server.press_ctrl_c()
                 printed = parse_ndjson_lines(server.proc.communicate(timeout=5)[0])
-                raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed[n - 1 :]}")
+                raise AssertionError(f"client {n} got {got!r}: {client.ended}; the device printed {printed}")
+            done = server.next_line()
+            assert done["ok"] is True and done["client"] == n, (n, done)
         rc, _, summary = server.finish()
         assert rc == 0 and summary["clients_complete"] == SHORT_CLIENTS, (rc, summary)
 
