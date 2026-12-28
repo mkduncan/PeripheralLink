@@ -1105,6 +1105,8 @@ class LoopServer:
 
     def finish(self) -> tuple[int, list[dict], dict]:
         """The exit code, the lines of the clients not read yet, and the summary."""
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            self.proc.stdin.close()
         out_chunks: list[str] = []
         err_chunks: list[str] = []
 
