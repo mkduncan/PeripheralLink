@@ -4,6 +4,32 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-28
+
+### Changed behaviour
+- **Format 2 recordings when field rules are present (`include/pl/recorder.hpp`, `src/core/recorder.cpp`, `src/cli/main.cpp`):** adding a rule via `pl-cli recording allow` or `pl-cli recording seal` writes `"format_version": 2` in the session header so older releases (`v0.11.0`) refuse the file as an unsupported format rather than silently ignoring rules. Recordings without rules stay Format 1 and behave identically to `v0.11.0`. A `"rules"` field in a Format 1 recording, an unknown rule kind in Format 2, or an unsealed hand edit is refused with exit code `3`.
+- **`pl-cli replay --json` reports `byte_exact: false` and `allowed_differences` when rules matched differing bytes (`src/cli/main.cpp`):** when every reply matched within its rules and at least one byte differed from the recorded bytes, `replay --json` exits `0` with `"ok": true`, `"byte_exact": false`, and `"allowed_differences": <count>`. Recordings without rules (or where every byte matched identically) keep `"byte_exact": true` and `"allowed_differences": 0`.
+- **`pl-cli recording diff` exit codes (`src/cli/main.cpp`):** exits `0` when recordings match under the old recording's rules, `3` when exchanges are added, removed, or differ outside the old recording's rules, and `2` for a missing, damaged, tampered, or unknown-format file.
+- **`pl-cli record` respects profile `idle_gap_ms` (`src/cli/main.cpp`):** stream reply collection uses the active profile's `idle_gap_ms` (default 50 ms unchanged) after line ends, clamped to the remaining `--timeout`.
+
+### Added
+- **Recording Format 2 field rules, reply synthesis, `recording allow`, and `recording seal` (`include/pl/recorder.hpp`, `src/core/recorder.cpp`, `src/cli/main.cpp`, `docs/specs/simulation-and-faults.md`, `tests/fuzz_targets/fuzz_recording_rules.cpp`, `scripts/test_cli_rules.py`):**
+  - Fixed-length byte-range rules per entry: `any`, `digits`, `hex`, a fixed-length set of `values`, or computed `checksum` (`xor`, `sum`, `crc8`, `crc16` with configurable polynomial, init, reflection, xorout, and hex/binary encoding). Message lengths never change.
+  - `pl-cli recording allow` adds rules by offset/length or `--after` pattern; `pl-cli recording seal` validates hand-edited rules and recomputes the SHA-256 footer.
+  - `pl-cli serve` fills reply ranges from the live request (`--from-request <offset>`) or current UTC clock (`--fill-time <format>`), recomputes reply checksums, and then applies `--fault`. Streaming TCP/PTY comparison, `VisitorInput`, and UDP datagram matching share the same rule engine; exact repeat UDP datagrams are recognized as repetitions before rules are tried.
+  - Dedicated libFuzzer target `fuzz_recording_rules` in CI (`Linux Clang libFuzzer (Recording Rules, 60s, ASan + Fatal UBSan)`) and scheduled `fuzz.yml` (`4x10m`).
+- **`pl-cli recording diff <old.jsonl> <new.jsonl> [--suggest]` (`src/cli/main.cpp`, `scripts/test_cli_rules.py`):** compares two recordings under the old recording's rules, listing added, removed, and changed exchanges with the first differing byte offset in human and `--json` output, and optionally proposing rules with `--suggest`.
+- **Python package recording rules and `diff` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** `peripherallink.testing.serve()` honours Format 2 rules and surfaces what the program sent alongside the rule description reported by `pl-cli`; `peripherallink.testing.diff(old, new)` returns a list of `Difference` entries under `old`'s rules.
+- **Repeated under-load test workflow and pre-push gate (`.github/workflows/repeat-tests.yml`, `scripts/repeat_tests.py`, `scripts/hold_processor.py`, `scripts/check_and_push.py`):** repeats CLI and heavy Python wheel tests under CPU load across all six release runner images (45 min for full soak, 10 min before dry runs, 1 round with live README verification after publication), and runs hygiene, freshness, ABI, self-tests, and syntax-only C++ checks before pushing.
+
+### Fixed
+- **Load-exposed scenario runner and PTY visitor races (`src/testing/scenario_runner.cpp`, `src/cli/net.hpp`):** set explicit `first_byte_timeout_ms` / `reply_hard_cap_ms` (1500 ms) in `scenario_runner.cpp` so loaded machines no longer drop `@SET` replies after 200 ms, and raised `VisitorInput::settle()` to 80 ms with a final `read()` so 25 ms scheduler holds on Linux PTYs no longer drop a new client.
+- **Recorded-device specification (`docs/specs/simulation-and-faults.md`):** corrected Format 1 documentation to match the JSONL header, entry, and SHA-256 footer written by the code and documented Format 2 rules and `recording diff`.
+
+### Changed
+- **Version bump & `v0.11.0` baselines:** Bumped version `0.11.0 -> 0.12.0` across `CMakeLists.txt`, `pl_sdk_version()`, `src/core/registry.cpp`, MCP server, Studio GUI, built-in providers, vcpkg port, `scripts/new_provider.py`, `release/NOTICE.txt`, `SECURITY.md` (`0.12.x`), `docs/specs/build-and-release.md`, `README.md`, and tests; kept ABI compatibility baseline and published-notes check at `v0.11.0` and added CI proof that published `v0.11.0` refuses Format 2 recordings.
+- **`README.md` & `scripts/verify_readme_commands.py`:** Completed the Python device story (record a named `pl-cli virtual` printer, allow changing copy digits and echo them into the reply, pass `pytest`, and see a separate wrong-program block fail with exit `1`, in 9 commands), added a 200-exchange `recording diff` example using `--firmware`, and marked 7 of 8 blocks in "A Recorded Device in Place of the Real One" (all except the reader's own `192.0.2.10` device) for verbatim CI execution on all three operating systems.
+
 ## [0.11.0] - 2026-12-27
 
 ### Changed behaviour
