@@ -876,21 +876,20 @@ RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                 return res;
             }
         } else if (r->kind == RuleKind::Values) {
-            if (i + 1 == r->offset + r->length) {
-                const auto slice = prefix.subspan(r->offset, r->length);
-                bool matched = false;
-                for (const auto& candidate : r->values) {
-                    if (candidate.size() == slice.size() && std::equal(candidate.begin(), candidate.end(), slice.begin())) {
-                        matched = true;
-                        break;
-                    }
+            const size_t seen = i - r->offset + 1;
+            const auto slice = prefix.subspan(r->offset, seen);
+            bool matched_prefix = false;
+            for (const auto& candidate : r->values) {
+                if (candidate.size() == r->length && std::equal(slice.begin(), slice.end(), candidate.begin())) {
+                    matched_prefix = true;
+                    break;
                 }
-                if (!matched) {
-                    res.ok = false;
-                    res.mismatch_offset = r->offset;
-                    res.failed_rule = *r;
-                    return res;
-                }
+            }
+            if (!matched_prefix) {
+                res.ok = false;
+                res.mismatch_offset = r->offset;
+                res.failed_rule = *r;
+                return res;
             }
         }
     }

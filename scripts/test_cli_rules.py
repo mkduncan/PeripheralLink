@@ -614,6 +614,145 @@ def test_recording_diff_200_exchanges(cli_exe: str, tmp: Path) -> None:
     assert run_cli(cli_exe, ["--json", "recording", "diff", str(tmp / "missing.jsonl"), str(b)]).returncode == 2
 
 
+def write_verified_entries_recording(path: Path, entries: list[tuple[str, bytes]], *, target_uri: str) -> None:
+    """Write a sealed Format 1 recording with arbitrary explicit (direction, payload) entries."""
+    header = {
+        "record_type": "session_header",
+        "format_version": 1,
+        "session_id": "pl-rules-entries",
+        "device_id": target_uri,
+        "target_uri": target_uri,
+        "profile_id": "generic",
+        "started_utc": "2026-12-28T00:00:00Z",
+        "sim_seed": 42,
+    }
+    lines = [json.dumps(header, separators=(",", ":"))]
+    payload_hash = hashlib.sha256()
+    for seq, (direction, payload) in enumerate(entries, start=1):
+        payload_hash.update(payload)
+        entry = {
+            "seq": seq,
+            "timestamp_ns": seq * 1_000_000,
+            "correlation_id": f"c{seq}",
+            "device_id": target_uri,
+            "transport": "udp" if target_uri.startswith("udp:") else "tcp",
+            "direction": direction,
+            "summary": direction,
+            "payload_hex": payload.hex(),
+            "status_code": 0,
+        }
+        lines.append(json.dumps(entry, separators=(",", ":")))
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    footer = {
+        "record_type": "session_footer",
+        "entry_count": len(entries),
+        "entries_sha256": hashlib.sha256(body).hexdigest(),
+        "payload_sha256": payload_hash.hexdigest(),
+    }
+    path.write_bytes(body + (json.dumps(footer, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe: str, tmp: Path) -> None:
+    # 1. Multi-entry stream reply: ABC + DEF1 vs ABC + DEF2 -> suggestion targets entry 3 at local offset 3
+    old_m = tmp / "multi_old.jsonl"
+    new_m = tmp / "multi_new.jsonl"
+    write_verified_entries_recording(old_m, [("tx", b"Q\n"), ("rx", b"ABC"), ("rx", b"DEF1")], target_uri="tcp:127.0.0.1:9100")
+    write_verified_entries_recording(new_m, [("tx", b"Q\n"), ("rx", b"ABC"), ("rx", b"DEF2")], target_uri="tcp:127.0.0.1:9100")
+    rd = run_cli(cli_exe, ["--json", "recording", "diff", str(old_m), str(new_m), "--suggest"])
+    assert rd.returncode == 3, (rd.returncode, rd.stdout, rd.stderr)
+    jd = json.loads(rd.stdout)
+    sgs = jd["suggested_rules"]
+    assert len(sgs) == 1 and sgs[0]["entry"] == 3 and sgs[0]["offset"] == 3 and sgs[0]["length"] == 1 and sgs[0]["kind"] == "digits", sgs
+    assert "--entry 3 --offset 3 --length 1 --kind digits" in sgs[0]["command"], sgs[0]
+    r_ap = run_cli(cli_exe, ["recording", "allow", str(old_m), "--entry", str(sgs[0]["entry"]),
+                             "--offset", str(sgs[0]["offset"]), "--length", str(sgs[0]["length"]), "--kind", sgs[0]["kind"]])
+    assert r_ap.returncode == 0, (r_ap.stdout, r_ap.stderr)
+    # Entry 2 must remain without rules, entry 3 must have the single rule at offset 3
+    rec_lines = [json.loads(line) for line in old_m.read_text(encoding="utf-8").splitlines()]
+    assert "rules" not in rec_lines[2] and len(rec_lines[3].get("rules", [])) == 1 and rec_lines[3]["rules"][0]["offset"] == 3, rec_lines
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_m), str(new_m)]).returncode == 0
+
+    # 2. Cross-boundary stream reply: AB1 + 2CD vs AB9 + 8CD -> split into entry 2 offset 2 and entry 3 offset 0
+    old_cb = tmp / "cross_old.jsonl"
+    new_cb = tmp / "cross_new.jsonl"
+    write_verified_entries_recording(old_cb, [("tx", b"Q\n"), ("rx", b"AB1"), ("rx", b"2CD")], target_uri="tcp:127.0.0.1:9100")
+    write_verified_entries_recording(new_cb, [("tx", b"Q\n"), ("rx", b"AB9"), ("rx", b"8CD")], target_uri="tcp:127.0.0.1:9100")
+    rd_cb = run_cli(cli_exe, ["--json", "recording", "diff", str(old_cb), str(new_cb), "--suggest"])
+    assert rd_cb.returncode == 3, (rd_cb.returncode, rd_cb.stdout, rd_cb.stderr)
+    sgs_cb = json.loads(rd_cb.stdout)["suggested_rules"]
+    assert [(s["entry"], s["offset"], s["length"], s["kind"]) for s in sgs_cb] == [
+        (2, 2, 1, "digits"),
+        (3, 0, 1, "digits"),
+    ], sgs_cb
+    for s in sgs_cb:
+        assert run_cli(cli_exe, ["recording", "allow", str(old_cb), "--entry", str(s["entry"]),
+                                 "--offset", str(s["offset"]), "--length", str(s["length"]), "--kind", s["kind"]]).returncode == 0
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_cb), str(new_cb)]).returncode == 0
+
+    # 3. Multi-reply UDP exchange: Q -> P1, P2 vs Q -> P1, P9 -> targets entry 3 only
+    old_ur = tmp / "udp_mr_old.jsonl"
+    new_ur = tmp / "udp_mr_new.jsonl"
+    write_verified_entries_recording(old_ur, [("tx", b"Q"), ("rx", b"P1"), ("rx", b"P2")], target_uri="udp:127.0.0.1:9100")
+    write_verified_entries_recording(new_ur, [("tx", b"Q"), ("rx", b"P1"), ("rx", b"P9")], target_uri="udp:127.0.0.1:9100")
+    rd_ur = run_cli(cli_exe, ["--json", "recording", "diff", str(old_ur), str(new_ur), "--suggest"])
+    assert rd_ur.returncode == 3, rd_ur.stdout
+    sgs_ur = json.loads(rd_ur.stdout)["suggested_rules"]
+    assert len(sgs_ur) == 1 and sgs_ur[0]["entry"] == 3 and sgs_ur[0]["offset"] == 1 and "--entry 3" in sgs_ur[0]["command"], sgs_ur
+    assert run_cli(cli_exe, ["recording", "allow", str(old_ur), "--entry", "3", "--offset", "1", "--length", "1", "--kind", "digits"]).returncode == 0
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_ur), str(new_ur)]).returncode == 0
+
+    # 4. Zero-length UDP request retries: both between exchanges AND during the final quiet period
+    udp_z2 = tmp / "udp_zero_2ex.jsonl"
+    write_verified_pairs_recording(udp_z2, [(b"", b"ACK0"), (b"NEXT", b"ACK1")], target_uri="udp:127.0.0.1:9100")
+    proc = subprocess.Popen(
+        [cli_exe, "--json", "--timeout", "10000", "serve", str(udp_z2), "--udp", "127.0.0.1:0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        rdy = parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0]
+        addr = (rdy["host"], rdy["port"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(5.0)
+            sock.sendto(b"", addr)
+            assert sock.recvfrom(4096)[0] == b"ACK0"
+            # Retry zero-length request before exchange 2
+            sock.sendto(b"", addr)
+            assert sock.recvfrom(4096)[0] == b"ACK0"
+            sock.sendto(b"NEXT", addr)
+            assert sock.recvfrom(4096)[0] == b"ACK1"
+        rest, _ = proc.communicate(timeout=15)
+        res = parse_ndjson_lines(rest, expected_count=1)[0]
+        assert proc.returncode == 0 and res.get("ok") is True and res.get("repeated_requests_answered") == 1, (proc.returncode, res)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    udp_z1 = tmp / "udp_zero_1ex.jsonl"
+    write_verified_pairs_recording(udp_z1, [(b"", b"ACK0")], target_uri="udp:127.0.0.1:9100")
+    proc2 = subprocess.Popen(
+        [cli_exe, "--json", "--timeout", "10000", "serve", str(udp_z1), "--udp", "127.0.0.1:0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        rdy2 = parse_ndjson_lines(proc2.stdout.readline(), expected_count=1)[0]
+        addr2 = (rdy2["host"], rdy2["port"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(5.0)
+            sock.sendto(b"", addr2)
+            assert sock.recvfrom(4096)[0] == b"ACK0"
+            # Retry zero-length request during the final 1s quiet period
+            sock.sendto(b"", addr2)
+            assert sock.recvfrom(4096)[0] == b"ACK0"
+        rest2, _ = proc2.communicate(timeout=15)
+        res2 = parse_ndjson_lines(rest2, expected_count=1)[0]
+        assert proc2.returncode == 0 and res2.get("ok") is True and res2.get("repeated_requests_answered") == 1, (proc2.returncode, res2)
+    finally:
+        if proc2.poll() is None:
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+
 def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
     transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
     for tr in transports:
@@ -621,6 +760,7 @@ def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
         test_serve_with_rules(cli_exe, tmp, tr)
     test_seal_and_strict_schema(cli_exe, tmp)
     test_recording_diff_200_exchanges(cli_exe, tmp)
+    test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe, tmp)
     return transports
 
 

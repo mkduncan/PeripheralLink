@@ -571,6 +571,22 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         auto short_cr = pl::compare_with_rules(tx_e.payload, tx_e.rules, std::span(live_req).subspan(0, 8));
         CHECK(!short_cr.ok && short_cr.incomplete && short_cr.mismatch_offset == 8);
 
+        // RuleKind::Values rejects a non-matching sub-prefix immediately without waiting for the rest of the field
+        {
+            const std::string val_exp = "ST=OK  \r\n";
+            const std::vector<uint8_t> exp_b(val_exp.begin(), val_exp.end());
+            pl::FieldRule vr;
+            vr.offset = 3; vr.length = 4; vr.kind = pl::RuleKind::Values;
+            vr.values = {{'O', 'K', ' ', ' '}, {'B', 'U', 'S', 'Y'}};
+            const std::vector<pl::FieldRule> vrules = {vr};
+            const std::string ok_pref = "ST=B";
+            const std::string bad_pref = "ST=BX";
+            auto ok_p = pl::check_prefix_with_rules(exp_b, vrules, std::span(reinterpret_cast<const uint8_t*>(ok_pref.data()), ok_pref.size()));
+            CHECK(ok_p.ok && ok_p.incomplete);
+            auto bad_p = pl::check_prefix_with_rules(exp_b, vrules, std::span(reinterpret_cast<const uint8_t*>(bad_pref.data()), bad_pref.size()));
+            CHECK(!bad_p.ok && bad_p.mismatch_offset == 3 && bad_p.failed_rule.has_value() && bad_p.failed_rule->kind == pl::RuleKind::Values);
+        }
+
         // Synthesize reply fills sequence from request, UTC time, and recomputes CRC-16
         auto synth = pl::synthesize_reply(rx_e.payload, rx_e.rules, live_req, 3661); // 01:01:01
         CHECK(synth.has_value());

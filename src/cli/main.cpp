@@ -798,10 +798,17 @@ private:
 
 /* A request and all that the device sent before the next one. */
 struct RecordedExchange {
+    struct SourceSlice {
+        uint64_t seq{0};
+        size_t offset{0}; // offset in the concatenated exchange buffer
+        size_t length{0}; // byte length contributed by that entry
+    };
     std::vector<uint8_t> request; // empty if the device spoke first
     std::vector<pl::FieldRule> request_rules;
+    std::vector<SourceSlice> request_slices;
     std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
     std::vector<std::vector<pl::FieldRule>> reply_rules;
+    std::vector<std::vector<SourceSlice>> reply_slices;
     uint64_t last_seq{0}; // of its last entry
     bool several_requests{false}; // over a stream: the request has several entries, or several lines
 };
@@ -847,13 +854,16 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
             ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
             const size_t shift = ex.request.size();
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
+            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
             append_shifted_rules(ex.request_rules, e.rules, shift);
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
             ex.reply_rules.push_back(e.rules);
+            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size()}});
         } else {
             const size_t shift = ex.replies.front().size();
             ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
+            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
             append_shifted_rules(ex.reply_rules.front(), e.rules, shift);
         }
     }
@@ -3320,6 +3330,8 @@ int main(int argc, char** argv) {
             auto suggest_spans = [&](size_t ex_num, const char* dir_str,
                                      const std::vector<uint8_t>& old_b,
                                      const std::vector<pl::FieldRule>& old_rules,
+                                     const std::vector<RecordedExchange::SourceSlice>& slices,
+                                     bool single_entry_in_dir,
                                      const std::vector<uint8_t>& new_b) {
                 if (!opt.suggest_opt || old_b.size() != new_b.size()) return;
                 auto covered = [&](size_t p) {
@@ -3328,39 +3340,46 @@ int main(int argc, char** argv) {
                     }
                     return false;
                 };
-                size_t pos = 0;
-                while (pos < old_b.size()) {
-                    if (covered(pos) || old_b[pos] == new_b[pos]) { ++pos; continue; }
-                    size_t start = pos;
-                    while (pos < old_b.size() && !covered(pos) && old_b[pos] != new_b[pos]) ++pos;
-                    size_t len = pos - start;
-                    bool all_digits = true;
-                    bool all_hex = true;
-                    for (size_t k = start; k < pos; ++k) {
-                        auto chk = [&](uint8_t b) {
-                            const bool d = (b >= '0' && b <= '9');
-                            const bool h = d || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
-                            if (!d) all_digits = false;
-                            if (!h) all_hex = false;
-                        };
-                        chk(old_b[k]);
-                        chk(new_b[k]);
+                for (const auto& sl : slices) {
+                    const size_t slice_end = sl.offset + sl.length;
+                    size_t pos = sl.offset;
+                    while (pos < slice_end) {
+                        if (covered(pos) || old_b[pos] == new_b[pos]) { ++pos; continue; }
+                        const size_t start = pos;
+                        while (pos < slice_end && !covered(pos) && old_b[pos] != new_b[pos]) ++pos;
+                        const size_t local_off = start - sl.offset;
+                        const size_t len = pos - start;
+                        bool all_digits = true;
+                        bool all_hex = true;
+                        for (size_t k = start; k < pos; ++k) {
+                            auto chk = [&](uint8_t b) {
+                                const bool d = (b >= '0' && b <= '9');
+                                const bool h = d || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+                                if (!d) all_digits = false;
+                                if (!h) all_hex = false;
+                            };
+                            chk(old_b[k]);
+                            chk(new_b[k]);
+                        }
+                        const std::string skind = all_digits ? "digits" : (all_hex ? "hex" : "any");
+                        const std::string selector = single_entry_in_dir
+                            ? (" --exchange " + std::to_string(ex_num) + " --direction " + dir_str)
+                            : (" --entry " + std::to_string(sl.seq));
+                        const std::string suggest_cmd = "pl-cli recording allow " + old_path +
+                            selector +
+                            " --offset " + std::to_string(local_off) +
+                            " --length " + std::to_string(len) +
+                            " --kind " + skind;
+                        pl::JsonValue sg = pl::JsonValue::object();
+                        sg["exchange"] = static_cast<int64_t>(ex_num);
+                        sg["entry"] = static_cast<int64_t>(sl.seq);
+                        sg["direction"] = dir_str;
+                        sg["offset"] = static_cast<int64_t>(local_off);
+                        sg["length"] = static_cast<int64_t>(len);
+                        sg["kind"] = skind;
+                        sg["command"] = suggest_cmd;
+                        suggestions.push_back(std::move(sg));
                     }
-                    const std::string skind = all_digits ? "digits" : (all_hex ? "hex" : "any");
-                    const std::string suggest_cmd = "pl-cli recording allow " + old_path +
-                        " --exchange " + std::to_string(ex_num) +
-                        " --direction " + dir_str +
-                        " --offset " + std::to_string(start) +
-                        " --length " + std::to_string(len) +
-                        " --kind " + skind;
-                    pl::JsonValue sg = pl::JsonValue::object();
-                    sg["exchange"] = static_cast<int64_t>(ex_num);
-                    sg["direction"] = dir_str;
-                    sg["offset"] = static_cast<int64_t>(start);
-                    sg["length"] = static_cast<int64_t>(len);
-                    sg["kind"] = skind;
-                    sg["command"] = suggest_cmd;
-                    suggestions.push_back(std::move(sg));
                 }
             };
 
@@ -3403,7 +3422,8 @@ int main(int argc, char** argv) {
                     attach_rule_mismatch(d, line, rcmp, bytes_to_hex_cli);
                     diffs.push_back(std::move(d));
                     human_lines.push_back(std::move(line));
-                    suggest_spans(oi + 1, "tx", a.request, a.request_rules, b.request);
+                    suggest_spans(oi + 1, "tx", a.request, a.request_rules, a.request_slices,
+                                  a.request_slices.size() == 1u, b.request);
                     continue;
                 }
                 const size_t max_r = std::max(a.replies.size(), b.replies.size());
@@ -3432,7 +3452,11 @@ int main(int argc, char** argv) {
                         if (!count_diff) attach_rule_mismatch(d, line, cmp, bytes_to_hex_cli);
                         diffs.push_back(std::move(d));
                         human_lines.push_back(std::move(line));
-                        if (!count_diff) suggest_spans(oi + 1, "rx", ab, ar, bb);
+                        if (!count_diff) {
+                            const auto& rslices = a.reply_slices[r];
+                            suggest_spans(oi + 1, "rx", ab, ar, rslices,
+                                          a.replies.size() == 1u && rslices.size() == 1u, bb);
+                        }
                     }
                 }
             }
@@ -4225,6 +4249,7 @@ int main(int argc, char** argv) {
                 uint64_t ignored_other_sender = 0;
                 uint64_t repeated_requests = 0;
                 std::vector<uint8_t> unmatched_first;
+                bool has_last_answered_request = false;
                 std::vector<uint8_t> last_answered_request;
                 std::vector<std::vector<uint8_t>> last_answered_replies;
                 size_t tx_bytes = 0;
@@ -4277,6 +4302,7 @@ int main(int argc, char** argv) {
                         if (!synth) return SendResult::Failed;
                         prepared.push_back(std::move(*synth));
                     }
+                    has_last_answered_request = true;
                     last_answered_request.assign(live_request.begin(), live_request.end());
                     last_answered_replies = prepared;
                     return send_prepared_replies(idx, last_answered_replies);
@@ -4380,7 +4406,7 @@ int main(int argc, char** argv) {
                             }
                             ++ignored_other_sender;
                             continue;
-                        } else if (idx > 0 && !last_answered_request.empty() && datagram_is(last_answered_request) && !datagram_is(expected)) {
+                        } else if (idx > 0 && has_last_answered_request && datagram_is(last_answered_request) && !datagram_is(expected)) {
                             // Exact bytes of the last answered request count as a repetition before any rule is tried,
                             // unless the next recorded request has those exact bytes too.
                             const SendResult again = send_prepared_replies(idx - 1, last_answered_replies);
@@ -4431,7 +4457,7 @@ int main(int argc, char** argv) {
                     const RecvResult got = receive_datagram(until);
                     if (got == RecvResult::Nothing) continue;
                     if (got != RecvResult::Datagram) break;
-                    const bool repeated = from_peer() && !last_answered_request.empty() && datagram_is(last_answered_request);
+                    const bool repeated = from_peer() && has_last_answered_request && datagram_is(last_answered_request);
                     if (!repeated && starts_next_client()) {
                         next_client_called = true;
                         break;
