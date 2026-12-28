@@ -3,9 +3,11 @@
 Exercise pl-cli subcommands and error paths across argument parsing,
 startup failures, device commands, provisioning, and record/replay validation.
 """
+import ctypes
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -236,20 +238,50 @@ def main() -> int:
             p.bind(("127.0.0.1", 0))
             return int(p.getsockname()[1])
 
+    def _is_udp_port_bound(port: int) -> bool:
+        """Check whether `port` is bound on loopback without binding a probe socket (avoids EADDRINUSE races)."""
+        want_ip = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
+        if sys.platform.startswith("linux"):
+            targets = {f"{want_ip:08X}:{port:04X}", f"00000000:{port:04X}"}
+            try:
+                for line in Path("/proc/net/udp").read_text(encoding="ascii").splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].upper() in targets:
+                        return True
+            except OSError:
+                return False
+            return False
+        if sys.platform == "win32":
+            iph = ctypes.WinDLL("iphlpapi")
+            sz = ctypes.c_ulong(0)
+            for _ in range(3):
+                rc = iph.GetUdpTable(None, ctypes.byref(sz), False)
+                if rc not in (0, 122) or sz.value < 4:
+                    return False
+                buf = ctypes.create_string_buffer(sz.value + 1024)
+                sz2 = ctypes.c_ulong(len(buf))
+                rc = iph.GetUdpTable(buf, ctypes.byref(sz2), False)
+                if rc == 0:
+                    count = struct.unpack_from("<I", buf, 0)[0]
+                    for i in range(count):
+                        addr, raw_port = struct.unpack_from("<II", buf, 4 + i * 8)
+                        if addr in (want_ip, 0) and socket.ntohs(raw_port & 0xFFFF) == port:
+                            return True
+                    return False
+            return False
+        try:
+            out = subprocess.check_output(["netstat", "-an", "-p", "udp"], text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return re.search(rf"(?:127\.0\.0\.1|\*)\.{port}\s", out) is not None
+
     def _wait_udp_port_bound(port: int, worker: threading.Thread, timeout_s: float = 8.0) -> None:
-        """Wait until pl-cli receive has bound `port` (detected when an exclusive bind fails)."""
+        """Wait until pl-cli receive has bound `port` by inspecting the OS UDP socket table."""
         end = time.monotonic() + timeout_s
         while time.monotonic() < end and worker.is_alive():
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                s.bind(("127.0.0.1", port))
-            except OSError:
+            if _is_udp_port_bound(port):
                 time.sleep(0.02)
                 return
-            finally:
-                s.close()
             time.sleep(0.02)
 
     with tempfile.TemporaryDirectory(prefix="pl_cli_udp_batch_") as udptd:

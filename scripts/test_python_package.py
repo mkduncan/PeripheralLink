@@ -49,14 +49,18 @@ class TcpDevice:
         self.uri = f"tcp:127.0.0.1:{self.server.getsockname()[1]}"
         self.received = b""
         self._serve = serve
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 connection, _ = self.server.accept()
             except OSError:
+                return
+            if self._stop.is_set():
+                connection.close()
                 return
             with connection:
                 try:
@@ -73,6 +77,17 @@ class TcpDevice:
         return self
 
     def __exit__(self, *_exception: object) -> None:
+        self._stop.set()
+        try:
+            with socket.create_connection(self.server.getsockname(), timeout=0.5):
+                pass
+        except OSError:
+            pass
+        try:
+            self.server.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._thread.join(timeout=5.0)
         self.server.close()
 
 
@@ -151,8 +166,10 @@ def check_errors(pl) -> None:
 
 def check_a_timeout_covers_the_whole_call(pl) -> None:
     """Also if every try gets something done, or if the provider reports success and has done nothing."""
+    stop_slow = threading.Event()
+
     def read_slowly(connection: socket.socket) -> None:
-        while connection.recv(1 << 16):
+        while not stop_slow.is_set() and connection.recv(1 << 16):
             time.sleep(0.002)
 
     def times_out(action, timeout: float) -> str:
@@ -165,35 +182,39 @@ def check_a_timeout_covers_the_whole_call(pl) -> None:
             return str(error)
         return ""
 
-    with TcpDevice(read_slowly) as reader, pl.open(reader.uri) as device:
-        data = bytes(64 << 20)  # which this reader needs two seconds for
-        # Windows can take one such write as a whole, and then the next one has to wait.
-        message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.2), 0.2) for _ in range(5))), "")
-        written = re.search(rf"after (\d+) of {len(data)} bytes", message)
-        assert written and int(written[1]) < len(data), message or "each write went on until all was written"
+    try:
+        with TcpDevice(read_slowly) as reader, pl.open(reader.uri) as device:
+            data = bytes(64 << 20)  # which this reader needs two seconds for
+            # Windows can take one such write as a whole, and then the next one has to wait.
+            message = next(filter(None, (times_out(lambda: device.write(data, timeout=0.2), 0.2) for _ in range(5))), "")
+            written = re.search(rf"after (\d+) of {len(data)} bytes", message)
+            assert written and int(written[1]) < len(data), message or "each write went on until all was written"
 
-        calls = []
+            calls = []
 
-        def nothing_done(*_arguments: object) -> int:
-            calls.append(time.monotonic())
-            assert calls[-1] - calls[0] < 5, "it goes on for ever"
-            return 0
+            def nothing_done(*_arguments: object) -> int:
+                calls.append(time.monotonic())
+                assert calls[-1] - calls[0] < 5, "it goes on for ever"
+                return 0
 
-        def one_byte_done(_handle, _data, _length, count, _milliseconds) -> int:
-            count._obj.value = 1
-            return nothing_done()
+            def one_byte_done(_handle, _data, _length, count, _milliseconds) -> int:
+                count._obj.value = 1
+                return nothing_done()
 
-        with mock.patch.object(pl._lib, "pl_stream_write", one_byte_done):
-            message = times_out(lambda: device.write(bytes(1 << 20), timeout=0.2), 0.2)
-        assert re.search(rf"after [1-9]\d* of {1 << 20} bytes", message), message or "it wrote until all was written"
+            with mock.patch.object(pl._lib, "pl_stream_write", one_byte_done):
+                message = times_out(lambda: device.write(bytes(1 << 20), timeout=0.2), 0.2)
+            assert re.search(rf"after [1-9]\d* of {1 << 20} bytes", message), message or "it wrote until all was written"
 
-        for function, action in (("pl_stream_write", lambda timeout: device.write(b"abc", timeout)), ("pl_stream_read", lambda timeout: device.read(3, timeout))):
-            for timeout in (0, 0.2):
-                calls.clear()
-                with mock.patch.object(pl._lib, function, nothing_done):
-                    message = times_out(lambda: action(timeout), timeout)
-                assert calls and message, (function, timeout, len(calls))
-                assert function != "pl_stream_write" or "after 0 of 3 bytes" in message, message
+            for function, action in (("pl_stream_write", lambda timeout: device.write(b"abc", timeout)), ("pl_stream_read", lambda timeout: device.read(3, timeout))):
+                for timeout in (0, 0.2):
+                    calls.clear()
+                    with mock.patch.object(pl._lib, function, nothing_done):
+                        message = times_out(lambda: action(timeout), timeout)
+                    assert calls and message, (function, timeout, len(calls))
+                    assert function != "pl_stream_write" or "after 0 of 3 bytes" in message, message
+            stop_slow.set()
+    finally:
+        stop_slow.set()
 
 
 def check_strings_and_bytes_are_kept_apart(pl) -> None:
@@ -480,20 +501,53 @@ def ends_with_everything(command: list[str], folder: Path, environment: dict[str
         assert line, f"{command} ended too early: {printed}"
         printed += line
     stop(process)
+    tail: list[str] = []
+
+    def _drain() -> None:
+        try:
+            tail.append(process.stdout.read())
+        except OSError:
+            pass
+
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
+    deadline = time.monotonic() + wait_s
+    drainer.join(timeout=max(0.0, deadline - time.monotonic()))
+    if drainer.is_alive():
+        diag = f" [pid={process.pid} poll={process.poll()}]"
+        if os.name == "posix":
+            try:
+                ps_out = subprocess.check_output(["ps", "-o", "pid=,ppid=,stat=,command="], text=True, timeout=3)
+                rel = [ln.strip() for ln in ps_out.splitlines() if "pl-cli" in ln or "pytest" in ln or str(process.pid) in ln]
+                if rel:
+                    diag += " ps=" + " | ".join(rel[:8])
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            process.kill()
+            process.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return False, printed + "".join(tail) + diag
     try:
-        process.communicate(timeout=wait_s)
+        process.wait(timeout=max(0.1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        return False, printed
-    return True, printed
+        try:
+            process.kill()
+        except OSError:
+            pass
+        return False, printed + "".join(tail) + f" [wait timed out pid={process.pid}]"
+    process.stdout.close()
+    return True, printed + "".join(tail)
 
 
 def check_nothing_is_left(python: Path, folder: Path, environment: dict[str, str]) -> None:
     (folder / "interrupted.py").write_text(INTERRUPTED_TEST, encoding="utf-8")
     (folder / "left_behind.py").write_text(LEFT_BEHIND, encoding="utf-8")
     press_ctrl_c = lambda process: process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-    for stop in (press_ctrl_c, subprocess.Popen.kill):
+    for label, stop in (("ctrl_c", press_ctrl_c), ("kill", subprocess.Popen.kill)):
         ended, printed = ends_with_everything([str(python), "-m", "pytest", "-s", "interrupted.py"], folder, environment, stop, 15)
-        assert ended, f"a process is left: {printed}"
+        assert ended, f"a process is left ({label}): {printed}"
     ended, printed = ends_with_everything([str(python), "left_behind.py"], folder, environment, subprocess.Popen.kill, 2)
     os.kill(int(re.search(r"WAITS (\d+)", printed).group(1)), signal.SIGTERM)
     assert not ended, "a device that was left behind on purpose is not noticed"
