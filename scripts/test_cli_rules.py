@@ -701,6 +701,23 @@ def test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe: str, tmp: Path
     assert run_cli(cli_exe, ["recording", "allow", str(old_ur), "--entry", "3", "--offset", "1", "--length", "1", "--kind", "digits"]).returncode == 0
     assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_ur), str(new_ur)]).returncode == 0
 
+    # 3b. Suggested command must shell-escape recording paths with spaces (and metacharacters on POSIX)
+    sp_dir = tmp / ("device 'captures' $x" if os.name == "posix" else "device captures")
+    sp_dir.mkdir(parents=True, exist_ok=True)
+    old_sp = sp_dir / "old rec.jsonl"
+    new_sp = sp_dir / "new rec.jsonl"
+    write_verified_pairs_recording(old_sp, [(b"Q\n", b"VAL=1\n")], target_uri="tcp:127.0.0.1:9100")
+    write_verified_pairs_recording(new_sp, [(b"Q\n", b"VAL=2\n")], target_uri="tcp:127.0.0.1:9100")
+    rd_sp = run_cli(cli_exe, ["--json", "recording", "diff", str(old_sp), str(new_sp), "--suggest"])
+    assert rd_sp.returncode == 3, (rd_sp.returncode, rd_sp.stdout, rd_sp.stderr)
+    sgs_sp = json.loads(rd_sp.stdout)["suggested_rules"]
+    assert len(sgs_sp) == 1, sgs_sp
+    env = os.environ.copy()
+    env["PATH"] = str(Path(cli_exe).parent) + os.pathsep + env.get("PATH", "")
+    r_shell = subprocess.run(sgs_sp[0]["command"], shell=True, env=env, text=True, capture_output=True, timeout=30.0)
+    assert r_shell.returncode == 0, (sgs_sp[0]["command"], r_shell.returncode, r_shell.stdout, r_shell.stderr)
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_sp), str(new_sp)]).returncode == 0
+
     # 4. Per-entry 256-rule cap: two consecutive stream Tx (and Rx) entries with 130 rules each (=260 total)
     #    must pass seal, diff, and serve (including reply synthesis), while 257 on a single entry is rejected.
     many = tmp / "many_entries_rules.jsonl"

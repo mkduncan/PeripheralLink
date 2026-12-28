@@ -3333,6 +3333,51 @@ int main(int argc, char** argv) {
             pl::JsonValue suggestions = pl::JsonValue::array();
             std::vector<std::string> human_lines;
 
+            auto shell_quote_cli_arg = [](std::string_view s) -> std::string {
+                auto is_safe = [](unsigned char c) {
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+#ifdef _WIN32
+                    return c == '_' || c == '.' || c == '/' || c == '\\' || c == ':' || c == '-' || c == '+' || c == '@';
+#else
+                    return c == '_' || c == '.' || c == '/' || c == ':' || c == '-' || c == '+' || c == '@';
+#endif
+                };
+                if (!s.empty() && std::all_of(s.begin(), s.end(), [&](char ch) { return is_safe(static_cast<unsigned char>(ch)); })) {
+                    return std::string(s);
+                }
+#ifdef _WIN32
+                std::string out;
+                out.push_back('"');
+                size_t bs = 0;
+                for (char ch : s) {
+                    if (ch == '\\') {
+                        ++bs;
+                    } else if (ch == '"') {
+                        out.append(bs * 2 + 1, '\\');
+                        out.push_back('"');
+                        bs = 0;
+                    } else {
+                        out.append(bs, '\\');
+                        bs = 0;
+                        out.push_back(ch);
+                    }
+                }
+                out.append(bs * 2, '\\');
+                out.push_back('"');
+                return out;
+#else
+                std::string out;
+                out.push_back('\'');
+                for (char ch : s) {
+                    if (ch == '\'') out += "'\\''";
+                    else out.push_back(ch);
+                }
+                out.push_back('\'');
+                return out;
+#endif
+            };
+            const std::string quoted_old_path = shell_quote_cli_arg(old_path);
+
             auto suggest_spans = [&](size_t ex_num, const char* dir_str,
                                      const std::vector<uint8_t>& old_b,
                                      const std::vector<pl::FieldRule>& old_rules,
@@ -3371,7 +3416,7 @@ int main(int argc, char** argv) {
                         const std::string selector = single_entry_in_dir
                             ? (" --exchange " + std::to_string(ex_num) + " --direction " + dir_str)
                             : (" --entry " + std::to_string(sl.seq));
-                        const std::string suggest_cmd = "pl-cli recording allow " + old_path +
+                        const std::string suggest_cmd = "pl-cli recording allow " + quoted_old_path +
                             selector +
                             " --offset " + std::to_string(local_off) +
                             " --length " + std::to_string(len) +
