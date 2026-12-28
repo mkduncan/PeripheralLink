@@ -245,6 +245,14 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #88 Draft (`6fdf8ac`) — FAIL** | `work/sdk-0.12.0-recordings` | `cli_recording_rules` failed in new test helper (`session_header` vs `pl_session_header`; 18/19 Linux, 4/5 macOS passed); fixed test helper and per-entry 256-rule cap | Win/Linux/macOS | 2026-12-28 | 1/2/9 + 1/1/0 | Test helper fixed | https://github.com/mkduncan/PeripheralLink/actions/runs/52241559126 |
 | **PR #88 Draft (`1ccc916`)** | `work/sdk-0.12.0-recordings` | All draft checks passed: `Hygiene`, Linux Modern (`19/19` + wheel + `v0.11.0` refusal), Win x64, and macOS terminal `52243577227` (`2/0/0`) | Win/Linux/macOS | 2026-12-28 | 3/0/9 + 2/0/0 | Draft pass | https://github.com/mkduncan/PeripheralLink/actions/runs/52243577287 |
 | **PR #88 Draft (`0aeea3a`)** | `work/sdk-0.12.0-recordings` | `Hygiene`, Linux Modern (`19/19`), Win x64 PASS; macOS terminal `52246651008` hit 0-step runner cancel (`161568234566`) | Win/Linux/macOS | 2026-12-28 | 3/0/9 (+ 1 cancel) | Draft pass | https://github.com/mkduncan/PeripheralLink/actions/runs/52246650983 |
+| **PR #88 Draft (`99f0f00`)** | `work/sdk-0.12.0-recordings` | All draft checks passed: `Hygiene`, Linux Modern (`19/19`), Win x64, and macOS terminal `52250091604` (`2/0/0`) | Win/Linux/macOS | 2026-12-28 | 3/0/9 + 2/0/0 | Draft pass | https://github.com/mkduncan/PeripheralLink/actions/runs/52250091553 |
+| **PR #88 Full (`99f0f00`)** | `work/sdk-0.12.0-recordings` | All 18 jobs passed (Att 2 after 0-step macOS cancel `161590043483`), incl. `fuzz_recording_rules`, `v0.11.0` Format 2 refusal, README verify; Codex reviewed through `0aeea3a` (5 P2s fixed), quota-limited on `99f0f00` (planner-audited) | Win/Linux/macOS | 2026-12-28 | 18/0/0 (Att 2) | `v0.12.0` gate | https://github.com/mkduncan/PeripheralLink/actions/runs/52252985567 |
+| **`main` Push (`1b658a9`)** | `main` (PR #88) | `hygiene` OK; 11 jobs skipped via same-tree `52252985567` | `ubuntu-24.04` | 2026-12-28 | 1/0/11 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52262616734 |
+| **Manual Fuzz (`fuzz.yml`, `1b658a9`)** | `main` (`workflow_dispatch`) | `4x10m` Fatal ASan + UBSan incl. `fuzz_recording_rules`; 0 findings | `ubuntu-24.04` (Clang 19) | 2026-12-28 | 4/0/0 | `v0.12.0` commit fuzzed | https://github.com/mkduncan/PeripheralLink/actions/runs/52262664569 |
+| **`v0.12.0` Dry-Run (`1b658a9`)** | `main` (`workflow_dispatch`) | Archives, wheels, JAR, vcpkg ports built and verified on 6 images; publish skipped (Att 2 after 0-step macOS cancel `161620268620`) | Win/Linux/macOS | 2026-12-28 | 14/0/0 (Att 2) | `v0.12.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/52262668050 |
+| **`v0.12.0` Pre-Tag 10m Soak (`1b658a9`)** | `main` (`repeat-tests.yml`) | 0 fails vs `52262668050`: mac 8/20, u24 8/21, u22 8/24, arm 8/28, w25 5/12/12, w22 4/2/8 (`< ~3/n`; Att 5 after 0-step macOS cancels) | 6 images | 2026-12-28 | 14/0/0 (Att 5) | Pre-tag stability | https://github.com/mkduncan/PeripheralLink/actions/runs/52271064701 |
+| **`v0.12.0` Release (`1b658a9`)** | `tag v0.12.0` | Published `2026-12-28T12:02:04Z`; `13/13` digests match `SHA256SUMS.txt` | Win/Linux/macOS | 2026-12-28 | 14/0/0 | Release `v0.12.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52286273999 |
+| **`v0.12.0` Live Release Verify (`1b658a9`)** | `main` (`repeat-tests.yml`) | 1 round on all 6 images from published `v0.12.0` downloads + `verify_readme_commands.py --live-release` + `test_python_package.py --heavy` (Att 3 after 0-step macOS cancels) | 6 images | 2026-12-28 | 14/0/0 (Att 3) | Live `v0.12.0` proof | https://github.com/mkduncan/PeripheralLink/actions/runs/52291068632 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -341,6 +349,26 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `repeat/v0.11.0` | not merged | none (temporary repeat trigger) | Baseline 45m soak `52184844807` against `v0.11.0`; deleted |
 | `repeat/run-52201887960` | not merged | none (temporary repeat trigger) | Soaks `52205086935`, `52213515343`, and clean 14/14 proof `52220747585` against `52201887960` packages; deleted |
 | `work/sdk-check-push-and-repeat` | `b198d0e` | PR #87 (merged `33326d8`) | Merged & deleted; full `52230474509` (`17/17`), 45m soak `52220747585` (`14/14`) |
+| `work/sdk-0.12.0-recordings` | `99f0f00` | PR #88 (merged `1b658a9`) | Merged & deleted; full `52252985567` Att 2 (`18/18`), `fuzz.yml` `52262664569` (`4/4`), dry run `52262668050` Att 2 (`14/14`), 10m soak `52271064701` Att 5 (`14/14`), tagged `v0.12.0` (`52286273999`, `14/14`), live verify `52291068632` Att 3 (`14/14`) |
+
+### Verified Release Asset Digests (`v0.12.0`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` (`1521` B) | `7c50680837b18e96b7e085615bfbf0b825b4798ae202679a5f4f5ca5e4155d92` |
+| `peripherallink-0.12.0-py3-none-macosx_14_0_arm64.whl` (`1198243` B) | `d82d3522cd0dc37d875c849a24a2441a23f898dfb96d1cfd7ead5aeadf86212e` |
+| `peripherallink-0.12.0-py3-none-manylinux_2_35_x86_64.whl` (`2684937` B) | `e27a0108a3cc7eb2aa0a260b490b453aa5443e752fc842718b0f2d50962070a` |
+| `peripherallink-0.12.0-py3-none-manylinux_2_38_aarch64.whl` (`2538048` B) | `d18c5ec81b4ace7e1d68a320a316561be46830e5ce6f6ee379d3e32b7d23b6e4` |
+| `peripherallink-0.12.0-py3-none-win_amd64.whl` (`1230400` B) | `b97ff6508e283fc39f341e4da40fa6c894bc0be64f442d02f282dccc70adc814` |
+| `peripherallink-v0.12.0-linux-arm64.tar.gz` (`5002194` B) | `56a4beb94b28fa5da82afe232b5d405596cb4a3ec2b31d66bc62232350bbacb3` |
+| `peripherallink-v0.12.0-linux-x64.tar.gz` (`5286168` B) | `025189384d4da82f7162d9e0856095ae1b98aa66e802b22e1ca7c4616a628e65` |
+| `peripherallink-v0.12.0-macos-arm64.tar.gz` (`2591936` B) | `7de7e87f48e094810bce333368b4d27ee7f62da9269e7b15d3350356ecb1bb7a` |
+| `peripherallink-v0.12.0-vcpkg-ports.tar.gz` (`266698` B) | `2b583bb0d9a30e3e99f9520809c0a646d30e1b34a097772de1182c634afb0d9f` |
+| `peripherallink-v0.12.0-windows-x64-tools.zip` (`1770051` B) | `c56b63cdacd1de79819a296122304050921b5bcd02d6c2f008b35d9be16a2e58` |
+| `peripherallink-v0.12.0-windows-x64.zip` (`18371860` B) | `76113ea4d2b65efd07c782e619d1dc08439625ead8e3edbff83b254703b1f89e` |
+| `peripherallink-v0.12.0.jar` (`3189780` B) | `1588251afeaf00f9e9dfbe803501104f190f7ade0d3fd1217d3290a99ef7c147` |
+| `sbom-peripherallink.cdx.json` (`17924` B) | `c8ac3aebf90a966a837a43f02ea6402412a90962eddbbcb2cf4a7b3533ddaa78` |
+| `SHA256SUMS.txt` (`1388` B, *GitHub asset digest*) | `975ec126769a4be4a164956ee6014d1f30a76b5d9f32afd0408e7a5b1a497d45` |
 
 ### Verified Release Asset Digests (`v0.11.0`)
 
