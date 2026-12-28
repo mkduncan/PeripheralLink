@@ -4,7 +4,9 @@
         with peripherallink.testing.serve("scale.jsonl") as scale:
             assert my_program.read_weight(scale.address) == "12.5 kg"
 
-`python -m peripherallink record` makes the recording. pytest needs no setting for this, and other test runners work too.
+`python -m peripherallink record` makes the recording, `recording allow` adds rules for fields that change, and
+`peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. pytest needs no
+setting for this, and other test runners work too.
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["RecordedDevice", "serve"]
+__all__ = ["Difference", "RecordedDevice", "diff", "serve"]
 
 _PL_CLI = Path(__file__).with_name("pl-cli.exe" if os.name == "nt" else "pl-cli")
 # A program under test may stand at a breakpoint for a while. The device ends with its test in any case.
@@ -34,13 +36,70 @@ class RecordedDevice:
     """The same as an address of the SDK, such as `tcp:127.0.0.1:49152`."""
 
 
+@dataclass(frozen=True)
+class Difference:
+    kind: str
+    """`"changed"`, `"added"`, or `"removed"`."""
+    old_exchange: int | None
+    new_exchange: int | None
+    side: str | None
+    """`"reply"`, `"request"`, or `None` for added/removed exchanges."""
+    byte_offset: int
+    expected: bytes
+    actual: bytes
+    rule: str | None = None
+
+
+def diff(old: str | os.PathLike[str], new: str | os.PathLike[str]) -> list[Difference]:
+    """Compare two recordings using the rules of `old`. Returns an empty list when equal.
+
+    Raises `ValueError` if either file is missing, damaged, tampered, or of an unknown format.
+    """
+    proc = subprocess.run(
+        [str(_PL_CLI), "--json", "recording", "diff", os.fspath(old), os.fspath(new)],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise ValueError(f"pl-cli recording diff failed (exit {proc.returncode}): {proc.stderr or proc.stdout}") from exc
+    if proc.returncode == 2 or proc.returncode not in (0, 3):
+        raise ValueError(data.get("error") or f"cannot diff recordings (exit {proc.returncode})")
+    out: list[Difference] = []
+    for item in data.get("differences", []):
+        kind = item["kind"]
+        expected = bytes.fromhex(item["expected_hex"]) if "expected_hex" in item else (
+            bytes.fromhex(item["request_hex"]) if kind == "removed" and "request_hex" in item else b""
+        )
+        actual = bytes.fromhex(item["actual_hex"]) if "actual_hex" in item else (
+            bytes.fromhex(item["request_hex"]) if kind == "added" and "request_hex" in item else b""
+        )
+        out.append(
+            Difference(
+                kind=kind,
+                old_exchange=item.get("old_exchange"),
+                new_exchange=item.get("new_exchange"),
+                side=item.get("side"),
+                byte_offset=int(item.get("mismatch_byte_offset", 0)),
+                expected=expected,
+                actual=actual,
+                rule=item.get("rule_description"),
+            )
+        )
+    return out
+
+
 @contextlib.contextmanager
 def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: str | None = None) -> Iterator[RecordedDevice]:
     """The recorded device, for one connection of the program, on a free port of this computer.
 
-    At the end it raises an `AssertionError` that names the exchange if the program has sent something else than in the
-    recording, or more, or less. `transport` is `tcp`, `udp`, or on Linux and macOS `terminal`. `fault` is a name from
-    `python -m peripherallink fault list`, such as `accept_never_reply`; what the program sends after it is not judged.
+    Honours Format 2 field rules (including request echo, UTC clock fill, and checksums). At the end it raises an
+    `AssertionError` that names the exchange if the program has sent something else than in the recording or outside
+    what its rules allow, or more, or less. `transport` is `tcp`, `udp`, or on Linux and macOS `terminal`. `fault` is
+    a name from `python -m peripherallink fault list`, such as `accept_never_reply`; what the program sends after it
+    is not judged.
     """
     if transport not in ("tcp", "udp", "terminal"):
         raise ValueError(f"transport is {transport!r}, not tcp, udp, or terminal")
@@ -91,6 +150,11 @@ def _judge(result: dict) -> tuple[str | None, bool]:
     sent, recorded = bytes.fromhex(result["actual_hex"]), bytes.fromhex(result["expected_hex"])
     if result.get("extra_request"):
         return f"{exchange} is not in the recording: the program has sent {sent!r}", False
-    if len(sent) < len(recorded) and recorded.startswith(sent):
+    if result.get("incomplete"):
         return f"{exchange}: the program has sent {f'only {sent!r}' if sent else 'nothing'} instead of {recorded!r}", True
+    if rule_desc := result.get("rule_description"):
+        detail = rule_desc
+        if csum_hex := result.get("expected_checksum_hex"):
+            detail += f" (expected {bytes.fromhex(csum_hex)!r})"
+        return f"{exchange}: the program has sent {sent!r}, outside allowed rule {detail}", False
     return f"{exchange}: the program has sent {sent!r} instead of {recorded!r}", False

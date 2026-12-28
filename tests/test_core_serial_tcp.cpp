@@ -452,7 +452,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.11.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.12.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -482,6 +482,148 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         }
     }
     std::filesystem::remove(vjsonl);
+
+    /* Published CRC-8 and CRC-16 check values for ASCII "123456789" */
+    const std::string check_str = "123456789";
+    const std::span<const uint8_t> check_bytes(reinterpret_cast<const uint8_t*>(check_str.data()), check_str.size());
+    CHECK(pl::compute_crc8(check_bytes, 0x07, 0x00, false, false, 0x00) == 0xF4u);   // CRC-8/SMBUS
+    CHECK(pl::compute_crc8(check_bytes, 0x31, 0x00, true, true, 0x00) == 0xA1u);     // CRC-8/MAXIM-DOW
+    CHECK(pl::compute_crc16(check_bytes, 0x1021, 0xFFFF, false, false, 0x0000) == 0x29B1u); // CRC-16/CCITT-FALSE
+    CHECK(pl::compute_crc16(check_bytes, 0x8005, 0xFFFF, true, true, 0x0000) == 0x4B37u);   // CRC-16/MODBUS
+    CHECK(pl::compute_crc16(check_bytes, 0x1021, 0xFFFF, true, true, 0xFFFF) == 0x906Eu);   // CRC-16/IBM-SDLC
+    CHECK(pl::compute_crc16(check_bytes, 0x1021, 0x0000, false, false, 0x0000) == 0x31C3u); // CRC-16/XMODEM
+    CHECK(pl::compute_crc16(check_bytes, 0x8005, 0x0000, true, true, 0x0000) == 0xBB3Du);   // CRC-16/ARC
+    CHECK(pl::compute_xor(check_bytes, 0x00) == 0x31u);
+    CHECK(pl::compute_sum8(check_bytes, 0x00) == 0xDDu);
+
+    /* Format 2 rules: round-trip, seal, strict schema rejection, streaming compare & reply synthesis */
+    {
+        pl::VerifiedSession s2;
+        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.12.0"};
+        const std::string req_s = "SEQ=0001 W? C=0000\r\n";
+        const std::string rep_s = "SEQ=0001 T=00:00:00 W=012.50 C=0000\r\n";
+
+        pl::RecordedEntry tx_e;
+        tx_e.seq = 1; tx_e.timestamp_ns = 1000; tx_e.correlation_id = "c1";
+        tx_e.device_id = "scale"; tx_e.transport = "tcp:127.0.0.1:9100";
+        tx_e.direction = pl::RecordDirection::Tx; tx_e.summary = "tx";
+        tx_e.payload.assign(req_s.begin(), req_s.end());
+
+        pl::FieldRule tx_seq;
+        tx_seq.offset = 4; tx_seq.length = 4; tx_seq.kind = pl::RuleKind::Digits;
+        pl::FieldRule tx_crc;
+        tx_crc.offset = 14; tx_crc.length = 4; tx_crc.kind = pl::RuleKind::Checksum;
+        tx_crc.checksum_alg = pl::ChecksumAlgorithm::Crc16;
+        tx_crc.checksum_encoding = pl::ChecksumEncoding::HexUpper;
+        tx_crc.cover_offset = 0; tx_crc.cover_length = 14;
+        tx_e.rules = {tx_seq, tx_crc};
+        auto tx_c = pl::encode_checksum(tx_crc, tx_e.payload);
+        std::copy(tx_c.begin(), tx_c.end(), tx_e.payload.begin() + 14);
+
+        pl::RecordedEntry rx_e;
+        rx_e.seq = 2; rx_e.timestamp_ns = 2000; rx_e.correlation_id = "c1";
+        rx_e.device_id = "scale"; rx_e.transport = "tcp:127.0.0.1:9100";
+        rx_e.direction = pl::RecordDirection::Rx; rx_e.summary = "rx";
+        rx_e.payload.assign(rep_s.begin(), rep_s.end());
+
+        pl::FieldRule rx_seq;
+        rx_seq.offset = 4; rx_seq.length = 4; rx_seq.kind = pl::RuleKind::Digits;
+        rx_seq.fill = pl::FillKind::Request; rx_seq.from_offset = 4;
+        pl::FieldRule rx_time;
+        rx_time.offset = 11; rx_time.length = 8; rx_time.kind = pl::RuleKind::Any;
+        rx_time.fill = pl::FillKind::Time; rx_time.time_format = pl::TimeFormat::HmsUtc;
+        pl::FieldRule rx_wt;
+        rx_wt.offset = 22; rx_wt.length = 6; rx_wt.kind = pl::RuleKind::Any;
+        pl::FieldRule rx_crc;
+        rx_crc.offset = 31; rx_crc.length = 4; rx_crc.kind = pl::RuleKind::Checksum;
+        rx_crc.checksum_alg = pl::ChecksumAlgorithm::Crc16;
+        rx_crc.checksum_encoding = pl::ChecksumEncoding::HexUpper;
+        rx_crc.cover_offset = 0; rx_crc.cover_length = 31;
+        rx_e.rules = {rx_seq, rx_time, rx_wt, rx_crc};
+        auto rx_c = pl::encode_checksum(rx_crc, rx_e.payload);
+        std::copy(rx_c.begin(), rx_c.end(), rx_e.payload.begin() + 31);
+
+        s2.entries = {tx_e, rx_e};
+        auto f2 = tmp / "pl_test_fmt2.jsonl";
+        CHECK(pl::TrafficRecorder::write_verified_jsonl(f2.string(), s2).has_value());
+        auto loaded2 = pl::TrafficRecorder::import_verified_jsonl(f2.string());
+        CHECK(loaded2.has_value() && loaded2->meta.format_version == 2 && loaded2->entries.size() == 2);
+        CHECK(loaded2->entries[0].rules.size() == 2 && loaded2->entries[1].rules.size() == 4);
+
+        // Live request with new sequence number and matching CRC-16 passes byte-by-byte and full compare
+        std::vector<uint8_t> live_req(req_s.begin(), req_s.end());
+        live_req[4] = '0'; live_req[5] = '0'; live_req[6] = '4'; live_req[7] = '2';
+        auto live_crc = pl::encode_checksum(tx_crc, live_req);
+        std::copy(live_crc.begin(), live_crc.end(), live_req.begin() + 14);
+        for (size_t k = 1; k <= live_req.size(); ++k) {
+            auto pr = pl::check_prefix_with_rules(tx_e.payload, tx_e.rules, std::span(live_req).subspan(0, k));
+            CHECK(pr.ok);
+        }
+        auto cr = pl::compare_with_rules(tx_e.payload, tx_e.rules, live_req);
+        CHECK(cr.ok && !cr.incomplete && cr.allowed_differences > 0);
+
+        // Corrupted checksum fails on checksum rule; short prefix reports incomplete=true
+        auto bad_crc_req = live_req;
+        bad_crc_req[14] = (bad_crc_req[14] == '0') ? '1' : '0';
+        auto bad_cr = pl::compare_with_rules(tx_e.payload, tx_e.rules, bad_crc_req);
+        CHECK(!bad_cr.ok && !bad_cr.incomplete && bad_cr.failed_rule.has_value() &&
+              bad_cr.failed_rule->kind == pl::RuleKind::Checksum);
+        auto short_cr = pl::compare_with_rules(tx_e.payload, tx_e.rules, std::span(live_req).subspan(0, 8));
+        CHECK(!short_cr.ok && short_cr.incomplete && short_cr.mismatch_offset == 8);
+
+        // RuleKind::Values rejects a non-matching sub-prefix immediately without waiting for the rest of the field
+        {
+            const std::string val_exp = "ST=OK  \r\n";
+            const std::vector<uint8_t> exp_b(val_exp.begin(), val_exp.end());
+            pl::FieldRule vr;
+            vr.offset = 3; vr.length = 4; vr.kind = pl::RuleKind::Values;
+            vr.values = {{'O', 'K', ' ', ' '}, {'B', 'U', 'S', 'Y'}};
+            const std::vector<pl::FieldRule> vrules = {vr};
+            const std::string ok_pref = "ST=B";
+            const std::string bad_pref = "ST=BX";
+            auto ok_p = pl::check_prefix_with_rules(exp_b, vrules, std::span(reinterpret_cast<const uint8_t*>(ok_pref.data()), ok_pref.size()));
+            CHECK(ok_p.ok && ok_p.incomplete);
+            auto bad_p = pl::check_prefix_with_rules(exp_b, vrules, std::span(reinterpret_cast<const uint8_t*>(bad_pref.data()), bad_pref.size()));
+            CHECK(!bad_p.ok && bad_p.mismatch_offset == 3 && bad_p.failed_rule.has_value() && bad_p.failed_rule->kind == pl::RuleKind::Values);
+            // Large Values field compares in linear time (once per check_prefix_with_rules invocation)
+            std::vector<uint8_t> big_exp(65536, static_cast<uint8_t>('A'));
+            std::vector<uint8_t> big_alt(65536, static_cast<uint8_t>('B'));
+            pl::FieldRule big_vr;
+            big_vr.offset = 0; big_vr.length = big_exp.size(); big_vr.kind = pl::RuleKind::Values;
+            big_vr.values = {big_exp, big_alt};
+            const std::vector<pl::FieldRule> big_rules = {big_vr};
+            auto big_ok = pl::compare_with_rules(big_exp, big_rules, big_alt);
+            CHECK(big_ok.ok && big_ok.allowed_differences == big_exp.size());
+        }
+
+        // Synthesize reply fills sequence from request, UTC time, and recomputes CRC-16
+        auto synth = pl::synthesize_reply(rx_e.payload, rx_e.rules, live_req, 3661); // 01:01:01
+        CHECK(synth.has_value());
+        std::string synth_s(synth->begin(), synth->end());
+        CHECK(synth_s.substr(0, 20) == "SEQ=0042 T=01:01:01 ");
+        auto rep_cr = pl::compare_with_rules(rx_e.payload, rx_e.rules, *synth);
+        CHECK(rep_cr.ok && rep_cr.allowed_differences > 0);
+
+        // Unknown field in format 2 and rules in format 1 must be refused
+        std::ifstream fin(f2, std::ios::binary);
+        std::string raw2((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+        fin.close();
+        auto p_ver = raw2.find("\"format_version\":2");
+        CHECK(p_ver != std::string::npos);
+        std::string bad_v1 = raw2;
+        bad_v1[p_ver + 17] = '1';
+        CHECK(!pl::TrafficRecorder::import_verified_jsonl_text(bad_v1).has_value());
+        // Sealing a hand-edited format 1 file with rules upgrades it cleanly to format 2
+        auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(bad_v1);
+        CHECK(sealed.has_value() && sealed->meta.format_version == 2);
+        // Unknown key in rule is refused even by seal
+        std::string bad_key = raw2;
+        auto p_kind = bad_key.find("\"kind\":\"digits\"");
+        CHECK(p_kind != std::string::npos);
+        bad_key.insert(p_kind, "\"bogus_field\":1,");
+        CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(bad_key).has_value());
+        std::filesystem::remove(f2);
+    }
 }
 
 void test_conformance_kit_and_c_abi() {
@@ -767,7 +909,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.11.0";
+    mock.version = "0.12.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -1080,7 +1222,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.11.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.12.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);

@@ -439,6 +439,129 @@ def check_recorded_devices(pl) -> None:
         except ValueError:
             pass
 
+    # Format 2 rules & diff via peripherallink.testing (Item 4 acceptance from the published wheel)
+    from test_cli_rules import (
+        build_scale_recording_with_rules,
+        make_scale_rep,
+        make_scale_req,
+        make_status_rep,
+        make_status_req,
+        verify_scale_rep,
+        verify_status_rep,
+    )
+
+    cli_exe = str(peripherallink.testing._PL_CLI)
+    for transport in transports:
+        rec = Path(f"py-scale-{transport}.jsonl")
+        build_scale_recording_with_rules(cli_exe, rec, f"{'udp' if transport == 'udp' else 'tcp'}:127.0.0.1:9100")
+
+        def run_scale_client(dev, q1: bytes, q2: bytes | None = None) -> tuple[bytes, bytes | None]:
+            if transport == "terminal":
+                with pl.open(dev.uri) as port:
+                    port.write(q1)
+                    r1 = read_exactly(port, 37)
+                    r2 = None
+                    if q2 is not None:
+                        port.write(q2)
+                        r2 = read_exactly(port, 22)
+                    time.sleep(0.5)
+                    return r1, r2
+            host, port_s = dev.address.split(":")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM) as conn:
+                conn.settimeout(10)
+                conn.connect((host, int(port_s)))
+                conn.send(q1)
+                r1 = conn.recv(1024)
+                while transport == "tcp" and len(r1) < 37:
+                    r1 += conn.recv(1024)
+                r2 = None
+                if q2 is not None:
+                    conn.send(q2)
+                    r2 = conn.recv(1024)
+                    while transport == "tcp" and len(r2) < 22:
+                        r2 += conn.recv(1024)
+                return r1, r2
+
+        # 1. Valid dynamic sequence numbers + CRCs pass and receive echoed seq + UTC time + valid CRCs
+        with peripherallink.testing.serve(rec, transport=transport) as dev:
+            r1, r2 = run_scale_client(dev, make_scale_req(123), make_status_req(124))
+            verify_scale_rep(r1, 123)
+            assert r2 is not None
+            verify_status_rep(r2, 124)
+
+        # 2. Invalid digit / bad CRC / wrong fixed byte fail with AssertionError showing sent beside rule
+        bad_q1 = b"SEQ=00X1 W? C=0000\r\n"
+        bad_crc = bytearray(make_scale_req(123))
+        bad_crc[14] = ord("0") if bad_crc[14] != ord("0") else ord("1")
+        if transport == "udp":
+            # Over UDP test invalid request on exchange 2 (exchange 1 locks peer)
+            bad_q2_dig = b"SEQ=00X4 ST? X=00\r\n"
+            bad_q2_crc = bytearray(make_status_req(124))
+            bad_q2_crc[15] = ord("0") if bad_q2_crc[15] != ord("0") else ord("1")
+            for bad_q2, expect_token in ((bad_q2_dig, "digits"), (bytes(bad_q2_crc), "checksum")):
+                try:
+                    with peripherallink.testing.serve(rec, transport=transport) as dev:
+                        host, port_s = dev.address.split(":")
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
+                            conn.settimeout(15)
+                            conn.connect((host, int(port_s)))
+                            conn.send(make_scale_req(123))
+                            _ = conn.recv(1024)
+                            conn.send(bad_q2)
+                    raise AssertionError(f"expected rule failure ({expect_token}) on UDP")
+                except AssertionError as err:
+                    msg = str(err)
+                    assert "exchange 2" in msg and expect_token in msg and repr(bad_q2) in msg, msg
+        else:
+            for bad_q, expect_token in ((bad_q1, "digits"), (bytes(bad_crc), "checksum")):
+                try:
+                    with peripherallink.testing.serve(rec, transport=transport) as dev:
+                        if transport == "terminal":
+                            with pl.open(dev.uri) as port:
+                                port.write(bad_q)
+                                time.sleep(0.3)
+                        else:
+                            host, port_s = dev.address.split(":")
+                            with socket.create_connection((host, int(port_s)), timeout=15) as conn:
+                                conn.sendall(bad_q)
+                    raise AssertionError(f"expected rule failure ({expect_token}) on {transport}")
+                except AssertionError as err:
+                    msg = str(err)
+                    assert "exchange 1" in msg and expect_token in msg, msg
+
+    # 3. peripherallink.testing.diff(old, new) honours rules of old and raises ValueError on invalid files
+    old_d = Path("py-diff-old.jsonl")
+    new_d = Path("py-diff-new.jsonl")
+    build_scale_recording_with_rules(cli_exe, old_d, "tcp:127.0.0.1:9100")
+    write_verified_pairs_recording(
+        new_d,
+        [
+            (make_scale_req(77), make_scale_rep(77, "23:59:58", "044.20")),
+            (make_status_req(78), make_status_rep(78, "WARN")),
+        ],
+        target_uri="tcp:127.0.0.1:9100",
+    )
+    assert peripherallink.testing.diff(old_d, new_d) == [], "allowed differences should diff as equal"
+
+    new_changed = Path("py-diff-changed.jsonl")
+    write_verified_pairs_recording(
+        new_changed,
+        [
+            (make_scale_req(77), make_scale_rep(77, "23:59:58", "044.20")),
+            (make_status_req(78), make_status_rep(78, "FAIL")),
+        ],
+        target_uri="tcp:127.0.0.1:9100",
+    )
+    diffs = peripherallink.testing.diff(old_d, new_changed)
+    assert len(diffs) == 1 and diffs[0].kind == "changed" and diffs[0].old_exchange == 2 and diffs[0].side == "reply", diffs
+    assert diffs[0].rule and "values" in diffs[0].rule, diffs[0]
+
+    try:
+        peripherallink.testing.diff("no-such-file.jsonl", new_d)
+        raise AssertionError("expected ValueError on missing file in diff")
+    except ValueError:
+        pass
+
 
 # ---------------------------------------------------------------- outside
 
@@ -448,11 +571,29 @@ def readme_block(readme: str, marker: str) -> str:
     return found[0]
 
 
-def shell(readme: str, marker: str) -> list[str]:
+def shell(readme: str, marker: str, allow_last_exit: bool = False) -> list[str]:
     """The README's commands for this system."""
     if os.name == "nt":
-        return ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference = 'Stop'\n" + readme_block(readme, f"{marker}-powershell")]
+        body = readme_block(readme, f"{marker}-powershell")
+        if allow_last_exit:
+            lines = [ln for ln in body.splitlines() if ln.strip()]
+            head = "\n".join(lines[:-1])
+            last = lines[-1] if lines else ""
+            script = (
+                "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                + (head + "\n" if head else "")
+                + "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }\n"
+                + last + "\n"
+                + "exit $LASTEXITCODE\n"
+            )
+        else:
+            script = (
+                "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                + body + "\n"
+            )
+        return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
     return ["bash", "-euc", readme_block(readme, f"{marker}-bash")]
 
 
@@ -596,15 +737,22 @@ def main() -> int:
             command.append("--heavy")
         print(run(command, folder, environment), end="")
 
-        # The README's test of the program above. pytest comes from the package index.
+        # The README's test story: create virtual device, record, allow changing fields, pass pytest, then fail on wrong program.
         environment.pop("PIP_NO_INDEX")
-        (folder / "test_example.py").write_text(readme_block(readme, "pl-example:python-test"), encoding="utf-8")
+        environment["PL_VIRTUAL_STATE"] = str(folder / "virtual-state.json")
+        (folder / "job.py").write_text(readme_block(readme, "pl-example:python-job"), encoding="utf-8")
+        (folder / "test_job.py").write_text(readme_block(readme, "pl-example:python-test"), encoding="utf-8")
         printed = run(shell(readme, "pl-example:python-test"), folder, environment)
         assert "1 passed" in printed, printed
-        example = folder / "example.py"
-        example.write_text(example.read_text(encoding="utf-8").replace("@ID?", "@WHO?"), encoding="utf-8")
-        wrong = subprocess.run([str(python), "-m", "pytest"], cwd=folder, env=environment, text=True, capture_output=True, timeout=120)
-        assert wrong.returncode == 1 and "exchange 1: the program has sent b'@WHO?" in wrong.stdout, wrong
+        wrong = subprocess.run(
+            shell(readme, "pl-example:python-test-wrong", allow_last_exit=True),
+            cwd=folder,
+            env=environment,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        assert wrong.returncode == 1 and "exchange 2: the program has sent b'@WHO?" in wrong.stdout, (wrong.returncode, wrong.stdout, wrong.stderr)
         check_nothing_is_left(python, folder, environment)
         version = run([str(python), "--version"], folder, environment).strip()
     print(f"PYTHON_PACKAGE_OK {wheels[0].name} python={version.split()[-1]} plugin={'loaded' if args.plugin else 'none'} heavy={str(args.heavy).lower()}")

@@ -35,7 +35,7 @@ import test_real_record_replay
 
 COMMAND = "@ID?"
 FRAMED = b"@ID?\r\n"
-REPLY = "PL-REF-LP1,REAL-RECORD-REPLAY,0.11.0"
+REPLY = "PL-REF-LP1,REAL-RECORD-REPLAY,0.12.0"
 NEVER = None
 TRIES = 10
 IDLE_GAP_S = 0.05  # of the default profile: a pause of this length ends a reply

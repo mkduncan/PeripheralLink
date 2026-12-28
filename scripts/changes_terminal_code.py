@@ -25,6 +25,7 @@ WORKFLOW = ".github/workflows/macos-terminal.yml"
 TESTS = (
     "scripts/test_cli_record_proxy.py",
     "scripts/test_cli_record_replay.py",
+    "scripts/test_cli_rules.py",
     "scripts/test_cli_send.py",
     "scripts/test_cli_serve.py",
     "scripts/test_pty_serial.py",

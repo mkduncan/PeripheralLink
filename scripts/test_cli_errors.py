@@ -436,7 +436,7 @@ def main() -> int:
             "target_uri": "sim-tcp:192.0.2.10:9100",
             "profile_id": "pl-ref-lp1",
             "sim_seed": 42,
-            "sdk_version": "0.11.0",
+            "sdk_version": "0.12.0",
         }
         odd = tmp / "odd.jsonl"
         write_signed_jsonl(odd, hdr, [{

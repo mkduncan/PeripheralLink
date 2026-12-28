@@ -132,6 +132,42 @@ struct CliOptions {
     uint16_t probe_port{9100};
     uint32_t probe_max_hosts{32};
     uint32_t probe_timeout_ms{50};
+    // Recording rule / diff options
+    bool has_offset{false};
+    uint32_t offset_opt{0};
+    bool has_length{false};
+    uint32_t length_opt{0};
+    bool has_after{false};
+    std::string after_opt;
+    bool has_match{false};
+    std::string match_opt;
+    bool has_entry{false};
+    uint64_t entry_opt{0};
+    bool has_exchange{false};
+    uint32_t exchange_opt{0};
+    std::string direction_opt;
+    std::string kind_opt;
+    std::string case_opt;
+    std::vector<std::string> values_opt;
+    std::vector<std::string> values_hex_opt;
+    std::string algorithm_opt;
+    std::string encoding_opt;
+    bool has_cover_offset{false};
+    uint32_t cover_offset_opt{0};
+    bool has_cover_length{false};
+    uint32_t cover_length_opt{0};
+    bool has_poly{false};
+    uint32_t poly_opt{0};
+    bool has_init{false};
+    uint32_t init_opt{0};
+    bool has_xor_out{false};
+    uint32_t xor_out_opt{0};
+    bool ref_in_opt{false};
+    bool ref_out_opt{false};
+    bool has_from_request{false};
+    uint32_t from_request_opt{0};
+    std::string fill_time_opt;
+    bool suggest_opt{false};
     bool parse_error{false};
     std::string parse_error_msg;
     std::vector<std::string> positional;
@@ -161,8 +197,36 @@ static std::string get_env_var(const char* name) {
 
 static bool parse_u32_strict(const char* s, uint32_t& out) {
     if (!s || !*s) return false;
+    if (s[0] == '-' || s[0] == '+') return false;
     char* endp = nullptr;
     unsigned long long val = std::strtoull(s, &endp, 10);
+    if (!endp || *endp != '\0' || val > 0xFFFFFFFFull) return false;
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+static bool parse_u64_strict(const char* s, uint64_t& out) {
+    if (!s || !*s) return false;
+    if (s[0] == '-' || s[0] == '+') return false;
+    char* endp = nullptr;
+    unsigned long long val = std::strtoull(s, &endp, 10);
+    if (!endp || *endp != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+static bool parse_u32_hex_or_dec(const char* s, uint32_t& out) {
+    if (!s || !*s) return false;
+    if (s[0] == '-' || s[0] == '+') return false;
+    int base = 10;
+    const char* p = s;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        p = s + 2;
+        if (!*p) return false;
+    }
+    char* endp = nullptr;
+    unsigned long long val = std::strtoull(p, &endp, base);
     if (!endp || *endp != '\0' || val > 0xFFFFFFFFull) return false;
     out = static_cast<uint32_t>(val);
     return true;
@@ -337,6 +401,120 @@ CliOptions parse_args(int argc, char** argv) {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.probe_timeout_ms)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --probe-timeout"; break;
             }
+        } else if (a == "--offset") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.offset_opt)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --offset"; break;
+            }
+            opt.has_offset = true;
+        } else if (a == "--length") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.length_opt) || opt.length_opt == 0) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --length (expected >= 1)"; break;
+            }
+            opt.has_length = true;
+        } else if (a == "--after") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --after"; break; }
+            opt.after_opt = argv[++i];
+            opt.has_after = true;
+        } else if (a == "--match") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --match"; break; }
+            opt.match_opt = argv[++i];
+            opt.has_match = true;
+        } else if (a == "--entry") {
+            if (i + 1 >= argc || !parse_u64_strict(argv[++i], opt.entry_opt) || opt.entry_opt == 0) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --entry"; break;
+            }
+            opt.has_entry = true;
+        } else if (a == "--exchange") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.exchange_opt) || opt.exchange_opt == 0) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --exchange (expected >= 1)"; break;
+            }
+            opt.has_exchange = true;
+        } else if (a == "--direction") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --direction"; break; }
+            opt.direction_opt = argv[++i];
+        } else if (a == "--kind") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --kind"; break; }
+            opt.kind_opt = argv[++i];
+        } else if (a == "--case") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --case"; break; }
+            opt.case_opt = argv[++i];
+        } else if (a == "--values") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --values"; break; }
+            std::string_view sv(argv[++i]);
+            size_t pos = 0;
+            while (true) {
+                size_t comma = sv.find(',', pos);
+                if (comma == std::string_view::npos) {
+                    opt.values_opt.emplace_back(sv.substr(pos));
+                    break;
+                }
+                opt.values_opt.emplace_back(sv.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+        } else if (a == "--value") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --value"; break; }
+            opt.values_opt.emplace_back(argv[++i]);
+        } else if (a == "--values-hex") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --values-hex"; break; }
+            std::string_view sv(argv[++i]);
+            size_t pos = 0;
+            while (true) {
+                size_t comma = sv.find(',', pos);
+                if (comma == std::string_view::npos) {
+                    opt.values_hex_opt.emplace_back(sv.substr(pos));
+                    break;
+                }
+                opt.values_hex_opt.emplace_back(sv.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+        } else if (a == "--value-hex") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --value-hex"; break; }
+            opt.values_hex_opt.emplace_back(argv[++i]);
+        } else if (a == "--algorithm") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --algorithm"; break; }
+            opt.algorithm_opt = argv[++i];
+        } else if (a == "--encoding") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --encoding"; break; }
+            opt.encoding_opt = argv[++i];
+        } else if (a == "--cover-offset") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.cover_offset_opt)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --cover-offset"; break;
+            }
+            opt.has_cover_offset = true;
+        } else if (a == "--cover-length") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.cover_length_opt) || opt.cover_length_opt == 0) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --cover-length (expected >= 1)"; break;
+            }
+            opt.has_cover_length = true;
+        } else if (a == "--poly") {
+            if (i + 1 >= argc || !parse_u32_hex_or_dec(argv[++i], opt.poly_opt) || opt.poly_opt > 0xFFFFu) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --poly"; break;
+            }
+            opt.has_poly = true;
+        } else if (a == "--init") {
+            if (i + 1 >= argc || !parse_u32_hex_or_dec(argv[++i], opt.init_opt) || opt.init_opt > 0xFFFFu) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --init"; break;
+            }
+            opt.has_init = true;
+        } else if (a == "--xor-out") {
+            if (i + 1 >= argc || !parse_u32_hex_or_dec(argv[++i], opt.xor_out_opt) || opt.xor_out_opt > 0xFFFFu) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --xor-out"; break;
+            }
+            opt.has_xor_out = true;
+        } else if (a == "--ref-in") {
+            opt.ref_in_opt = true;
+        } else if (a == "--ref-out") {
+            opt.ref_out_opt = true;
+        } else if (a == "--from-request") {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.from_request_opt)) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --from-request"; break;
+            }
+            opt.has_from_request = true;
+        } else if (a == "--fill-time") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --fill-time"; break; }
+            opt.fill_time_opt = argv[++i];
+        } else if (a == "--suggest") {
+            opt.suggest_opt = true;
         } else { opt.positional.emplace_back(a); }
     }
     return opt;
@@ -385,7 +563,11 @@ void print_usage() {
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
               << "                               what such a program sends before that has CR LF in place of LF\n"
-              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session byte for byte\n"
+              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under format 2 rules)\n"
+              << "  recording allow <file> ...   Add a fixed-length field rule (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
+              << "        [--exchange <n>] [--entry <seq>] [--direction tx|rx|both] [--from-request <off>] [--fill-time <fmt>]\n"
+              << "  recording seal <file>        Validate hand-edited rules, set format_version, and recompute the SHA-256 footer\n"
+              << "  recording diff <old> <new>   Compare two recordings under the old recording's rules ([--suggest] proposes rules; exit 0 equal, 3 different, 2 invalid)\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "                               The PTY is raw as with record --proxy\n"
               << "        [--loop [--count <n>]] Answer one client after another, each from the start of the recording,\n"
@@ -482,18 +664,28 @@ static bool more_has_come(const pl::IStream* stream) {
  * it: it is read first, and what goes beyond the known reply is kept there.
  */
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
-                                      std::vector<uint8_t>* beyond = nullptr, uint32_t idle_gap_ms = 50) {
+                                      std::vector<uint8_t>* beyond = nullptr,
+                                      const std::vector<pl::FieldRule>* known_rules = nullptr,
+                                      uint32_t idle_gap_ms = 50) {
     std::vector<uint8_t> out;
     if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
     auto end = std::chrono::steady_clock::now() + limit;
     bool as_known = known != nullptr;
     size_t compared = 0;
+    const bool has_rules = known_rules != nullptr && !known_rules->empty();
     const auto known_is_complete = [&]() {
         const size_t common = std::min(out.size(), known->size());
-        as_known = as_known && (beyond || out.size() <= known->size()) &&
-                   std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
-                              known->begin() + static_cast<ptrdiff_t>(compared));
+        if (as_known && (beyond || out.size() <= known->size())) {
+            if (has_rules) {
+                as_known = pl::check_prefix_with_rules(*known, *known_rules, std::span(out).subspan(0, common)).ok;
+            } else {
+                as_known = std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
+                                      known->begin() + static_cast<ptrdiff_t>(compared));
+            }
+        } else {
+            as_known = false;
+        }
         compared = common;
         if (!as_known || out.size() < known->size()) return false;
         if (beyond) beyond->assign(out.begin() + static_cast<ptrdiff_t>(common), out.end());
@@ -606,16 +798,39 @@ private:
 
 /* A request and all that the device sent before the next one. */
 struct RecordedExchange {
+    struct SourceSlice {
+        uint64_t seq{0};
+        size_t offset{0}; // offset in the concatenated exchange buffer
+        size_t length{0}; // byte length contributed by that entry
+    };
     std::vector<uint8_t> request; // empty if the device spoke first
+    std::vector<pl::FieldRule> request_rules;
+    std::vector<SourceSlice> request_slices;
     std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
+    std::vector<std::vector<pl::FieldRule>> reply_rules;
+    std::vector<std::vector<SourceSlice>> reply_slices;
     uint64_t last_seq{0}; // of its last entry
     bool several_requests{false}; // over a stream: the request has several entries, or several lines
 };
+
+static bool is_udp_target_uri(std::string_view uri) {
+    return uri.starts_with("udp:") || uri.starts_with("sim-udp:");
+}
 
 static bool has_several_lines(const std::vector<uint8_t>& data) {
     const auto ends_line = [](uint8_t b) { return b == '\r' || b == '\n'; };
     const auto end = std::find_if(data.begin(), data.end(), ends_line);
     return std::find_if_not(end, data.end(), ends_line) != data.end();
+}
+
+static void append_shifted_rules(std::vector<pl::FieldRule>& dst,
+                                 const std::vector<pl::FieldRule>& src,
+                                 size_t shift) {
+    for (pl::FieldRule r : src) {
+        r.offset += shift;
+        if (r.kind == pl::RuleKind::Checksum) r.cover_offset += shift;
+        dst.push_back(std::move(r));
+    }
 }
 
 /* Over a stream, pieces that follow each other in the same direction belong together. */
@@ -625,6 +840,12 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
         if (!request && e.direction != pl::RecordDirection::Rx) {
             error = "Recording holds an entry that is neither a request nor a reply (seq " + std::to_string(e.seq) + ")";
             return false;
+        }
+        if (!e.rules.empty()) {
+            if (auto ok = pl::validate_entry_rules(e.payload.size(), e.direction, e.rules, true); !ok) {
+                error = "Entry seq " + std::to_string(e.seq) + " rules invalid: " + ok.error().message;
+                return false;
+            }
         }
         if (out.empty() || (request && (datagrams || !out.back().replies.empty()))) {
             if (!request && datagrams) {
@@ -637,15 +858,69 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
         ex.last_seq = e.seq;
         if (request) {
             ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
+            const size_t shift = ex.request.size();
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
+            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
+            append_shifted_rules(ex.request_rules, e.rules, shift);
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
+            ex.reply_rules.push_back(e.rules);
+            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size()}});
         } else {
+            const size_t shift = ex.replies.front().size();
             ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
+            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
+            append_shifted_rules(ex.reply_rules.front(), e.rules, shift);
         }
     }
-    if (out.empty()) error = "Recording is empty";
-    return !out.empty();
+    if (out.empty()) {
+        error = "Recording is empty";
+        return false;
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto& ex = out[i];
+        if (!ex.request_rules.empty()) {
+            if (auto ok = pl::validate_entry_rules(ex.request.size(), pl::RecordDirection::Tx, ex.request_rules, false); !ok) {
+                error = "Exchange " + std::to_string(i + 1) + " request rules invalid: " + ok.error().message;
+                return false;
+            }
+        }
+        for (size_t r = 0; r < ex.replies.size(); ++r) {
+            const auto& rrules = ex.reply_rules[r];
+            if (rrules.empty()) continue;
+            if (auto ok = pl::validate_entry_rules(ex.replies[r].size(), pl::RecordDirection::Rx, rrules, false); !ok) {
+                error = "Exchange " + std::to_string(i + 1) + " reply rules invalid: " + ok.error().message;
+                return false;
+            }
+            for (const auto& rule : rrules) {
+                if (rule.fill == pl::FillKind::Request) {
+                    if (rule.from_offset > ex.request.size() || rule.length > ex.request.size() - rule.from_offset) {
+                        error = "Exchange " + std::to_string(i + 1) + " reply fill='request' range [" +
+                                std::to_string(rule.from_offset) + ", +" + std::to_string(rule.length) +
+                                ") exceeds request length " + std::to_string(ex.request.size());
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void attach_rule_mismatch(pl::JsonValue& err,
+                                 std::string& msg,
+                                 const pl::RuleCompareResult& cmp,
+                                 std::string (*hex_fn)(const std::vector<uint8_t>&)) {
+    err["incomplete"] = cmp.incomplete;
+    if (cmp.failed_rule.has_value()) {
+        err["rule"] = cmp.failed_rule->to_json();
+        const std::string desc = cmp.failed_rule->describe();
+        err["rule_description"] = desc;
+        msg += " (rule: " + desc + ")";
+    }
+    if (!cmp.expected_checksum.empty()) {
+        err["expected_checksum_hex"] = hex_fn(cmp.expected_checksum);
+    }
 }
 
 /* Where `serve` and `record --proxy` wait for a client: a loopback or RFC 5737 address only. */
@@ -2570,7 +2845,7 @@ int main(int argc, char** argv) {
 
                 auto rec_prof = profiles.get(opt.profile_id);
                 const uint32_t rec_idle_gap = (rec_prof && rec_prof->session.idle_gap_ms > 0) ? rec_prof->session.idle_gap_ms : 50u;
-                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, rec_idle_gap);
+                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap);
             } else {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {
@@ -2624,6 +2899,653 @@ int main(int argc, char** argv) {
         print_result(out, opt.json_output,
                      "Recorded " + std::to_string(cmds.size()) + " exchanges to " + out_path + " (sha256=" + entries_sha + ")");
         return 0;
+    }
+
+    if (cmd == "recording") {
+        auto reject_usage = [&](const std::string& msg) -> int {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "recording";
+            err["error"] = msg;
+            print_result(err, opt.json_output, "ERROR: " + msg);
+            return 2;
+        };
+        if (opt.positional.size() < 2) {
+            return reject_usage("Usage: pl-cli recording <allow|seal|diff> ...");
+        }
+        for (size_t pi = 1; pi < opt.positional.size(); ++pi) {
+            if (!opt.positional[pi].empty() && opt.positional[pi][0] == '-') {
+                return reject_usage("Unknown option '" + opt.positional[pi] + "'");
+            }
+        }
+        const std::string& sub = opt.positional[1];
+
+        if (sub == "seal") {
+            if (opt.positional.size() != 3) {
+                return reject_usage("Usage: pl-cli recording seal <file>");
+            }
+            const std::string& path = opt.positional[2];
+            std::ifstream fin{path, std::ios::binary};
+            if (!fin) return reject_usage("Cannot open recording file: " + path);
+            std::ostringstream ss;
+            ss << fin.rdbuf();
+            fin.close();
+
+            auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(ss.str());
+            if (!sealed) return reject_usage(sealed.error().message);
+            std::vector<RecordedExchange> exchanges;
+            if (std::string gerr; !group_exchanges(sealed->entries, is_udp_target_uri(sealed->meta.target_uri), exchanges, gerr)) {
+                return reject_usage(gerr);
+            }
+            std::string e_sha, p_sha;
+            if (auto wr = pl::TrafficRecorder::write_verified_jsonl(path, *sealed, &e_sha, &p_sha); !wr) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "recording"; err["subcommand"] = "seal";
+                err["file"] = path; err["error"] = wr.error().message;
+                print_result(err, opt.json_output, "ERROR: " + wr.error().message);
+                return 1;
+            }
+            size_t rule_count = 0;
+            for (const auto& e : sealed->entries) rule_count += e.rules.size();
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "recording";
+            out["subcommand"] = "seal";
+            out["file"] = path;
+            out["format_version"] = static_cast<int64_t>(sealed->meta.format_version);
+            out["entry_count"] = static_cast<int64_t>(sealed->entries.size());
+            out["rule_count"] = static_cast<int64_t>(rule_count);
+            out["entries_sha256"] = e_sha;
+            out["payload_sha256"] = p_sha;
+            print_result(out, opt.json_output,
+                         "Sealed " + path + " (format_version=" + std::to_string(sealed->meta.format_version) +
+                         ", entries=" + std::to_string(sealed->entries.size()) +
+                         ", rules=" + std::to_string(rule_count) + ")");
+            return 0;
+        }
+
+        if (sub == "allow") {
+            if (opt.positional.size() != 3) {
+                return reject_usage("Usage: pl-cli recording allow <file> (--offset <n> --length <n> | --after <text> --length <n> | --match <text>) --kind <any|digits|hex|values|checksum> ...");
+            }
+            const std::string& path = opt.positional[2];
+            auto loaded = pl::TrafficRecorder::import_verified_jsonl(path);
+            if (!loaded) return reject_usage(loaded.error().message);
+
+            const int loc_modes = (opt.has_offset ? 1 : 0) + (opt.has_after ? 1 : 0) + (opt.has_match ? 1 : 0);
+            if (loc_modes != 1) {
+                return reject_usage("Specify exactly one of --offset, --after, or --match");
+            }
+            if ((opt.has_offset || opt.has_after) && !opt.has_length) {
+                return reject_usage("--offset and --after require --length <n>");
+            }
+            if (opt.has_after && opt.after_opt.empty()) {
+                return reject_usage("--after cannot be empty");
+            }
+            if (opt.has_match && opt.match_opt.empty()) {
+                return reject_usage("--match cannot be empty");
+            }
+            if (opt.has_match && opt.has_length && opt.length_opt != opt.match_opt.size()) {
+                return reject_usage("--length must match --match text length (use --after for bytes following a prefix)");
+            }
+            const size_t rule_len = opt.has_match ? opt.match_opt.size() : static_cast<size_t>(opt.length_opt);
+
+            std::string dir_mode = opt.direction_opt;
+            if (dir_mode.empty()) {
+                if (opt.has_from_request || !opt.fill_time_opt.empty()) dir_mode = "rx";
+                else if (opt.has_entry || opt.has_after || opt.has_match) dir_mode = "both";
+                else return reject_usage("--offset requires --direction tx|rx (or --entry <seq>)");
+            }
+            if (dir_mode != "tx" && dir_mode != "rx" && dir_mode != "both") {
+                return reject_usage("Invalid --direction (expected tx, rx, or both)");
+            }
+            if ((opt.has_from_request || !opt.fill_time_opt.empty()) && dir_mode == "tx") {
+                return reject_usage("--from-request and --fill-time apply to rx (reply) entries only");
+            }
+            if (opt.has_from_request && !opt.fill_time_opt.empty()) {
+                return reject_usage("Specify at most one of --from-request or --fill-time");
+            }
+
+            std::string kind_s = opt.kind_opt;
+            if (kind_s.empty()) {
+                if (!opt.algorithm_opt.empty()) kind_s = "checksum";
+                else if (!opt.values_opt.empty() || !opt.values_hex_opt.empty()) kind_s = "values";
+                else return reject_usage("Missing --kind (any|digits|hex|values|checksum)");
+            }
+
+            pl::FieldRule tmpl;
+            tmpl.length = rule_len;
+            if (kind_s == "any") tmpl.kind = pl::RuleKind::Any;
+            else if (kind_s == "digits") tmpl.kind = pl::RuleKind::Digits;
+            else if (kind_s == "hex") {
+                tmpl.kind = pl::RuleKind::Hex;
+                if (opt.case_opt.empty() || opt.case_opt == "any") tmpl.hex_case = pl::HexCase::Any;
+                else if (opt.case_opt == "upper") tmpl.hex_case = pl::HexCase::Upper;
+                else if (opt.case_opt == "lower") tmpl.hex_case = pl::HexCase::Lower;
+                else return reject_usage("Invalid --case (expected any, upper, or lower)");
+            } else if (kind_s == "values") {
+                tmpl.kind = pl::RuleKind::Values;
+                if (!opt.values_opt.empty() && !opt.values_hex_opt.empty()) {
+                    return reject_usage("Specify either --values/--value or --values-hex/--value-hex, not both");
+                }
+                if (opt.values_opt.empty() && opt.values_hex_opt.empty()) {
+                    return reject_usage("--kind values requires --values/--value or --values-hex/--value-hex");
+                }
+                if (!opt.values_hex_opt.empty()) {
+                    tmpl.values_as_hex = true;
+                    auto hex_to_vec = [](std::string_view hx, std::vector<uint8_t>& out_b) -> bool {
+                        if ((hx.size() & 1u) != 0) return false;
+                        auto nib = [](char c) -> int {
+                            if (c >= '0' && c <= '9') return c - '0';
+                            if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+                            if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+                            return -1;
+                        };
+                        out_b.clear();
+                        out_b.reserve(hx.size() / 2);
+                        for (size_t k = 0; k < hx.size(); k += 2) {
+                            int hi = nib(hx[k]), lo = nib(hx[k + 1]);
+                            if (hi < 0 || lo < 0) return false;
+                            out_b.push_back(static_cast<uint8_t>((hi << 4) | lo));
+                        }
+                        return true;
+                    };
+                    for (const auto& hx : opt.values_hex_opt) {
+                        std::vector<uint8_t> b;
+                        if (!hex_to_vec(hx, b) || b.size() != rule_len) {
+                            return reject_usage("Invalid hex or wrong byte length in --values-hex: " + hx);
+                        }
+                        tmpl.values.push_back(std::move(b));
+                    }
+                } else {
+                    for (const auto& s : opt.values_opt) {
+                        if (s.size() != rule_len) {
+                            return reject_usage("Value '" + s + "' length does not match rule length " + std::to_string(rule_len));
+                        }
+                        tmpl.values.emplace_back(s.begin(), s.end());
+                    }
+                }
+            } else if (kind_s == "checksum") {
+                tmpl.kind = pl::RuleKind::Checksum;
+                if (opt.algorithm_opt == "xor") {
+                    tmpl.checksum_alg = pl::ChecksumAlgorithm::Xor;
+                    tmpl.crc_poly = 0; tmpl.crc_init = 0;
+                } else if (opt.algorithm_opt == "sum") {
+                    tmpl.checksum_alg = pl::ChecksumAlgorithm::Sum;
+                    tmpl.crc_poly = 0; tmpl.crc_init = 0;
+                } else if (opt.algorithm_opt == "crc8") {
+                    tmpl.checksum_alg = pl::ChecksumAlgorithm::Crc8;
+                    tmpl.crc_poly = 0x07; tmpl.crc_init = 0x00;
+                } else if (opt.algorithm_opt == "crc16") {
+                    tmpl.checksum_alg = pl::ChecksumAlgorithm::Crc16;
+                    tmpl.crc_poly = 0x1021; tmpl.crc_init = 0xFFFF;
+                } else {
+                    return reject_usage("--kind checksum requires --algorithm xor|sum|crc8|crc16");
+                }
+                if (opt.encoding_opt == "binary") tmpl.checksum_encoding = pl::ChecksumEncoding::Binary;
+                else if (opt.encoding_opt == "be") tmpl.checksum_encoding = pl::ChecksumEncoding::Be;
+                else if (opt.encoding_opt == "le") tmpl.checksum_encoding = pl::ChecksumEncoding::Le;
+                else if (opt.encoding_opt == "hex_upper") tmpl.checksum_encoding = pl::ChecksumEncoding::HexUpper;
+                else if (opt.encoding_opt == "hex_lower") tmpl.checksum_encoding = pl::ChecksumEncoding::HexLower;
+                else return reject_usage("--kind checksum requires --encoding binary|be|le|hex_upper|hex_lower");
+
+                const uint32_t max_p = (tmpl.checksum_alg == pl::ChecksumAlgorithm::Crc16) ? 0xFFFFu : 0xFFu;
+                if (opt.has_init) {
+                    if (opt.init_opt > max_p) return reject_usage("--init out of range for algorithm");
+                    tmpl.crc_init = static_cast<uint16_t>(opt.init_opt);
+                }
+                if (tmpl.checksum_alg == pl::ChecksumAlgorithm::Crc8 || tmpl.checksum_alg == pl::ChecksumAlgorithm::Crc16) {
+                    if (opt.has_poly) {
+                        if (opt.poly_opt > max_p) return reject_usage("--poly out of range for algorithm");
+                        tmpl.crc_poly = static_cast<uint16_t>(opt.poly_opt);
+                    }
+                    if (opt.has_xor_out) {
+                        if (opt.xor_out_opt > max_p) return reject_usage("--xor-out out of range for algorithm");
+                        tmpl.crc_xor_out = static_cast<uint16_t>(opt.xor_out_opt);
+                    }
+                    tmpl.crc_ref_in = opt.ref_in_opt;
+                    tmpl.crc_ref_out = opt.ref_out_opt;
+                }
+            } else {
+                return reject_usage("Unknown --kind '" + kind_s + "'");
+            }
+
+            if (opt.has_from_request) {
+                if (tmpl.kind == pl::RuleKind::Checksum) return reject_usage("--from-request cannot be used with --kind checksum");
+                tmpl.fill = pl::FillKind::Request;
+                tmpl.from_offset = static_cast<size_t>(opt.from_request_opt);
+            } else if (!opt.fill_time_opt.empty()) {
+                if (tmpl.kind == pl::RuleKind::Checksum) return reject_usage("--fill-time cannot be used with --kind checksum");
+                tmpl.fill = pl::FillKind::Time;
+                if (opt.fill_time_opt == "iso8601_utc") tmpl.time_format = pl::TimeFormat::Iso8601Utc;
+                else if (opt.fill_time_opt == "hms_utc") tmpl.time_format = pl::TimeFormat::HmsUtc;
+                else if (opt.fill_time_opt == "ymd_utc") tmpl.time_format = pl::TimeFormat::YmdUtc;
+                else if (opt.fill_time_opt == "ymdhms_compact") tmpl.time_format = pl::TimeFormat::YmdhmsCompact;
+                else if (opt.fill_time_opt == "epoch_s_10") tmpl.time_format = pl::TimeFormat::EpochS10;
+                else return reject_usage("Unknown --fill-time format '" + opt.fill_time_opt + "'");
+                if (rule_len != pl::time_format_length(tmpl.time_format)) {
+                    return reject_usage("Rule length " + std::to_string(rule_len) + " does not match --fill-time length " +
+                                        std::to_string(pl::time_format_length(tmpl.time_format)));
+                }
+            }
+
+            // Compute exchange index (1-based) for each entry, matching group_exchanges rules.
+            const bool datagrams = is_udp_target_uri(loaded->meta.target_uri);
+            std::vector<size_t> entry_exchange(loaded->entries.size(), 0);
+            size_t cur_ex = 0;
+            bool cur_has_reply = false;
+            for (size_t i = 0; i < loaded->entries.size(); ++i) {
+                const auto dir = loaded->entries[i].direction;
+                if (dir != pl::RecordDirection::Tx && dir != pl::RecordDirection::Rx) continue;
+                const bool is_tx = (dir == pl::RecordDirection::Tx);
+                if (cur_ex == 0 || (is_tx && (datagrams || cur_has_reply))) {
+                    ++cur_ex;
+                    cur_has_reply = false;
+                }
+                if (!is_tx) cur_has_reply = true;
+                entry_exchange[i] = cur_ex;
+            }
+
+            size_t rules_added = 0;
+            size_t entries_updated = 0;
+            for (size_t i = 0; i < loaded->entries.size(); ++i) {
+                auto& e = loaded->entries[i];
+                if (e.direction != pl::RecordDirection::Tx && e.direction != pl::RecordDirection::Rx) continue;
+                if (opt.has_entry && e.seq != opt.entry_opt) continue;
+                if (opt.has_exchange && entry_exchange[i] != opt.exchange_opt) continue;
+                if (dir_mode == "tx" && e.direction != pl::RecordDirection::Tx) continue;
+                if (dir_mode == "rx" && e.direction != pl::RecordDirection::Rx) continue;
+
+                std::vector<size_t> offsets;
+                if (opt.has_offset) {
+                    offsets.push_back(static_cast<size_t>(opt.offset_opt));
+                } else {
+                    std::string_view psv(reinterpret_cast<const char*>(e.payload.data()), e.payload.size());
+                    const std::string& needle = opt.has_after ? opt.after_opt : opt.match_opt;
+                    size_t pos = 0;
+                    while (pos <= psv.size()) {
+                        size_t found = psv.find(needle, pos);
+                        if (found == std::string_view::npos) break;
+                        const size_t target_off = opt.has_after ? (found + needle.size()) : found;
+                        if (target_off <= e.payload.size() && rule_len <= e.payload.size() - target_off) {
+                            offsets.push_back(target_off);
+                        }
+                        pos = found + needle.size();
+                    }
+                }
+                if (offsets.empty()) continue;
+
+                bool updated = false;
+                for (size_t off : offsets) {
+                    pl::FieldRule r = tmpl;
+                    r.offset = off;
+                    if (r.kind == pl::RuleKind::Checksum) {
+                        r.cover_offset = opt.has_cover_offset ? static_cast<size_t>(opt.cover_offset_opt) : 0u;
+                        if (opt.has_cover_length) {
+                            r.cover_length = static_cast<size_t>(opt.cover_length_opt);
+                        } else {
+                            if (off <= r.cover_offset) {
+                                return reject_usage("Checksum --cover-offset must precede rule offset when --cover-length is omitted");
+                            }
+                            r.cover_length = off - r.cover_offset;
+                        }
+                    }
+                    e.rules.push_back(std::move(r));
+                    ++rules_added;
+                    updated = true;
+                }
+                if (updated) {
+                    if (auto ok = pl::validate_entry_rules(e.payload.size(), e.direction, e.rules); !ok) {
+                        return reject_usage("Entry seq " + std::to_string(e.seq) + ": " + ok.error().message);
+                    }
+                    ++entries_updated;
+                }
+            }
+
+            if (rules_added == 0) {
+                return reject_usage("No matching entries found for recording allow");
+            }
+
+            std::vector<RecordedExchange> exchanges;
+            if (std::string gerr; !group_exchanges(loaded->entries, datagrams, exchanges, gerr)) {
+                return reject_usage(gerr);
+            }
+
+            loaded->meta.format_version = 2;
+            std::string e_sha, p_sha;
+            if (auto wr = pl::TrafficRecorder::write_verified_jsonl(path, *loaded, &e_sha, &p_sha); !wr) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "recording"; err["subcommand"] = "allow";
+                err["file"] = path; err["error"] = wr.error().message;
+                print_result(err, opt.json_output, "ERROR: " + wr.error().message);
+                return 1;
+            }
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "recording";
+            out["subcommand"] = "allow";
+            out["file"] = path;
+            out["format_version"] = int64_t{2};
+            out["rules_added"] = static_cast<int64_t>(rules_added);
+            out["entries_updated"] = static_cast<int64_t>(entries_updated);
+            out["entries_sha256"] = e_sha;
+            out["payload_sha256"] = p_sha;
+            print_result(out, opt.json_output,
+                         "Added " + std::to_string(rules_added) + " rule(s) across " +
+                         std::to_string(entries_updated) + " entry(s) in " + path + " (format_version=2)");
+            return 0;
+        }
+
+        if (sub == "diff") {
+            if (opt.positional.size() != 4) {
+                return reject_usage("Usage: pl-cli recording diff <old.jsonl> <new.jsonl> [--suggest]");
+            }
+            const std::string& old_path = opt.positional[2];
+            const std::string& new_path = opt.positional[3];
+
+            auto old_s = pl::TrafficRecorder::import_verified_jsonl(old_path);
+            if (!old_s) return reject_usage("Old recording invalid: " + old_s.error().message);
+            auto new_s = pl::TrafficRecorder::import_verified_jsonl(new_path);
+            if (!new_s) return reject_usage("New recording invalid: " + new_s.error().message);
+
+            std::vector<RecordedExchange> old_ex, new_ex;
+            if (std::string gerr; !group_exchanges(old_s->entries, is_udp_target_uri(old_s->meta.target_uri), old_ex, gerr)) {
+                return reject_usage("Old recording: " + gerr);
+            }
+            if (std::string gerr; !group_exchanges(new_s->entries, is_udp_target_uri(new_s->meta.target_uri), new_ex, gerr)) {
+                return reject_usage("New recording: " + gerr);
+            }
+
+            auto req_matches = [](const RecordedExchange& a, const RecordedExchange& b) {
+                return pl::compare_with_rules(a.request, a.request_rules, b.request).ok;
+            };
+            auto replies_match = [](const RecordedExchange& a, const RecordedExchange& b) {
+                if (a.replies.size() != b.replies.size()) return false;
+                for (size_t r = 0; r < a.replies.size(); ++r) {
+                    if (!pl::compare_with_rules(a.replies[r], a.reply_rules[r], b.replies[r]).ok) return false;
+                }
+                return true;
+            };
+            auto ex_equal = [&](const RecordedExchange& a, const RecordedExchange& b) {
+                return req_matches(a, b) && replies_match(a, b);
+            };
+
+            size_t prefix = 0;
+            while (prefix < old_ex.size() && prefix < new_ex.size() && ex_equal(old_ex[prefix], new_ex[prefix])) {
+                ++prefix;
+            }
+            size_t suffix = 0;
+            while (prefix + suffix < old_ex.size() && prefix + suffix < new_ex.size() &&
+                   ex_equal(old_ex[old_ex.size() - 1 - suffix], new_ex[new_ex.size() - 1 - suffix])) {
+                ++suffix;
+            }
+
+            const size_t old_mid = old_ex.size() - prefix - suffix;
+            const size_t new_mid = new_ex.size() - prefix - suffix;
+
+            constexpr size_t kMaxLcsCells = 40000;
+            bool positional_fallback = false;
+            std::vector<std::pair<size_t, size_t>> aligned; // npos = absent
+            constexpr size_t kAbsent = static_cast<size_t>(-1);
+
+            if (old_mid == 0 && new_mid == 0) {
+                // Equal
+            } else if (old_mid == 0) {
+                for (size_t j = 0; j < new_mid; ++j) aligned.emplace_back(kAbsent, prefix + j);
+            } else if (new_mid == 0) {
+                for (size_t i = 0; i < old_mid; ++i) aligned.emplace_back(prefix + i, kAbsent);
+            } else if (old_mid <= kMaxLcsCells / new_mid) {
+                const size_t cols = new_mid + 1;
+                std::vector<uint32_t> dp((old_mid + 1) * cols, 0);
+                for (size_t i = old_mid; i-- > 0;) {
+                    for (size_t j = new_mid; j-- > 0;) {
+                        if (req_matches(old_ex[prefix + i], new_ex[prefix + j])) {
+                            dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1u;
+                        } else {
+                            dp[i * cols + j] = std::max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)]);
+                        }
+                    }
+                }
+                size_t i = 0, j = 0;
+                while (i < old_mid && j < new_mid) {
+                    if (req_matches(old_ex[prefix + i], new_ex[prefix + j])) {
+                        aligned.emplace_back(prefix + i, prefix + j);
+                        ++i; ++j;
+                    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                        aligned.emplace_back(prefix + i, kAbsent);
+                        ++i;
+                    } else {
+                        aligned.emplace_back(kAbsent, prefix + j);
+                        ++j;
+                    }
+                }
+                while (i < old_mid) { aligned.emplace_back(prefix + i, kAbsent); ++i; }
+                while (j < new_mid) { aligned.emplace_back(kAbsent, prefix + j); ++j; }
+            } else {
+                positional_fallback = true;
+                const size_t n = std::max(old_mid, new_mid);
+                for (size_t k = 0; k < n; ++k) {
+                    aligned.emplace_back(k < old_mid ? prefix + k : kAbsent, k < new_mid ? prefix + k : kAbsent);
+                }
+            }
+
+            pl::JsonValue diffs = pl::JsonValue::array();
+            pl::JsonValue suggestions = pl::JsonValue::array();
+            std::vector<std::string> human_lines;
+
+            auto shell_quote_cli_arg = [](std::string_view s) -> std::string {
+                auto is_safe = [](unsigned char c) {
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+#ifdef _WIN32
+                    return c == '_' || c == '.' || c == '/' || c == '\\' || c == ':' || c == '-' || c == '+' || c == '@';
+#else
+                    return c == '_' || c == '.' || c == '/' || c == ':' || c == '-' || c == '+' || c == '@';
+#endif
+                };
+                if (!s.empty() && std::all_of(s.begin(), s.end(), [&](char ch) { return is_safe(static_cast<unsigned char>(ch)); })) {
+                    return std::string(s);
+                }
+#ifdef _WIN32
+                std::string out;
+                out.push_back('"');
+                size_t bs = 0;
+                for (char ch : s) {
+                    if (ch == '\\') {
+                        ++bs;
+                    } else if (ch == '"') {
+                        out.append(bs * 2 + 1, '\\');
+                        out.push_back('"');
+                        bs = 0;
+                    } else {
+                        out.append(bs, '\\');
+                        bs = 0;
+                        out.push_back(ch);
+                    }
+                }
+                out.append(bs * 2, '\\');
+                out.push_back('"');
+                return out;
+#else
+                std::string out;
+                out.push_back('\'');
+                for (char ch : s) {
+                    if (ch == '\'') out += "'\\''";
+                    else out.push_back(ch);
+                }
+                out.push_back('\'');
+                return out;
+#endif
+            };
+            const std::string quoted_old_path = shell_quote_cli_arg(old_path);
+
+            auto suggest_spans = [&](size_t ex_num, const char* dir_str,
+                                     const std::vector<uint8_t>& old_b,
+                                     const std::vector<pl::FieldRule>& old_rules,
+                                     const std::vector<RecordedExchange::SourceSlice>& slices,
+                                     bool single_entry_in_dir,
+                                     const std::vector<uint8_t>& new_b) {
+                if (!opt.suggest_opt || old_b.size() != new_b.size()) return;
+                auto covered = [&](size_t p) {
+                    for (const auto& r : old_rules) {
+                        if (p >= r.offset && p < r.offset + r.length) return true;
+                    }
+                    return false;
+                };
+                for (const auto& sl : slices) {
+                    const size_t slice_end = sl.offset + sl.length;
+                    size_t pos = sl.offset;
+                    while (pos < slice_end) {
+                        if (covered(pos) || old_b[pos] == new_b[pos]) { ++pos; continue; }
+                        const size_t start = pos;
+                        while (pos < slice_end && !covered(pos) && old_b[pos] != new_b[pos]) ++pos;
+                        const size_t local_off = start - sl.offset;
+                        const size_t len = pos - start;
+                        bool all_digits = true;
+                        bool all_hex = true;
+                        for (size_t k = start; k < pos; ++k) {
+                            auto chk = [&](uint8_t b) {
+                                const bool d = (b >= '0' && b <= '9');
+                                const bool h = d || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+                                if (!d) all_digits = false;
+                                if (!h) all_hex = false;
+                            };
+                            chk(old_b[k]);
+                            chk(new_b[k]);
+                        }
+                        const std::string skind = all_digits ? "digits" : (all_hex ? "hex" : "any");
+                        const std::string selector = single_entry_in_dir
+                            ? (" --exchange " + std::to_string(ex_num) + " --direction " + dir_str)
+                            : (" --entry " + std::to_string(sl.seq));
+                        const std::string suggest_cmd = "pl-cli recording allow " + quoted_old_path +
+                            selector +
+                            " --offset " + std::to_string(local_off) +
+                            " --length " + std::to_string(len) +
+                            " --kind " + skind;
+                        pl::JsonValue sg = pl::JsonValue::object();
+                        sg["exchange"] = static_cast<int64_t>(ex_num);
+                        sg["entry"] = static_cast<int64_t>(sl.seq);
+                        sg["direction"] = dir_str;
+                        sg["offset"] = static_cast<int64_t>(local_off);
+                        sg["length"] = static_cast<int64_t>(len);
+                        sg["kind"] = skind;
+                        sg["command"] = suggest_cmd;
+                        suggestions.push_back(std::move(sg));
+                    }
+                }
+            };
+
+            for (const auto& [oi, ni] : aligned) {
+                if (oi == kAbsent) {
+                    pl::JsonValue d = pl::JsonValue::object();
+                    d["kind"] = "added";
+                    d["new_exchange"] = static_cast<int64_t>(ni + 1);
+                    d["mismatch_byte_offset"] = int64_t{0};
+                    d["request_hex"] = bytes_to_hex_cli(new_ex[ni].request);
+                    diffs.push_back(std::move(d));
+                    human_lines.push_back("  + exchange " + std::to_string(ni + 1) + " (new in " + new_path + ")");
+                    continue;
+                }
+                if (ni == kAbsent) {
+                    pl::JsonValue d = pl::JsonValue::object();
+                    d["kind"] = "removed";
+                    d["old_exchange"] = static_cast<int64_t>(oi + 1);
+                    d["mismatch_byte_offset"] = int64_t{0};
+                    d["request_hex"] = bytes_to_hex_cli(old_ex[oi].request);
+                    diffs.push_back(std::move(d));
+                    human_lines.push_back("  - exchange " + std::to_string(oi + 1) + " (gone from " + new_path + ")");
+                    continue;
+                }
+                const auto& a = old_ex[oi];
+                const auto& b = new_ex[ni];
+                auto rcmp = pl::compare_with_rules(a.request, a.request_rules, b.request);
+                if (!rcmp.ok) {
+                    pl::JsonValue d = pl::JsonValue::object();
+                    d["kind"] = "changed";
+                    d["side"] = "request";
+                    d["old_exchange"] = static_cast<int64_t>(oi + 1);
+                    d["new_exchange"] = static_cast<int64_t>(ni + 1);
+                    d["mismatch_exchange"] = static_cast<int64_t>(oi + 1);
+                    d["mismatch_byte_offset"] = static_cast<int64_t>(rcmp.mismatch_offset);
+                    d["expected_hex"] = bytes_to_hex_cli(a.request);
+                    d["actual_hex"] = bytes_to_hex_cli(b.request);
+                    std::string line = "  ~ exchange " + std::to_string(oi + 1) + " (new " + std::to_string(ni + 1) +
+                                       ") request differs at byte offset " + std::to_string(rcmp.mismatch_offset);
+                    attach_rule_mismatch(d, line, rcmp, bytes_to_hex_cli);
+                    diffs.push_back(std::move(d));
+                    human_lines.push_back(std::move(line));
+                    suggest_spans(oi + 1, "tx", a.request, a.request_rules, a.request_slices,
+                                  a.request_slices.size() == 1u, b.request);
+                    continue;
+                }
+                const size_t max_r = std::max(a.replies.size(), b.replies.size());
+                for (size_t r = 0; r < max_r; ++r) {
+                    const std::vector<uint8_t> empty_b;
+                    const std::vector<pl::FieldRule> empty_r;
+                    const auto& ab = r < a.replies.size() ? a.replies[r] : empty_b;
+                    const auto& ar = r < a.reply_rules.size() ? a.reply_rules[r] : empty_r;
+                    const auto& bb = r < b.replies.size() ? b.replies[r] : empty_b;
+                    const bool count_diff = (r >= a.replies.size() || r >= b.replies.size());
+                    auto cmp = pl::compare_with_rules(ab, ar, bb);
+                    if (count_diff || !cmp.ok) {
+                        pl::JsonValue d = pl::JsonValue::object();
+                        d["kind"] = "changed";
+                        d["side"] = "reply";
+                        d["old_exchange"] = static_cast<int64_t>(oi + 1);
+                        d["new_exchange"] = static_cast<int64_t>(ni + 1);
+                        d["mismatch_exchange"] = static_cast<int64_t>(oi + 1);
+                        d["reply_index"] = static_cast<int64_t>(r);
+                        d["mismatch_byte_offset"] = static_cast<int64_t>(count_diff ? 0 : cmp.mismatch_offset);
+                        d["expected_hex"] = bytes_to_hex_cli(ab);
+                        d["actual_hex"] = bytes_to_hex_cli(bb);
+                        std::string line = "  ~ exchange " + std::to_string(oi + 1) +
+                                           (oi != ni ? " (new " + std::to_string(ni + 1) + ")" : "") +
+                                           " reply differs at byte offset " + std::to_string(count_diff ? 0 : cmp.mismatch_offset);
+                        if (!count_diff) attach_rule_mismatch(d, line, cmp, bytes_to_hex_cli);
+                        diffs.push_back(std::move(d));
+                        human_lines.push_back(std::move(line));
+                        if (!count_diff) {
+                            const auto& rslices = a.reply_slices[r];
+                            suggest_spans(oi + 1, "rx", ab, ar, rslices,
+                                          a.replies.size() == 1u && rslices.size() == 1u, bb);
+                        }
+                    }
+                }
+            }
+
+            const bool equal = diffs.as_array().empty();
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = equal;
+            out["equal"] = equal;
+            out["command"] = "recording";
+            out["subcommand"] = "diff";
+            out["old_file"] = old_path;
+            out["new_file"] = new_path;
+            out["old_exchanges"] = static_cast<int64_t>(old_ex.size());
+            out["new_exchanges"] = static_cast<int64_t>(new_ex.size());
+            out["positional_fallback"] = positional_fallback;
+            out["difference_count"] = static_cast<int64_t>(diffs.as_array().size());
+            out["differences"] = std::move(diffs);
+            if (opt.suggest_opt) out["suggested_rules"] = std::move(suggestions);
+
+            std::string summary;
+            if (equal) {
+                summary = "Recordings are equal (" + std::to_string(old_ex.size()) + " exchanges)";
+            } else {
+                summary = "Recordings differ (" + std::to_string(human_lines.size()) + " difference(s)" +
+                          (positional_fallback ? ", positional fallback" : "") + "):";
+                for (const auto& l : human_lines) summary += "\n" + l;
+                if (opt.suggest_opt && !out["suggested_rules"].as_array().empty()) {
+                    summary += "\nSuggested rules:";
+                    for (const auto& sg : out["suggested_rules"].as_array()) {
+                        summary += "\n  " + sg.find("command")->as_string();
+                    }
+                }
+            }
+            print_result(out, opt.json_output, summary);
+            return equal ? 0 : 3;
+        }
+
+        return reject_usage("Unknown recording subcommand '" + sub + "' (expected allow, seal, or diff)");
     }
 
     if (cmd == "replay") {
@@ -2699,17 +3621,15 @@ int main(int argc, char** argv) {
         size_t tx_bytes = 0;
         size_t rx_bytes = 0;
         size_t exchange_idx = 0;
-        const auto mismatch = [&](size_t index, const std::vector<uint8_t>& reply, const std::vector<uint8_t>& live_rx) {
+        size_t total_allowed_differences = 0;
+        const auto mismatch = [&](size_t index, const std::vector<uint8_t>& reply, const std::vector<uint8_t>& live_rx,
+                                  const pl::RuleCompareResult& cmp) {
             (void)(*dev)->close();
-            size_t first_diff_offset = 0;
-            const size_t min_len = std::min(live_rx.size(), reply.size());
-            while (first_diff_offset < min_len && live_rx[first_diff_offset] == reply[first_diff_offset]) {
-                ++first_diff_offset;
-            }
+            const size_t first_diff_offset = cmp.mismatch_offset;
             const uint64_t last_seq = exchanges[index - 1].last_seq;
-            const std::string detail = "exchange " + std::to_string(index) +
-                                       ", byte offset " + std::to_string(first_diff_offset) +
-                                       " (seq " + std::to_string(last_seq) + ")";
+            std::string detail = "exchange " + std::to_string(index) +
+                                 ", byte offset " + std::to_string(first_diff_offset) +
+                                 " (seq " + std::to_string(last_seq) + ")";
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false;
             err["command"] = "replay";
@@ -2721,6 +3641,7 @@ int main(int argc, char** argv) {
             err["mismatch_seq"] = static_cast<int64_t>(last_seq);
             err["expected_hex"] = bytes_to_hex_cli(reply);
             err["actual_hex"] = bytes_to_hex_cli(live_rx);
+            attach_rule_mismatch(err, detail, cmp, bytes_to_hex_cli);
             err["error"] = "Replay byte mismatch at " + detail;
             print_result(err, opt.json_output, "ERROR: replay byte mismatch at " + detail);
             return 3;
@@ -2746,7 +3667,11 @@ int main(int argc, char** argv) {
             const auto& reply = exchanges[index - 1].replies.back();
             auto live_rx = reply;
             live_rx.insert(live_rx.end(), more.begin(), more.end());
-            return mismatch(index, reply, live_rx);
+            pl::RuleCompareResult cmp;
+            cmp.ok = false;
+            cmp.incomplete = false;
+            cmp.mismatch_offset = reply.size();
+            return mismatch(index, reply, live_rx, cmp);
         };
         // A program can send several requests at once. The recording then holds one without a reply, and its answer among
         // those to a later one, or over a stream several requests before a reply. From there on, what is there early can
@@ -2786,15 +3711,21 @@ int main(int argc, char** argv) {
             }
             tx_bytes += tx.size();
             auto expected = ex.replies;
+            auto expected_rules = ex.reply_rules;
             // A reply that the recording does not hold shows up in front of the next one. After the last request nothing follows.
             const bool silence = expected.empty() && exchange_idx == exchanges.size();
-            if (silence) expected.emplace_back();
-            for (const auto& reply : expected) {
+            if (silence) {
+                expected.emplace_back();
+                expected_rules.emplace_back();
+            }
+            for (size_t ri = 0; ri < expected.size(); ++ri) {
+                const auto& reply = expected[ri];
+                const auto& rrules = expected_rules[ri];
                 std::vector<uint8_t> live_rx;
                 if (stream && silence && !early.empty()) {
                     live_rx = early;
                 } else if (stream) {
-                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply, can_be_early && !silence ? &early : nullptr);
+                    live_rx = read_reply_bytes(stream, opt.timeout_ms, &reply, can_be_early && !silence ? &early : nullptr, &rrules);
                 } else {
                     live_rx.resize(65536u);
                     auto rr = dgram->recv_from(std::as_writable_bytes(std::span(live_rx)), pl::Deadline::from_ms(opt.timeout_ms));
@@ -2811,7 +3742,16 @@ int main(int argc, char** argv) {
                 }
                 rx_bytes += live_rx.size();
                 // An empty datagram is an answer too.
-                if (live_rx != reply || (dgram && silence)) return mismatch(exchange_idx, reply, live_rx);
+                auto cmp = pl::compare_with_rules(reply, rrules, live_rx);
+                if (!cmp.ok || (dgram && silence)) {
+                    if (dgram && silence && cmp.ok) {
+                        cmp.ok = false;
+                        cmp.incomplete = false;
+                        cmp.mismatch_offset = 0;
+                    }
+                    return mismatch(exchange_idx, reply, live_rx, cmp);
+                }
+                total_allowed_differences += cmp.allowed_differences;
             }
         }
         if (!early.empty()) return surplus_after(exchanges.size(), early);
@@ -2823,6 +3763,7 @@ int main(int argc, char** argv) {
         }
         (void)(*dev)->close();
 
+        const bool byte_exact = (total_allowed_differences == 0);
         pl::JsonValue out = pl::JsonValue::object();
         out["ok"] = true;
         out["command"] = "replay";
@@ -2833,11 +3774,17 @@ int main(int argc, char** argv) {
         out["exchanges_replayed"] = static_cast<int64_t>(exchanges.size());
         out["tx_bytes"] = static_cast<int64_t>(tx_bytes);
         out["rx_bytes"] = static_cast<int64_t>(rx_bytes);
-        out["byte_exact"] = true;
+        out["byte_exact"] = byte_exact;
+        if (loaded->meta.format_version >= 2 || total_allowed_differences > 0) {
+            out["allowed_differences"] = static_cast<int64_t>(total_allowed_differences);
+        }
         out["entries_sha256"] = loaded->entries_sha256;
         out["payload_sha256"] = loaded->payload_sha256;
         print_result(out, opt.json_output,
-                     "Replay PASSED byte-for-byte (" + std::to_string(exchanges.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)");
+                     byte_exact
+                         ? ("Replay PASSED byte-for-byte (" + std::to_string(exchanges.size()) + " exchanges, " + std::to_string(rx_bytes) + " rx bytes)")
+                         : ("Replay PASSED under rules (" + std::to_string(exchanges.size()) + " exchanges, " +
+                            std::to_string(total_allowed_differences) + " allowed byte difference(s), " + std::to_string(rx_bytes) + " rx bytes)"));
         return 0;
     }
 
@@ -3168,6 +4115,7 @@ int main(int argc, char** argv) {
                 renew_deadline();
                 const size_t exchange_idx = idx + 1u;
                 const auto& expected = exchanges[idx].request;
+                const auto& req_rules = exchanges[idx].request_rules;
                 std::vector<uint8_t> received;
                 received.reserve(expected.size());
 
@@ -3176,10 +4124,11 @@ int main(int argc, char** argv) {
                     if (!client_here && stop_requested()) return kNoClient;
                     if (wait_ms <= 0 && faults.shown()) return finish(idx);
                     if (wait_ms <= 0) {
-                        const size_t off = received.size();
-                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset " + std::to_string(off) +
-                                                (stop_requested() ? " (stopped)" : " (timed out waiting for request)");
+                        const auto cmp = pl::compare_with_rules(expected, req_rules, received);
+                        const size_t off = cmp.mismatch_offset;
+                        std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                          ", byte offset " + std::to_string(off) +
+                                          (stop_requested() ? " (stopped)" : " (timed out waiting for request)");
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = transport; err["endpoint"] = endpoint;
@@ -3187,6 +4136,7 @@ int main(int argc, char** argv) {
                         err["mismatch_byte_offset"] = static_cast<int64_t>(off);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(received);
+                        attach_rule_mismatch(err, msg, cmp, bytes_to_hex_cli);
                         if (!stop_requested()) err["timed_out"] = true;
                         err["error"] = msg;
                         emit_serve_result(err, "ERROR: " + msg);
@@ -3198,11 +4148,12 @@ int main(int argc, char** argv) {
                     if (n <= 0 && !client_here && stop_requested()) return kNoClient;
                     if (n <= 0 && faults.shown()) return finish(idx);
                     if (n <= 0) {
-                        const size_t off = received.size();
+                        const auto cmp = pl::compare_with_rules(expected, req_rules, received);
+                        const size_t off = cmp.mismatch_offset;
                         const bool timed_out = remaining_ms() <= 0 && !stop_requested();
-                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset " + std::to_string(off) +
-                                                (n == 0 ? " (client closed early)" : stop_requested() ? " (stopped)" : " (read error/timeout)");
+                        std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                          ", byte offset " + std::to_string(off) +
+                                          (n == 0 ? " (client closed early)" : stop_requested() ? " (stopped)" : " (read error/timeout)");
                         pl::JsonValue err = pl::JsonValue::object();
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = transport; err["endpoint"] = endpoint;
@@ -3210,34 +4161,47 @@ int main(int argc, char** argv) {
                         err["mismatch_byte_offset"] = static_cast<int64_t>(off);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(received);
+                        attach_rule_mismatch(err, msg, cmp, bytes_to_hex_cli);
                         if (timed_out) err["timed_out"] = true;
                         err["error"] = msg;
                         emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
                     received.insert(received.end(), buf, buf + n);
-                    for (size_t k = received.size() - static_cast<size_t>(n); k < received.size(); ++k) {
-                        if (received[k] != expected[k]) {
-                            read_rest(received);
-                            const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                    ", byte offset " + std::to_string(k);
-                            pl::JsonValue err = pl::JsonValue::object();
-                            err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
-                            err["transport"] = transport; err["endpoint"] = endpoint;
-                            err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
-                            err["mismatch_byte_offset"] = static_cast<int64_t>(k);
-                            err["expected_hex"] = bytes_to_hex_cli(expected);
-                            err["actual_hex"] = bytes_to_hex_cli(received);
-                            err["error"] = msg;
-                            return emit_mismatch(err, msg);
-                        }
+                    const auto cmp = pl::check_prefix_with_rules(expected, req_rules, received);
+                    if (!cmp.ok) {
+                        read_rest(received);
+                        std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                          ", byte offset " + std::to_string(cmp.mismatch_offset);
+                        pl::JsonValue err = pl::JsonValue::object();
+                        err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                        err["transport"] = transport; err["endpoint"] = endpoint;
+                        err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(cmp.mismatch_offset);
+                        err["expected_hex"] = bytes_to_hex_cli(expected);
+                        err["actual_hex"] = bytes_to_hex_cli(received);
+                        attach_rule_mismatch(err, msg, cmp, bytes_to_hex_cli);
+                        err["error"] = msg;
+                        return emit_mismatch(err, msg);
                     }
                     renew_deadline();
                 }
                 tx_bytes += received.size();
 
                 if (exchanges[idx].replies.empty()) continue;
-                std::vector<uint8_t> reply = exchanges[idx].replies.front();
+                const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                auto synth = pl::synthesize_reply(exchanges[idx].replies.front(), exchanges[idx].reply_rules.front(), received, now_unix, false);
+                if (!synth) {
+                    const std::string msg = "Failed to prepare recorded reply at exchange " + std::to_string(exchange_idx) + ": " + synth.error().message;
+                    pl::JsonValue err = pl::JsonValue::object();
+                    err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                    err["transport"] = transport; err["endpoint"] = endpoint;
+                    err["error"] = msg;
+                    emit_serve_result(err, "ERROR: " + msg);
+                    return 1;
+                }
+                std::vector<uint8_t> reply = std::move(*synth);
                 ServeFaults::Delivery delivery;
                 const auto action = faults.answer(transport, reply, delivery);
                 if (action == ServeFaults::Answer::Disconnect) {
@@ -3318,9 +4282,15 @@ int main(int argc, char** argv) {
                 dgram_len = static_cast<int>(n);
                 return RecvResult::Datagram;
             };
+            const auto dgram_span = [&]() -> std::span<const uint8_t> {
+                return std::span<const uint8_t>(dgram_buf.data(), static_cast<size_t>(dgram_len));
+            };
             const auto datagram_is = [&](const std::vector<uint8_t>& payload) {
                 return payload.size() == static_cast<size_t>(dgram_len) &&
                        std::equal(payload.begin(), payload.end(), dgram_buf.begin());
+            };
+            const auto datagram_matches = [&](size_t ex_i) {
+                return pl::compare_with_rules(exchanges[ex_i].request, exchanges[ex_i].request_rules, dgram_span()).ok;
             };
             constexpr std::chrono::milliseconds kQuiet{1000};
 
@@ -3330,13 +4300,16 @@ int main(int argc, char** argv) {
                 uint64_t ignored_other_sender = 0;
                 uint64_t repeated_requests = 0;
                 std::vector<uint8_t> unmatched_first;
+                bool has_last_answered_request = false;
+                std::vector<uint8_t> last_answered_request;
+                std::vector<std::vector<uint8_t>> last_answered_replies;
                 size_t tx_bytes = 0;
                 size_t rx_bytes = 0;
                 std::vector<bool> answered(exchanges.size()); // exchanges whose reply has been sent
                 const auto from_peer = [&]() {
                     return src.sin_addr.s_addr == locked_peer.sin_addr.s_addr && src.sin_port == locked_peer.sin_port;
                 };
-                const auto starts_next_client = [&]() { return !last && datagram_is(exchanges.front().request); };
+                const auto starts_next_client = [&]() { return !last && datagram_matches(0); };
 
                 enum class SendResult { Ok, NotSent, TimedOut, Failed };
                 auto send_to_peer = [&](const std::vector<uint8_t>& reply) -> SendResult {
@@ -3349,10 +4322,10 @@ int main(int argc, char** argv) {
                         return sn >= 0 && static_cast<size_t>(sn) == reply.size() ? SendResult::Ok : SendResult::Failed;
                     }
                 };
-                auto answer_exchange = [&](size_t idx) -> SendResult {
+                auto send_prepared_replies = [&](size_t idx, const std::vector<std::vector<uint8_t>>& prepared) -> SendResult {
                     bool all_sent = true;
                     size_t bytes = 0;
-                    for (std::vector<uint8_t> reply : exchanges[idx].replies) {
+                    for (std::vector<uint8_t> reply : prepared) {
                         ServeFaults::Delivery delivery;
                         if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
                             all_sent = false;
@@ -3369,6 +4342,21 @@ int main(int argc, char** argv) {
                         rx_bytes += bytes;
                     }
                     return SendResult::Ok;
+                };
+                auto answer_exchange = [&](size_t idx, std::span<const uint8_t> live_request) -> SendResult {
+                    const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    std::vector<std::vector<uint8_t>> prepared;
+                    prepared.reserve(exchanges[idx].replies.size());
+                    for (size_t r = 0; r < exchanges[idx].replies.size(); ++r) {
+                        auto synth = pl::synthesize_reply(exchanges[idx].replies[r], exchanges[idx].reply_rules[r], live_request, now_unix, false);
+                        if (!synth) return SendResult::Failed;
+                        prepared.push_back(std::move(*synth));
+                    }
+                    has_last_answered_request = true;
+                    last_answered_request.assign(live_request.begin(), live_request.end());
+                    last_answered_replies = prepared;
+                    return send_prepared_replies(idx, last_answered_replies);
                 };
                 auto finish = [&]() {
                     pl::JsonValue out = pl::JsonValue::object();
@@ -3395,18 +4383,17 @@ int main(int argc, char** argv) {
                 // The request did not come. Names the datagram that came instead, if there was one.
                 auto no_request = [&](size_t idx, const std::string& why, bool timed_out) -> int {
                     const auto& expected = exchanges[idx].request;
-                    const size_t first_diff = static_cast<size_t>(
-                        std::mismatch(unmatched_first.begin(), unmatched_first.end(), expected.begin(), expected.end()).first -
-                        unmatched_first.begin());
-                    const std::string msg = "Unexpected request at exchange " + std::to_string(idx + 1u) +
-                                            ", byte offset " + std::to_string(first_diff) + " (" + why + ")";
+                    const auto cmp = pl::compare_with_rules(expected, exchanges[idx].request_rules, unmatched_first);
+                    std::string msg = "Unexpected request at exchange " + std::to_string(idx + 1u) +
+                                      ", byte offset " + std::to_string(cmp.mismatch_offset) + " (" + why + ")";
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                     err["transport"] = "udp"; err["endpoint"] = endpoint;
                     err["mismatch_exchange"] = static_cast<int64_t>(idx + 1u);
-                    err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
+                    err["mismatch_byte_offset"] = static_cast<int64_t>(cmp.mismatch_offset);
                     err["expected_hex"] = bytes_to_hex_cli(expected);
                     err["actual_hex"] = bytes_to_hex_cli(unmatched_first);
+                    attach_rule_mismatch(err, msg, cmp, bytes_to_hex_cli);
                     if (timed_out) err["timed_out"] = true;
                     err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                     err["error"] = msg;
@@ -3451,9 +4438,9 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         if (!client_here) {
-                            // The client is the first sender whose datagram is the recording's first request.
+                            // The client is the first sender whose datagram matches the recording's first request.
                             if (nobody_yet) renew_deadline();
-                            if (!datagram_is(expected)) {
+                            if (!datagram_matches(0)) {
                                 unmatched_first.assign(dgram_buf.begin(), dgram_buf.begin() + dgram_len);
                                 ++ignored_other_sender;
                                 continue;
@@ -3470,9 +4457,10 @@ int main(int argc, char** argv) {
                             }
                             ++ignored_other_sender;
                             continue;
-                        } else if (idx > 0 && !datagram_is(expected) && datagram_is(exchanges[idx - 1].request)) {
-                            // The client asks again, for example because the reply was lost.
-                            const SendResult again = answer_exchange(idx - 1);
+                        } else if (idx > 0 && has_last_answered_request && datagram_is(last_answered_request) && !datagram_is(expected)) {
+                            // Exact bytes of the last answered request count as a repetition before any rule is tried,
+                            // unless the next recorded request has those exact bytes too.
+                            const SendResult again = send_prepared_replies(idx - 1, last_answered_replies);
                             last_heard = Clock::now();
                             if (again == SendResult::TimedOut || again == SendResult::Failed) return send_failed(again, idx);
                             if (again == SendResult::Ok) ++repeated_requests;
@@ -3483,16 +4471,11 @@ int main(int argc, char** argv) {
                     }
 
                     const size_t recv_sz = static_cast<size_t>(dgram_len);
-                    if (recv_sz != expected.size() ||
-                        (recv_sz > 0 && std::memcmp(dgram_buf.data(), expected.data(), recv_sz) != 0)) {
-                        size_t first_diff = 0;
-                        const size_t min_len = std::min(recv_sz, expected.size());
-                        while (first_diff < min_len && dgram_buf[first_diff] == expected[first_diff]) {
-                            ++first_diff;
-                        }
+                    const auto cmp = pl::compare_with_rules(expected, exchanges[idx].request_rules, dgram_span());
+                    if (!cmp.ok) {
                         std::vector<uint8_t> actual(dgram_buf.begin(), dgram_buf.begin() + static_cast<ptrdiff_t>(recv_sz));
-                        const std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
-                                                ", byte offset " + std::to_string(first_diff);
+                        std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +
+                                          ", byte offset " + std::to_string(cmp.mismatch_offset);
                         // The client may have started again from the beginning.
                         next_client_called = starts_next_client();
                         if (next_client_called && faults.shown()) return finish();
@@ -3500,16 +4483,17 @@ int main(int argc, char** argv) {
                         err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                         err["transport"] = "udp"; err["endpoint"] = endpoint;
                         err["mismatch_exchange"] = static_cast<int64_t>(exchange_idx);
-                        err["mismatch_byte_offset"] = static_cast<int64_t>(first_diff);
+                        err["mismatch_byte_offset"] = static_cast<int64_t>(cmp.mismatch_offset);
                         err["expected_hex"] = bytes_to_hex_cli(expected);
                         err["actual_hex"] = bytes_to_hex_cli(actual);
+                        attach_rule_mismatch(err, msg, cmp, bytes_to_hex_cli);
                         err["ignored_other_sender_datagrams"] = static_cast<int64_t>(ignored_other_sender);
                         err["error"] = msg;
                         return emit_mismatch(err, msg);
                     }
                     tx_bytes += recv_sz;
 
-                    const SendResult sent = answer_exchange(idx);
+                    const SendResult sent = answer_exchange(idx, dgram_span());
                     last_heard = Clock::now(); // a client that waits for a late reply is not quiet
                     if (sent == SendResult::TimedOut || sent == SendResult::Failed) return send_failed(sent, exchange_idx);
                 }
@@ -3524,13 +4508,13 @@ int main(int argc, char** argv) {
                     const RecvResult got = receive_datagram(until);
                     if (got == RecvResult::Nothing) continue;
                     if (got != RecvResult::Datagram) break;
-                    const bool repeated = from_peer() && datagram_is(exchanges.back().request);
+                    const bool repeated = from_peer() && has_last_answered_request && datagram_is(last_answered_request);
                     if (!repeated && starts_next_client()) {
                         next_client_called = true;
                         break;
                     }
                     if (repeated) {
-                        const SendResult again = answer_exchange(exchanges.size() - 1u);
+                        const SendResult again = send_prepared_replies(exchanges.size() - 1u, last_answered_replies);
                         if (again == SendResult::TimedOut || again == SendResult::Failed) break;
                         if (again == SendResult::Ok) ++repeated_requests;
                         quiet_at = Clock::now() + kQuiet;
@@ -3627,7 +4611,7 @@ int main(int argc, char** argv) {
         VisitorInput input{port_watch, mfd, exchanges.empty() ? 0 : exchanges.front().request.size(), [&](std::span<const uint8_t> data) {
             for (const auto& ex : exchanges) {
                 const size_t n = std::min(data.size(), ex.request.size());
-                if (!std::equal(ex.request.begin(), ex.request.begin() + static_cast<ptrdiff_t>(n), data.begin())) return false;
+                if (!pl::check_prefix_with_rules(ex.request, ex.request_rules, data.subspan(0, n)).ok) return false;
                 data = data.subspan(n);
             }
             return data.empty();

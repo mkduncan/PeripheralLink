@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.11.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.12.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -303,6 +303,9 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_record_proxy
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_record_proxy.py"
                              "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_recording_rules
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_rules.py"
+                             "$<TARGET_FILE:pl-cli>")
         endif()
     endif()
 endif()
@@ -312,7 +315,7 @@ if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(WIN32)
         target_compile_definitions(peripherallink PUBLIC _DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
     endif()
-    foreach(fuzz_name fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp)
+    foreach(fuzz_name fuzz_json_profile fuzz_snmp_ber fuzz_ble_prov_http_tftp fuzz_recording_rules)
         add_executable(${fuzz_name} tests/fuzz_targets/${fuzz_name}.cpp)
         target_link_libraries(${fuzz_name} PRIVATE peripherallink)
         target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra)

@@ -567,6 +567,20 @@ jobs:
           python3 scripts/test_cli_fault.py build/linux-x64-modern/pl-cli .
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
           python3 scripts/test_cli_record_replay.py build/linux-x64-modern/pl-cli
+      - name: Verify Published v0.11.0 Refuses Format 2 Recordings
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          OLD_DIR="$PWD/build/old-v0.11.0"
+          rm -rf "$OLD_DIR"
+          mkdir -p "$OLD_DIR"
+          timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/mkduncan/PeripheralLink/releases/download/v0.11.0/peripherallink-v0.11.0-linux-x64.tar.gz" \
+            -o "$OLD_DIR/v0.11.0.tar.gz"
+          tar -xzf "$OLD_DIR/v0.11.0.tar.gz" -C "$OLD_DIR"
+          OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
+          test -x "$OLD_CLI"
+          python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
       - name: Setup Python 3.10, the Oldest that the Python Package Supports
         id: oldest-python
         uses: actions/setup-python@v5
@@ -808,6 +822,11 @@ jobs:
             preset: clang-fuzz
             extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
             run_fuzz: true
+          - label: Clang libFuzzer (Recording Rules, 60s, ASan + Fatal UBSan)
+            preset: clang-fuzz
+            extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
+            run_fuzz: true
+            fuzz_target: fuzz_recording_rules
     steps:
       - uses: actions/checkout@v4
         with:
@@ -876,9 +895,13 @@ jobs:
         if: ${{ matrix.run_fuzz == true }}
         working-directory: PeripheralLink
         run: |
-          ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
-          ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
-          ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -max_total_time=60 -print_final_stats=1
+          if [ -n "${{ matrix.fuzz_target }}" ]; then
+            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1
+          else
+            ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -max_total_time=60 -print_final_stats=1
+          fi
 
   linux-clang-coverage:
     name: Linux Clang llvm-cov Merged Coverage Report (Unit + KVM Native)
