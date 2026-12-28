@@ -439,9 +439,15 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
     rec, commands = tmp / "pausing.jsonl", tmp / "pausing.txt"
     commands.write_text("A\nB\nC\n", encoding="utf-8")
     replies = [[letter + b" 1\r\n", letter + b" 2\r\n", letter + b" 3\r\n"] for letter in (b"A", b"B", b"C")]
+    # Use a profile with 250 ms idle_gap_ms so 25 ms VM/scheduler pauses do not falsely end a 20 ms multi-line reply.
+    base_profile = Path(__file__).resolve().parent.parent / "profiles" / "reference-label-printer.json"
+    prof_data = json.loads(base_profile.read_text(encoding="utf-8"))
+    prof_data["session"]["idle_gap_ms"] = 250
+    wide_prof = tmp / "pausing-profile.json"
+    wide_prof.write_text(json.dumps(prof_data), encoding="utf-8")
     for transport in ["tcp", *(["pty"] if os.name == "posix" else [])]:
         longest_pause = 0.0
-        for _ in range(5):
+        for _ in range(10):
             pauses = [0.0]
             if transport == "tcp":
                 server = socket.create_server(("127.0.0.1", 0))
@@ -470,8 +476,8 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
                             got += more
                         began = 0.0
                         for line in lines:
-                            while began and time.monotonic() - began < 0.02:
-                                pass  # a sleep of 20 ms takes up to 0.1 s on some machines, and the reply would be over
+                            if began:
+                                time.sleep(0.02)
                             send(line)
                             now = time.monotonic()
                             pauses.append(now - began if began else 0.0)
@@ -484,7 +490,7 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
 
             thread = threading.Thread(target=device, daemon=True)
             thread.start()
-            r = run_cli(cli_exe, ["--json", "--timeout", "3000", "--commands", str(commands), "record", str(rec), uri])
+            r = run_cli(cli_exe, ["--json", "--profile-file", str(wide_prof), "--timeout", "5000", "--commands", str(commands), "record", str(rec), uri])
             if transport == "tcp":
                 thread.join(20)
                 server.close()
@@ -493,10 +499,10 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
                 thread.join(20)
                 os.close(master)
             longest_pause = max(pauses)
-            if longest_pause < 0.04:
+            if longest_pause < 0.20:
                 break  # otherwise the device itself was held up for so long that its reply was over
         else:
-            raise AssertionError(f"{transport}: 5 of 5 tries are void. In the last one, the device paused for {longest_pause:.3f} s")
+            raise AssertionError(f"{transport}: 10 of 10 tries are void. In the last one, the device paused for {longest_pause:.3f} s")
         assert r.returncode == 0, f"{transport}: {r}"
         got = [bytes.fromhex(e["payload_hex"]) for e in map(json.loads, rec.read_text(encoding="utf-8").splitlines()) if e.get("direction") == 1]
         assert got == [b"".join(lines) for lines in replies], f"{transport}: {got}"

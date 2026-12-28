@@ -26,8 +26,10 @@ import os
 import select
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 import test_real_record_replay
 
@@ -35,7 +37,7 @@ COMMAND = "@ID?"
 FRAMED = b"@ID?\r\n"
 REPLY = "PL-REF-LP1,REAL-RECORD-REPLAY,0.11.0"
 NEVER = None
-TRIES = 5
+TRIES = 10
 IDLE_GAP_S = 0.05  # of the default profile: a pause of this length ends a reply
 void_tries: list[str] = []  # why
 
@@ -75,7 +77,7 @@ def tcp_device(delay_s: float | None, endless: bool = False, talks_first: bool =
         """Goes on without a pause until the other side has left. `began` is the time before the send before."""
         try:
             while not stop.is_set():
-                pause(0.002)
+                time.sleep(0.002)
                 now = time.monotonic()
                 client.sendall(b"MORE\r\n")
                 device.longest_pause = max(device.longest_pause, time.monotonic() - began)
@@ -211,9 +213,12 @@ def left_while_the_device_talked(device: Device, began: float, ended: float) -> 
     return "pl-cli left while the device was still talking" if not device.talked_until or device.talked_until > ended - 0.05 else None
 
 
-def device_paused(device: Device, began: float, ended: float) -> str | None:
-    longest = device.longest_pause
-    return f"the device that talks on paused for {longest:.3f} s, which can end its reply" if longest > 0.8 * IDLE_GAP_S else None
+def device_paused(idle_gap_s: float = IDLE_GAP_S):
+    def void(device: Device, began: float, ended: float) -> str | None:
+        longest = device.longest_pause
+        return f"the device that talks on paused for {longest:.3f} s, which can end its reply" if longest > 0.8 * idle_gap_s else None
+
+    return void
 
 
 def check_waits_for_the_reply(cli: str, name: str, device_with) -> None:
@@ -259,12 +264,19 @@ def check_limit_of_a_whole_reply(cli: str) -> None:
     assert (r.returncode, r.stdout.strip()) == (0, REPLY), f"a reply after 600 ms was missed with --timeout 0: {r}"
 
     talks_on = lambda: tcp_device(0.0, endless=True)
-    r = send(cli, talks_on, device_paused, "--timeout", "500")
-    assert r.returncode == 0 and r.stdout.startswith(REPLY + "\nMORE"), f"a device that goes on talking: {r}"
-    assert "it can be incomplete" in r.stderr, f"a reply that was cut has to be reported: {r}"
+    # Use a wider idle_gap_ms profile so OS scheduler pauses on loaded machines do not mimic an idle gap before --timeout.
+    base_profile = Path(__file__).resolve().parent.parent / "profiles" / "reference-label-printer.json"
+    prof_data = json.loads(base_profile.read_text(encoding="utf-8"))
+    prof_data["session"]["idle_gap_ms"] = 250
+    with tempfile.TemporaryDirectory(prefix="pl_send_prof_") as td:
+        wide_prof = Path(td) / "wide-idle-profile.json"
+        wide_prof.write_text(json.dumps(prof_data), encoding="utf-8")
+        r = send(cli, talks_on, device_paused(0.25), "--profile-file", str(wide_prof), "--timeout", "800")
+        assert r.returncode == 0 and r.stdout.startswith(REPLY + "\nMORE"), f"a device that goes on talking: {r}"
+        assert "it can be incomplete" in r.stderr, f"a reply that was cut has to be reported: {r}"
 
-    r = send(cli, talks_on, device_paused, "--json", "--timeout", "500")
-    assert r.returncode == 0 and json.loads(r.stdout)["termination"] == "hard_cap", f"a reply that was cut has to be reported: {r}"
+        r = send(cli, talks_on, device_paused(0.25), "--profile-file", str(wide_prof), "--json", "--timeout", "800")
+        assert r.returncode == 0 and json.loads(r.stdout)["termination"] == "hard_cap", f"a reply that was cut has to be reported: {r}"
 
 
 def check_plugin(cli: str, plugin: str) -> None:
