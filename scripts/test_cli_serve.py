@@ -1095,7 +1095,10 @@ class LoopServer:
     def __exit__(self, *_exc: object) -> None:
         if self.proc.poll() is None:
             self.proc.kill()
-        self.proc.communicate()
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        self.proc.wait(timeout=5)
 
     def next_line(self) -> dict:
         return parse_ndjson_lines(self.proc.stdout.readline(), expected_count=1)[0]
