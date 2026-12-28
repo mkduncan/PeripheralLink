@@ -505,9 +505,13 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
     const uint32_t eol_pause_ms = idle_gap_ms == 0 ? 50u : idle_gap_ms;
     const uint32_t mid_pause_ms = std::max(eol_pause_ms, 100u);
     uint32_t pause_ms = mid_pause_ms;
-    while (std::chrono::steady_clock::now() < end) {
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= end) break;
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+        const uint32_t slice_ms = std::min<uint32_t>(pause_ms, static_cast<uint32_t>(std::max<int64_t>(1, rem_ms)));
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
-        auto rr = stream->read(rx_span, pl::Deadline::from_ms(pause_ms));
+        auto rr = stream->read(rx_span, pl::Deadline::from_ms(slice_ms));
         if (!rr) {
             if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || (as_known && out.size() < known->size()))) continue;
             break;

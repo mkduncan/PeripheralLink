@@ -1105,7 +1105,22 @@ class LoopServer:
 
     def finish(self) -> tuple[int, list[dict], dict]:
         """The exit code, the lines of the clients not read yet, and the summary."""
-        rest, stderr = self.proc.communicate(timeout=15)
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+
+        def _drain(stream, dest: list[str]) -> None:
+            if stream is not None:
+                dest.append(stream.read())
+
+        t_out = threading.Thread(target=_drain, args=(self.proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(self.proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        self.proc.wait(timeout=15)
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        rest = "".join(out_chunks)
+        stderr = "".join(err_chunks)
         lines = parse_ndjson_lines(rest)
         assert lines[-1]["event"] == "loop_done", (lines[-1], stderr)
         return self.proc.returncode, lines[:-1], lines[-1]
