@@ -231,6 +231,7 @@ def run_repeat_suite(
     lock = threading.Lock()
     claimed_rounds = 0
     max_round_s = 0.0
+    round_durations_s: list[float] = []
     worker_errors: list[dict] = []
     stats: dict[str, dict] = {
         name: {
@@ -272,8 +273,9 @@ def run_repeat_suite(
                             return
                         now = time.monotonic()
                         if max_rounds == 0:
-                            if max_round_s > 0.0:
-                                reserve_s = max(max_round_s * 1.25, safety_floor_s)
+                            if round_durations_s:
+                                avg_round_s = sum(round_durations_s) / len(round_durations_s)
+                                reserve_s = max(avg_round_s * 1.1, safety_floor_s)
                             else:
                                 reserve_s = min(default_est_s, duration_s * 0.5)
                             if now + reserve_s > deadline:
@@ -308,6 +310,7 @@ def run_repeat_suite(
 
                     round_elapsed = time.monotonic() - round_start
                     with lock:
+                        round_durations_s.append(round_elapsed)
                         if round_elapsed > max_round_s:
                             max_round_s = round_elapsed
         except BaseException:

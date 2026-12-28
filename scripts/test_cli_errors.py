@@ -231,12 +231,30 @@ def main() -> int:
 
     # UDP batch send (--batch-hex --pace-us) + receive (--count --idle-timeout-ms --out-jsonl)
     # and single --no-reply send + single receive round trip
+    def _pick_free_udp_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as p:
+            p.bind(("127.0.0.1", 0))
+            return int(p.getsockname()[1])
+
+    def _wait_udp_port_bound(port: int, worker: threading.Thread, timeout_s: float = 8.0) -> None:
+        """Wait until pl-cli receive has bound `port` (detected when an exclusive bind fails)."""
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end and worker.is_alive():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                time.sleep(0.02)
+                return
+            finally:
+                s.close()
+            time.sleep(0.02)
+
     with tempfile.TemporaryDirectory(prefix="pl_cli_udp_batch_") as udptd:
         udptmp = Path(udptd)
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.bind(("127.0.0.1", 0))
-        rx_port = probe.getsockname()[1]
-        probe.close()
+        rx_port = _pick_free_udp_port()
 
         payloads = [bytes([i] * (i + 1)) for i in range(1, 6)]
         batch_file = udptmp / "batch.hex"
@@ -247,20 +265,20 @@ def main() -> int:
 
         def _rx_worker():
             rx_box.append(run_cli(cli_exe, [
-                "--json", "--timeout", "3000",
-                "--count", "5", "--idle-timeout-ms", "1500",
+                "--json", "--timeout", "10000",
+                "--count", "5", "--idle-timeout-ms", "3000",
                 "--out-jsonl", str(out_jsonl),
                 "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
             ]))
 
         rx_th = threading.Thread(target=_rx_worker, daemon=True)
         rx_th.start()
-        time.sleep(0.15)
+        _wait_udp_port_bound(rx_port, rx_th)
         r_tx = run_cli(cli_exe, [
             "--json", "--batch-hex", str(batch_file), "--pace-us", "500",
             "send", f"udp:127.0.0.1:{rx_port}",
         ])
-        rx_th.join(timeout=5.0)
+        rx_th.join(timeout=15.0)
         assert r_tx.returncode == 0, f"UDP batch send failed: {r_tx.stdout} {r_tx.stderr}"
         assert len(rx_box) == 1 and rx_box[0].returncode == 0, f"UDP batch receive failed: {rx_box}"
         j_tx = json.loads(r_tx.stdout)
@@ -272,19 +290,20 @@ def main() -> int:
         assert len(lines) == 5 and [bytes.fromhex(l["payload_hex"]) for l in lines] == payloads, lines
 
         # Single --no-reply send + single receive
+        rx_port_one = _pick_free_udp_port()
         rx_one = []
 
         def _rx_single():
             rx_one.append(run_cli(cli_exe, [
-                "--json", "--timeout", "3000",
-                "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+                "--json", "--timeout", "10000",
+                "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port_one}&accept_any_peer=1",
             ]))
 
         t_one = threading.Thread(target=_rx_single, daemon=True)
         t_one.start()
-        time.sleep(0.15)
-        r_one_tx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port}", "ONE-WAY-UDP"])
-        t_one.join(timeout=5.0)
+        _wait_udp_port_bound(rx_port_one, t_one)
+        r_one_tx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port_one}", "ONE-WAY-UDP"])
+        t_one.join(timeout=15.0)
         assert r_one_tx.returncode == 0 and json.loads(r_one_tx.stdout)["no_reply"] is True, r_one_tx.stdout
         assert len(rx_one) == 1 and rx_one[0].returncode == 0, rx_one
         assert json.loads(rx_one[0].stdout)["text"] == "ONE-WAY-UDP", rx_one[0].stdout
@@ -293,25 +312,26 @@ def main() -> int:
         bad_jsonl = udptmp / "missing_dir" / "rx.jsonl"
         r_bad_j = run_cli(cli_exe, [
             "--json", "--timeout", "300", "--count", "1", "--out-jsonl", str(bad_jsonl),
-            "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+            "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port_one}&accept_any_peer=1",
         ])
         assert r_bad_j.returncode == 2, f"expected exit 2 for bad --out-jsonl path, got {r_bad_j.returncode}: {r_bad_j.stdout}"
 
         # On POSIX systems with /dev/full, write failure MUST exit 1 with error_code=IO
         if os.path.exists("/dev/full"):
+            rx_port_full = _pick_free_udp_port()
             rx_full = []
 
             def _rx_full():
                 rx_full.append(run_cli(cli_exe, [
-                    "--json", "--timeout", "3000", "--count", "1", "--out-jsonl", "/dev/full",
-                    "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port}&accept_any_peer=1",
+                    "--json", "--timeout", "10000", "--count", "1", "--out-jsonl", "/dev/full",
+                    "receive", f"udp:127.0.0.1:9100?local_bind=127.0.0.1&local_port={rx_port_full}&accept_any_peer=1",
                 ]))
 
             t_full = threading.Thread(target=_rx_full, daemon=True)
             t_full.start()
-            time.sleep(0.15)
-            r_ftx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port}", "FULL-TEST"])
-            t_full.join(timeout=5.0)
+            _wait_udp_port_bound(rx_port_full, t_full)
+            r_ftx = run_cli(cli_exe, ["--json", "--no-reply", "send", f"udp:127.0.0.1:{rx_port_full}", "FULL-TEST"])
+            t_full.join(timeout=15.0)
             assert r_ftx.returncode == 0, r_ftx.stdout
             assert len(rx_full) == 1 and rx_full[0].returncode == 1, f"expected exit 1 on /dev/full write failure, got: {rx_full}"
             j_full = json.loads(rx_full[0].stdout)

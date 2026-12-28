@@ -239,8 +239,13 @@ jobs:
           trap cleanup EXIT
           if [ "${{ steps.params.outputs.busy_loops }}" != "0" ]; then
             CPUS="$(python3 -c 'import os; print(",".join(str(i) for i in range(os.cpu_count() or 2)))')"
-            echo "Starting hold_processor.py on CPUs ${CPUS}"
-            sudo python3 scripts/hold_processor.py "$CPUS" 25 75 </dev/null >/tmp/hold_processor.log 2>&1 &
+            if [ "${{ matrix.part }}" = "serve-proxy" ]; then
+              HOLD_MIN=25; HOLD_MAX=75
+            else
+              HOLD_MIN=50; HOLD_MAX=150
+            fi
+            echo "Starting hold_processor.py on CPUs ${CPUS} (${HOLD_MIN}..${HOLD_MAX} ms)"
+            sudo python3 scripts/hold_processor.py "$CPUS" "$HOLD_MIN" "$HOLD_MAX" </dev/null >/tmp/hold_processor.log 2>&1 &
             HOLD_STARTED=1
             sleep 1
             if ! pgrep -f '[s]cripts/hold_processor.py' >/dev/null; then

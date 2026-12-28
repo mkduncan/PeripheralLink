@@ -45,7 +45,7 @@ class TcpDevice:
     """Serves one client after another: `serve(connection)` for each."""
 
     def __init__(self, serve) -> None:
-        self.server = socket.create_server(("127.0.0.1", 0), backlog=16)
+        self.server = socket.create_server(("127.0.0.1", 0), backlog=socket.SOMAXCONN)
         self.uri = f"tcp:127.0.0.1:{self.server.getsockname()[1]}"
         self.received = b""
         self._serve = serve
