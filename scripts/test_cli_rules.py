@@ -617,34 +617,34 @@ def test_recording_diff_200_exchanges(cli_exe: str, tmp: Path) -> None:
 def write_verified_entries_recording(path: Path, entries: list[tuple[str, bytes]], *, target_uri: str) -> None:
     """Write a sealed Format 1 recording with arbitrary explicit (direction, payload) entries."""
     header = {
-        "record_type": "session_header",
+        "record_type": "pl_session_header",
         "format_version": 1,
-        "session_id": "pl-rules-entries",
-        "device_id": target_uri,
         "target_uri": target_uri,
-        "profile_id": "generic",
-        "started_utc": "2026-12-28T00:00:00Z",
-        "sim_seed": 42,
+        "profile_id": "custom-rules-entries",
+        "sim_seed": 0,
+        "sdk_version": "0.12.0",
     }
     lines = [json.dumps(header, separators=(",", ":"))]
     payload_hash = hashlib.sha256()
-    for seq, (direction, payload) in enumerate(entries, start=1):
+    for seq, (dir_name, payload) in enumerate(entries, start=1):
+        direction = 0 if dir_name == "tx" else 1
+        payload_hash.update(struct.pack(">BI", direction, len(payload)))
         payload_hash.update(payload)
         entry = {
             "seq": seq,
-            "timestamp_ns": seq * 1_000_000,
+            "timestamp_ns": seq * 1000,
             "correlation_id": f"c{seq}",
-            "device_id": target_uri,
-            "transport": "udp" if target_uri.startswith("udp:") else "tcp",
+            "device_id": "custom-rules",
+            "transport": target_uri,
             "direction": direction,
-            "summary": direction,
+            "summary": dir_name,
             "payload_hex": payload.hex(),
-            "status_code": 0,
+            "redacted": False,
         }
         lines.append(json.dumps(entry, separators=(",", ":")))
     body = ("\n".join(lines) + "\n").encode("utf-8")
     footer = {
-        "record_type": "session_footer",
+        "record_type": "pl_session_footer",
         "entry_count": len(entries),
         "entries_sha256": hashlib.sha256(body).hexdigest(),
         "payload_sha256": payload_hash.hexdigest(),
@@ -701,7 +701,54 @@ def test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe: str, tmp: Path
     assert run_cli(cli_exe, ["recording", "allow", str(old_ur), "--entry", "3", "--offset", "1", "--length", "1", "--kind", "digits"]).returncode == 0
     assert run_cli(cli_exe, ["--json", "recording", "diff", str(old_ur), str(new_ur)]).returncode == 0
 
-    # 4. Zero-length UDP request retries: both between exchanges AND during the final quiet period
+    # 4. Per-entry 256-rule cap: two consecutive stream Tx (and Rx) entries with 130 rules each (=260 total)
+    #    must pass seal, diff, and serve (including reply synthesis), while 257 on a single entry is rejected.
+    many = tmp / "many_entries_rules.jsonl"
+    write_verified_entries_recording(
+        many,
+        [("tx", b"0" * 130), ("tx", b"0" * 130), ("rx", b"0" * 130), ("rx", b"0" * 130)],
+        target_uri="tcp:127.0.0.1:9100",
+    )
+    mlines = [json.loads(line) for line in many.read_text(encoding="utf-8").splitlines()]
+    tx_rules_130 = [{"offset": i, "length": 1, "kind": "digits"} for i in range(130)]
+    rx_rules_130_a = [{"offset": 0, "length": 1, "kind": "digits", "fill": "request", "from_offset": 0}] + [
+        {"offset": i, "length": 1, "kind": "digits"} for i in range(1, 130)
+    ]
+    rx_rules_130_b = [{"offset": i, "length": 1, "kind": "digits"} for i in range(130)]
+    mlines[1]["rules"] = tx_rules_130
+    mlines[2]["rules"] = tx_rules_130
+    mlines[3]["rules"] = rx_rules_130_a
+    mlines[4]["rules"] = rx_rules_130_b
+    many.write_text("\n".join(json.dumps(obj, separators=(",", ":")) for obj in mlines) + "\n", encoding="utf-8", newline="\n")
+    r_ms = run_cli(cli_exe, ["--json", "recording", "seal", str(many)])
+    assert r_ms.returncode == 0 and json.loads(r_ms.stdout).get("rule_count") == 520, (r_ms.returncode, r_ms.stdout, r_ms.stderr)
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(many), str(many)]).returncode == 0
+    proc_m = subprocess.Popen(
+        [cli_exe, "--json", "--timeout", "10000", "serve", str(many), "--tcp", "127.0.0.1:0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        rdy_m = parse_ndjson_lines(proc_m.stdout.readline(), expected_count=1)[0]
+        with socket.create_connection((rdy_m["host"], rdy_m["port"]), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(b"7" + b"9" * 259)
+            got_m = _recv_exact_sock(sock, 260)
+            assert got_m == b"7" + b"0" * 259, repr(got_m[:16])
+        rest_m, _ = proc_m.communicate(timeout=15)
+        res_m = parse_ndjson_lines(rest_m, expected_count=1)[0]
+        assert proc_m.returncode == 0 and res_m.get("ok") is True, (proc_m.returncode, res_m)
+    finally:
+        if proc_m.poll() is None:
+            proc_m.kill()
+            proc_m.wait(timeout=5)
+    too_many = tmp / "too_many_single_entry.jsonl"
+    write_verified_entries_recording(too_many, [("tx", b"0" * 257), ("rx", b"OK")], target_uri="tcp:127.0.0.1:9100")
+    tlines = [json.loads(line) for line in too_many.read_text(encoding="utf-8").splitlines()]
+    tlines[1]["rules"] = [{"offset": i, "length": 1, "kind": "digits"} for i in range(257)]
+    too_many.write_text("\n".join(json.dumps(obj, separators=(",", ":")) for obj in tlines) + "\n", encoding="utf-8", newline="\n")
+    assert run_cli(cli_exe, ["--json", "recording", "seal", str(too_many)]).returncode == 2
+
+    # 5. Zero-length UDP request retries: both between exchanges AND during the final quiet period
     udp_z2 = tmp / "udp_zero_2ex.jsonl"
     write_verified_pairs_recording(udp_z2, [(b"", b"ACK0"), (b"NEXT", b"ACK1")], target_uri="udp:127.0.0.1:9100")
     proc = subprocess.Popen(

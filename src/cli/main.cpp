@@ -841,6 +841,12 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
             error = "Recording holds an entry that is neither a request nor a reply (seq " + std::to_string(e.seq) + ")";
             return false;
         }
+        if (!e.rules.empty()) {
+            if (auto ok = pl::validate_entry_rules(e.payload.size(), e.direction, e.rules, true); !ok) {
+                error = "Entry seq " + std::to_string(e.seq) + " rules invalid: " + ok.error().message;
+                return false;
+            }
+        }
         if (out.empty() || (request && (datagrams || !out.back().replies.empty()))) {
             if (!request && datagrams) {
                 error = "The recording begins with data from the device; over UDP the client has to speak first";
@@ -874,7 +880,7 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
     for (size_t i = 0; i < out.size(); ++i) {
         const auto& ex = out[i];
         if (!ex.request_rules.empty()) {
-            if (auto ok = pl::validate_entry_rules(ex.request.size(), pl::RecordDirection::Tx, ex.request_rules); !ok) {
+            if (auto ok = pl::validate_entry_rules(ex.request.size(), pl::RecordDirection::Tx, ex.request_rules, false); !ok) {
                 error = "Exchange " + std::to_string(i + 1) + " request rules invalid: " + ok.error().message;
                 return false;
             }
@@ -882,7 +888,7 @@ static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool 
         for (size_t r = 0; r < ex.replies.size(); ++r) {
             const auto& rrules = ex.reply_rules[r];
             if (rrules.empty()) continue;
-            if (auto ok = pl::validate_entry_rules(ex.replies[r].size(), pl::RecordDirection::Rx, rrules); !ok) {
+            if (auto ok = pl::validate_entry_rules(ex.replies[r].size(), pl::RecordDirection::Rx, rrules, false); !ok) {
                 error = "Exchange " + std::to_string(i + 1) + " reply rules invalid: " + ok.error().message;
                 return false;
             }
@@ -4140,7 +4146,7 @@ int main(int argc, char** argv) {
                 if (exchanges[idx].replies.empty()) continue;
                 const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count();
-                auto synth = pl::synthesize_reply(exchanges[idx].replies.front(), exchanges[idx].reply_rules.front(), received, now_unix);
+                auto synth = pl::synthesize_reply(exchanges[idx].replies.front(), exchanges[idx].reply_rules.front(), received, now_unix, false);
                 if (!synth) {
                     const std::string msg = "Failed to prepare recorded reply at exchange " + std::to_string(exchange_idx) + ": " + synth.error().message;
                     pl::JsonValue err = pl::JsonValue::object();
@@ -4298,7 +4304,7 @@ int main(int argc, char** argv) {
                     std::vector<std::vector<uint8_t>> prepared;
                     prepared.reserve(exchanges[idx].replies.size());
                     for (size_t r = 0; r < exchanges[idx].replies.size(); ++r) {
-                        auto synth = pl::synthesize_reply(exchanges[idx].replies[r], exchanges[idx].reply_rules[r], live_request, now_unix);
+                        auto synth = pl::synthesize_reply(exchanges[idx].replies[r], exchanges[idx].reply_rules[r], live_request, now_unix, false);
                         if (!synth) return SendResult::Failed;
                         prepared.push_back(std::move(*synth));
                     }

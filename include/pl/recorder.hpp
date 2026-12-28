@@ -128,7 +128,10 @@ struct RuleCompareResult {
 [[nodiscard]] std::vector<uint8_t> encode_checksum(const FieldRule& rule, std::span<const uint8_t> payload);
 
 Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j);
-VoidResult validate_entry_rules(size_t payload_len, RecordDirection dir, std::span<const FieldRule> rules);
+VoidResult validate_entry_rules(size_t payload_len,
+                                RecordDirection dir,
+                                std::span<const FieldRule> rules,
+                                bool enforce_max_rules = true);
 [[nodiscard]] RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                                                         std::span<const FieldRule> rules,
                                                         std::span<const uint8_t> prefix);
@@ -138,7 +141,8 @@ VoidResult validate_entry_rules(size_t payload_len, RecordDirection dir, std::sp
 Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
                                               std::span<const FieldRule> reply_rules,
                                               std::span<const uint8_t> live_request,
-                                              int64_t unix_seconds);
+                                              int64_t unix_seconds,
+                                              bool enforce_max_rules = true);
 
 struct RecordedEntry {
     uint64_t seq{0};

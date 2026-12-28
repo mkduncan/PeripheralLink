@@ -763,8 +763,11 @@ Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j) {
     return out;
 }
 
-VoidResult validate_entry_rules(size_t payload_len, RecordDirection dir, std::span<const FieldRule> rules) {
-    if (rules.size() > kMaxRulesPerEntry) {
+VoidResult validate_entry_rules(size_t payload_len,
+                                RecordDirection dir,
+                                std::span<const FieldRule> rules,
+                                bool enforce_max_rules) {
+    if (enforce_max_rules && rules.size() > kMaxRulesPerEntry) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Too many rules on a single entry (max 256)", "recorder", "validate_rules"));
     }
     std::vector<std::pair<size_t, size_t>> spans;
@@ -946,8 +949,9 @@ RuleCompareResult compare_with_rules(std::span<const uint8_t> expected,
 Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
                                               std::span<const FieldRule> reply_rules,
                                               std::span<const uint8_t> live_request,
-                                              int64_t unix_seconds) {
-    if (auto valid = validate_entry_rules(recorded_reply.size(), RecordDirection::Rx, reply_rules); !valid) {
+                                              int64_t unix_seconds,
+                                              bool enforce_max_rules) {
+    if (auto valid = validate_entry_rules(recorded_reply.size(), RecordDirection::Rx, reply_rules, enforce_max_rules); !valid) {
         return std::unexpected(valid.error());
     }
     std::vector<uint8_t> out(recorded_reply.begin(), recorded_reply.end());
