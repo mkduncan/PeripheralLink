@@ -232,6 +232,11 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **`v0.11.0` Release (`241de39`)** | `tag v0.11.0` | Published `2026-12-27T12:44:14Z`; `13/13` digests OK | Win/Linux/macOS | 2026-12-27 | 14/0/0 | Release `v0.11.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52106441685 |
 | **PR #86 (`e8312eb`)** | `docs/0.11.0-records` | Documents only: `hygiene` OK, 11 jobs skipped | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Documents only | https://github.com/mkduncan/PeripheralLink/actions/runs/52110660240 |
 | **`main` Push (`b441f17`)** | `main` (PR #86) | Documents only: `hygiene` OK, 11 jobs skipped | `ubuntu-24.04` | 2026-12-27 | 1/0/11 | Documents only | https://github.com/mkduncan/PeripheralLink/actions/runs/52111024358 |
+| **Baseline 45m Soak (`v0.11.0`) — FAIL** | `repeat/v0.11.0` | 6 images under load: 2 C++ bugs (`scenario_runner`, `net.hpp`) + 6 test races; 1 macOS cancel | 6 images | 2026-12-28 | 4/9/1 | Baseline (`v0.11.0`) | https://github.com/mkduncan/PeripheralLink/actions/runs/52184844807 |
+| **PR #87 Pkg Build (`3aff8ad`)** | `work/sdk-check-push-and-repeat` | 4 Build + 5 Verify PASS (`ci-gate` expected fail on draft) | Win/Linux/macOS | 2026-12-28 | 9/1/1 | Soak binaries | https://github.com/mkduncan/PeripheralLink/actions/runs/52201887960 |
+| **PR #87 Soak 1 (`3aff8ad`) — FAIL** | `repeat/run-52201887960` | 10/14 PASS; exposed UDP sleep, `backlog=16`, Linux pacing | 6 images | 2026-12-28 | 10/4/0 | Fixed in `f6d397a` | https://github.com/mkduncan/PeripheralLink/actions/runs/52205086935 |
+| **PR #87 Soak 2 (`f6d397a`) — FAIL** | `repeat/run-52201887960` | 10/14 PASS; exposed UDP probe race, `TcpDevice` fd reuse, macOS drain; 1 macOS cancel | 6 images | 2026-12-28 | 10/3/1 | Fixed in `934ff11` | https://github.com/mkduncan/PeripheralLink/actions/runs/52213515343 |
+| **PR #87 45m Soak (`934ff11`)** | `repeat/run-52201887960` | 0 fails: u24 44/128, u22 44/136, arm 44/144, mac 36/113, w25 26/78/85, w22 18/18/34 (`< ~3/n`) | 6 images | 2026-12-28 | 14/0/0 | Item 1 proof | https://github.com/mkduncan/PeripheralLink/actions/runs/52220747585 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -325,6 +330,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `work/sdk-pin-plugin-0.2.5` | `152e620` | PR #83 (merged `198a154`) | Merged & deleted; full `52083507357` (`17/17`) |
 | `work/sdk-deaf-talker-test` | `a00dd3e` | PR #85 (merged `241de39`) | Merged & deleted; full `52096544209` (`17/17`), tagged `v0.11.0` (`52106441685`, `14/14`) |
 | `docs/0.11.0-records` | `e8312eb` | PR #86 (merged `b441f17`) | Merged & deleted; documents only, `52110660240` (`1/0/11`), `main` `52111024358` (`1/0/11`) |
+| `repeat/v0.11.0` | not merged | none (temporary repeat trigger) | Baseline 45m soak `52184844807` against `v0.11.0`; deleted |
 
 ### Verified Release Asset Digests (`v0.11.0`)
 
