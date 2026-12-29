@@ -19,7 +19,8 @@ Verify `pl-cli record` and `pl-cli replay`:
 7. Accepts a device that answers several requests over TCP or a terminal faster
    than in the recording, where the recording shows that they were sent at once.
 8. Records a long reply of several lines whole, also if the device pauses for
-   20 ms after each line.
+   20 ms after each line, with the 50 ms after which a reply is over by default
+   and with 250 ms.
 """
 import ctypes
 import hashlib
@@ -436,18 +437,28 @@ def check_record_keeps_long_replies_whole(cli_exe: str, tmp: Path) -> None:
 
 def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
     """A device that pauses for 20 ms after each line: its reply belongs to its command as a whole."""
-    rec, commands = tmp / "pausing.jsonl", tmp / "pausing.txt"
-    commands.write_text("A\nB\nC\n", encoding="utf-8")
-    replies = [[letter + b" 1\r\n", letter + b" 2\r\n", letter + b" 3\r\n"] for letter in (b"A", b"B", b"C")]
     # Use a profile with 250 ms idle_gap_ms so 25 ms VM/scheduler pauses do not falsely end a 20 ms multi-line reply.
     base_profile = Path(__file__).resolve().parent.parent / "profiles" / "reference-label-printer.json"
     prof_data = json.loads(base_profile.read_text(encoding="utf-8"))
     prof_data["session"]["idle_gap_ms"] = 250
     wide_prof = tmp / "pausing-profile.json"
     wide_prof.write_text(json.dumps(prof_data), encoding="utf-8")
+    record_from_a_pausing_device(cli_exe, tmp, ["--profile-file", str(wide_prof)], 0.20)
+    # Without a profile a reply is over after 50 ms. repeat_tests.py takes the processors away for longer than that.
+    if "PL_TEST_UNDER_LOAD" not in os.environ:
+        record_from_a_pausing_device(cli_exe, tmp, [], 0.04)
+
+
+TRIES_WITH_PAUSES = 30
+
+
+def record_from_a_pausing_device(cli_exe: str, tmp: Path, options: list[str], longest_valid_s: float) -> None:
+    rec, commands = tmp / "pausing.jsonl", tmp / "pausing.txt"
+    commands.write_text("A\nB\nC\n", encoding="utf-8")
+    replies = [[letter + b" 1\r\n", letter + b" 2\r\n", letter + b" 3\r\n"] for letter in (b"A", b"B", b"C")]
     for transport in ["tcp", *(["pty"] if os.name == "posix" else [])]:
         longest_pause = 0.0
-        for _ in range(10):
+        for _ in range(TRIES_WITH_PAUSES):
             pauses = [0.0]
             if transport == "tcp":
                 server = socket.create_server(("127.0.0.1", 0))
@@ -490,7 +501,7 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
 
             thread = threading.Thread(target=device, daemon=True)
             thread.start()
-            r = run_cli(cli_exe, ["--json", "--profile-file", str(wide_prof), "--timeout", "5000", "--commands", str(commands), "record", str(rec), uri])
+            r = run_cli(cli_exe, ["--json", *options, "--timeout", "5000", "--commands", str(commands), "record", str(rec), uri])
             if transport == "tcp":
                 thread.join(20)
                 server.close()
@@ -499,10 +510,10 @@ def check_record_waits_for_the_next_line(cli_exe: str, tmp: Path) -> None:
                 thread.join(20)
                 os.close(master)
             longest_pause = max(pauses)
-            if longest_pause < 0.20:
+            if longest_pause < longest_valid_s:
                 break  # otherwise the device itself was held up for so long that its reply was over
         else:
-            raise AssertionError(f"{transport}: 10 of 10 tries are void. In the last one, the device paused for {longest_pause:.3f} s")
+            raise AssertionError(f"{transport} {options}: all {TRIES_WITH_PAUSES} tries are void. In the last one, the device paused for {longest_pause:.3f} s")
         assert r.returncode == 0, f"{transport}: {r}"
         got = [bytes.fromhex(e["payload_hex"]) for e in map(json.loads, rec.read_text(encoding="utf-8").splitlines()) if e.get("direction") == 1]
         assert got == [b"".join(lines) for lines in replies], f"{transport}: {got}"

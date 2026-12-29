@@ -28,12 +28,18 @@ on:
         required: false
         type: boolean
         default: false
+      machines:
+        description: "linux-windows, or macos: one job in a run of its own, to be cancelled when no machine has come within 20 minutes."
+        required: false
+        type: choice
+        options: [ linux-windows, macos ]
+        default: linux-windows
   push:
     branches:
       - 'repeat/**'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.machines }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
@@ -41,28 +47,50 @@ permissions:
   actions: read
 
 jobs:
+  # macOS machines are scarce, and a job that waits for one cannot cancel itself. They have a run of their own, with one job,
+  # which can be cancelled if no machine comes.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      machines: ${{ steps.plan.outputs.machines }}
+    steps:
+      - name: Choose the Machines
+        id: plan
+        shell: python
+        env:
+          MACHINES: ${{ inputs.machines || (startsWith(github.ref_name, 'repeat/macos-') && 'macos') || 'linux-windows' }}
+        run: |
+          import json, os
+          machines = []
+          def add(runner, platform, workers, min_rounds, *parts, readme):
+              for part in parts:
+                  machines.append({"runner": runner, "platform": platform, "part": part, "workers": workers,
+                                   "min_rounds": min_rounds, "min_rounds_short": 1, "readme_job": part == readme})
+          if os.environ["MACHINES"] == "macos":
+              add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
+          else:
+              for runner, platform in (("ubuntu-24.04", "linux-x64"), ("ubuntu-22.04", "linux-x64"), ("ubuntu-24.04-arm", "linux-arm64")):
+                  add(runner, platform, 4, 20, "serve-proxy", "rest-python", readme="rest-python")
+              for runner in ("windows-2025", "windows-2022"):
+                  add(runner, "windows-x64", 2, 10, "serve-proxy", "rest", "python", readme="rest")
+              # Among the others the rules got two rounds in ten minutes here. By themselves they need ten.
+              add("windows-2022", "windows-x64", 3, 10, "rules", readme=None)
+              machines[-1]["min_rounds_short"] = 10
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("machines=" + json.dumps(machines), file=out)
+          print(json.dumps(machines, indent=1))
+
   repeat:
     name: Repeat ${{ matrix.part }} (${{ matrix.runner }})
+    needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-24.04,     platform: linux-x64,   part: serve-proxy, workers: 4, min_rounds: 20, readme_job: false }
-          - { runner: ubuntu-24.04,     platform: linux-x64,   part: rest-python, workers: 4, min_rounds: 20, readme_job: true  }
-          - { runner: ubuntu-22.04,     platform: linux-x64,   part: serve-proxy, workers: 4, min_rounds: 20, readme_job: false }
-          - { runner: ubuntu-22.04,     platform: linux-x64,   part: rest-python, workers: 4, min_rounds: 20, readme_job: true  }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, part: serve-proxy, workers: 4, min_rounds: 20, readme_job: false }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, part: rest-python, workers: 4, min_rounds: 20, readme_job: true  }
-          - { runner: macos-15,         platform: macos-arm64, part: serve-proxy, workers: 4, min_rounds: 20, readme_job: false }
-          - { runner: macos-15,         platform: macos-arm64, part: rest-python, workers: 4, min_rounds: 20, readme_job: true  }
-          - { runner: windows-2025,     platform: windows-x64, part: serve-proxy, workers: 2, min_rounds: 10, readme_job: false }
-          - { runner: windows-2025,     platform: windows-x64, part: rest,        workers: 2, min_rounds: 10, readme_job: true  }
-          - { runner: windows-2025,     platform: windows-x64, part: python,      workers: 2, min_rounds: 10, readme_job: false }
-          - { runner: windows-2022,     platform: windows-x64, part: serve-proxy, workers: 2, min_rounds: 10, readme_job: false }
-          - { runner: windows-2022,     platform: windows-x64, part: rest,        workers: 2, min_rounds: 10, readme_job: true  }
-          - { runner: windows-2022,     platform: windows-x64, part: python,      workers: 2, min_rounds: 10, readme_job: false }
+        include: ${{ fromJSON(needs.plan.outputs.machines) }}
     env:
       PYTHONUTF8: "1"
     steps:
@@ -99,7 +127,7 @@ jobs:
           elif [ "$(python3 -c "print(1 if float('$DUR') >= 40 else 0)" 2>/dev/null || python -c "print(1 if float('$DUR') >= 40 else 0)")" = "1" ]; then
             MINR="${{ matrix.min_rounds }}"
           else
-            MINR="1"
+            MINR="${{ matrix.min_rounds_short }}"
           fi
           {
             echo "run_id=${RUN_ID}"
@@ -215,7 +243,7 @@ jobs:
           PY
 
       - name: Pre-fetch pytest Wheels for Repeated Python Rounds
-        if: matrix.part == 'python' || matrix.part == 'rest-python'
+        if: matrix.part == 'python' || matrix.part == 'rest-python' || matrix.part == 'all'
         timeout-minutes: 5
         shell: bash
         run: |

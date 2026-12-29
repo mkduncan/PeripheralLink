@@ -127,6 +127,7 @@ struct CliOptions {
     bool until_stdin_ends{false};
     bool proxy{false};
     bool keep_credentials{false};
+    bool accept_edited_bytes{false};
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -383,6 +384,8 @@ CliOptions parse_args(int argc, char** argv) {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
             opt.keep_credentials = true;
+        } else if (a == "--accept-edited-bytes") {
+            opt.accept_edited_bytes = true;
         } else if (a == "--probe") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing CIDR argument for --probe"; break; }
             opt.has_probe = true;
@@ -566,7 +569,10 @@ void print_usage() {
               << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under format 2 rules)\n"
               << "  recording allow <file> ...   Add a fixed-length field rule (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
               << "        [--exchange <n>] [--entry <seq>] [--direction tx|rx|both] [--from-request <off>] [--fill-time <fmt>]\n"
-              << "  recording seal <file>        Validate hand-edited rules, set format_version, and recompute the SHA-256 footer\n"
+              << "  recording seal <file>        Validate hand-edited rules, set format_version, and recompute the SHA-256 footer. If recorded\n"
+              << "                               bytes were changed too, it ends with exit code 3, unless [--accept-edited-bytes].\n"
+              << "                               allow and seal put a new file in the place of the old one: if that fails, the old one\n"
+              << "                               stays as it was. A symbolic link still works, another hard link keeps the old content\n"
               << "  recording diff <old> <new>   Compare two recordings under the old recording's rules ([--suggest] proposes rules; exit 0 equal, 3 different, 2 invalid)\n"
               << "  serve <file> --tcp|--udp <h:p>|--pty  Serve a verified recording over loopback/RFC5737 TCP/UDP or POSIX PTY (NDJSON lines under --json)\n"
               << "                               The PTY is raw as with record --proxy\n"
@@ -2922,7 +2928,7 @@ int main(int argc, char** argv) {
 
         if (sub == "seal") {
             if (opt.positional.size() != 3) {
-                return reject_usage("Usage: pl-cli recording seal <file>");
+                return reject_usage("Usage: pl-cli recording seal <file> [--accept-edited-bytes]");
             }
             const std::string& path = opt.positional[2];
             std::ifstream fin{path, std::ios::binary};
@@ -2931,7 +2937,16 @@ int main(int argc, char** argv) {
             ss << fin.rdbuf();
             fin.close();
 
-            auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(ss.str());
+            auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(ss.str(), opt.accept_edited_bytes);
+            if (!sealed && sealed.error().code == pl::ErrorCode::Security) {
+                const std::string msg = sealed.error().message +
+                                        ". The file was not sealed. To keep the changed bytes, use --accept-edited-bytes";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "recording"; err["subcommand"] = "seal";
+                err["file"] = path; err["error"] = msg;
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 3;
+            }
             if (!sealed) return reject_usage(sealed.error().message);
             std::vector<RecordedExchange> exchanges;
             if (std::string gerr; !group_exchanges(sealed->entries, is_udp_target_uri(sealed->meta.target_uri), exchanges, gerr)) {

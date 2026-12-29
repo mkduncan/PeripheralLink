@@ -14,8 +14,9 @@ Covers:
      trying rules (returning the same synthesized bytes), and fails with exit 3 + rule
      details on invalid digits, values, checksums, out-of-rule bytes, or truncated input.
   4. Hand-editing + `pl-cli recording seal`: unsealed edits fail; `seal` upgrades to
-     format 2 and recomputes digests; format 1 with rules and format 2 with unknown
-     fields or rule kinds are refused; unknown options exit 2.
+     format 2 and recomputes digests, but refuses changed recorded bytes; format 1 with
+     rules and format 2 with unknown fields or rule kinds are refused; unknown options
+     exit 2. A write that fails leaves the recording as it was.
   5. `pl-cli recording diff`: compares two 200-exchange recordings across a `--firmware`
      change, stays silent on fields allowed by old rules, finds the 1 changed reply,
      supports `--suggest`, added/removed exchanges, UDP, and exits 0/3/2.
@@ -552,6 +553,179 @@ def test_seal_and_strict_schema(cli_exe: str, tmp: Path) -> None:
     assert run_cli(cli_exe, ["--json", "recording", "diff", str(rec), str(rec), "extra"]).returncode == 2
 
 
+def sealed_with(lines: list[str]) -> bytes:
+    """The lines of a recording with a footer whose digests are right."""
+    body = ("\n".join(lines[:-1]) + "\n").encode("utf-8")
+    footer = json.loads(lines[-1])
+    footer["entries_sha256"] = hashlib.sha256(body).hexdigest()
+    return body + (json.dumps(footer, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def test_unknown_rule_with_right_digests(cli_exe: str, tmp: Path) -> None:
+    """A rule from a later version is refused by what uses a recording, even when nobody has touched the file."""
+    rec = tmp / "later_version.jsonl"
+    write_verified_pairs_recording(rec, [(b"PING 01\r\n", b"PONG 01\r\n")], target_uri="tcp:127.0.0.1:9100")
+    allowed = run_cli(cli_exe, ["recording", "allow", str(rec), "--entry", "1", "--offset", "5", "--length", "2", "--kind", "digits"])
+    assert allowed.returncode == 0, (allowed.stdout, allowed.stderr)
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(rec), str(rec)]).returncode == 0
+    lines = rec.read_text(encoding="utf-8").splitlines()
+    for change in ({"kind": "future_kind"}, {"future_field": 1}):
+        entry = json.loads(lines[1])
+        entry["rules"][0].update(change)
+        rec.write_bytes(sealed_with([lines[0], json.dumps(entry, separators=(",", ":")), *lines[2:]]))
+        for command in (["serve", str(rec), "--tcp", "127.0.0.1:0"], ["replay", str(rec)]):
+            refused = run_cli(cli_exe, ["--json", *command])
+            assert refused.returncode == 3 and json.loads(refused.stdout)["ok"] is False, (change, command, refused.stdout, refused.stderr)
+
+
+def test_seal_refuses_edited_bytes(cli_exe: str, tmp: Path) -> None:
+    """`seal` does not sign recorded bytes that somebody has changed, unless it is told to."""
+    original = tmp / "bytes.jsonl"
+    pairs = [(b"PING 01\r\n", b"PONG 01\r\n"), (b"BYE\r\n", b"OK\r\n")]
+    write_verified_pairs_recording(original, pairs, target_uri="tcp:127.0.0.1:9100")
+    lines = original.read_text(encoding="utf-8").splitlines()
+    reply = json.loads(lines[2])
+    reply["payload_hex"] = b"PONG 02\r\n".hex()
+    footer = json.loads(lines[-1])
+    del footer["payload_sha256"]
+    edits = {
+        "changed": [*lines[:2], json.dumps(reply, separators=(",", ":")), *lines[3:]],
+        "removed": [*lines[:3], lines[-1]],
+        "no_digest": [*lines[:-1], json.dumps(footer, separators=(",", ":"))],
+    }
+    for name, edited_lines in edits.items():
+        rec = tmp / f"bytes-{name}.jsonl"
+        edited = ("\n".join(edited_lines) + "\n").encode("utf-8")
+        rec.write_bytes(edited)
+        refused = run_cli(cli_exe, ["--json", "recording", "seal", str(rec)])
+        assert refused.returncode == 3, (name, refused.returncode, refused.stdout, refused.stderr)
+        said = json.loads(refused.stdout)
+        assert said["ok"] is False and said["subcommand"] == "seal" and "--accept-edited-bytes" in said["error"], (name, said)
+        assert rec.read_bytes() == edited, name
+        accepted = run_cli(cli_exe, ["--json", "recording", "seal", str(rec), "--accept-edited-bytes"])
+        assert accepted.returncode == 0 and json.loads(accepted.stdout)["ok"] is True, (name, accepted.stdout, accepted.stderr)
+        assert run_cli(cli_exe, ["--json", "recording", "diff", str(rec), str(rec)]).returncode == 0, name
+
+
+def names_beside(rec: Path) -> list[str]:
+    return sorted(p.name for p in rec.parent.iterdir() if p != rec)
+
+
+def assert_beside(rec: Path, expected: list[str], what: object) -> None:
+    """On Windows a deleted file goes only when a virus scanner that reads it has finished."""
+    until = time.monotonic() + (10.0 if os.name == "nt" else 0.0)
+    while names_beside(rec) != expected and time.monotonic() < until:
+        time.sleep(0.1)
+    assert names_beside(rec) == expected, (what, names_beside(rec), expected)
+
+
+def test_failed_write_keeps_the_recording(cli_exe: str, tmp: Path) -> None:
+    """A write of `allow` or `seal` that fails leaves the recording as it was, and nothing beside it."""
+    commands = (["allow", "--after", "PONG ", "--length", "2", "--kind", "digits"], ["seal"])
+
+    def check_kept(rec: Path, how: str, **popen_args: object) -> None:
+        before, others = rec.read_bytes(), names_beside(rec)
+        for sub, *options in commands:
+            failed = subprocess.run([cli_exe, "--json", "recording", sub, str(rec), *options],
+                                    capture_output=True, text=True, timeout=30, check=False, **popen_args)
+            assert failed.returncode == 1, (how, sub, failed.returncode, failed.stdout, failed.stderr)
+            said = json.loads(failed.stdout)
+            assert said["ok"] is False and said["error"].endswith("; the file is unchanged"), (how, sub, said)
+            assert rec.read_bytes() == before, (how, sub)
+            assert_beside(rec, others, (how, sub))
+
+    pairs = [(b"PING\r\n", b"PONG 01\r\n")] * 100
+    home = tmp / "failed-write"
+    home.mkdir()
+    rec = home / "kept.jsonl"
+    write_verified_pairs_recording(rec, pairs, target_uri="tcp:127.0.0.1:9100")
+    size = rec.stat().st_size
+
+    if os.name == "nt":
+        with rec.open("rb"):
+            check_kept(rec, "held open")
+    else:
+        import resource
+        import signal
+
+        def allow_half_of_it() -> None:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size // 2, size // 2))
+
+        check_kept(rec, "limit on the size of files", preexec_fn=allow_half_of_it)
+        if small := os.environ.get("PL_TEST_SMALL_FILE_SYSTEM"):
+            full = Path(small) / "kept.jsonl"
+            write_verified_pairs_recording(full, pairs, target_uri="tcp:127.0.0.1:9100")
+            room = os.statvfs(small)
+            free = room.f_bavail * room.f_frsize
+            assert 0 < free, room
+            if free > size // 2:
+                (Path(small) / "filler").write_bytes(bytes(free - size // 2))
+            check_kept(full, "full file system")
+            print("FULL_FILE_SYSTEM_OK")
+
+    for sub, *options in commands:  # and what failed can be done again
+        again = run_cli(cli_exe, ["--json", "recording", sub, str(rec), *options])
+        assert again.returncode == 0, (sub, again.stdout, again.stderr)
+        assert_beside(rec, [], sub)
+
+
+def test_write_keeps_link_and_permissions(cli_exe: str, tmp: Path) -> None:
+    home = tmp / "links"
+    (home / "elsewhere").mkdir(parents=True)
+    rec = home / "elsewhere" / "real.jsonl"
+    write_verified_pairs_recording(rec, [(b"PING\r\n", b"PONG 01\r\n")], target_uri="tcp:127.0.0.1:9100")
+    before = rec.read_bytes()
+    hard = home / "hard.jsonl"
+    os.link(rec, hard)
+    path = home / "link.jsonl"
+    try:
+        path.symlink_to(Path("elsewhere") / "real.jsonl")
+    except OSError as e:
+        if os.name != "nt":
+            raise
+        print(f"No symbolic links here: {e}")  # Windows allows them to administrators and in developer mode
+        path = rec
+    if os.name == "posix":
+        rec.chmod(0o640)
+    allowed = run_cli(cli_exe, ["--json", "recording", "allow", str(path), "--after", "PONG ", "--length", "2", "--kind", "digits"])
+    assert allowed.returncode == 0, (allowed.stdout, allowed.stderr)
+    assert rec.read_bytes() != before and hard.read_bytes() == before
+    if path != rec:
+        assert path.is_symlink() and not rec.is_symlink() and path.read_bytes() == rec.read_bytes()
+    assert_beside(rec, [], "link")
+    if os.name == "posix":
+        assert rec.stat().st_mode & 0o7777 == 0o640, oct(rec.stat().st_mode)
+
+    # A file that is protected against writing stays so. For root it is not protected.
+    if os.name == "nt" or os.geteuid() != 0:
+        rec.chmod(0o440)
+        kept = rec.read_bytes()
+        refused = run_cli(cli_exe, ["--json", "recording", "seal", str(path)])
+        assert refused.returncode == 1 and rec.read_bytes() == kept, (refused.returncode, refused.stdout)
+        rec.chmod(0o640)
+
+
+def test_wrong_first_datagram(cli_exe: str, tmp: Path) -> None:
+    """Over UDP a request that does not fit exchange 1 may be from anybody, so it is reported when the time limit ends."""
+    rec = tmp / "wrong-first.jsonl"
+    build_scale_recording_with_rules(cli_exe, rec, "udp:127.0.0.1:9100")
+    proc = subprocess.Popen([cli_exe, "--json", "--timeout", "3000", "serve", str(rec), "--udp", "127.0.0.1:0"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        ready = parse_ndjson_lines(proc.stdout.readline(), expected_count=1)[0]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(b"SEQ=00A1 W? C=0000\r\n", (ready["host"], ready["port"]))
+            rest, _ = proc.communicate(timeout=30)
+        said = parse_ndjson_lines(rest, expected_count=1)[0]
+        assert proc.returncode == 3 and said["timed_out"] is True and said["mismatch_exchange"] == 1, (proc.returncode, said)
+        assert said["ignored_other_sender_datagrams"] == 1 and said["rule"]["kind"] == "digits", said
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_recording_diff_200_exchanges(cli_exe: str, tmp: Path) -> None:
     # Create two named virtual devices differing by --firmware 1.1.0, record 200 exchanges each
     # (1 @ID? + 1 @PRINT 1 + 198 @STAT?), with an extra @PRINT 1 before the second recording so
@@ -822,7 +996,12 @@ def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
     for tr in transports:
         test_replay_with_rules(cli_exe, tmp, tr)
         test_serve_with_rules(cli_exe, tmp, tr)
+    test_wrong_first_datagram(cli_exe, tmp)
     test_seal_and_strict_schema(cli_exe, tmp)
+    test_unknown_rule_with_right_digests(cli_exe, tmp)
+    test_seal_refuses_edited_bytes(cli_exe, tmp)
+    test_failed_write_keeps_the_recording(cli_exe, tmp)
+    test_write_keeps_link_and_permissions(cli_exe, tmp)
     test_recording_diff_200_exchanges(cli_exe, tmp)
     test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe, tmp)
     return transports

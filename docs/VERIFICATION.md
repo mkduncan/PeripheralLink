@@ -253,6 +253,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **`v0.12.0` Pre-Tag 10m Soak (`1b658a9`)** | `main` (`repeat-tests.yml`) | 0 fails vs `52262668050`: mac 8/20, u24 8/21, u22 8/24, arm 8/28, w25 5/12/12, w22 4/2/8 (`< ~3/n`; Att 5 after 0-step macOS cancels) | 6 images | 2026-12-28 | 14/0/0 (Att 5) | Pre-tag stability | https://github.com/mkduncan/PeripheralLink/actions/runs/52271064701 |
 | **`v0.12.0` Release (`1b658a9`)** | `tag v0.12.0` | Published `2026-12-28T12:02:04Z`; `13/13` digests match `SHA256SUMS.txt` | Win/Linux/macOS | 2026-12-28 | 14/0/0 | Release `v0.12.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52286273999 |
 | **`v0.12.0` Live Release Verify (`1b658a9`)** | `main` (`repeat-tests.yml`) | 1 round on all 6 images from published `v0.12.0` downloads + `verify_readme_commands.py --live-release` + `test_python_package.py --heavy` (Att 3 after 0-step macOS cancels) | 6 images | 2026-12-28 | 14/0/0 (Att 3) | Live `v0.12.0` proof | https://github.com/mkduncan/PeripheralLink/actions/runs/52291068632 |
+| **PR #89 CI (`ee7f507`)** | `docs/0.12.0-records` | `hygiene` OK; documents only, 11 jobs skipped | `ubuntu-24.04` | 2026-12-28 | 1/0/11 | Documents | https://github.com/mkduncan/PeripheralLink/actions/runs/52298016158 |
+| **`main` Push (`46ddb87`)** | `main` (PR #89) | `hygiene` OK; documents only, 11 jobs skipped | `ubuntu-24.04` | 2026-12-28 | 1/0/11 | Documents | https://github.com/mkduncan/PeripheralLink/actions/runs/52298726710 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -357,7 +359,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 |---|---|
 | `NOTICE.txt` (`1521` B) | `7c50680837b18e96b7e085615bfbf0b825b4798ae202679a5f4f5ca5e4155d92` |
 | `peripherallink-0.12.0-py3-none-macosx_14_0_arm64.whl` (`1198243` B) | `d82d3522cd0dc37d875c849a24a2441a23f898dfb96d1cfd7ead5aeadf86212e` |
-| `peripherallink-0.12.0-py3-none-manylinux_2_35_x86_64.whl` (`2684937` B) | `e27a0108a3cc7eb2aa0a260b490b453aa5443e752fc842718b0f2d50962070a` |
+| `peripherallink-0.12.0-py3-none-manylinux_2_35_x86_64.whl` (`2684937` B) | `e27a0108a3cc7eb2aa0a260b0490b453aa5443e752fc842718b0f2d50962070a` |
 | `peripherallink-0.12.0-py3-none-manylinux_2_38_aarch64.whl` (`2538048` B) | `d18c5ec81b4ace7e1d68a320a316561be46830e5ce6f6ee379d3e32b7d23b6e4` |
 | `peripherallink-0.12.0-py3-none-win_amd64.whl` (`1230400` B) | `b97ff6508e283fc39f341e4da40fa6c894bc0be64f442d02f282dccc70adc814` |
 | `peripherallink-v0.12.0-linux-arm64.tar.gz` (`5002194` B) | `56a4beb94b28fa5da82afe232b5d405596cb4a3ec2b31d66bc62232350bbacb3` |
@@ -515,7 +517,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `NOTICE.txt` | `4d761448194bb2cc6144a862d8af1c3e1fac4f300dd9cfe54696745bd1f74374` |
 | `peripherallink-v0.3.1-linux-x64.tar.gz` | `d004e954990913237b0ba76f4a8bb939ed5ed59d55ed16f55b0591bc3c7f515f` |
 | `peripherallink-v0.3.1-macos-arm64.tar.gz` | `d77396e9e1074bd101f3b2f66c41e46eb371af5c6131936d2aaef3d689db4d82` |
-| `peripherallink-v0.3.1-windows-x64.zip` | `87de18a1742d20b4629e69834c3c829d74c42624e43a245ac2569c301023941` |
+| `peripherallink-v0.3.1-windows-x64.zip` | `87de718a1742d20b4629e69834c3c829d74c42624e43a245ac2569c301023941` |
 | `sbom-peripherallink.cdx.json` | `248e5a1280fd4857aeb091549b5ba7b959711319c0e58c6477f7ca620fde5792` |
 | `SHA256SUMS.txt` *(GitHub asset digest)* | `67a2436516d11a63b704190bea07c1354d6205e7d2d94eacd8ef54186c81b571` |
 

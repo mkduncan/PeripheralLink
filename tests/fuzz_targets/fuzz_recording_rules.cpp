@@ -15,7 +15,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     /* 1. Full in-memory verified JSONL import and seal paths */
     (void)pl::TrafficRecorder::import_verified_jsonl_text(input);
-    (void)pl::TrafficRecorder::seal_verified_jsonl_text(input);
+    (void)pl::TrafficRecorder::seal_verified_jsonl_text(input, true);
 
     /* 2. Direct rule JSON parsing, validation, streaming prefix compare, full compare, and reply synthesis */
     const size_t split = std::min<size_t>(size, (size > 2 ? (static_cast<size_t>(data[0]) + 1u) : size));

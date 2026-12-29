@@ -209,13 +209,15 @@ public:
                                      const SessionMetadata& meta,
                                      std::string* out_entries_sha256 = nullptr,
                                      std::string* out_payload_sha256 = nullptr) const;
+    /* A write that fails leaves an existing file as it was. */
     static VoidResult write_verified_jsonl(std::string_view file_path,
                                            const VerifiedSession& session,
                                            std::string* out_entries_sha256 = nullptr,
                                            std::string* out_payload_sha256 = nullptr);
     static Result<VerifiedSession> import_verified_jsonl(std::string_view file_path);
     static Result<VerifiedSession> import_verified_jsonl_text(std::string_view raw);
-    static Result<VerifiedSession> seal_verified_jsonl_text(std::string_view raw);
+    /* Fails with ErrorCode::Security if the recorded bytes no longer match the footer, unless accept_edited_bytes is set. */
+    static Result<VerifiedSession> seal_verified_jsonl_text(std::string_view raw, bool accept_edited_bytes = false);
 
     /* Export Ethernet/IP (link_type=1) or USB (link_type=220) records to PCAPNG */
     VoidResult export_pcapng(std::string_view file_path, uint16_t link_type = 1,
