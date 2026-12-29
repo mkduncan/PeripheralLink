@@ -625,11 +625,14 @@ def test_failed_write_keeps_the_recording(cli_exe: str, tmp: Path) -> None:
     """A write of `allow` or `seal` that fails leaves the recording as it was, and nothing beside it."""
     commands = (["allow", "--after", "PONG ", "--length", "2", "--kind", "digits"], ["seal"])
 
+    # A coverage build would write its profile under the same limits and leave a damaged file.
+    env = {**os.environ, "LLVM_PROFILE_FILE": os.devnull}
+
     def check_kept(rec: Path, how: str, **popen_args: object) -> None:
         before, others = rec.read_bytes(), names_beside(rec)
         for sub, *options in commands:
             failed = subprocess.run([cli_exe, "--json", "recording", sub, str(rec), *options],
-                                    capture_output=True, text=True, timeout=30, check=False, **popen_args)
+                                    capture_output=True, text=True, timeout=30, check=False, env=env, **popen_args)
             assert failed.returncode == 1, (how, sub, failed.returncode, failed.stdout, failed.stderr)
             said = json.loads(failed.stdout)
             assert said["ok"] is False and said["error"].endswith("; the file is unchanged"), (how, sub, said)
