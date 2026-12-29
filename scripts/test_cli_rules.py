@@ -691,6 +691,8 @@ def test_blocked_record_stays_beside(cli_exe: str, tmp: Path) -> None:
     assert first.returncode == 0, (first.stdout, first.stderr)
     usual = rights(rec)
     subprocess.run(["icacls", str(rec), "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F"], capture_output=True, check=True)
+    others = ("*S-1-5-32-544", "*S-1-5-18", "*S-1-3-4")  # administrators, the system, and the owner, whoever that is
+    subprocess.run(["icacls", str(rec), "/remove:g", *others], capture_output=True, check=True)
     before, restricted = rec.read_bytes(), rights(rec)
     assert len(restricted) == 1 and restricted != usual, (usual, restricted)
     with rec.open("rb"):
@@ -730,6 +732,14 @@ def test_write_keeps_link_and_permissions(cli_exe: str, tmp: Path) -> None:
     if path != rec:
         assert path.is_symlink() and not rec.is_symlink() and path.read_bytes() == rec.read_bytes()
     assert_beside(rec, [], "link")
+    if path != rec:
+        loop = home / "loop.jsonl"
+        loop.symlink_to("loop.jsonl")
+        commands = home / "commands.txt"
+        commands.write_text("@ID?\n", encoding="utf-8")
+        refused = run_cli(cli_exe, ["--json", "--commands", str(commands), "record", str(loop), "sim-tcp:192.0.2.10:9100"])
+        assert refused.returncode == 1 and loop.is_symlink(), (refused.returncode, refused.stdout, refused.stderr)
+        assert not list(home.glob("pl-recording-*"))
     if os.name == "posix":
         assert rec.stat().st_mode & 0o7777 == 0o640, oct(rec.stat().st_mode)
 

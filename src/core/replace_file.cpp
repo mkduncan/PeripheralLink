@@ -41,13 +41,15 @@ Error io_error(std::string message) {
     return Error::make(ErrorCode::Io, std::move(message), "recorder", "write_verified_jsonl");
 }
 
-fs::path follow_links(fs::path p) {
-    std::error_code ec;
-    for (int links = 0; links < 40 && fs::is_symlink(fs::symlink_status(p, ec)); ++links) {
-        const fs::path to = fs::read_symlink(p, ec);
-        if (ec) break;
+/* No system follows more than 63 links in a row. */
+fs::path follow_links(fs::path p, std::error_code& ec) {
+    for (int links = 0; fs::is_symlink(fs::symlink_status(p, ec)); ++links) {
+        if (links == 63) ec = std::make_error_code(std::errc::too_many_symbolic_link_levels);
+        const fs::path to = ec ? fs::path{} : fs::read_symlink(p, ec);
+        if (ec) return p;
         p = p.parent_path() / to;
     }
+    ec.clear(); // there may be no file yet
     return p;
 }
 
@@ -209,7 +211,9 @@ VoidResult replace_file(const std::string& path, std::string_view content, IfBlo
     const fs::file_status status = fs::status(path, ec);
     const bool existed = fs::exists(status);
     if (existed && !fs::is_regular_file(status)) return write_in_place(path, content);
-    const fs::path target = follow_links(path);
+    fs::path target;
+    if (status.type() != fs::file_type::none) target = follow_links(path, ec);
+    if (target.empty() || ec) return std::unexpected(io_error("Cannot find out what " + path + " is (" + ec.message() + ")"));
     const std::string unchanged = existed ? "; the file is unchanged" : "";
     if (existed) {
         if (const std::error_code why = check_writable(target)) {
