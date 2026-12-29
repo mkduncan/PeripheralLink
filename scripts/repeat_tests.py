@@ -7,8 +7,10 @@ finish before the deadline.
 Parts:
   serve-proxy  test_cli_serve.py + test_cli_record_proxy.py
   rest         all other scripts/test_cli_*.py
+  rules        test_cli_rules.py, which also belongs to rest
   python       scripts/test_python_package.py --heavy
   rest-python  rest + python
+  all          serve-proxy + rest + python
 
 Stdlib-only and Python 3.9+ compatible.
 """
@@ -30,10 +32,12 @@ SERVE_PROXY_SCRIPTS = ("test_cli_serve.py", "test_cli_record_proxy.py")
 REPO_ROOT_ARG_SCRIPTS = {"test_cli_errors.py", "test_cli_fault.py"}
 
 DEFAULT_ESTIMATE_S = {
+    "all": 420.0,
     "serve-proxy": 240.0,
     "python": 240.0,
     "rest-python": 180.0,
     "rest": 120.0,
+    "rules": 90.0,
 }
 
 BUSY_LOOP_CODE = "x = 0\nwhile True:\n    x = (x + 1) & 0xFFFFFFFF\n"
@@ -73,6 +77,8 @@ def discover_tests(
         for p in cli_scripts:
             if p.name not in SERVE_PROXY_SCRIPTS:
                 selected.append(cli_cmd(p))
+    elif part == "rules":
+        selected.append(cli_cmd(by_name["test_cli_rules.py"]))
     elif part == "python":
         selected.append(python_cmd())
     elif part == "rest-python":
@@ -80,6 +86,8 @@ def discover_tests(
             if p.name not in SERVE_PROXY_SCRIPTS:
                 selected.append(cli_cmd(p))
         selected.append(python_cmd())
+    elif part == "all":
+        selected = [*map(cli_cmd, cli_scripts), python_cmd()]
     else:
         raise ValueError(f"Unknown part: {part!r}")
 
@@ -265,6 +273,7 @@ def run_repeat_suite(
                 base_env["TMPDIR"] = str(worker_tmp)
                 base_env["TEMP"] = str(worker_tmp)
                 base_env["TMP"] = str(worker_tmp)
+                base_env["PL_TEST_UNDER_LOAD"] = "1"
                 base_env.pop("PL_VIRTUAL_STATE", None)
 
                 while True:
@@ -573,7 +582,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Repeat PeripheralLink script-driven tests under load.")
-    ap.add_argument("--part", choices=("serve-proxy", "rest", "python", "rest-python"))
+    ap.add_argument("--part", choices=("serve-proxy", "rest", "rules", "python", "rest-python", "all"))
     ap.add_argument("--cli", type=Path, help="Path to packaged pl-cli binary")
     ap.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     ap.add_argument("--wheel", type=Path, help="Path to packaged wheel file or folder")

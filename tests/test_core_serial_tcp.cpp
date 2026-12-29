@@ -616,6 +616,14 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         // Sealing a hand-edited format 1 file with rules upgrades it cleanly to format 2
         auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(bad_v1);
         CHECK(sealed.has_value() && sealed->meta.format_version == 2);
+        // Changed bytes are not sealed without being asked to
+        std::string edited = raw2;
+        const auto p_hex = edited.find("\"payload_hex\":\"53");
+        CHECK(p_hex != std::string::npos);
+        edited[p_hex + 15] = '4';
+        const auto refused = pl::TrafficRecorder::seal_verified_jsonl_text(edited);
+        CHECK(!refused.has_value() && refused.error().code == pl::ErrorCode::Security);
+        CHECK(pl::TrafficRecorder::seal_verified_jsonl_text(edited, true).has_value());
         // Unknown key in rule is refused even by seal
         std::string bad_key = raw2;
         auto p_kind = bad_key.find("\"kind\":\"digits\"");

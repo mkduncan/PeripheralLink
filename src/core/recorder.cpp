@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "pl/diagnostics.hpp"
+#include "replace_file.hpp"
 
 namespace pl {
 namespace {
@@ -1136,10 +1137,13 @@ Result<size_t> TrafficRecorder::import_jsonl(std::string_view file_path) {
     return count;
 }
 
-VoidResult TrafficRecorder::write_verified_jsonl(std::string_view file_path,
-                                                 const VerifiedSession& session,
-                                                 std::string* out_entries_sha256,
-                                                 std::string* out_payload_sha256) {
+namespace {
+
+VoidResult write_session(std::string_view file_path,
+                         const VerifiedSession& session,
+                         detail::IfBlocked if_blocked,
+                         std::string* out_entries_sha256,
+                         std::string* out_payload_sha256) {
     if ((session.meta.format_version != 1 && session.meta.format_version != 2) || session.meta.target_uri.empty()) {
         return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid session metadata", "recorder", "write_verified_jsonl"));
     }
@@ -1179,22 +1183,22 @@ VoidResult TrafficRecorder::write_verified_jsonl(std::string_view file_path,
     ftr["entries_sha256"] = entries_sha;
     ftr["payload_sha256"] = payload_sha;
 
-    std::ofstream f{std::string(file_path), std::ios::binary | std::ios::trunc};
-    if (!f) {
-        return std::unexpected(Error::make(ErrorCode::Io, "Cannot open verified JSONL file for write", "recorder", "write_verified_jsonl"));
-    }
-    f.write(body.data(), static_cast<std::streamsize>(body.size()));
-    std::string ftr_line = ftr.dump();
-    ftr_line.push_back('\n');
-    f.write(ftr_line.data(), static_cast<std::streamsize>(ftr_line.size()));
-    f.flush();
-    if (!f) {
-        return std::unexpected(Error::make(ErrorCode::Io, "Failed writing verified JSONL file", "recorder", "write_verified_jsonl"));
-    }
+    body += ftr.dump();
+    body.push_back('\n');
+    if (auto written = detail::replace_file(std::string(file_path), body, if_blocked); !written) return written;
 
     if (out_entries_sha256) *out_entries_sha256 = entries_sha;
     if (out_payload_sha256) *out_payload_sha256 = payload_sha;
     return {};
+}
+
+} // namespace
+
+VoidResult TrafficRecorder::write_verified_jsonl(std::string_view file_path,
+                                                 const VerifiedSession& session,
+                                                 std::string* out_entries_sha256,
+                                                 std::string* out_payload_sha256) {
+    return write_session(file_path, session, detail::IfBlocked::DropNew, out_entries_sha256, out_payload_sha256);
 }
 
 VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
@@ -1207,12 +1211,12 @@ VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
         std::lock_guard lk(mu_);
         s.entries.assign(entries_.begin(), entries_.end());
     }
-    return write_verified_jsonl(file_path, s, out_entries_sha256, out_payload_sha256);
+    return write_session(file_path, s, detail::IfBlocked::KeepNew, out_entries_sha256, out_payload_sha256);
 }
 
 namespace {
 
-Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool seal_mode) {
+Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool seal_mode, bool accept_edited_bytes) {
     if (raw.empty()) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Recording file is empty", "recorder", "import_verified_jsonl"));
     }
@@ -1390,6 +1394,12 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         for (const auto& e : out.entries) body += e.to_json().dump() + "\n";
         out.entries_sha256 = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
         out.payload_sha256 = compute_payload_sha256(out.entries);
+        const JsonValue* recorded = ftr_j->find("payload_sha256");
+        if (!accept_edited_bytes && (!recorded || !recorded->is_string() || recorded->as_string() != out.payload_sha256)) {
+            return std::unexpected(Error::make(ErrorCode::Security,
+                "Recorded bytes were changed since the file was written: its payload_sha256 is wrong or missing",
+                "recorder", "seal_verified_jsonl"));
+        }
         return out;
     }
 
@@ -1404,11 +1414,11 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
 } // namespace
 
 Result<VerifiedSession> TrafficRecorder::import_verified_jsonl_text(std::string_view raw) {
-    return parse_verified_jsonl_impl(raw, false);
+    return parse_verified_jsonl_impl(raw, false, false);
 }
 
-Result<VerifiedSession> TrafficRecorder::seal_verified_jsonl_text(std::string_view raw) {
-    return parse_verified_jsonl_impl(raw, true);
+Result<VerifiedSession> TrafficRecorder::seal_verified_jsonl_text(std::string_view raw, bool accept_edited_bytes) {
+    return parse_verified_jsonl_impl(raw, true, accept_edited_bytes);
 }
 
 Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view file_path) {

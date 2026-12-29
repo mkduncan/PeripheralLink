@@ -57,6 +57,7 @@ set(PL_CORE_SOURCES
     src/core/connection_policy.cpp
     src/core/session.cpp
     src/core/recorder.cpp
+    src/core/replace_file.cpp
     src/core/c_api.cpp
     src/sim/simulator.cpp
     src/sim/reference_printer.cpp

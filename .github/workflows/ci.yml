@@ -581,6 +581,15 @@ jobs:
           OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
           test -x "$OLD_CLI"
           python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          # A file system of 256 KB, on which the test lets the disk become full while a recording is written.
+          SMALL="$(mktemp -d)"
+          sudo mount -t tmpfs -o "size=256k,uid=$(id -u),gid=$(id -g)" tmpfs "$SMALL"
+          PL_TEST_SMALL_FILE_SYSTEM="$SMALL" PL_TEST_SUDO=1 \
+            python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli | tee build/rules.log
+          sudo umount "$SMALL"
+          grep -q FULL_FILE_SYSTEM_OK build/rules.log
+          grep -q ACCESS_LISTS_OK build/rules.log
+          grep -q RECORDING_OF_ANOTHER_USER_OR_GROUP_OK build/rules.log
       - name: Setup Python 3.10, the Oldest that the Python Package Supports
         id: oldest-python
         uses: actions/setup-python@v5
@@ -1061,7 +1070,8 @@ jobs:
           set -euo pipefail
           cmake --preset macos-arm64-modern -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
           cmake --build build/macos-arm64-modern --parallel 4
-          ctest --test-dir build/macos-arm64-modern --output-on-failure
+          # With sudo the rules test also makes a recording of another user, beside which a new one must stay private.
+          PL_TEST_SUDO=1 ctest --test-dir build/macos-arm64-modern --output-on-failure
           ./build/macos-arm64-modern/test_native_udp
           /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/macos-arm64-modern/pl-cli .
           /tmp/pl-venv/bin/python scripts/test_cli_fault.py build/macos-arm64-modern/pl-cli .

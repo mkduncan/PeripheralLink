@@ -15,7 +15,8 @@ identities) across one or more repositories:
   8. Private keys, cloud tokens, and signing credentials
   9. Commit author/committer email checks (flags non-noreply personal addresses)
   10. Optional process-language check (--check-process-language)
-  11. Built-in gate self-test (--self-test)
+  11. SHA-256 digests in documents of the working tree that have not 64 digits
+  12. Built-in gate self-test (--self-test)
 
 Fails with exit code 1 on any finding.
 """
@@ -52,6 +53,7 @@ _PROC_PAT = (
 )
 PROCESS_LANGUAGE_RE = re.compile(_PROC_PAT)
 
+DIGEST_RE = re.compile(r"\b[0-9a-f]{57,71}\b")
 SNMP_PEN_RE = re.compile(r"\b1\.3\.6\.1\.4\.1\.(\d+)\b")
 USB_VID_RE = re.compile(r"\bVID[_:= ]+(?:0x)?([0-9A-Fa-f]{4})\b", re.IGNORECASE)
 JSON_VID_RE = re.compile(r'"(?:usb_)?vid"\s*:\s*(\d+)\b', re.IGNORECASE)
@@ -181,6 +183,13 @@ def scan_text(
             findings.append((location, "Non-documentation / non-LAA MAC address OUI", mac))
 
 
+def scan_digests(text: str, location: str, findings: list[tuple[str, str, str]]) -> None:
+    """A digit that is lost when a digest is copied cannot be seen, and nobody can check a file with the rest."""
+    for m in DIGEST_RE.finditer(text):
+        if len(m.group(0)) != 64:
+            findings.append((location, f"SHA-256 digest with {len(m.group(0))} digits instead of 64", m.group(0)))
+
+
 def scan_working_tree(
     repo_root: str,
     findings: list[tuple[str, str, str]],
@@ -201,8 +210,11 @@ def scan_working_tree(
                     raw = f.read()
                 if b"\x00" in raw[:4096]:
                     continue
+                text = raw.decode("utf-8", errors="ignore")
+                if fn.endswith(".md"):
+                    scan_digests(text, f"tree:{rel}", findings)
                 scan_text(
-                    raw.decode("utf-8", errors="ignore"),
+                    text,
                     f"tree:{rel}",
                     findings,
                     extra_patterns,
@@ -377,6 +389,9 @@ def run_self_test() -> int:
             fh.write(clean_sample)
         with open(os.path.join(bad_dir, "bad.txt"), "w", encoding="utf-8") as fh:
             fh.write("PCI\\V" + "EN_8086&DEV_1E31\n")
+        for folder, digits in ((clean_dir, 64), (bad_dir, 63)):
+            with open(os.path.join(folder, "digest.md"), "w", encoding="utf-8") as fh:
+                fh.write(f"| `a.zip` | `{'a1' * 31 + 'b2'[:digits - 62]}` |\n")
 
         tc_findings: list[tuple[str, str, str]] = []
         scan_working_tree(clean_dir, tc_findings, [], allowed_vids, False, allowed_pci)
@@ -389,8 +404,11 @@ def run_self_test() -> int:
         if not any("Disallowed PCI Vendor ID" in reason for _, reason, _ in tb_findings):
             print(f"SELF-TEST FAIL: planted temp dir was not flagged: {tb_findings}", file=sys.stderr)
             return 1
+        if not any("digest with 63 digits" in reason for _, reason, _ in tb_findings):
+            print(f"SELF-TEST FAIL: a digest with 63 digits was not flagged: {tb_findings}", file=sys.stderr)
+            return 1
 
-    print("HYGIENE_SCAN_SELF_TEST_OK (clean=pass, pci_ven_planted=fail, json_pci_ven_planted=fail, usb_vid_planted=fail, tree_planted=fail)")
+    print("HYGIENE_SCAN_SELF_TEST_OK (clean=pass, pci_ven_planted=fail, json_pci_ven_planted=fail, usb_vid_planted=fail, tree_planted=fail, short_digest_planted=fail)")
     return 0
 
 

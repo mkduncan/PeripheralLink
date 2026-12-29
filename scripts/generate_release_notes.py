@@ -108,23 +108,12 @@ def fetch_baseline_coverage(sdk_repo: str, prev_rel: dict, prev_sha: str) -> tup
     return float(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(1)
 
 
-def extract_section(changelog_text: str, target_ver_str: str, heading: str) -> str:
-    sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
-    m_sec = sec_re.search(changelog_text)
-    if not m_sec:
-        m_sec = re.search(r"^## \[Unreleased\].*$", changelog_text, re.MULTILINE)
-    if not m_sec:
-        return ""
-    start = m_sec.end()
-    m_next = re.search(r"^## \[", changelog_text[start:], re.MULTILINE)
-    section = changelog_text[start : start + m_next.start()] if m_next else changelog_text[start:]
-    found = re.search(rf"^### {heading}\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
-    if not found or not found.group(1).strip():
-        return ""
-    return found.group(1).strip().encode("ascii", errors="replace").decode("ascii")
+# The sections of a release in the changelog, in the order in which the notes hold them.
+CHANGELOG_HEADINGS = ("Added", "Changed behaviour", "Slower than before", "Fixed", "Known not to work", "Changed")
 
 
-def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_date: bool, tag_date_utc: str) -> str:
+def extract_changelog(changelog_text: str, target_ver_str: str, enforce_date: bool, tag_date_utc: str) -> str:
+    """Every section of the release in the changelog. A heading that the notes have no place for is an error."""
     if enforce_date:
         m_date = re.search(
             rf"^## \[{re.escape(target_ver_str)}\] - (\d{{4}}-\d{{2}}-\d{{2}})",
@@ -138,20 +127,22 @@ def extract_changed_behaviour(changelog_text: str, target_ver_str: str, enforce_
                 f"CHANGELOG.md [{target_ver_str}] date {m_date.group(1)} != annotated tag UTC date {tag_date_utc}"
             )
 
-    sec_re = re.compile(rf"^## \[{re.escape(target_ver_str)}\].*$", re.MULTILINE)
-    m_sec = sec_re.search(changelog_text)
+    m_sec = re.search(rf"^## \[{re.escape(target_ver_str)}\].*$", changelog_text, re.MULTILINE)
     if not m_sec:
         m_sec = re.search(r"^## \[Unreleased\].*$", changelog_text, re.MULTILINE)
-    if not m_sec:
-        return "- No `Changed behaviour` entries recorded."
-    start = m_sec.end()
-    m_next = re.search(r"^## \[", changelog_text[start:], re.MULTILINE)
-    section = changelog_text[start : start + m_next.start()] if m_next else changelog_text[start:]
-    m_cb = re.search(r"^### Changed behaviour\s*\r?\n(.*?)(?=^### |\Z)", section, re.MULTILINE | re.DOTALL)
-    if not m_cb or not m_cb.group(1).strip():
-        return "- No CLI flags, exit codes, wire formats, or C/C++ API defaults changed."
-    # Normalize any non-ASCII chars defensively to keep generated notes strictly ASCII.
-    return m_cb.group(1).strip().encode("ascii", errors="replace").decode("ascii")
+    rest = changelog_text[m_sec.end():] if m_sec else ""
+    before, *parts = re.split(r"^### +(.+?)\s*$", re.split(r"^## \[", rest, maxsplit=1, flags=re.MULTILINE)[0], flags=re.MULTILINE)
+    if before.strip():
+        raise RuntimeError(f"CHANGELOG.md [{target_ver_str}] has text before its first heading")
+    sections = {"Changed behaviour": "- No CLI flags, exit codes, wire formats, or C/C++ API defaults changed."}
+    named = parts[0::2]
+    for heading, text in zip(named, parts[1::2]):
+        if heading not in CHANGELOG_HEADINGS or named.count(heading) > 1:
+            raise RuntimeError(f"CHANGELOG.md [{target_ver_str}]: the notes have no place for the heading '{heading}', or it comes twice")
+        if text.strip():
+            # Normalize any non-ASCII chars defensively to keep generated notes strictly ASCII.
+            sections[heading] = text.strip().encode("ascii", errors="replace").decode("ascii")
+    return "".join(f"### {heading}\n{sections[heading]}\n\n" for heading in CHANGELOG_HEADINGS if heading in sections)
 
 
 RECORDED_TREE_RE = re.compile(r"\[tree=([0-9a-f]{40})\]")
@@ -369,15 +360,24 @@ def run_self_test() -> int:
         "### Added\n- Windows Debug static libraries (/MDd and /MTd).\n"
     )
     cl_tag23 = "## [0.7.1] - 2026-12-23\n\n### Changed behaviour\n- Example change.\n"
-    cb = extract_changed_behaviour(cl_tag22, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
-    assert "Example change." in cb, cb
-    added = extract_section(cl_tag22, "0.7.1", "Added")
-    assert "Windows Debug static libraries" in added, added
-    assert extract_section(cl_tag23, "0.7.1", "Added") == "", "Expected empty Added when section missing"
-    slower = extract_section(cl_tag23 + "\n### Slower than before\n- Example cost.\n\n### Fixed\n- Other.\n", "0.7.1", "Slower than before")
-    assert slower == "- Example cost.", f"Unexpected cost section: {slower!r}"
+    dated = {"enforce_date": True, "tag_date_utc": "2026-12-22"}
+    blocks = extract_changelog(cl_tag22, "0.7.1", **dated)
+    assert blocks == (
+        "### Added\n- Windows Debug static libraries (/MDd and /MTd).\n\n### Changed behaviour\n- Example change.\n\n"
+    ), blocks
+    more = "\n### Changed\n- Version.\n\n### Fixed\n- Repair.\n\n### Slower than before\n- Example cost.\n\n## [0.7.0] - 2026-12-20\n\n### Added\n- Old.\n"
+    every = extract_changelog(cl_tag22 + more, "0.7.1", **dated)
+    assert re.findall(r"^### (.+)$", every, re.MULTILINE) == ["Added", "Changed behaviour", "Slower than before", "Fixed", "Changed"], every
+    assert "Repair." in every and "Old." not in every, every
+    assert "No CLI flags" in extract_changelog("## [0.7.1] - 2026-12-22\n\n### Fixed\n- Repair.\n", "0.7.1", **dated)
+    for wrong in ("\n### Improved\n- Lost.\n", "\n### Added\n- Again.\n"):
+        try:
+            extract_changelog(cl_tag22 + wrong, "0.7.1", **dated)
+            raise AssertionError(f"Expected an error for a section that the notes would lose: {wrong!r}")
+        except RuntimeError as exc:
+            assert "no place for the heading" in str(exc), exc
     try:
-        extract_changed_behaviour(cl_tag23, "0.7.1", enforce_date=True, tag_date_utc="2026-12-22")
+        extract_changelog(cl_tag23, "0.7.1", **dated)
         raise AssertionError("Expected mismatch when CHANGELOG date is next day 2026-12-23 vs tag 2026-12-22")
     except RuntimeError as exc:
         assert "2026-12-23" in str(exc) and "2026-12-22" in str(exc), exc
@@ -676,16 +676,11 @@ def main() -> int:
     plugin_rel_url = plugin_runs[".github/workflows/release.yml"]["html_url"] if ".github/workflows/release.yml" in plugin_runs else ""
 
     changelog_txt = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    changed_beh = extract_changed_behaviour(
+    changelog_blocks = extract_changelog(
         changelog_txt,
         target_ver_str,
         enforce_date=args.enforce_publish_date,
         tag_date_utc=tag_date_utc,
-    )
-    optional_blocks = "".join(
-        f"### {heading}\n{text}\n\n"
-        for heading in ("Slower than before", "Added")
-        if (text := extract_section(changelog_txt, target_ver_str, heading))
     )
 
     cov_commit_desc = format_ci_commit_desc(sha, ci_sha, ci_event, short=True)
@@ -761,9 +756,7 @@ def main() -> int:
     notes = (
         f"## PeripheralLink `{tag}` (Pre-1.0 Engineering Preview)\n\n"
         "Vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, public C/C++ headers, CMake config package, and device profiles/schemas.\n\n"
-        "### Changed behaviour\n"
-        f"{changed_beh}\n\n"
-        + optional_blocks
+        + changelog_blocks
         + "### Verified Release Gate & Sibling Pins\n"
         f"- **CI Run ({ci_commit_desc}):** {ci_url}\n"
         "### Pinned Sibling Repositories (`siblings.lock`)\n"
