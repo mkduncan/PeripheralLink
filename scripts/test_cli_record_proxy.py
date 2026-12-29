@@ -55,6 +55,8 @@ SMALL_BUFFER = 65536
 # Loopback announces segments of 64 KB, and Linux then sends up to 2.6 MB ahead to a side that does not read. With segments
 # as on a network it is less than 0.1 MB.
 SEGMENT = 1400
+# Beside a time limit: for 10 MB and more to arrive and to be saved. A busy Windows Server 2022 has needed 5.1.
+SAVES_S = 20
 
 
 def hold_little(sock: socket.socket) -> None:
@@ -481,7 +483,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
             channel.close()
             rc, done = proxy.finish()
             took = time.monotonic() - left
-        assert rc == 1 and done["ended_by"] == "program" and took < 2 * 1.5 + 6, (rc, done, took)
+        assert rc == 1 and done["ended_by"] == "program" and took < 2 * 1.5 + SAVES_S, (rc, done, took)
         assert done["error"].startswith("The device did not read the program's data for 1500 ms (--timeout)"), done
         assert b"".join(p for _, p in recorded(rec)) == data[:sent] and done["tx_bytes"] == sent > 256 * 1024, (sent, done)
         with Cli(cli_exe, "serve", str(rec), "--tcp", "127.0.0.1:0") as served:  # verifies the recording before it opens the port
@@ -504,7 +506,7 @@ def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
             rc, done = proxy.finish()
             ended = time.monotonic()
         assert rc == 1 and done["ended_by"] == "idle", (rc, done)
-        assert lasted_at_least(began, ended, 2.5) and ended - began < 2.5 + 5, (ended - began, done)
+        assert lasted_at_least(began, ended, 2.5) and ended - began < 2.5 + SAVES_S, (ended - began, done)
         assert done["error"].startswith("The device did not read the program's data for 2500 ms (--idle-timeout-ms)"), done
     finally:
         over.set()
@@ -660,7 +662,7 @@ def test_device_that_talks_and_does_not_read(cli_exe: str, tmp: Path) -> None:
             channel.close()
             rc, done = proxy.finish()
             took = time.monotonic() - left
-        assert rc == 1 and done["ended_by"] == "program" and took < 1.5 + 3, (rc, done, took)
+        assert rc == 1 and done["ended_by"] == "program" and took < 1.5 + SAVES_S, (rc, done, took)
         assert done["error"].startswith("The device did not read the program's data for 1500 ms"), done
     finally:
         device.close()

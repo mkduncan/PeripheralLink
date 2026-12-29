@@ -261,6 +261,17 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #91 quick checks (`65613e3`)** | `feat/0.13.0-growing-fields` | `hygiene`, Linux (`20/20`), and Windows x64 OK | Win/Linux | 2026-12-29 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/52450691998 |
 | **PR #89 CI (`ee7f507`)** | `docs/0.12.0-records` | `hygiene` OK; documents only, 11 jobs skipped | `ubuntu-24.04` | 2026-12-28 | 1/0/11 | Documents | https://github.com/mkduncan/PeripheralLink/actions/runs/52298016158 |
 | **`main` Push (`46ddb87`)** | `main` (PR #89) | `hygiene` OK; documents only, 11 jobs skipped | `ubuntu-24.04` | 2026-12-28 | 1/0/11 | Documents | https://github.com/mkduncan/PeripheralLink/actions/runs/52298726710 |
+| **PR #90 Full (`b6fe10f`)** | `fix/0.13.0-no-lost-recordings` | All jobs OK | Win/Linux/macOS | 2026-12-29 | 18/0/0 | Merge of PR #90 | https://github.com/mkduncan/PeripheralLink/actions/runs/52451270950 |
+| **PR #91 quick checks (`56e8fa4`)** | `feat/0.13.0-growing-fields` | `hygiene`, Linux, and Windows x64 OK | Win/Linux | 2026-12-29 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/52453719282 |
+| **PR #91 Full (`56e8fa4`) - FAIL** | `feat/0.13.0-growing-fields` | The README's new example had nothing to learn, 4 jobs; 1 lost GitHub, 1 cancelled | Win/Linux/macOS | 2026-12-29 | 12/6/0 | Example repaired in `2eccc12` | https://github.com/mkduncan/PeripheralLink/actions/runs/52456414654 |
+| **PR #91 Full (`2eccc12`)** | `feat/0.13.0-growing-fields` | 20 of 20 suites, 85.57% of lines | Win/Linux/macOS | 2026-12-29 | 18/0/0 (Att 2) | Merge of PR #91 | https://github.com/mkduncan/PeripheralLink/actions/runs/52458770639 |
+| **`main` Push (`058512d`)** | `main` (PR #91) | `hygiene` OK; same files as the full run | `ubuntu-24.04` | 2026-12-29 | 1/0/11 | Merge | https://github.com/mkduncan/PeripheralLink/actions/runs/52464711040 |
+| **Fuzz 4x10m (`058512d`)** | `main` (`fuzz.yml`) | No crash: 23,700,974 `ble_prov_http_tftp`, 2,648,246 `recording_rules`, 22,303,523 `json_profile`, 67,734,524 `snmp` | `ubuntu-24.04` | 2026-12-29 | 4/0/0 | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52464731965 |
+| **Dry Run (`058512d`)** | `main` (`release.yml`) | All packages built and checked; Windows archives 19,138,625 and 1,901,052 bytes | Win/Linux/macOS | 2026-12-29 | 14/0/0 | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52464720982 |
+| **10m Repeat (`058512d`) - FAIL** | `main` (`repeat-tests.yml`) | `record_proxy`: 5.1 s to save on `windows-2022`, 5 allowed. Python: 1 of 89 rounds missed Ctrl+C | Win/Linux | 2026-12-29 | 12/2/0 | Tests repaired in this row's PR | https://github.com/mkduncan/PeripheralLink/actions/runs/52467181213 |
+| **10m Repeat, macOS (`058512d`)** | `main` (`repeat-tests.yml`) | Every script passed 4 rounds | `macos-15` | 2026-12-29 | 2/0/0 | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52467184572 |
+| **Ctrl+C before a sleep (`dcc1303`, never merged)** | `proof/ctrl-c-before-a-sleep` | A plain Python program noticed all 40,000 | `ubuntu-24.04`, `-arm` | 2026-12-29 | 2/0/0 | Does not show the fault | https://github.com/mkduncan/PeripheralLink/actions/runs/52468930338 |
+| **Ctrl+C in a test (never merged)** | `proof/ctrl-c-before-a-sleep` | 3 of 43,668 rounds did not end; each stood in the test's sleep, the signal delivered | `ubuntu-24.04`, `-arm` | 2026-12-29 | 6/0/0 | Cause of the failure above | https://github.com/mkduncan/PeripheralLink/actions/runs/52469818655 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -358,6 +369,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `repeat/run-52201887960` | not merged | none (temporary repeat trigger) | Soaks `52205086935`, `52213515343`, and clean 14/14 proof `52220747585` against `52201887960` packages; deleted |
 | `work/sdk-check-push-and-repeat` | `b198d0e` | PR #87 (merged `33326d8`) | Merged & deleted; full `52230474509` (`17/17`), 45m soak `52220747585` (`14/14`) |
 | `work/sdk-0.12.0-recordings` | `99f0f00` | PR #88 (merged `1b658a9`) | Merged & deleted; full `52252985567` Att 2 (`18/18`), `fuzz.yml` `52262664569` (`4/4`), dry run `52262668050` Att 2 (`14/14`), 10m soak `52271064701` Att 5 (`14/14`), tagged `v0.12.0` (`52286273999`, `14/14`), live verify `52291068632` Att 3 (`14/14`) |
+| `docs/0.12.0-records` | `ee7f507` | PR #89 (merged `46ddb87`) | Merged & deleted; documents only |
+| `proof/settle-80ms` | not merged | none | Counter-test of the 80 ms wait of 0.12.0, `52425444521`; deleted |
+| `fix/0.13.0-no-lost-recordings` | `b6fe10f` | PR #90 (merged `1b740cb`) | Merged & deleted; full `52451270950` (`18/18`) |
+| `feat/0.13.0-growing-fields` | `2eccc12` | PR #91 (merged `058512d`) | Merged & deleted; full `52458770639` Att 2 (`18/18`) |
 
 ### Verified Release Asset Digests (`v0.12.0`)
 
