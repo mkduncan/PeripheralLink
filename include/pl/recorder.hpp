@@ -154,8 +154,6 @@ VoidResult validate_request_copies(size_t request_len,
 [[nodiscard]] std::vector<uint8_t> with_recorded_fields(std::span<const uint8_t> expected,
                                                         std::span<const FieldRule> rules,
                                                         std::span<const uint8_t> data);
-/* What the message holds where the checksum rule says, if it is right. */
-[[nodiscard]] std::vector<uint8_t> checksum_bytes(const FieldRule& rule, std::span<const uint8_t> message);
 [[nodiscard]] RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                                                         std::span<const FieldRule> rules,
                                                         std::span<const uint8_t> prefix);

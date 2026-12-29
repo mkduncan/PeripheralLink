@@ -66,7 +66,10 @@ jobs:
           set -euo pipefail
           mkdir -p fuzz-artifacts
           echo "=== Running 600s fuzz campaign: ${{ matrix.target }} ==="
-          ./build/clang-fuzz/${{ matrix.target }} -artifact_prefix=fuzz-artifacts/${{ matrix.target }}- -max_total_time=600 -print_final_stats=1
+          ./build/clang-fuzz/${{ matrix.target }} -artifact_prefix=fuzz-artifacts/${{ matrix.target }}- -max_total_time=600 -print_final_stats=1 2>&1 | tee build/fuzz.log
+          if [ "${{ matrix.target }}" = fuzz_recording_rules ]; then
+            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
+          fi
       - name: Upload Crash Artifacts on Failure
         if: failure()
         uses: actions/upload-artifact@v4

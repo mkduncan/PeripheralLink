@@ -120,7 +120,7 @@ public:
                 if (!rule) continue;
                 const View there = v.subspan(rule->offset, rule->length);
                 if (known_[i].text && !std::ranges::all_of(there, is_hex)) continue;
-                if (!std::ranges::equal(there, pl::checksum_bytes(*rule, v))) continue;
+                if (!std::ranges::equal(there, pl::encode_checksum(*rule, v))) continue;
                 it->second.insert(i);
                 evidence_[i] += known_[i].bits;
             }

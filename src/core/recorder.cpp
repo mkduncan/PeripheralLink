@@ -1126,10 +1126,6 @@ std::vector<uint8_t> with_recorded_fields(std::span<const uint8_t> expected,
     return out;
 }
 
-std::vector<uint8_t> checksum_bytes(const FieldRule& rule, std::span<const uint8_t> message) {
-    return encode_checksum(rule, message);
-}
-
 RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                                           std::span<const FieldRule> rules,
                                           std::span<const uint8_t> prefix) {

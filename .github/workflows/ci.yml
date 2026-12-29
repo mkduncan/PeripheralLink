@@ -903,8 +903,10 @@ jobs:
         if: ${{ matrix.run_fuzz == true }}
         working-directory: PeripheralLink
         run: |
+          set -o pipefail
           if [ -n "${{ matrix.fuzz_target }}" ]; then
-            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
+            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
           else
             ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
             ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
