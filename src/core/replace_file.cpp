@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -24,7 +25,6 @@
     #include <sys/acl.h>
   #else
     #include <sys/xattr.h>
-    #include <vector>
   #endif
 #endif
 
@@ -73,8 +73,17 @@ std::error_code check_writable(const fs::path& target) {
     return {};
 }
 
-std::error_code write_new_file(const fs::path& file, const fs::path* /*like*/, std::string_view content, Written& written_so_far) {
-    const HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+/* The new file has the access rights of the old one from the start, because it may stay beside it. */
+std::error_code write_new_file(const fs::path& file, const fs::path* like, std::string_view content, Written& written_so_far) {
+    std::vector<unsigned char> rights;
+    if (like) {
+        DWORD size = 0;
+        (void)GetFileSecurityW(like->c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+        rights.resize(size);
+        if (!GetFileSecurityW(like->c_str(), DACL_SECURITY_INFORMATION, rights.data(), size, &size)) return last_error();
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), rights.data(), FALSE};
+    const HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, like ? &attributes : nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return last_error();
     written_so_far = Written::Part;
     std::error_code ec;

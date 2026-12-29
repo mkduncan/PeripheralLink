@@ -26,6 +26,7 @@ Usage: test_cli_rules.py <path-to-pl-cli>
 from __future__ import annotations
 
 import errno
+import getpass
 import hashlib
 import json
 import os
@@ -671,6 +672,40 @@ def test_failed_write_keeps_the_recording(cli_exe: str, tmp: Path) -> None:
         assert_beside(rec, [], sub)
 
 
+def test_blocked_record_stays_beside(cli_exe: str, tmp: Path) -> None:
+    """A new recording that cannot take the place of an old one stays beside it, and nobody else may read it."""
+    if os.name != "nt":
+        return  # here an open file can be replaced
+    home = tmp / "blocked-record"
+    home.mkdir()
+    rec = home / "old.jsonl"
+    commands = home.parent / "blocked-record.txt"
+    commands.write_text("@ID?\n", encoding="utf-8")
+    record = ["--json", "--commands", str(commands), "record", str(rec), "sim-tcp:192.0.2.10:9100"]
+
+    def rights(path: Path) -> list[str]:
+        shown = subprocess.run(["icacls", str(path)], capture_output=True, text=True, check=True).stdout
+        return sorted(line.strip() for line in shown.replace(str(path), "").splitlines() if ":(" in line)
+
+    first = run_cli(cli_exe, record)
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    usual = rights(rec)
+    subprocess.run(["icacls", str(rec), "/inheritance:r", "/grant:r", f"{getpass.getuser()}:F"], capture_output=True, check=True)
+    before, restricted = rec.read_bytes(), rights(rec)
+    assert len(restricted) == 1 and restricted != usual, (usual, restricted)
+    with rec.open("rb"):
+        blocked = run_cli(cli_exe, record)
+    assert blocked.returncode == 1, (blocked.returncode, blocked.stdout, blocked.stderr)
+    names = names_beside(rec)
+    assert len(names) == 1 and names[0] in blocked.stdout and rec.read_bytes() == before, (names, blocked.stdout)
+    assert rights(home / names[0]) == restricted, (rights(home / names[0]), restricted)
+    assert run_cli(cli_exe, ["--json", "recording", "diff", str(rec), str(home / names[0])]).returncode == 0
+    (home / names[0]).unlink()
+    again = run_cli(cli_exe, record)
+    assert again.returncode == 0 and rights(rec) == restricted, (again.stdout, again.stderr, rights(rec))
+    assert_beside(rec, [], "record")
+
+
 def test_write_keeps_link_and_permissions(cli_exe: str, tmp: Path) -> None:
     home = tmp / "links"
     (home / "elsewhere").mkdir(parents=True)
@@ -1055,6 +1090,7 @@ def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
     test_unknown_rule_with_right_digests(cli_exe, tmp)
     test_seal_refuses_edited_bytes(cli_exe, tmp)
     test_failed_write_keeps_the_recording(cli_exe, tmp)
+    test_blocked_record_stays_beside(cli_exe, tmp)
     test_write_keeps_link_and_permissions(cli_exe, tmp)
     test_write_keeps_access_list(cli_exe, tmp)
     test_recording_diff_200_exchanges(cli_exe, tmp)

@@ -580,11 +580,12 @@ jobs:
           tar -xzf "$OLD_DIR/v0.11.0.tar.gz" -C "$OLD_DIR"
           OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
           test -x "$OLD_CLI"
+          python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
           # A file system of 256 KB, on which the test lets the disk become full while a recording is written.
           SMALL="$(mktemp -d)"
           sudo mount -t tmpfs -o "size=256k,uid=$(id -u),gid=$(id -g)" tmpfs "$SMALL"
           PL_TEST_SMALL_FILE_SYSTEM="$SMALL" \
-            python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI" | tee build/rules.log
+            python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli | tee build/rules.log
           sudo umount "$SMALL"
           grep -q FULL_FILE_SYSTEM_OK build/rules.log
           grep -q ACCESS_LISTS_OK build/rules.log
