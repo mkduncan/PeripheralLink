@@ -55,7 +55,7 @@ SMALL_BUFFER = 65536
 # Loopback announces segments of 64 KB, and Linux then sends up to 2.6 MB ahead to a side that does not read. With segments
 # as on a network it is less than 0.1 MB.
 SEGMENT = 1400
-# For the end of a recording of some 10 MB, beyond the time limit that ends it. A busy Windows Server 2022 has needed 5.1.
+# Beside a time limit: for 10 MB and more to arrive and to be saved. A busy Windows Server 2022 has needed 5.1.
 SAVES_S = 20
 
 
