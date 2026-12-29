@@ -138,7 +138,7 @@ std::error_code check_writable(const fs::path& target) {
 
 /* The new file gets the access control list of the old one, and does not keep one that its folder gave it. */
 #if defined(__APPLE__)
-std::error_code copy_access_list(const fs::path& from, int to, bool /*same_group*/) {
+std::error_code copy_access_list(const fs::path& from, int to) {
     const auto none = [] { return errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP; };
     acl_t list = ::acl_get_file(from.c_str(), ACL_TYPE_EXTENDED);
     if (!list) {
@@ -154,7 +154,7 @@ std::error_code copy_access_list(const fs::path& from, int to, bool /*same_group
     return ec;
 }
 #else
-std::error_code copy_access_list(const fs::path& from, int to, bool same_group) {
+std::error_code copy_access_list(const fs::path& from, int to) {
     constexpr const char* kName = "system.posix_acl_access";
     const auto none = [] { return errno == ENODATA || errno == ENOTSUP; };
     std::vector<char> list(65536); // no attribute is longer
@@ -163,20 +163,18 @@ std::error_code copy_access_list(const fs::path& from, int to, bool same_group) 
         if (!none()) return last_error();
         return ::fremovexattr(to, kName) == 0 || none() ? std::error_code{} : last_error();
     }
-    if (!same_group) return std::make_error_code(std::errc::operation_not_permitted); // an entry of the list is about the old group
     return ::fsetxattr(to, kName, list.data(), static_cast<size_t>(size), 0) == 0 ? std::error_code{} : last_error();
 }
 #endif
 
+/* The rights are those of the old file's owner, of its group, and of everyone else. For another owner or group they
+   would mean something else: who is in the group of a file with mode 0604 may not read it, and all others may. */
 std::error_code copy_rights(const struct stat& old, const fs::path& from, int to) {
-    mode_t mode = old.st_mode & 07777;
-    const bool same_group = ::fchown(to, old.st_uid, old.st_gid) == 0;
-    /* The rights of the old owner must not pass to another one, who could write the file only as one of its group. */
-    if (!same_group && old.st_uid != ::geteuid()) return std::make_error_code(std::errc::operation_not_permitted);
-    /* Nor may those of the old group. */
-    if (!same_group) mode &= static_cast<mode_t>(~S_IRWXG);
-    if (const std::error_code ec = copy_access_list(from, to, same_group)) return ec;
-    return ::fchmod(to, mode) == 0 ? std::error_code{} : last_error();
+    struct stat now {};
+    if (::fstat(to, &now) != 0) return last_error();
+    if ((now.st_uid != old.st_uid || now.st_gid != old.st_gid) && ::fchown(to, old.st_uid, old.st_gid) != 0) return last_error();
+    if (const std::error_code ec = copy_access_list(from, to)) return ec;
+    return ::fchmod(to, old.st_mode & 07777) == 0 ? std::error_code{} : last_error();
 }
 
 std::error_code write_new_file(const fs::path& file, const fs::path* like, std::string_view content, Written& written_so_far) {

@@ -589,7 +589,7 @@ jobs:
           sudo umount "$SMALL"
           grep -q FULL_FILE_SYSTEM_OK build/rules.log
           grep -q ACCESS_LISTS_OK build/rules.log
-          grep -q RECORDING_OF_ANOTHER_USER_OK build/rules.log
+          grep -q RECORDING_OF_ANOTHER_USER_OR_GROUP_OK build/rules.log
       - name: Setup Python 3.10, the Oldest that the Python Package Supports
         id: oldest-python
         uses: actions/setup-python@v5
