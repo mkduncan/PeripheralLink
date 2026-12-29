@@ -487,8 +487,8 @@ def record_from_a_pausing_device(cli_exe: str, tmp: Path, options: list[str], lo
                             got += more
                         began = 0.0
                         for line in lines:
-                            if began:
-                                time.sleep(0.02)
+                            while began and time.monotonic() < began + 0.02:
+                                pass  # macOS makes a sleep of 20 ms last up to 80
                             send(line)
                             now = time.monotonic()
                             pauses.append(now - began if began else 0.0)
