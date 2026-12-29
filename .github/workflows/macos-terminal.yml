@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/macos-terminal.yml
       - scripts/changes_terminal_code.py
+      - scripts/test_cli_growing.py
       - scripts/test_cli_record_proxy.py
       - scripts/test_cli_record_replay.py
       - scripts/test_cli_rules.py
@@ -91,7 +92,7 @@ jobs:
         working-directory: PeripheralLink
         run: >
           ctest --test-dir build/macos-arm64-modern --output-on-failure --no-tests=error
-          -R '^cli_(record_proxy|record_replay|recording_rules|serve_recording|send)$'
+          -R '^cli_(growing_fields|record_proxy|record_replay|recording_rules|serve_recording|send)$'
       - name: Serial Port & Real Replay over a Terminal
         working-directory: PeripheralLink
         run: |

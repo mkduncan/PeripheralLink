@@ -589,9 +589,17 @@ void print_usage() {
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
               << "                               what such a program sends before that has CR LF in place of LF\n"
-              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under format 2 rules)\n"
-              << "  recording allow <file> ...   Add a fixed-length field rule (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
+              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under its rules)\n"
+              << "  recording allow <file> ...   Let a field of a message change (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
               << "        [--exchange <n>] [--entry <seq>] [--direction tx|rx|both] [--from-request <off>] [--fill-time <fmt>]\n"
+              << "        [--max-length <n>]     Let its length change too, from [--min-length <n>] (1) to <n> bytes. It ends at the byte that\n"
+              << "                               follows it in the recording. digits and hex then need no --length\n"
+              << "        [--count-from <n>]     serve puts a number into this field of a reply, <n> at first and one more for each request\n"
+              << "  recording allow --learn <a> <b> [...]  Find the rules in two or more recordings of the same conversation, and print them;\n"
+              << "                               [--output <file>] writes the first recording with them. If something differs that fits no\n"
+              << "                               rule, it is named, and the exit code is 3\n"
+              << "  recording show <file>        Print each message with its rules\n"
+              << "  recording forbid <file> ...  Take back the rule at --offset <n> of --exchange <n> --direction tx|rx, or of --entry <seq>\n"
               << "  recording seal <file>        Validate hand-edited rules, set format_version, and recompute the SHA-256 footer. If recorded\n"
               << "                               bytes were changed too, it ends with exit code 3, unless [--accept-edited-bytes].\n"
               << "                               allow and seal put a new file in the place of the old one: if that fails, the old one\n"
@@ -3106,7 +3114,7 @@ int main(int argc, char** argv) {
 
         if (sub == "allow") {
             if (opt.positional.size() != 3) {
-                return reject_usage("Usage: pl-cli recording allow <file> (--offset <n> --length <n> | --after <text> --length <n> | --match <text>) --kind <any|digits|hex|values|checksum> ...");
+                return reject_usage("Usage: pl-cli recording allow <file> (--offset <n> --length <n> | --after <text> --length <n> | --match <text>) --kind <any|digits|hex|values|checksum> [--max-length <n>] ..., or allow --learn <a.jsonl> <b.jsonl>");
             }
             const std::string& path = opt.positional[2];
             auto loaded = pl::TrafficRecorder::import_verified_jsonl(path);

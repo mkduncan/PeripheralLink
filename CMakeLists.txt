@@ -307,6 +307,9 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_recording_rules
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_rules.py"
                              "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_growing_fields
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_growing.py"
+                             "$<TARGET_FILE:pl-cli>")
         endif()
     endif()
 endif()

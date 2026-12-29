@@ -4,7 +4,16 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`pl-cli recording allow --learn <a> <b> [...]` finds the rules by itself (`src/cli/learn_rules.cpp`, `scripts/test_cli_growing.py`):** record the same conversation two or more times, and it marks the numbers, clocks, dates, hexadecimal fields, checksums, and repeated parts of the request that differ. It prints each rule with two of the values, and writes nothing without `--output <file>`. What fits no rule, such as a new firmware version, is named, and the exit code is `3`.
+- **Fields that grow (`src/core/recorder.cpp`, `src/cli/main.cpp`):** `recording allow --max-length <n>` lets a field be longer or shorter than in the recording, so a counter that goes from `JOBS=9` to `JOBS=10` no longer makes a recording useless. The field ends at the byte that follows it in the recording; checksums and copied parts of the request move with it. `serve`, `replay`, `recording diff`, and the Python package know such fields over TCP, UDP, and a terminal.
+- **A counter that counts (`src/cli/main.cpp`):** with `recording allow --count-from <n>`, `serve` puts a number into a reply that rises by one with every request, over all clients. When it no longer fits the field, it starts again at zero.
+- **`pl-cli recording show` and `recording forbid` (`src/cli/main.cpp`):** print the messages of a recording with their rules, and take a rule back. Without its last rule, the file is again what it was.
+- **`recording diff` compares recordings of any length exchange by exchange (`src/cli/exchanges.cpp`):** when more than about 200 exchanges lay between the first and the last difference, it compared by position, so one added exchange made all later ones differ. It still does with more than 1,000 changes, and says so.
+
 ### Changed behaviour
+- **A recording with a field that grows or a counter has format 3 (`include/pl/recorder.hpp`, `src/core/recorder.cpp`),** and 0.12.0 refuses it. All other recordings keep their format.
+- **C++ API (`include/pl/recorder.hpp`):** `validate_entry_rules` takes the payload in place of its length, and `synthesize_reply` takes a `LiveRequest` in place of the live request. If your program calls one of the two, change the call. The C API is unchanged.
 - **`pl-cli recording seal` no longer signs changed bytes without a word (`src/core/recorder.cpp`, `src/cli/main.cpp`):** if recorded bytes were changed, added, or removed since the recording was made, and not only its rules, it leaves the file as it is, says so, and exits with `3`. `--accept-edited-bytes` seals the file all the same. In the C++ API, `seal_verified_jsonl_text` fails with `ErrorCode::Security` unless its new second argument is `true`.
 
 ### Fixed

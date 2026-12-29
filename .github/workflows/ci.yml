@@ -567,20 +567,23 @@ jobs:
           python3 scripts/test_cli_fault.py build/linux-x64-modern/pl-cli .
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
           python3 scripts/test_cli_record_replay.py build/linux-x64-modern/pl-cli
-      - name: Verify Published v0.11.0 Refuses Format 2 Recordings
+      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings
         working-directory: PeripheralLink
         run: |
           set -euo pipefail
-          OLD_DIR="$PWD/build/old-v0.11.0"
-          rm -rf "$OLD_DIR"
-          mkdir -p "$OLD_DIR"
-          timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
-            "https://github.com/mkduncan/PeripheralLink/releases/download/v0.11.0/peripherallink-v0.11.0-linux-x64.tar.gz" \
-            -o "$OLD_DIR/v0.11.0.tar.gz"
-          tar -xzf "$OLD_DIR/v0.11.0.tar.gz" -C "$OLD_DIR"
-          OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
-          test -x "$OLD_CLI"
-          python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          for test in v0.11.0:rules v0.12.0:growing; do
+            OLD="${test%%:*}"
+            OLD_DIR="$PWD/build/old-$OLD"
+            rm -rf "$OLD_DIR"
+            mkdir -p "$OLD_DIR"
+            timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
+              "https://github.com/mkduncan/PeripheralLink/releases/download/$OLD/peripherallink-$OLD-linux-x64.tar.gz" \
+              -o "$OLD_DIR/$OLD.tar.gz"
+            tar -xzf "$OLD_DIR/$OLD.tar.gz" -C "$OLD_DIR"
+            OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
+            test -x "$OLD_CLI"
+            python3 "scripts/test_cli_${test##*:}.py" build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          done
           # A file system of 256 KB, on which the test lets the disk become full while a recording is written.
           SMALL="$(mktemp -d)"
           sudo mount -t tmpfs -o "size=256k,uid=$(id -u),gid=$(id -g)" tmpfs "$SMALL"
