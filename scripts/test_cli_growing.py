@@ -185,7 +185,8 @@ def test_serve(cli_exe: str, tmp: Path, transport: str) -> None:
             started = time.monotonic()
             requests = b"7" * 65536 + b";" + b"6" * 65536 + b";"
             if transport == "pty":
-                while requests:
+                while requests:  # the terminal takes no more until the program has read some of it
+                    assert select.select([], [client.fd], [], WAIT_S)[1], (transport, len(requests), client.ended)
                     requests = requests[os.write(client.fd, requests[:1024]):]
             else:
                 client.sock.settimeout(WAIT_S)
