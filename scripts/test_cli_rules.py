@@ -821,6 +821,8 @@ def test_write_refuses_a_recording_of_another_user_or_group(cli_exe: str, tmp: P
         rec.chmod(mode)
         mine = rec.stat()
         subprocess.run(["sudo", "-n", *change, str(rec)], check=True)
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/chmod", "+a", "user:nobody allow read,file_inherit", str(home)], check=True)
 
         def state() -> tuple:
             now = rec.stat()
@@ -836,6 +838,10 @@ def test_write_refuses_a_recording_of_another_user_or_group(cli_exe: str, tmp: P
         names = names_beside(rec)
         assert recorded.returncode == 1 and state() == before, (what, recorded.returncode, recorded.stdout, state()[1:])
         assert len(names) == 1 and names[0] in recorded.stdout, (what, names, recorded.stdout)
+        # The new recording is for its owner alone, also where the folder lets another user read new files.
+        kept = subprocess.run(["ls", "-le" if sys.platform == "darwin" else "-l", str(home / names[0])],
+                              capture_output=True, text=True, check=True).stdout.splitlines()
+        assert len(kept) == 1 and kept[0].startswith("-rw-------"), (what, kept)
     print("RECORDING_OF_ANOTHER_USER_OR_GROUP_OK")
 
 

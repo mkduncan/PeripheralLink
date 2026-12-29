@@ -1075,7 +1075,8 @@ jobs:
           set -euo pipefail
           cmake --preset macos-arm64-modern -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
           cmake --build build/macos-arm64-modern --parallel 4
-          ctest --test-dir build/macos-arm64-modern --output-on-failure
+          # With sudo the rules test also makes a recording of another user, beside which a new one must stay private.
+          PL_TEST_SUDO=1 ctest --test-dir build/macos-arm64-modern --output-on-failure
           ./build/macos-arm64-modern/test_native_udp
           /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/macos-arm64-modern/pl-cli .
           /tmp/pl-venv/bin/python scripts/test_cli_fault.py build/macos-arm64-modern/pl-cli .

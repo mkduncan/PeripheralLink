@@ -177,10 +177,33 @@ std::error_code copy_rights(const struct stat& old, const fs::path& from, int to
     return ::fchmod(to, old.st_mode & 07777) == 0 ? std::error_code{} : last_error();
 }
 
+/* A file for its owner alone. Who opens it once can read all that is written later, so even for a moment it must not
+   have the access control list that its folder would give it. On Linux the mode takes away what such a list allows. */
+int create_private_file(const fs::path& file) {
+    constexpr int kFlags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+    constexpr mode_t kOwnerOnly = 0600;
+#if defined(__APPLE__)
+    const acl_t none = ::acl_init(1);
+    const filesec_t rights = ::filesec_init();
+    acl_flagset_t flags = nullptr;
+    int fd = -1;
+    if (none && rights && ::acl_get_flagset_np(none, &flags) == 0 && ::acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0 &&
+        ::filesec_set_property(rights, FILESEC_MODE, &kOwnerOnly) == 0 && ::filesec_set_property(rights, FILESEC_ACL, &none) == 0) {
+        fd = ::openx_np(file.c_str(), kFlags, rights);
+    }
+    const int why = errno;
+    if (rights) ::filesec_free(rights);
+    if (none) ::acl_free(none);
+    errno = why;
+    if (fd >= 0 || (why != ENOTSUP && why != EOPNOTSUPP)) return fd; // otherwise there are no such lists here
+#endif
+    return ::open(file.c_str(), kFlags, kOwnerOnly);
+}
+
 std::error_code write_new_file(const fs::path& file, const fs::path* like, std::string_view content, Written& written_so_far) {
     struct stat old {};
     if (like && ::stat(like->c_str(), &old) != 0) return last_error();
-    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, like ? 0600 : 0666);
+    const int fd = like ? create_private_file(file) : ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (fd < 0) return last_error();
     written_so_far = Written::Part;
     std::error_code ec;
