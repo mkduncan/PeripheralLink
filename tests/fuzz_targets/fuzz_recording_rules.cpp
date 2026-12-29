@@ -91,6 +91,12 @@ void check_made_up_message(Choices choose) {
         const auto part = pl::check_prefix_with_rules(recorded, rules, std::span(live).first(k));
         must(part.ok && part.incomplete && part.length == k && part.missing > 0 && k + part.missing <= live.size());
         must(!pl::compare_with_rules(recorded, rules, std::span(live).first(k)).ok);
+        // What an open field takes changes nothing else, so nothing else has to be compared again.
+        if (part.open_field && part.open_room > 0 &&
+            pl::field_takes(*part.open_field, live[k], recorded[part.open_field->offset + part.open_field->length])) {
+            const auto next = pl::check_prefix_with_rules(recorded, rules, std::span(live).first(k + 1));
+            must(next.ok && next.missing == part.missing && next.open_field == part.open_field && next.open_room + 1 == part.open_room);
+        }
     }
     auto more = live;
     more.push_back(choose.one_of("0a;"));

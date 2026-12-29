@@ -115,7 +115,12 @@ struct RuleCompareResult {
     size_t allowed_differences{0};
     std::optional<FieldRule> failed_rule;
     std::vector<uint8_t> expected_checksum;
+    std::optional<FieldRule> open_field; // which grows, is long enough, and in which the live message ends
+    size_t open_room{0};                 // bytes that it still takes
 };
+
+/* Whether a field that grows takes the byte. What it does not take ends it. */
+[[nodiscard]] bool field_takes(const FieldRule& rule, uint8_t byte, uint8_t delimiter) noexcept;
 
 [[nodiscard]] size_t time_format_length(TimeFormat fmt) noexcept;
 [[nodiscard]] std::string format_utc_time(TimeFormat fmt, int64_t unix_seconds);

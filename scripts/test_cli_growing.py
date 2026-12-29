@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from test_cli_rules import crc16_ccitt_false, make_scale_rep, make_scale_req, run_cli, verify_old_cli_refuses
@@ -126,7 +127,8 @@ def test_replay(cli_exe: str, tmp: Path, transport: str) -> None:
     record_growing(cli_exe, rec, transport, 2)
     for first, second in ((9, 10), (123, 1234), (1, 9999)):
         code, said = replay_against(cli_exe, rec, transport, [make_rep(1, first), make_rep(2, second)])
-        assert code == 0 and said["ok"] is True and said["byte_exact"] is False, (transport, first, second, said)
+        assert code == 0 and said["ok"] is True, (transport, first, second, said)
+        assert said["byte_exact"] is ((first, second) == (9, 10)), (transport, first, second, said)  # as recorded
 
     wrong_crc = bytearray(make_rep(2, 1234))
     wrong_crc[-3] = ord("0") if wrong_crc[-3] != ord("0") else ord("1")
@@ -170,6 +172,29 @@ def test_serve(cli_exe: str, tmp: Path, transport: str) -> None:
             assert got == expected, (transport, got, expected, client.ended)
 
         code, said = run_with_faults(cli_exe, two, transport, [], both_at_once, timeout_ms=20000)
+        assert code == 0 and said["ok"] is True, (transport, code, said)
+
+        # A field may be long. Its bytes come one at a time, because the next request may follow its end at once.
+        long_field = tmp / f"grow-serve-long-{transport}.jsonl"
+        write_verified_pairs_recording(long_field, [(b"9;", b"FIRST\n"), (b"8;", b"SECOND\n")], target_uri="tcp:127.0.0.1:9100")
+        for exchange in ("1", "2"):
+            ok_json(cli_exe, "recording", "allow", str(long_field), "--exchange", exchange, "--direction", "tx",
+                    "--offset", "0", "--length", "1", "--kind", "digits", "--max-length", "65536")
+
+        def long_numbers(client: FaultClient) -> None:
+            started = time.monotonic()
+            requests = b"7" * 65536 + b";" + b"6" * 65536 + b";"
+            if transport == "pty":
+                while requests:
+                    requests = requests[os.write(client.fd, requests[:1024]):]
+            else:
+                client.sock.settimeout(WAIT_S)
+                client.sock.sendall(requests)
+            got = b"".join(client.ask(b"", 13, wait_s=WAIT_S))
+            assert got == b"FIRST\nSECOND\n", (transport, got, client.ended)
+            print(f"LONG_FIELD_OK transport={transport} bytes=131074 seconds={time.monotonic() - started:.2f}")
+
+        code, said = run_with_faults(cli_exe, long_field, transport, [], long_numbers, timeout_ms=20000)
         assert code == 0 and said["ok"] is True, (transport, code, said)
 
     # The digest comes after the number, and the fault after the digest.

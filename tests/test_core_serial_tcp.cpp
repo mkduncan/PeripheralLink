@@ -422,6 +422,8 @@ static void test_growing_fields() {
         for (size_t k = 1; k <= live.size(); ++k) {
             const auto part = pl::check_prefix_with_rules(recorded, rules, std::span(live).first(k));
             CHECK(part.ok && part.incomplete == (k < live.size()) && k + part.missing <= live.size() && part.missing + 1 >= missing);
+            const bool in_field = k > 5 && k <= live.size() - 9;
+            CHECK(part.open_field.has_value() == in_field && part.open_room == (in_field ? 9 - k : 0));
             missing = part.missing;
         }
         // What follows does not belong to the message.

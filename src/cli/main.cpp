@@ -4229,6 +4229,8 @@ int main(int argc, char** argv) {
                 received.reserve(expected.size());
 
                 size_t missing = pl::match_with_rules(expected, req_rules, {}).missing;
+                std::optional<pl::FieldRule> open_field;
+                size_t open_room = 0;
                 while (missing > 0) {
                     const int wait_ms = remaining_ms();
                     if (!client_here && stop_requested()) return kNoClient;
@@ -4278,6 +4280,15 @@ int main(int argc, char** argv) {
                         return 3;
                     }
                     received.insert(received.end(), buf, buf + n);
+                    // Of a field that grows only a few bytes are read at once, or a part of the next request would be
+                    // among them. To compare the whole request each time would take seconds in a long field.
+                    if (open_field && open_room >= static_cast<size_t>(n) && std::all_of(buf, buf + n, [&](uint8_t b) {
+                            return pl::field_takes(*open_field, b, expected[open_field->offset + open_field->length]);
+                        })) {
+                        open_room -= static_cast<size_t>(n);
+                        renew_deadline();
+                        continue;
+                    }
                     const auto cmp = pl::check_prefix_with_rules(expected, req_rules, received);
                     if (!cmp.ok) {
                         read_rest(received);
@@ -4295,6 +4306,8 @@ int main(int argc, char** argv) {
                         return emit_mismatch(err, msg);
                     }
                     missing = cmp.missing;
+                    open_field = cmp.open_field;
+                    open_room = cmp.open_room;
                     renew_deadline();
                 }
                 tx_bytes += received.size();

@@ -798,13 +798,6 @@ Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j) {
 
 namespace {
 
-/* What does not belong to a field that grows ends it. */
-bool field_takes(const FieldRule& r, uint8_t b, uint8_t delimiter) {
-    if (r.kind == RuleKind::Digits) return is_ascii_digit(b);
-    if (r.kind == RuleKind::Hex) return is_ascii_hex(b, r.hex_case);
-    return b != delimiter;
-}
-
 VoidResult validate_growing_field(std::span<const uint8_t> payload, const FieldRule& r) {
     const auto refuse = [](std::string why) {
         return std::unexpected(Error::make(ErrorCode::Protocol, std::move(why), "recorder", "validate_rules"));
@@ -930,6 +923,10 @@ RuleCompareResult match(std::span<const uint8_t> expected, std::span<const Field
             if (n == rest.size()) {
                 open = &r;
                 res.missing = std::max(r.min_length, n) - n;
+                if (res.missing == 0) {
+                    res.open_field = r;
+                    res.open_room = r.max_length - n;
+                }
                 break;
             }
             moved.field_ends(rec + r.length, live);
@@ -1092,6 +1089,12 @@ VoidResult validate_request_copies(size_t request_len,
 uint32_t format_version_for(std::span<const FieldRule> rules) noexcept {
     if (rules.empty()) return 1u;
     return std::ranges::any_of(rules, [](const FieldRule& r) { return r.grows() || r.fill == FillKind::Counter; }) ? 3u : 2u;
+}
+
+bool field_takes(const FieldRule& rule, uint8_t byte, uint8_t delimiter) noexcept {
+    if (rule.kind == RuleKind::Digits) return is_ascii_digit(byte);
+    if (rule.kind == RuleKind::Hex) return is_ascii_hex(byte, rule.hex_case);
+    return byte != delimiter;
 }
 
 RuleCompareResult match_with_rules(std::span<const uint8_t> expected,
