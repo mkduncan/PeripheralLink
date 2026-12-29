@@ -2,13 +2,14 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-29
 
 ### Added
 - **`pl-cli recording allow --learn <a> <b> [...]` finds the rules by itself (`src/cli/learn_rules.cpp`, `scripts/test_cli_growing.py`):** record the same conversation two or more times, and it marks the numbers, clocks, dates, hexadecimal fields, checksums, and repeated parts of the request that differ. It prints each rule with two of the values, and writes nothing without `--output <file>`. What fits no rule, such as a new firmware version, is named, and the exit code is `3`.
 - **Fields that grow (`src/core/recorder.cpp`, `src/cli/main.cpp`):** `recording allow --max-length <n>` lets a field be longer or shorter than in the recording, so a counter that goes from `JOBS=9` to `JOBS=10` no longer makes a recording useless. The field ends at the byte that follows it in the recording; checksums and copied parts of the request move with it. `serve`, `replay`, `recording diff`, and the Python package know such fields over TCP, UDP, and a terminal.
 - **A counter that counts (`src/cli/main.cpp`):** with `recording allow --count-from <n>`, `serve` puts a number into a reply that rises by one with every request, over all clients. When it no longer fits the field, it starts again at zero.
 - **`pl-cli recording show` and `recording forbid` (`src/cli/main.cpp`):** print the messages of a recording with their rules, and take a rule back. Without its last rule, the file is again what it was.
+- **C++ API (`include/pl/recorder.hpp`):** `RuleCompareResult` names the field in which a message ends that can still take more bytes (`open_field`), and how many (`open_room`), and `field_takes` tells whether a field takes a byte.
 - **`recording diff` compares recordings of any length exchange by exchange (`src/cli/exchanges.cpp`):** when more than about 200 exchanges lay between the first and the last difference, it compared by position, so one added exchange made all later ones differ. It still does with more than 1,000 changes, and says so.
 
 ### Changed behaviour
@@ -19,6 +20,13 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Fixed
 - **A full disk no longer destroys a recording (`src/core/replace_file.cpp`, `src/core/recorder.cpp`, `scripts/test_cli_rules.py`):** `pl-cli recording allow` and `seal` wrote over the only copy, so a write that failed half-way left a part of it. They now write a new file beside the old one and then exchange the two; if that fails, the old one keeps every byte and the exit code is `1`. `pl-cli record` does the same when it writes over an older recording, and if the new one cannot take the place of the old one, it stays beside it and the message names it. Another hard link to the same file keeps the old content. A recording of another user, or of a group that you are not in, is not replaced, because the new file could not belong to them.
 - **The release notes hold every section of this file (`scripts/generate_release_notes.py`):** those of 0.12.0 left out "Fixed" and "Changed". A heading that the script does not know is now an error.
+
+### Known not to work
+- **`--learn` marks only what differs between the recordings that it gets (`src/cli/learn_rules.cpp`):** a field that had the same value in all of them stays fixed. It marks a checksum of 8 bits only when enough different messages show it, and marks no words.
+- **A field that grows needs a byte after it that cannot be part of it (`src/core/recorder.cpp`):** a number directly before another digit, and a field at the very end of a message, cannot have `--max-length`. `recording allow` says so.
+
+### Changed
+- **Version bump and `v0.12.0` baselines:** version `0.12.0 -> 0.13.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.12.0`.
 
 ## [0.12.0] - 2026-12-28
 

@@ -935,7 +935,7 @@ def write_verified_entries_recording(path: Path, entries: list[tuple[str, bytes]
         "target_uri": target_uri,
         "profile_id": "custom-rules-entries",
         "sim_seed": 0,
-        "sdk_version": "0.12.0",
+        "sdk_version": "0.13.0",
     }
     lines = [json.dumps(header, separators=(",", ":"))]
     payload_hash = hashlib.sha256()
