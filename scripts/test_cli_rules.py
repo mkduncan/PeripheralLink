@@ -805,6 +805,28 @@ def test_write_keeps_access_list(cli_exe: str, tmp: Path) -> None:
     print("ACCESS_LISTS_OK")
 
 
+def test_write_refuses_a_recording_of_another_user(cli_exe: str, tmp: Path) -> None:
+    """A new file would belong to who writes it, and the old owner could lose the right to read it."""
+    if not os.environ.get("PL_TEST_SUDO"):
+        return
+    home = tmp / "another"
+    home.mkdir()
+    rec = home / "theirs.jsonl"
+    write_verified_pairs_recording(rec, [(b"PING\r\n", b"PONG 01\r\n")], target_uri="tcp:127.0.0.1:9100")
+    rec.chmod(0o660)
+    subprocess.run(["sudo", "-n", "chown", "nobody", str(rec)], check=True)
+    before, owner = rec.read_bytes(), rec.stat().st_uid
+    assert owner != os.geteuid() and os.access(rec, os.W_OK)
+    allowed = run_cli(cli_exe, ["--json", "recording", "allow", str(rec), "--after", "PONG ", "--length", "2", "--kind", "digits"])
+    assert allowed.returncode == 1 and rec.read_bytes() == before and rec.stat().st_uid == owner, (allowed.returncode, allowed.stdout)
+    assert_beside(rec, [], "another user")
+    recorded = run_cli(cli_exe, ["--json", "record", str(rec), "sim-tcp:192.0.2.10:9100"])
+    names = names_beside(rec)
+    assert recorded.returncode == 1 and rec.read_bytes() == before, (recorded.returncode, recorded.stdout)
+    assert len(names) == 1 and names[0] in recorded.stdout, (names, recorded.stdout)
+    print("RECORDING_OF_ANOTHER_USER_OK")
+
+
 def test_wrong_first_datagram(cli_exe: str, tmp: Path) -> None:
     """Over UDP a request that does not fit exchange 1 may be from anybody, so it is reported when the time limit ends."""
     rec = tmp / "wrong-first.jsonl"
@@ -1103,6 +1125,7 @@ def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
     test_blocked_record_stays_beside(cli_exe, tmp)
     test_write_keeps_link_and_permissions(cli_exe, tmp)
     test_write_keeps_access_list(cli_exe, tmp)
+    test_write_refuses_a_recording_of_another_user(cli_exe, tmp)
     test_recording_diff_200_exchanges(cli_exe, tmp)
     test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe, tmp)
     return transports

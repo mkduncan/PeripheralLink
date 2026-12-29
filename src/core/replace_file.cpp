@@ -170,8 +170,10 @@ std::error_code copy_access_list(const fs::path& from, int to, bool same_group) 
 
 std::error_code copy_rights(const struct stat& old, const fs::path& from, int to) {
     mode_t mode = old.st_mode & 07777;
-    const bool same_group = ::fchown(to, old.st_uid, old.st_gid) == 0 || ::fchown(to, static_cast<uid_t>(-1), old.st_gid) == 0;
-    /* The rights of the old group must not pass to another one. */
+    const bool same_group = ::fchown(to, old.st_uid, old.st_gid) == 0;
+    /* The rights of the old owner must not pass to another one, who could write the file only as one of its group. */
+    if (!same_group && old.st_uid != ::geteuid()) return std::make_error_code(std::errc::operation_not_permitted);
+    /* Nor may those of the old group. */
     if (!same_group) mode &= static_cast<mode_t>(~S_IRWXG);
     if (const std::error_code ec = copy_access_list(from, to, same_group)) return ec;
     return ::fchmod(to, mode) == 0 ? std::error_code{} : last_error();
