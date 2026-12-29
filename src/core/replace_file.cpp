@@ -20,6 +20,12 @@
   #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
+  #if defined(__APPLE__)
+    #include <sys/acl.h>
+  #else
+    #include <sys/xattr.h>
+    #include <vector>
+  #endif
 #endif
 
 namespace pl::detail {
@@ -28,6 +34,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr size_t kMaxWrite = size_t{1} << 30; // macOS and Windows take less than 2 GB at once
+
+enum class Written { Nothing, Part, All };
 
 Error io_error(std::string message) {
     return Error::make(ErrorCode::Io, std::move(message), "recorder", "write_verified_jsonl");
@@ -65,10 +73,10 @@ std::error_code check_writable(const fs::path& target) {
     return {};
 }
 
-std::error_code write_new_file(const fs::path& file, const fs::path* /*like*/, std::string_view content, bool& created) {
+std::error_code write_new_file(const fs::path& file, const fs::path* /*like*/, std::string_view content, Written& written_so_far) {
     const HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return last_error();
-    created = true;
+    written_so_far = Written::Part;
     std::error_code ec;
     while (!ec && !content.empty()) {
         DWORD written = 0;
@@ -77,6 +85,7 @@ std::error_code write_new_file(const fs::path& file, const fs::path* /*like*/, s
     }
     if (!ec && !FlushFileBuffers(h)) ec = last_error();
     if (!CloseHandle(h) && !ec) ec = last_error();
+    if (!ec) written_so_far = Written::All;
     return ec;
 }
 
@@ -116,29 +125,65 @@ std::error_code check_writable(const fs::path& target) {
     return ::access(target.c_str(), W_OK) == 0 ? std::error_code{} : last_error();
 }
 
-std::error_code write_new_file(const fs::path& file, const fs::path* like, std::string_view content, bool& created) {
+/* The new file gets the access control list of the old one, and does not keep one that its folder gave it. */
+#if defined(__APPLE__)
+std::error_code copy_access_list(const fs::path& from, int to, bool /*same_group*/) {
+    const auto none = [] { return errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP; };
+    acl_t list = ::acl_get_file(from.c_str(), ACL_TYPE_EXTENDED);
+    if (!list) {
+        if (!none()) return last_error();
+        const acl_t given = ::acl_get_fd(to);
+        if (!given) return none() ? std::error_code{} : last_error();
+        ::acl_free(given);
+        list = ::acl_init(1);
+        if (!list) return last_error();
+    }
+    const std::error_code ec = ::acl_set_fd(to, list) == 0 ? std::error_code{} : last_error();
+    ::acl_free(list);
+    return ec;
+}
+#else
+std::error_code copy_access_list(const fs::path& from, int to, bool same_group) {
+    constexpr const char* kName = "system.posix_acl_access";
+    const auto none = [] { return errno == ENODATA || errno == ENOTSUP; };
+    std::vector<char> list(65536); // no attribute is longer
+    const ssize_t size = ::getxattr(from.c_str(), kName, list.data(), list.size());
+    if (size < 0) {
+        if (!none()) return last_error();
+        return ::fremovexattr(to, kName) == 0 || none() ? std::error_code{} : last_error();
+    }
+    if (!same_group) return std::make_error_code(std::errc::operation_not_permitted); // an entry of the list is about the old group
+    return ::fsetxattr(to, kName, list.data(), static_cast<size_t>(size), 0) == 0 ? std::error_code{} : last_error();
+}
+#endif
+
+std::error_code copy_rights(const struct stat& old, const fs::path& from, int to) {
+    mode_t mode = old.st_mode & 07777;
+    const bool same_group = ::fchown(to, old.st_uid, old.st_gid) == 0 || ::fchown(to, static_cast<uid_t>(-1), old.st_gid) == 0;
+    /* The rights of the old group must not pass to another one. */
+    if (!same_group) mode &= static_cast<mode_t>(~S_IRWXG);
+    if (const std::error_code ec = copy_access_list(from, to, same_group)) return ec;
+    return ::fchmod(to, mode) == 0 ? std::error_code{} : last_error();
+}
+
+std::error_code write_new_file(const fs::path& file, const fs::path* like, std::string_view content, Written& written_so_far) {
     struct stat old {};
     if (like && ::stat(like->c_str(), &old) != 0) return last_error();
     const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, like ? 0600 : 0666);
     if (fd < 0) return last_error();
-    created = true;
+    written_so_far = Written::Part;
     std::error_code ec;
     while (!ec && !content.empty()) {
         const ssize_t written = ::write(fd, content.data(), std::min(content.size(), kMaxWrite));
         if (written >= 0) content.remove_prefix(static_cast<size_t>(written));
         else if (errno != EINTR) ec = last_error();
     }
-    if (!ec && like) {
-        mode_t mode = old.st_mode & 07777;
-        /* The rights of the old group must not pass to another one. */
-        if (::fchown(fd, old.st_uid, old.st_gid) != 0 && ::fchown(fd, static_cast<uid_t>(-1), old.st_gid) != 0) {
-            mode &= static_cast<mode_t>(~S_IRWXG);
-        }
-        if (::fchmod(fd, mode) != 0) ec = last_error();
-    }
+    const std::error_code rights = !ec && like ? copy_rights(old, *like, fd) : std::error_code{};
     if (!ec && ::fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) ec = last_error();
     if (::close(fd) != 0 && !ec) ec = last_error();
-    return ec;
+    if (ec) return ec;
+    written_so_far = Written::All;
+    return rights;
 }
 
 std::error_code exchange(const fs::path& fresh, const fs::path& target, bool /*target_exists*/) {
@@ -164,21 +209,21 @@ VoidResult replace_file(const std::string& path, std::string_view content, IfBlo
     }
 
     fs::path fresh;
-    bool created = false;
+    Written written = Written::Nothing;
     std::error_code why;
     do {
         fresh = target.parent_path() / ("pl-recording-" + std::to_string(process_id()) + "-" + std::to_string(++counter) + ".tmp");
-        why = write_new_file(fresh, existed ? &target : nullptr, content, created);
-    } while (!created && why == std::errc::file_exists);
-    if (!created) {
+        why = write_new_file(fresh, existed ? &target : nullptr, content, written);
+    } while (written == Written::Nothing && why == std::errc::file_exists);
+    if (written == Written::Nothing) {
         if (if_blocked == IfBlocked::KeepNew) return write_in_place(path, content);
         return std::unexpected(io_error("Cannot create a new file beside " + path + " (" + why.message() + ")" + unchanged));
     }
-    if (why) {
+    if (written == Written::Part) {
         fs::remove(fresh, ec);
         return std::unexpected(io_error("Failed writing " + path + " (" + why.message() + ")" + unchanged));
     }
-    why = exchange(fresh, target, existed);
+    if (!why) why = exchange(fresh, target, existed);
     if (!why) return {};
     std::string message = "Cannot replace " + path + " (" + why.message() + ")";
     if (if_blocked == IfBlocked::KeepNew || (existed && !fs::exists(target, ec))) {

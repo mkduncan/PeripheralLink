@@ -587,6 +587,7 @@ jobs:
             python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI" | tee build/rules.log
           sudo umount "$SMALL"
           grep -q FULL_FILE_SYSTEM_OK build/rules.log
+          grep -q ACCESS_LISTS_OK build/rules.log
       - name: Setup Python 3.10, the Oldest that the Python Package Supports
         id: oldest-python
         uses: actions/setup-python@v5

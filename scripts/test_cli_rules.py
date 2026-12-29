@@ -25,6 +25,7 @@ Usage: test_cli_rules.py <path-to-pl-cli>
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -706,6 +707,59 @@ def test_write_keeps_link_and_permissions(cli_exe: str, tmp: Path) -> None:
         rec.chmod(0o640)
 
 
+def test_write_keeps_access_list(cli_exe: str, tmp: Path) -> None:
+    """The new file has the access control list of the old one, and none that its folder would give it."""
+    if os.name == "nt":
+        return  # ReplaceFileW does this
+    home = tmp / "access"
+    home.mkdir()
+    listed, plain = home / "listed.jsonl", home / "plain.jsonl"
+    for rec in (listed, plain):
+        write_verified_pairs_recording(rec, [(b"PING\r\n", b"PONG 01\r\n")], target_uri="tcp:127.0.0.1:9100")
+        rec.chmod(0o640)
+
+    if sys.platform == "darwin":
+        def access(rec: Path) -> list[str]:
+            return subprocess.run(["/bin/ls", "-le", str(rec)], capture_output=True, text=True, check=True).stdout.splitlines()[1:]
+
+        subprocess.run(["/bin/chmod", "+a", "user:nobody allow read", str(listed)], check=True)
+        subprocess.run(["/bin/chmod", "+a", "user:nobody allow read,file_inherit", str(home)], check=True)
+        new = home / "new"
+        new.touch()
+        assert len(access(listed)) == 1 and access(plain) == [] and len(access(new)) == 1, (access(listed), access(plain), access(new))
+    else:
+        def access(rec: Path) -> bytes | None:
+            try:
+                return os.getxattr(rec, "system.posix_acl_access")
+            except OSError as e:
+                assert e.errno == errno.ENODATA, e
+                return None
+
+        # A named user may read the file, and its group may not. The mode bits of the group then show the mask.
+        nobody = 0xFFFFFFFF
+        entries = ((0x01, 6, nobody), (0x02, 4, 12345), (0x04, 0, nobody), (0x10, 4, nobody), (0x20, 0, nobody))
+        value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        try:
+            os.setxattr(listed, "system.posix_acl_access", value)
+        except OSError as e:
+            if e.errno != errno.ENOTSUP:
+                raise
+            print("No access control lists on this file system")
+            return
+        os.setxattr(home, "system.posix_acl_default", value)
+        new = home / "new"
+        new.touch()
+        assert access(listed) == value and access(plain) is None and access(new) is not None
+
+    for rec in (listed, plain):
+        before, content = access(rec), rec.read_bytes()
+        allowed = run_cli(cli_exe, ["--json", "recording", "allow", str(rec), "--after", "PONG ", "--length", "2", "--kind", "digits"])
+        assert allowed.returncode == 0 and rec.read_bytes() != content, (allowed.stdout, allowed.stderr)
+        assert access(rec) == before, (rec.name, before, access(rec))
+        assert rec.stat().st_mode & 0o7777 == 0o640, (rec.name, oct(rec.stat().st_mode))
+    print("ACCESS_LISTS_OK")
+
+
 def test_wrong_first_datagram(cli_exe: str, tmp: Path) -> None:
     """Over UDP a request that does not fit exchange 1 may be from anybody, so it is reported when the time limit ends."""
     rec = tmp / "wrong-first.jsonl"
@@ -1002,6 +1056,7 @@ def verify_packaged_rules(cli_exe: str, tmp: Path) -> list[str]:
     test_seal_refuses_edited_bytes(cli_exe, tmp)
     test_failed_write_keeps_the_recording(cli_exe, tmp)
     test_write_keeps_link_and_permissions(cli_exe, tmp)
+    test_write_keeps_access_list(cli_exe, tmp)
     test_recording_diff_200_exchanges(cli_exe, tmp)
     test_diff_suggest_multi_entry_and_udp_zero_len_retry(cli_exe, tmp)
     return transports
