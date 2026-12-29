@@ -150,7 +150,7 @@ With `pl-cli send` as the program, the first call reports after 2 seconds that n
 
 #### Recordings That Fit the Next Run Too
 
-Real devices send clocks, counters, measurements, and checksums that are different each time. Record the same conversation two or more times, and `pl-cli recording allow --learn` finds the fields that change. The example records a virtual printer three times. The fourth recording, 500 labels later, is then equal:
+Real devices send clocks, counters, measurements, and checksums that are different each time. Record the same conversation two or more times, and `pl-cli recording allow --learn` finds the fields that change. The example records a virtual printer three times and prints labels in between, because a recording does not change what the virtual printer has counted. The fourth recording, 500 labels later, is then equal:
 
 Linux / macOS:
 <!-- pl-recorded:learn-bash -->
@@ -158,7 +158,9 @@ Linux / macOS:
 pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-old --firmware 1.0.0
 printf '@ID?\n@PRINT 1\n@STAT?\n' > job.txt
 pl-cli --commands job.txt record run1.jsonl lp-old
+pl-cli send lp-old "@PRINT 8"
 pl-cli --commands job.txt record run2.jsonl lp-old
+pl-cli send lp-old "@PRINT 30"
 pl-cli --commands job.txt record run3.jsonl lp-old
 pl-cli recording allow --learn run1.jsonl run2.jsonl run3.jsonl --output job.jsonl
 pl-cli send lp-old "@PRINT 500"
@@ -172,7 +174,9 @@ Windows (PowerShell):
 pl-cli virtual create sim-tcp:192.0.2.10:9100 --name lp-old --firmware 1.0.0
 "@ID?", "@PRINT 1", "@STAT?" | Set-Content job.txt
 pl-cli --commands job.txt record run1.jsonl lp-old
+pl-cli send lp-old "@PRINT 8"
 pl-cli --commands job.txt record run2.jsonl lp-old
+pl-cli send lp-old "@PRINT 30"
 pl-cli --commands job.txt record run3.jsonl lp-old
 pl-cli recording allow --learn run1.jsonl run2.jsonl run3.jsonl --output job.jsonl
 pl-cli send lp-old "@PRINT 500"
