@@ -181,7 +181,7 @@ endfunction()
 pl_apply_flags(peripherallink)
 
 if(PL_BUILD_CLI)
-    add_executable(pl-cli src/cli/main.cpp)
+    add_executable(pl-cli src/cli/main.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp)
     target_link_libraries(pl-cli PRIVATE peripherallink)
     pl_apply_flags(pl-cli)
 endif()

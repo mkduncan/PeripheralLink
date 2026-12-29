@@ -61,7 +61,8 @@ enum class ChecksumEncoding : uint8_t {
 enum class FillKind : uint8_t {
     None    = 0,
     Request = 1,
-    Time    = 2
+    Time    = 2,
+    Counter = 3
 };
 
 enum class TimeFormat : uint8_t {
@@ -74,7 +75,9 @@ enum class TimeFormat : uint8_t {
 
 struct FieldRule {
     size_t offset{0};
-    size_t length{0};
+    size_t length{0};     // in the recording
+    size_t min_length{0}; // of a field that grows, and 0 in all others
+    size_t max_length{0};
     RuleKind kind{RuleKind::Any};
     HexCase hex_case{HexCase::Any};
     std::vector<std::vector<uint8_t>> values;
@@ -93,7 +96,10 @@ struct FieldRule {
     FillKind fill{FillKind::None};
     size_t from_offset{0};
     TimeFormat time_format{TimeFormat::Iso8601Utc};
+    uint64_t count_from{0};
 
+    /* The field ends at the byte that follows it in the recording. */
+    [[nodiscard]] bool grows() const noexcept { return max_length != 0; }
     [[nodiscard]] JsonValue to_json() const;
     static Result<FieldRule> from_json(const JsonValue& j);
     [[nodiscard]] std::string describe() const;
@@ -103,7 +109,9 @@ struct FieldRule {
 struct RuleCompareResult {
     bool ok{true};
     bool incomplete{false};
-    size_t mismatch_offset{0};
+    size_t mismatch_offset{0}; // in the live message
+    size_t length{0};          // of the live message, as far as it was compared
+    size_t missing{0};         // bytes that the live message lacks at least
     size_t allowed_differences{0};
     std::optional<FieldRule> failed_rule;
     std::vector<uint8_t> expected_checksum;
@@ -128,19 +136,42 @@ struct RuleCompareResult {
 [[nodiscard]] std::vector<uint8_t> encode_checksum(const FieldRule& rule, std::span<const uint8_t> payload);
 
 Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j);
-VoidResult validate_entry_rules(size_t payload_len,
+VoidResult validate_entry_rules(std::span<const uint8_t> payload,
                                 RecordDirection dir,
                                 std::span<const FieldRule> rules,
                                 bool enforce_max_rules = true);
+/* Whether the ranges that the reply copies are whole in every request that the rules allow. */
+VoidResult validate_request_copies(size_t request_len,
+                                   std::span<const FieldRule> request_rules,
+                                   std::span<const FieldRule> reply_rules);
+/* The version of the file that a recording with these rules needs. */
+[[nodiscard]] uint32_t format_version_for(std::span<const FieldRule> rules) noexcept;
+/* The recorded message can end before `data` does: `length` says where. */
+[[nodiscard]] RuleCompareResult match_with_rules(std::span<const uint8_t> expected,
+                                                 std::span<const FieldRule> rules,
+                                                 std::span<const uint8_t> data);
+/* `data` with every field that grows as in the recording, so that both have the same offsets. */
+[[nodiscard]] std::vector<uint8_t> with_recorded_fields(std::span<const uint8_t> expected,
+                                                        std::span<const FieldRule> rules,
+                                                        std::span<const uint8_t> data);
+/* What the message holds where the checksum rule says, if it is right. */
+[[nodiscard]] std::vector<uint8_t> checksum_bytes(const FieldRule& rule, std::span<const uint8_t> message);
 [[nodiscard]] RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                                                         std::span<const FieldRule> rules,
                                                         std::span<const uint8_t> prefix);
 [[nodiscard]] RuleCompareResult compare_with_rules(std::span<const uint8_t> expected,
                                                    std::span<const FieldRule> rules,
                                                    std::span<const uint8_t> actual);
+/* A request that matches the recorded one, and how many have been answered before it. */
+struct LiveRequest {
+    std::span<const uint8_t> recorded;
+    std::span<const FieldRule> rules;
+    std::span<const uint8_t> received;
+    uint64_t answered_before{0};
+};
 Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
                                               std::span<const FieldRule> reply_rules,
-                                              std::span<const uint8_t> live_request,
+                                              const LiveRequest& request,
                                               int64_t unix_seconds,
                                               bool enforce_max_rules = true);
 
