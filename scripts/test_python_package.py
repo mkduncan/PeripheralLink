@@ -621,7 +621,8 @@ import peripherallink.testing
 def test_waits():
     with peripherallink.testing.serve("printer.jsonl"):
         print("WAITS", file=sys.__stderr__, flush=True)
-        time.sleep(60)
+        for _ in range(600):  # Python can miss a Ctrl+C that comes just before a sleep, and notices it after that sleep
+            time.sleep(0.1)
 """
 LEFT_BEHIND = """\
 import subprocess, time
