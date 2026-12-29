@@ -43,8 +43,9 @@ REQUIRED_MARKERS = (
     "pl-recorded:send",
     "pl-recorded:serve-loop",
     "pl-recorded:serve-fault",
-    "pl-recorded:diff-bash",
-    "pl-recorded:diff-powershell",
+    "pl-recorded:learn-bash",
+    "pl-recorded:learn-powershell",
+    "pl-recorded:diff",
     "pl-example:cpp-cmake",
     "pl-example:cpp-main",
     "pl-example:cpp-build-bash",
@@ -374,7 +375,7 @@ def _run_recorded_device_blocks(
     is_windows: bool,
     env: dict[str, str],
 ) -> list[str]:
-    """Run all marked blocks of 'A Recorded Device in Place of the Real One' and the 200-exchange diff block verbatim."""
+    """Run all marked blocks of 'A Recorded Device in Place of the Real One' and of 'Recordings That Fit the Next Run Too' verbatim."""
     import time
 
     path_setup = blocks["pl-recorded:path-powershell" if is_windows else "pl-recorded:path-bash"].strip()
@@ -383,7 +384,8 @@ def _run_recorded_device_blocks(
     send_cmd = blocks["pl-recorded:send"].strip()
     serve_cmd = blocks["pl-recorded:serve-loop"].strip()
     fault_cmd = blocks["pl-recorded:serve-fault"].strip()
-    diff_script = blocks["pl-recorded:diff-powershell" if is_windows else "pl-recorded:diff-bash"].strip()
+    learn_script = blocks["pl-recorded:learn-powershell" if is_windows else "pl-recorded:learn-bash"].strip()
+    diff_script = blocks["pl-recorded:diff"].strip()
 
     rec_env = env.copy()
     rec_env["PL_VIRTUAL_STATE"] = str(work_dir / "virtual-state.json")
@@ -443,21 +445,26 @@ def _run_recorded_device_blocks(
     finally:
         _stop_proc(fault_proc)
 
-    # 4. Run 200-exchange recording diff block verbatim (expected exit 3, 1 difference at exchange 1, silent on JOBS=/LABELS=).
+    # 4. Learn the rules from three recordings: the fourth is equal, and new firmware is the one difference.
     diff_dir = work_dir / "ex_diff"
     diff_dir.mkdir(parents=True, exist_ok=True)
     diff_env = rec_env.copy()
     diff_env["PATH"] = str(sdk_root / "bin") + os.pathsep + diff_env.get("PATH", "")
-    dp = subprocess.run(
-        _shell_cmd(diff_script, is_windows, allow_last_exit=True),
-        cwd=str(diff_dir),
-        env=diff_env,
-        text=True,
-        capture_output=True,
-        timeout=90,
+    lp, dp = (
+        subprocess.run(
+            _shell_cmd(script, is_windows, allow_last_exit=True),
+            cwd=str(diff_dir),
+            env=diff_env,
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
+        for script in (learn_script, diff_script)
     )
+    if lp.returncode != 0 or "in 3 recordings:" not in lp.stdout or "No rule for:" in lp.stdout:
+        return [f"[recorded-learn] got {lp.returncode} out={lp.stdout!r} err={lp.stderr!r}"]
     if dp.returncode != 3:
-        return [f"[recorded-diff] expected exit 3 from 200-exchange diff block, got {dp.returncode} out={dp.stdout!r} err={dp.stderr!r}"]
+        return [f"[recorded-diff] expected exit 3 for the new firmware, got {dp.returncode} out={dp.stdout!r} err={dp.stderr!r}"]
     if "Recordings differ (1 difference(s))" not in dp.stdout or "exchange 1 reply differs" not in dp.stdout:
         return [f"[recorded-diff] unexpected diff output: {dp.stdout!r}"]
     return []

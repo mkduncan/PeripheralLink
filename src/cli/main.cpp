@@ -61,6 +61,8 @@
 #include "pl/tcp_server.hpp"
 
 #include "net.hpp"
+#include "exchanges.hpp"
+#include "learn_rules.hpp"
 #include "proxy.hpp"
 
 /*
@@ -138,6 +140,12 @@ struct CliOptions {
     uint32_t offset_opt{0};
     bool has_length{false};
     uint32_t length_opt{0};
+    uint32_t min_length_opt{0}; // 0 if not given
+    uint32_t max_length_opt{0};
+    bool has_count_from{false};
+    bool learn_opt{false};
+    std::string output_opt;
+    uint64_t count_from_opt{0};
     bool has_after{false};
     std::string after_opt;
     bool has_match{false};
@@ -508,6 +516,16 @@ CliOptions parse_args(int argc, char** argv) {
             opt.ref_in_opt = true;
         } else if (a == "--ref-out") {
             opt.ref_out_opt = true;
+        } else if (a == "--min-length" || a == "--max-length") {
+            uint32_t& bound = a == "--min-length" ? opt.min_length_opt : opt.max_length_opt;
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], bound) || bound == 0) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for " + std::string(a) + " (expected >= 1)"; break;
+            }
+        } else if (a == "--count-from") {
+            if (i + 1 >= argc || !parse_u64_strict(argv[++i], opt.count_from_opt) || opt.count_from_opt > 9999999999u) {
+                opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --count-from (expected 0..9999999999)"; break;
+            }
+            opt.has_count_from = true;
         } else if (a == "--from-request") {
             if (i + 1 >= argc || !parse_u32_strict(argv[++i], opt.from_request_opt)) {
                 opt.parse_error = true; opt.parse_error_msg = "Invalid or missing argument for --from-request"; break;
@@ -516,6 +534,11 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (a == "--fill-time") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --fill-time"; break; }
             opt.fill_time_opt = argv[++i];
+        } else if (a == "--learn") {
+            opt.learn_opt = true;
+        } else if (a == "--output") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --output"; break; }
+            opt.output_opt = argv[++i];
         } else if (a == "--suggest") {
             opt.suggest_opt = true;
         } else { opt.positional.emplace_back(a); }
@@ -566,9 +589,17 @@ void print_usage() {
               << "                               --pty opens a raw terminal without echo. macOS resets it whenever a program opens it,\n"
               << "                               and pl-cli makes it raw again within milliseconds if the program sets no mode;\n"
               << "                               what such a program sends before that has CR LF in place of LF\n"
-              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under format 2 rules)\n"
-              << "  recording allow <file> ...   Add a fixed-length field rule (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
+              << "  replay <file> [uri|name]     Verify SHA-256 footer and replay a recorded session (byte for byte or under its rules)\n"
+              << "  recording allow <file> ...   Let a field of a message change (--offset/--length, --after/--length, or --match; --kind any|digits|hex|values|checksum)\n"
               << "        [--exchange <n>] [--entry <seq>] [--direction tx|rx|both] [--from-request <off>] [--fill-time <fmt>]\n"
+              << "        [--max-length <n>]     Let its length change too, from [--min-length <n>] (1) to <n> bytes. It ends at the byte that\n"
+              << "                               follows it in the recording. digits and hex then need no --length\n"
+              << "        [--count-from <n>]     serve puts a number into this field of a reply, <n> at first and one more for each request\n"
+              << "  recording allow --learn <a> <b> [...]  Find the rules in two or more recordings of the same conversation, and print them;\n"
+              << "                               [--output <file>] writes the first recording with them. If something differs that fits no\n"
+              << "                               rule, it is named, and the exit code is 3\n"
+              << "  recording show <file>        Print each message with its rules\n"
+              << "  recording forbid <file> ...  Take back the rule at --offset <n> of --exchange <n> --direction tx|rx, or of --entry <seq>\n"
               << "  recording seal <file>        Validate hand-edited rules, set format_version, and recompute the SHA-256 footer. If recorded\n"
               << "                               bytes were changed too, it ends with exit code 3, unless [--accept-edited-bytes].\n"
               << "                               allow and seal put a new file in the place of the old one: if that fails, the old one\n"
@@ -681,21 +712,23 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
     size_t compared = 0;
     const bool has_rules = known_rules != nullptr && !known_rules->empty();
     const auto known_is_complete = [&]() {
-        const size_t common = std::min(out.size(), known->size());
-        if (as_known && (beyond || out.size() <= known->size())) {
-            if (has_rules) {
-                as_known = pl::check_prefix_with_rules(*known, *known_rules, std::span(out).subspan(0, common)).ok;
-            } else {
-                as_known = std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
-                                      known->begin() + static_cast<ptrdiff_t>(compared));
-            }
-        } else {
-            as_known = false;
+        size_t known_end = known->size();
+        bool whole = out.size() >= known_end;
+        if (as_known && has_rules) {
+            const auto cmp = pl::match_with_rules(*known, *known_rules, out);
+            as_known = cmp.ok;
+            whole = !cmp.incomplete;
+            known_end = cmp.length;
+        } else if (as_known) {
+            const size_t common = std::min(out.size(), known_end);
+            as_known = std::equal(out.begin() + static_cast<ptrdiff_t>(compared), out.begin() + static_cast<ptrdiff_t>(common),
+                                  known->begin() + static_cast<ptrdiff_t>(compared));
+            compared = common;
         }
-        compared = common;
-        if (!as_known || out.size() < known->size()) return false;
-        if (beyond) beyond->assign(out.begin() + static_cast<ptrdiff_t>(common), out.end());
-        out.resize(common);
+        if (whole && !beyond && out.size() > known_end) as_known = false;
+        if (!as_known || !whole) return false;
+        if (beyond) beyond->assign(out.begin() + static_cast<ptrdiff_t>(known_end), out.end());
+        out.resize(known_end);
         return true;
     };
     if (!out.empty() && known_is_complete()) return out;
@@ -711,7 +744,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
         std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
         auto rr = stream->read(rx_span, pl::Deadline::from_ms(slice_ms));
         if (!rr) {
-            if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || (as_known && out.size() < known->size()))) continue;
+            if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || as_known)) continue;
             break;
         }
         if (*rr == 0) continue;
@@ -802,115 +835,33 @@ private:
     std::thread thread_;
 };
 
-/* A request and all that the device sent before the next one. */
-struct RecordedExchange {
-    struct SourceSlice {
-        uint64_t seq{0};
-        size_t offset{0}; // offset in the concatenated exchange buffer
-        size_t length{0}; // byte length contributed by that entry
-    };
-    std::vector<uint8_t> request; // empty if the device spoke first
-    std::vector<pl::FieldRule> request_rules;
-    std::vector<SourceSlice> request_slices;
-    std::vector<std::vector<uint8_t>> replies; // one for each datagram; a stream has one at most
-    std::vector<std::vector<pl::FieldRule>> reply_rules;
-    std::vector<std::vector<SourceSlice>> reply_slices;
-    uint64_t last_seq{0}; // of its last entry
-    bool several_requests{false}; // over a stream: the request has several entries, or several lines
-};
-
-static bool is_udp_target_uri(std::string_view uri) {
-    return uri.starts_with("udp:") || uri.starts_with("sim-udp:");
+static uint32_t format_version_of(const std::vector<pl::RecordedEntry>& entries) {
+    uint32_t version = 1;
+    for (const auto& e : entries) version = std::max(version, pl::format_version_for(e.rules));
+    return version;
 }
 
-static bool has_several_lines(const std::vector<uint8_t>& data) {
-    const auto ends_line = [](uint8_t b) { return b == '\r' || b == '\n'; };
-    const auto end = std::find_if(data.begin(), data.end(), ends_line);
-    return std::find_if_not(end, data.end(), ends_line) != data.end();
+/* Text in quotes, anything else as hexadecimal digits. */
+static std::string shown_bytes(std::span<const uint8_t> data) {
+    constexpr size_t kMost = 80;
+    const auto part = data.first(std::min(data.size(), kMost));
+    std::string text;
+    for (const uint8_t b : part) {
+        if (b == '\r') text += "\\r";
+        else if (b == '\n') text += "\\n";
+        else if (b == '\t') text += "\\t";
+        else if (b >= 0x20 && b < 0x7F) text.push_back(static_cast<char>(b));
+        else return "0x" + bytes_to_hex_cli({part.begin(), part.end()}) + (data.size() > kMost ? "..." : "");
+    }
+    return "\"" + text + (data.size() > kMost ? "\"..." : "\"");
 }
 
-static void append_shifted_rules(std::vector<pl::FieldRule>& dst,
-                                 const std::vector<pl::FieldRule>& src,
-                                 size_t shift) {
-    for (pl::FieldRule r : src) {
-        r.offset += shift;
-        if (r.kind == pl::RuleKind::Checksum) r.cover_offset += shift;
-        dst.push_back(std::move(r));
-    }
-}
-
-/* Over a stream, pieces that follow each other in the same direction belong together. */
-static bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagrams, std::vector<RecordedExchange>& out, std::string& error) {
-    for (const auto& e : entries) {
-        const bool request = e.direction == pl::RecordDirection::Tx;
-        if (!request && e.direction != pl::RecordDirection::Rx) {
-            error = "Recording holds an entry that is neither a request nor a reply (seq " + std::to_string(e.seq) + ")";
-            return false;
-        }
-        if (!e.rules.empty()) {
-            if (auto ok = pl::validate_entry_rules(e.payload.size(), e.direction, e.rules, true); !ok) {
-                error = "Entry seq " + std::to_string(e.seq) + " rules invalid: " + ok.error().message;
-                return false;
-            }
-        }
-        if (out.empty() || (request && (datagrams || !out.back().replies.empty()))) {
-            if (!request && datagrams) {
-                error = "The recording begins with data from the device; over UDP the client has to speak first";
-                return false;
-            }
-            out.emplace_back();
-        }
-        RecordedExchange& ex = out.back();
-        ex.last_seq = e.seq;
-        if (request) {
-            ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
-            const size_t shift = ex.request.size();
-            ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
-            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
-            append_shifted_rules(ex.request_rules, e.rules, shift);
-        } else if (datagrams || ex.replies.empty()) {
-            ex.replies.push_back(e.payload);
-            ex.reply_rules.push_back(e.rules);
-            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size()}});
-        } else {
-            const size_t shift = ex.replies.front().size();
-            ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
-            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
-            append_shifted_rules(ex.reply_rules.front(), e.rules, shift);
-        }
-    }
-    if (out.empty()) {
-        error = "Recording is empty";
-        return false;
-    }
-    for (size_t i = 0; i < out.size(); ++i) {
-        const auto& ex = out[i];
-        if (!ex.request_rules.empty()) {
-            if (auto ok = pl::validate_entry_rules(ex.request.size(), pl::RecordDirection::Tx, ex.request_rules, false); !ok) {
-                error = "Exchange " + std::to_string(i + 1) + " request rules invalid: " + ok.error().message;
-                return false;
-            }
-        }
-        for (size_t r = 0; r < ex.replies.size(); ++r) {
-            const auto& rrules = ex.reply_rules[r];
-            if (rrules.empty()) continue;
-            if (auto ok = pl::validate_entry_rules(ex.replies[r].size(), pl::RecordDirection::Rx, rrules, false); !ok) {
-                error = "Exchange " + std::to_string(i + 1) + " reply rules invalid: " + ok.error().message;
-                return false;
-            }
-            for (const auto& rule : rrules) {
-                if (rule.fill == pl::FillKind::Request) {
-                    if (rule.from_offset > ex.request.size() || rule.length > ex.request.size() - rule.from_offset) {
-                        error = "Exchange " + std::to_string(i + 1) + " reply fill='request' range [" +
-                                std::to_string(rule.from_offset) + ", +" + std::to_string(rule.length) +
-                                ") exceeds request length " + std::to_string(ex.request.size());
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    return true;
+static std::string described_rule(const pl::FieldRule& r) {
+    std::string text = r.describe();
+    if (r.fill == pl::FillKind::Request) text += ", copied from the request at offset " + std::to_string(r.from_offset);
+    if (r.fill == pl::FillKind::Time) text += ", filled with the time";
+    if (r.fill == pl::FillKind::Counter) text += ", counted from " + std::to_string(r.count_from);
+    return text;
 }
 
 static void attach_rule_mismatch(pl::JsonValue& err,
@@ -2917,7 +2868,7 @@ int main(int argc, char** argv) {
             return 2;
         };
         if (opt.positional.size() < 2) {
-            return reject_usage("Usage: pl-cli recording <allow|seal|diff> ...");
+            return reject_usage("Usage: pl-cli recording <allow|forbid|show|seal|diff> ...");
         }
         for (size_t pi = 1; pi < opt.positional.size(); ++pi) {
             if (!opt.positional[pi].empty() && opt.positional[pi][0] == '-') {
@@ -2979,9 +2930,191 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        /* Writes the recording and adds its format and digests to the result. False if that failed, and it has said so. */
+        const auto write_recording = [&](const std::string& path, const pl::VerifiedSession& session, pl::JsonValue& out) {
+            std::string e_sha, p_sha;
+            if (auto wr = pl::TrafficRecorder::write_verified_jsonl(path, session, &e_sha, &p_sha); !wr) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "recording"; err["subcommand"] = sub;
+                err["file"] = path; err["error"] = wr.error().message;
+                print_result(err, opt.json_output, "ERROR: " + wr.error().message);
+                return false;
+            }
+            out["format_version"] = static_cast<int64_t>(format_version_of(session.entries));
+            out["entries_sha256"] = e_sha;
+            out["payload_sha256"] = p_sha;
+            return true;
+        };
+
+        if (sub == "allow" && opt.learn_opt) {
+            const std::vector<std::string> files(opt.positional.begin() + 2, opt.positional.end());
+            if (files.size() < 2) {
+                return reject_usage("Usage: pl-cli recording allow --learn <a.jsonl> <b.jsonl> [more.jsonl ...] [--output <file>]");
+            }
+            std::vector<pl::VerifiedSession> recordings;
+            for (const auto& file : files) {
+                std::error_code ec;
+                if (!opt.output_opt.empty() && std::filesystem::equivalent(file, opt.output_opt, ec)) {
+                    return reject_usage("--output would replace the recording " + file);
+                }
+                auto loaded = pl::TrafficRecorder::import_verified_jsonl(file);
+                if (!loaded) return reject_usage(file + ": " + loaded.error().message);
+                recordings.push_back(std::move(*loaded));
+            }
+            const auto learned = learn_rules(recordings);
+            if (!learned) return reject_usage(learned.error().message);
+
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = learned->left.empty();
+            out["command"] = "recording";
+            out["subcommand"] = "allow";
+            out["learned_from"] = static_cast<int64_t>(files.size());
+            out["rules_added"] = static_cast<int64_t>(learned->rules.size());
+            pl::JsonValue rules = pl::JsonValue::array();
+            pl::JsonValue left = pl::JsonValue::array();
+            std::string summary = learned->rules.empty() && learned->left.empty()
+                ? "The " + std::to_string(files.size()) + " recordings are equal, and need no rule"
+                : "Found " + std::to_string(learned->rules.size()) + " rule(s) in " + std::to_string(files.size()) + " recordings:";
+            for (const auto& l : learned->rules) {
+                pl::JsonValue j = pl::JsonValue::object();
+                j["exchange"] = static_cast<int64_t>(l.exchange);
+                j["direction"] = l.request ? "tx" : "rx";
+                j["entry"] = static_cast<int64_t>(l.entry);
+                j["rule"] = l.rule.to_json();
+                j["first_hex"] = bytes_to_hex_cli(l.seen.first);
+                j["other_hex"] = bytes_to_hex_cli(l.seen.other);
+                rules.push_back(std::move(j));
+                summary += "\n  exchange " + std::to_string(l.exchange) + (l.request ? " tx" : " rx") + ", entry " + std::to_string(l.entry) +
+                           ": " + described_rule(l.rule) + " (" + shown_bytes(l.seen.first) + ", " + shown_bytes(l.seen.other) + ")";
+            }
+            if (!learned->left.empty()) summary += "\nNo rule for:";
+            for (const auto& u : learned->left) {
+                pl::JsonValue j = pl::JsonValue::object();
+                j["exchange"] = static_cast<int64_t>(u.exchange);
+                j["direction"] = u.request ? "tx" : "rx";
+                j["offset"] = static_cast<int64_t>(u.offset);
+                j["reason"] = u.why;
+                j["first_hex"] = bytes_to_hex_cli(u.seen.first);
+                j["other_hex"] = bytes_to_hex_cli(u.seen.other);
+                left.push_back(std::move(j));
+                summary += "\n  exchange " + std::to_string(u.exchange) + (u.request ? " tx" : " rx") + ", byte offset " + std::to_string(u.offset) +
+                           ": " + u.why;
+                if (u.seen.first != u.seen.other) summary += " (" + shown_bytes(u.seen.first) + ", " + shown_bytes(u.seen.other) + ")";
+            }
+            out["rules"] = std::move(rules);
+            out["unexplained"] = std::move(left);
+            if (!opt.output_opt.empty()) {
+                if (!write_recording(opt.output_opt, recordings.front(), out)) return 1;
+                out["file"] = opt.output_opt;
+                summary += "\nWrote " + files.front() + " with these rules to " + opt.output_opt;
+            } else if (!learned->rules.empty()) {
+                summary += "\nNothing is written without --output <file>";
+            }
+            print_result(out, opt.json_output, summary);
+            return learned->left.empty() ? 0 : 3;
+        }
+
+        if (sub == "show") {
+            if (opt.positional.size() != 3) return reject_usage("Usage: pl-cli recording show <file>");
+            const std::string& path = opt.positional[2];
+            const auto loaded = pl::TrafficRecorder::import_verified_jsonl(path);
+            if (!loaded) return reject_usage(loaded.error().message);
+            std::vector<RecordedExchange> exchanges;
+            if (std::string gerr; !group_exchanges(loaded->entries, is_udp_target_uri(loaded->meta.target_uri), exchanges, gerr)) {
+                return reject_usage(gerr);
+            }
+            pl::JsonValue shown = pl::JsonValue::array();
+            std::string summary = path + ": " + std::to_string(exchanges.size()) + " exchange(s), format " +
+                                  std::to_string(loaded->meta.format_version) + ", recorded from " + loaded->meta.target_uri;
+            size_t rule_count = 0;
+            auto entry = loaded->entries.begin();
+            for (size_t i = 0; i < exchanges.size(); ++i) {
+                for (; entry != loaded->entries.end() && entry->seq <= exchanges[i].last_seq; ++entry) {
+                    const bool request = entry->direction == pl::RecordDirection::Tx;
+                    pl::JsonValue j = pl::JsonValue::object();
+                    j["exchange"] = static_cast<int64_t>(i + 1);
+                    j["direction"] = request ? "tx" : "rx";
+                    j["entry"] = static_cast<int64_t>(entry->seq);
+                    j["payload_hex"] = bytes_to_hex_cli(entry->payload);
+                    j["redacted"] = entry->redacted;
+                    pl::JsonValue rules = pl::JsonValue::array();
+                    summary += "\n" + std::to_string(i + 1) + (request ? " tx" : " rx") + ", entry " + std::to_string(entry->seq) + ": " +
+                               shown_bytes(entry->payload) + (entry->redacted ? " (credentials redacted)" : "");
+                    for (const auto& r : entry->rules) {
+                        rules.push_back(r.to_json());
+                        summary += "\n      " + described_rule(r);
+                        ++rule_count;
+                    }
+                    j["rules"] = std::move(rules);
+                    shown.push_back(std::move(j));
+                }
+            }
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "recording";
+            out["subcommand"] = "show";
+            out["file"] = path;
+            out["format_version"] = static_cast<int64_t>(loaded->meta.format_version);
+            out["target_uri"] = loaded->meta.target_uri;
+            out["exchange_count"] = static_cast<int64_t>(exchanges.size());
+            out["rule_count"] = static_cast<int64_t>(rule_count);
+            out["entries"] = std::move(shown);
+            print_result(out, opt.json_output, summary);
+            return 0;
+        }
+
+        if (sub == "forbid") {
+            const bool by_exchange = opt.has_exchange && (opt.direction_opt == "tx" || opt.direction_opt == "rx");
+            if (opt.positional.size() != 3 || !opt.has_offset || by_exchange == opt.has_entry) {
+                return reject_usage("Usage: pl-cli recording forbid <file> (--exchange <n> --direction tx|rx | --entry <seq>) --offset <n>");
+            }
+            const std::string& path = opt.positional[2];
+            auto loaded = pl::TrafficRecorder::import_verified_jsonl(path);
+            if (!loaded) return reject_usage(loaded.error().message);
+            const bool datagrams = is_udp_target_uri(loaded->meta.target_uri);
+            std::vector<RecordedExchange> exchanges;
+            if (std::string gerr; !group_exchanges(loaded->entries, datagrams, exchanges, gerr)) return reject_usage(gerr);
+            if (by_exchange && (opt.exchange_opt == 0 || opt.exchange_opt > exchanges.size())) {
+                return reject_usage("The recording has " + std::to_string(exchanges.size()) + " exchange(s)");
+            }
+            const auto is_meant = [&](const pl::RecordedEntry& e) {
+                if (opt.has_entry) return e.seq == opt.entry_opt;
+                const uint64_t after = opt.exchange_opt > 1 ? exchanges[opt.exchange_opt - 2].last_seq : 0;
+                return e.seq > after && e.seq <= exchanges[opt.exchange_opt - 1].last_seq &&
+                       (e.direction == pl::RecordDirection::Tx) == (opt.direction_opt == "tx");
+            };
+            const auto starts_there = [&](const pl::FieldRule& r) { return r.offset == opt.offset_opt; };
+            std::vector<pl::RecordedEntry*> found;
+            for (auto& e : loaded->entries) {
+                if (is_meant(e) && std::ranges::any_of(e.rules, starts_there)) found.push_back(&e);
+            }
+            if (found.empty()) {
+                return reject_usage("No rule begins at offset " + std::to_string(opt.offset_opt) + " there; `pl-cli recording show` prints all rules");
+            }
+            if (found.size() > 1) return reject_usage("Several entries of that exchange have a rule at this offset; name one with --entry <seq>");
+            pl::RecordedEntry& entry = *found.front();
+            const auto rule = std::ranges::find_if(entry.rules, starts_there);
+            const std::string removed = described_rule(*rule);
+            entry.rules.erase(rule);
+            exchanges.clear();
+            if (std::string gerr; !group_exchanges(loaded->entries, datagrams, exchanges, gerr)) {
+                return reject_usage("Another rule needs this one: " + gerr);
+            }
+            pl::JsonValue out = pl::JsonValue::object();
+            out["ok"] = true;
+            out["command"] = "recording";
+            out["subcommand"] = "forbid";
+            out["file"] = path;
+            out["entry"] = static_cast<int64_t>(entry.seq);
+            out["removed"] = removed;
+            if (!write_recording(path, *loaded, out)) return 1;
+            print_result(out, opt.json_output, "Removed from entry " + std::to_string(entry.seq) + " of " + path + ": " + removed);
+            return 0;
+        }
+
         if (sub == "allow") {
             if (opt.positional.size() != 3) {
-                return reject_usage("Usage: pl-cli recording allow <file> (--offset <n> --length <n> | --after <text> --length <n> | --match <text>) --kind <any|digits|hex|values|checksum> ...");
+                return reject_usage("Usage: pl-cli recording allow <file> (--offset <n> --length <n> | --after <text> --length <n> | --match <text>) --kind <any|digits|hex|values|checksum> [--max-length <n>] ..., or allow --learn <a.jsonl> <b.jsonl>");
             }
             const std::string& path = opt.positional[2];
             auto loaded = pl::TrafficRecorder::import_verified_jsonl(path);
@@ -2991,8 +3124,12 @@ int main(int argc, char** argv) {
             if (loc_modes != 1) {
                 return reject_usage("Specify exactly one of --offset, --after, or --match");
             }
-            if ((opt.has_offset || opt.has_after) && !opt.has_length) {
-                return reject_usage("--offset and --after require --length <n>");
+            const bool grows = opt.max_length_opt > 0;
+            if (opt.min_length_opt > 0 && !grows) return reject_usage("--min-length requires --max-length <n>");
+            // The digits from there on, as many as there are
+            const bool whole_run = grows && !opt.has_length && !opt.has_match && (opt.kind_opt == "digits" || opt.kind_opt == "hex");
+            if ((opt.has_offset || opt.has_after) && !opt.has_length && !whole_run) {
+                return reject_usage("--offset and --after require --length <n>; only a field of digits or hex with --max-length does without");
             }
             if (opt.has_after && opt.after_opt.empty()) {
                 return reject_usage("--after cannot be empty");
@@ -3007,18 +3144,19 @@ int main(int argc, char** argv) {
 
             std::string dir_mode = opt.direction_opt;
             if (dir_mode.empty()) {
-                if (opt.has_from_request || !opt.fill_time_opt.empty()) dir_mode = "rx";
+                if (opt.has_from_request || !opt.fill_time_opt.empty() || opt.has_count_from) dir_mode = "rx";
                 else if (opt.has_entry || opt.has_after || opt.has_match) dir_mode = "both";
                 else return reject_usage("--offset requires --direction tx|rx (or --entry <seq>)");
             }
             if (dir_mode != "tx" && dir_mode != "rx" && dir_mode != "both") {
                 return reject_usage("Invalid --direction (expected tx, rx, or both)");
             }
-            if ((opt.has_from_request || !opt.fill_time_opt.empty()) && dir_mode == "tx") {
-                return reject_usage("--from-request and --fill-time apply to rx (reply) entries only");
+            const int fills = (opt.has_from_request ? 1 : 0) + (opt.fill_time_opt.empty() ? 0 : 1) + (opt.has_count_from ? 1 : 0);
+            if (fills > 0 && dir_mode == "tx") {
+                return reject_usage("--from-request, --fill-time, and --count-from apply to rx (reply) entries only");
             }
-            if (opt.has_from_request && !opt.fill_time_opt.empty()) {
-                return reject_usage("Specify at most one of --from-request or --fill-time");
+            if (fills > 1) {
+                return reject_usage("Specify at most one of --from-request, --fill-time, or --count-from");
             }
 
             std::string kind_s = opt.kind_opt;
@@ -3030,6 +3168,10 @@ int main(int argc, char** argv) {
 
             pl::FieldRule tmpl;
             tmpl.length = rule_len;
+            if (grows) {
+                tmpl.min_length = std::max(opt.min_length_opt, 1u);
+                tmpl.max_length = opt.max_length_opt;
+            }
             if (kind_s == "any") tmpl.kind = pl::RuleKind::Any;
             else if (kind_s == "digits") tmpl.kind = pl::RuleKind::Digits;
             else if (kind_s == "hex") {
@@ -3142,7 +3284,19 @@ int main(int argc, char** argv) {
                     return reject_usage("Rule length " + std::to_string(rule_len) + " does not match --fill-time length " +
                                         std::to_string(pl::time_format_length(tmpl.time_format)));
                 }
+            } else if (opt.has_count_from) {
+                if (tmpl.kind != pl::RuleKind::Digits) return reject_usage("--count-from requires --kind digits");
+                tmpl.fill = pl::FillKind::Counter;
+                tmpl.count_from = opt.count_from_opt;
             }
+            const auto run_at = [&](std::span<const uint8_t> payload) {
+                const auto belongs = [&](uint8_t b) {
+                    return (b >= '0' && b <= '9') ||
+                           (tmpl.kind == pl::RuleKind::Hex && ((tmpl.hex_case != pl::HexCase::Lower && b >= 'A' && b <= 'F') ||
+                                                               (tmpl.hex_case != pl::HexCase::Upper && b >= 'a' && b <= 'f')));
+                };
+                return static_cast<size_t>(std::ranges::find_if_not(payload, belongs) - payload.begin());
+            };
 
             // Compute exchange index (1-based) for each entry, matching group_exchanges rules.
             const bool datagrams = is_udp_target_uri(loaded->meta.target_uri);
@@ -3182,7 +3336,8 @@ int main(int argc, char** argv) {
                         size_t found = psv.find(needle, pos);
                         if (found == std::string_view::npos) break;
                         const size_t target_off = opt.has_after ? (found + needle.size()) : found;
-                        if (target_off <= e.payload.size() && rule_len <= e.payload.size() - target_off) {
+                        if (target_off <= e.payload.size() && rule_len <= e.payload.size() - target_off &&
+                            (!whole_run || run_at(std::span(e.payload).subspan(target_off)) > 0)) {
                             offsets.push_back(target_off);
                         }
                         pos = found + needle.size();
@@ -3194,6 +3349,12 @@ int main(int argc, char** argv) {
                 for (size_t off : offsets) {
                     pl::FieldRule r = tmpl;
                     r.offset = off;
+                    if (whole_run) {
+                        r.length = off < e.payload.size() ? run_at(std::span(e.payload).subspan(off)) : 0u;
+                        if (r.length == 0) {
+                            return reject_usage("Entry seq " + std::to_string(e.seq) + " has no " + kind_s + " at offset " + std::to_string(off));
+                        }
+                    }
                     if (r.kind == pl::RuleKind::Checksum) {
                         r.cover_offset = opt.has_cover_offset ? static_cast<size_t>(opt.cover_offset_opt) : 0u;
                         if (opt.has_cover_length) {
@@ -3210,7 +3371,7 @@ int main(int argc, char** argv) {
                     updated = true;
                 }
                 if (updated) {
-                    if (auto ok = pl::validate_entry_rules(e.payload.size(), e.direction, e.rules); !ok) {
+                    if (auto ok = pl::validate_entry_rules(e.payload, e.direction, e.rules); !ok) {
                         return reject_usage("Entry seq " + std::to_string(e.seq) + ": " + ok.error().message);
                     }
                     ++entries_updated;
@@ -3226,7 +3387,7 @@ int main(int argc, char** argv) {
                 return reject_usage(gerr);
             }
 
-            loaded->meta.format_version = 2;
+            const uint32_t format_version = format_version_of(loaded->entries);
             std::string e_sha, p_sha;
             if (auto wr = pl::TrafficRecorder::write_verified_jsonl(path, *loaded, &e_sha, &p_sha); !wr) {
                 pl::JsonValue err = pl::JsonValue::object();
@@ -3240,14 +3401,14 @@ int main(int argc, char** argv) {
             out["command"] = "recording";
             out["subcommand"] = "allow";
             out["file"] = path;
-            out["format_version"] = int64_t{2};
+            out["format_version"] = static_cast<int64_t>(format_version);
             out["rules_added"] = static_cast<int64_t>(rules_added);
             out["entries_updated"] = static_cast<int64_t>(entries_updated);
             out["entries_sha256"] = e_sha;
             out["payload_sha256"] = p_sha;
             print_result(out, opt.json_output,
                          "Added " + std::to_string(rules_added) + " rule(s) across " +
-                         std::to_string(entries_updated) + " entry(s) in " + path + " (format_version=2)");
+                         std::to_string(entries_updated) + " entry(s) in " + path + " (format_version=" + std::to_string(format_version) + ")");
             return 0;
         }
 
@@ -3271,78 +3432,8 @@ int main(int argc, char** argv) {
                 return reject_usage("New recording: " + gerr);
             }
 
-            auto req_matches = [](const RecordedExchange& a, const RecordedExchange& b) {
-                return pl::compare_with_rules(a.request, a.request_rules, b.request).ok;
-            };
-            auto replies_match = [](const RecordedExchange& a, const RecordedExchange& b) {
-                if (a.replies.size() != b.replies.size()) return false;
-                for (size_t r = 0; r < a.replies.size(); ++r) {
-                    if (!pl::compare_with_rules(a.replies[r], a.reply_rules[r], b.replies[r]).ok) return false;
-                }
-                return true;
-            };
-            auto ex_equal = [&](const RecordedExchange& a, const RecordedExchange& b) {
-                return req_matches(a, b) && replies_match(a, b);
-            };
-
-            size_t prefix = 0;
-            while (prefix < old_ex.size() && prefix < new_ex.size() && ex_equal(old_ex[prefix], new_ex[prefix])) {
-                ++prefix;
-            }
-            size_t suffix = 0;
-            while (prefix + suffix < old_ex.size() && prefix + suffix < new_ex.size() &&
-                   ex_equal(old_ex[old_ex.size() - 1 - suffix], new_ex[new_ex.size() - 1 - suffix])) {
-                ++suffix;
-            }
-
-            const size_t old_mid = old_ex.size() - prefix - suffix;
-            const size_t new_mid = new_ex.size() - prefix - suffix;
-
-            constexpr size_t kMaxLcsCells = 40000;
-            bool positional_fallback = false;
-            std::vector<std::pair<size_t, size_t>> aligned; // npos = absent
-            constexpr size_t kAbsent = static_cast<size_t>(-1);
-
-            if (old_mid == 0 && new_mid == 0) {
-                // Equal
-            } else if (old_mid == 0) {
-                for (size_t j = 0; j < new_mid; ++j) aligned.emplace_back(kAbsent, prefix + j);
-            } else if (new_mid == 0) {
-                for (size_t i = 0; i < old_mid; ++i) aligned.emplace_back(prefix + i, kAbsent);
-            } else if (old_mid <= kMaxLcsCells / new_mid) {
-                const size_t cols = new_mid + 1;
-                std::vector<uint32_t> dp((old_mid + 1) * cols, 0);
-                for (size_t i = old_mid; i-- > 0;) {
-                    for (size_t j = new_mid; j-- > 0;) {
-                        if (req_matches(old_ex[prefix + i], new_ex[prefix + j])) {
-                            dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1u;
-                        } else {
-                            dp[i * cols + j] = std::max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)]);
-                        }
-                    }
-                }
-                size_t i = 0, j = 0;
-                while (i < old_mid && j < new_mid) {
-                    if (req_matches(old_ex[prefix + i], new_ex[prefix + j])) {
-                        aligned.emplace_back(prefix + i, prefix + j);
-                        ++i; ++j;
-                    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-                        aligned.emplace_back(prefix + i, kAbsent);
-                        ++i;
-                    } else {
-                        aligned.emplace_back(kAbsent, prefix + j);
-                        ++j;
-                    }
-                }
-                while (i < old_mid) { aligned.emplace_back(prefix + i, kAbsent); ++i; }
-                while (j < new_mid) { aligned.emplace_back(kAbsent, prefix + j); ++j; }
-            } else {
-                positional_fallback = true;
-                const size_t n = std::max(old_mid, new_mid);
-                for (size_t k = 0; k < n; ++k) {
-                    aligned.emplace_back(k < old_mid ? prefix + k : kAbsent, k < new_mid ? prefix + k : kAbsent);
-                }
-            }
+            const ExchangeAlignment alignment = align_exchanges(old_ex, new_ex);
+            constexpr size_t kAbsent = ExchangeAlignment::kAbsent;
 
             pl::JsonValue diffs = pl::JsonValue::array();
             pl::JsonValue suggestions = pl::JsonValue::array();
@@ -3398,7 +3489,8 @@ int main(int argc, char** argv) {
                                      const std::vector<pl::FieldRule>& old_rules,
                                      const std::vector<RecordedExchange::SourceSlice>& slices,
                                      bool single_entry_in_dir,
-                                     const std::vector<uint8_t>& new_b) {
+                                     const std::vector<uint8_t>& live) {
+                const auto new_b = pl::with_recorded_fields(old_b, old_rules, live);
                 if (!opt.suggest_opt || old_b.size() != new_b.size()) return;
                 auto covered = [&](size_t p) {
                     for (const auto& r : old_rules) {
@@ -3449,7 +3541,7 @@ int main(int argc, char** argv) {
                 }
             };
 
-            for (const auto& [oi, ni] : aligned) {
+            for (const auto& [oi, ni] : alignment.pairs) {
                 if (oi == kAbsent) {
                     pl::JsonValue d = pl::JsonValue::object();
                     d["kind"] = "added";
@@ -3537,7 +3629,7 @@ int main(int argc, char** argv) {
             out["new_file"] = new_path;
             out["old_exchanges"] = static_cast<int64_t>(old_ex.size());
             out["new_exchanges"] = static_cast<int64_t>(new_ex.size());
-            out["positional_fallback"] = positional_fallback;
+            out["positional_fallback"] = alignment.by_position;
             out["difference_count"] = static_cast<int64_t>(diffs.as_array().size());
             out["differences"] = std::move(diffs);
             if (opt.suggest_opt) out["suggested_rules"] = std::move(suggestions);
@@ -3547,7 +3639,7 @@ int main(int argc, char** argv) {
                 summary = "Recordings are equal (" + std::to_string(old_ex.size()) + " exchanges)";
             } else {
                 summary = "Recordings differ (" + std::to_string(human_lines.size()) + " difference(s)" +
-                          (positional_fallback ? ", positional fallback" : "") + "):";
+                          (alignment.by_position ? ", compared by position because too much differs" : "") + "):";
                 for (const auto& l : human_lines) summary += "\n" + l;
                 if (opt.suggest_opt && !out["suggested_rules"].as_array().empty()) {
                     summary += "\nSuggested rules:";
@@ -3560,7 +3652,7 @@ int main(int argc, char** argv) {
             return equal ? 0 : 3;
         }
 
-        return reject_usage("Unknown recording subcommand '" + sub + "' (expected allow, seal, or diff)");
+        return reject_usage("Unknown recording subcommand '" + sub + "' (expected allow, forbid, show, seal, or diff)");
     }
 
     if (cmd == "replay") {
@@ -3678,15 +3770,15 @@ int main(int argc, char** argv) {
             }
             return more;
         };
+        std::vector<uint8_t> last_reply; // of the device
         const auto surplus_after = [&](size_t index, const std::vector<uint8_t>& more) {
-            const auto& reply = exchanges[index - 1].replies.back();
-            auto live_rx = reply;
+            auto live_rx = last_reply;
             live_rx.insert(live_rx.end(), more.begin(), more.end());
             pl::RuleCompareResult cmp;
             cmp.ok = false;
             cmp.incomplete = false;
-            cmp.mismatch_offset = reply.size();
-            return mismatch(index, reply, live_rx, cmp);
+            cmp.mismatch_offset = last_reply.size();
+            return mismatch(index, exchanges[index - 1].replies.back(), live_rx, cmp);
         };
         // A program can send several requests at once. The recording then holds one without a reply, and its answer among
         // those to a later one, or over a stream several requests before a reply. From there on, what is there early can
@@ -3767,6 +3859,7 @@ int main(int argc, char** argv) {
                     return mismatch(exchange_idx, reply, live_rx, cmp);
                 }
                 total_allowed_differences += cmp.allowed_differences;
+                last_reply = std::move(live_rx);
             }
         }
         if (!early.empty()) return surplus_after(exchanges.size(), early);
@@ -3805,6 +3898,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "serve") {
         size_t client_no = 0; // the client being served, with --loop
+        uint64_t requests_answered = 0; // over all clients, for counters
         LinePrinter loop_results;
         auto emit_serve_result = [&](pl::JsonValue j, std::string_view human_summary) {
             std::string line(human_summary);
@@ -4134,7 +4228,10 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> received;
                 received.reserve(expected.size());
 
-                while (received.size() < expected.size()) {
+                size_t missing = pl::match_with_rules(expected, req_rules, {}).missing;
+                std::optional<pl::FieldRule> open_field;
+                size_t open_room = 0;
+                while (missing > 0) {
                     const int wait_ms = remaining_ms();
                     if (!client_here && stop_requested()) return kNoClient;
                     if (wait_ms <= 0 && faults.shown()) return finish(idx);
@@ -4158,7 +4255,7 @@ int main(int argc, char** argv) {
                         return 3;
                     }
                     uint8_t buf[1024];
-                    const size_t want = std::min<size_t>(sizeof(buf), expected.size() - received.size());
+                    const size_t want = std::min(sizeof(buf), missing);
                     const int n = read_some(buf, want, deadline_end);
                     if (n <= 0 && !client_here && stop_requested()) return kNoClient;
                     if (n <= 0 && faults.shown()) return finish(idx);
@@ -4183,6 +4280,15 @@ int main(int argc, char** argv) {
                         return 3;
                     }
                     received.insert(received.end(), buf, buf + n);
+                    // Of a field that grows only a few bytes are read at once, or a part of the next request would be
+                    // among them. To compare the whole request each time would take seconds in a long field.
+                    if (open_field && open_room >= static_cast<size_t>(n) && std::all_of(buf, buf + n, [&](uint8_t b) {
+                            return pl::field_takes(*open_field, b, expected[open_field->offset + open_field->length]);
+                        })) {
+                        open_room -= static_cast<size_t>(n);
+                        renew_deadline();
+                        continue;
+                    }
                     const auto cmp = pl::check_prefix_with_rules(expected, req_rules, received);
                     if (!cmp.ok) {
                         read_rest(received);
@@ -4199,6 +4305,9 @@ int main(int argc, char** argv) {
                         err["error"] = msg;
                         return emit_mismatch(err, msg);
                     }
+                    missing = cmp.missing;
+                    open_field = cmp.open_field;
+                    open_room = cmp.open_room;
                     renew_deadline();
                 }
                 tx_bytes += received.size();
@@ -4206,7 +4315,8 @@ int main(int argc, char** argv) {
                 if (exchanges[idx].replies.empty()) continue;
                 const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count();
-                auto synth = pl::synthesize_reply(exchanges[idx].replies.front(), exchanges[idx].reply_rules.front(), received, now_unix, false);
+                auto synth = pl::synthesize_reply(exchanges[idx].replies.front(), exchanges[idx].reply_rules.front(),
+                                                  {expected, req_rules, received, requests_answered++}, now_unix, false);
                 if (!synth) {
                     const std::string msg = "Failed to prepare recorded reply at exchange " + std::to_string(exchange_idx) + ": " + synth.error().message;
                     pl::JsonValue err = pl::JsonValue::object();
@@ -4358,16 +4468,23 @@ int main(int argc, char** argv) {
                     }
                     return SendResult::Ok;
                 };
+                std::string not_prepared;
                 auto answer_exchange = [&](size_t idx, std::span<const uint8_t> live_request) -> SendResult {
                     const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count();
                     std::vector<std::vector<uint8_t>> prepared;
                     prepared.reserve(exchanges[idx].replies.size());
                     for (size_t r = 0; r < exchanges[idx].replies.size(); ++r) {
-                        auto synth = pl::synthesize_reply(exchanges[idx].replies[r], exchanges[idx].reply_rules[r], live_request, now_unix, false);
-                        if (!synth) return SendResult::Failed;
+                        auto synth = pl::synthesize_reply(exchanges[idx].replies[r], exchanges[idx].reply_rules[r],
+                                                          {exchanges[idx].request, exchanges[idx].request_rules, live_request, requests_answered},
+                                                          now_unix, false);
+                        if (!synth) {
+                            not_prepared = ": " + synth.error().message;
+                            return SendResult::Failed;
+                        }
                         prepared.push_back(std::move(*synth));
                     }
+                    if (!prepared.empty()) ++requests_answered;
                     has_last_answered_request = true;
                     last_answered_request.assign(live_request.begin(), live_request.end());
                     last_answered_replies = prepared;
@@ -4382,9 +4499,10 @@ int main(int argc, char** argv) {
                 };
                 auto send_failed = [&](SendResult result, size_t exchange_idx) -> int {
                     const bool timed_out = !stop_requested() && result == SendResult::TimedOut;
-                    const std::string msg = (timed_out ? "Timed out sending recorded UDP reply at exchange "
-                                                       : "Failed to send recorded UDP reply at exchange ") +
-                                            std::to_string(exchange_idx);
+                    const std::string msg = (timed_out               ? "Timed out sending recorded UDP reply at exchange "
+                                             : not_prepared.empty() ? "Failed to send recorded UDP reply at exchange "
+                                                                    : "Failed to prepare recorded reply at exchange ") +
+                                            std::to_string(exchange_idx) + not_prepared;
                     pl::JsonValue err = pl::JsonValue::object();
                     err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
                     err["transport"] = "udp"; err["endpoint"] = endpoint;
@@ -4623,13 +4741,15 @@ int main(int argc, char** argv) {
         emit_ready("pty", slave_path, 0);
 
         RawPort raw_port{slave_path};
-        VisitorInput input{port_watch, mfd, exchanges.empty() ? 0 : exchanges.front().request.size(), [&](std::span<const uint8_t> data) {
-            for (const auto& ex : exchanges) {
-                const size_t n = std::min(data.size(), ex.request.size());
-                if (!pl::check_prefix_with_rules(ex.request, ex.request_rules, data.subspan(0, n)).ok) return false;
-                data = data.subspan(n);
+        VisitorInput input{port_watch, mfd, [&](std::span<const uint8_t> data) {
+            using Beginning = VisitorInput::Beginning;
+            for (size_t i = 0; i < exchanges.size(); ++i) {
+                const auto cmp = pl::match_with_rules(exchanges[i].request, exchanges[i].request_rules, data);
+                if (!cmp.ok) return Beginning::No;
+                if (cmp.incomplete && i == 0) return Beginning::InPart;
+                data = data.subspan(cmp.length);
             }
-            return data.empty();
+            return data.empty() ? Beginning::Yes : Beginning::No;
         }};
         const auto next_is_here = [&]() { return opt.loop && input.next_is_here(); };
         bool unread_replies = false;

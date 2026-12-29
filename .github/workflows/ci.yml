@@ -65,7 +65,7 @@ jobs:
           python3 scripts/build_python_wheel.py --self-test
           python3 scripts/check_and_push.py --self-test
           python3 scripts/repeat_tests.py --self-test
-          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1 v0.8.0 v0.9.0 v0.10.0 v0.11.0; do
+          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1 v0.8.0 v0.9.0 v0.10.0 v0.11.0 v0.12.0; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
               --primary-repo "${{ github.repository }}" \
@@ -76,7 +76,7 @@ jobs:
               --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
               --repo mkduncan/PeripheralLink-Contract
           done
-          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0,v0.6.1,v0.7.0,v0.7.1,v0.8.0,v0.9.0,v0.10.0,v0.11.0"
+          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0,v0.6.1,v0.7.0,v0.7.1,v0.8.0,v0.9.0,v0.10.0,v0.11.0,v0.12.0"
           KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
           if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
@@ -92,12 +92,12 @@ jobs:
           set -euo pipefail
           python3 scripts/check_version_freshness.py --self-test
           python3 scripts/check_version_freshness.py --readme README.md --repo-root . --online
-      - name: Check C API & Extension ABI Compatibility vs v0.11.0
+      - name: Check C API & Extension ABI Compatibility vs v0.12.0
         run: |
           set -euo pipefail
           command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade clang)
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.11.0 --require-clang
-          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.11.0 --require-clang --self-test
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.12.0 --require-clang
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.12.0 --require-clang --self-test
       - name: Determine CI Budget Mode (Docs-Only & Same-Tree Check)
         id: mode
         env:
@@ -567,20 +567,23 @@ jobs:
           python3 scripts/test_cli_fault.py build/linux-x64-modern/pl-cli .
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
           python3 scripts/test_cli_record_replay.py build/linux-x64-modern/pl-cli
-      - name: Verify Published v0.11.0 Refuses Format 2 Recordings
+      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings
         working-directory: PeripheralLink
         run: |
           set -euo pipefail
-          OLD_DIR="$PWD/build/old-v0.11.0"
-          rm -rf "$OLD_DIR"
-          mkdir -p "$OLD_DIR"
-          timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
-            "https://github.com/mkduncan/PeripheralLink/releases/download/v0.11.0/peripherallink-v0.11.0-linux-x64.tar.gz" \
-            -o "$OLD_DIR/v0.11.0.tar.gz"
-          tar -xzf "$OLD_DIR/v0.11.0.tar.gz" -C "$OLD_DIR"
-          OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
-          test -x "$OLD_CLI"
-          python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          for test in v0.11.0:rules v0.12.0:growing; do
+            OLD="${test%%:*}"
+            OLD_DIR="$PWD/build/old-$OLD"
+            rm -rf "$OLD_DIR"
+            mkdir -p "$OLD_DIR"
+            timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
+              "https://github.com/mkduncan/PeripheralLink/releases/download/$OLD/peripherallink-$OLD-linux-x64.tar.gz" \
+              -o "$OLD_DIR/$OLD.tar.gz"
+            tar -xzf "$OLD_DIR/$OLD.tar.gz" -C "$OLD_DIR"
+            OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
+            test -x "$OLD_CLI"
+            python3 "scripts/test_cli_${test##*:}.py" build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          done
           # A file system of 256 KB, on which the test lets the disk become full while a recording is written.
           SMALL="$(mktemp -d)"
           sudo mount -t tmpfs -o "size=256k,uid=$(id -u),gid=$(id -g)" tmpfs "$SMALL"
@@ -904,8 +907,10 @@ jobs:
         if: ${{ matrix.run_fuzz == true }}
         working-directory: PeripheralLink
         run: |
+          set -o pipefail
           if [ -n "${{ matrix.fuzz_target }}" ]; then
-            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
+            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
           else
             ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
             ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1

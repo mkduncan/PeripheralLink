@@ -482,11 +482,12 @@ private:
  */
 class VisitorInput {
 public:
-    /* Whether a recorded conversation can begin with these bytes, also if they are only the beginning of a request. */
-    using Begins = std::function<bool(std::span<const uint8_t>)>;
+    /* Whether a recorded conversation can begin with these bytes. InPart: they end within its first request. */
+    enum class Beginning { No, InPart, Yes };
+    using Begins = std::function<Beginning(std::span<const uint8_t>)>;
 
-    VisitorInput(PortWatch& watch, socket_t master, size_t first_request, Begins begins)
-        : watch_(watch), master_(master), first_request_(first_request), begins_(std::move(begins)) {}
+    VisitorInput(PortWatch& watch, socket_t master, Begins begins)
+        : watch_(watch), master_(master), begins_(std::move(begins)) {}
 
     /* Whether somebody has come after the client being served, or served last. That one has left then. */
     [[nodiscard]] bool next_is_here() const noexcept { return watch_.begun() > visit_; }
@@ -578,9 +579,9 @@ private:
     [[nodiscard]] std::optional<uint64_t> beginning(bool also_in_part) const {
         const uint64_t first = std::max(newest_not_before_, begin_);
         for (uint64_t at = first; at <= all_from_at_ && at < end(); ++at) {
+            const Beginning here = begins_(std::span(kept_).subspan(static_cast<size_t>(at - begin_)));
             // A part of the first request can as well be the end of what another one has sent.
-            if (!also_in_part && at != first && at != all_from_at_ && end() - at < first_request_) continue;
-            if (begins_(std::span(kept_).subspan(static_cast<size_t>(at - begin_)))) return at;
+            if (here == Beginning::Yes || (here == Beginning::InPart && (also_in_part || at == first || at == all_from_at_))) return at;
         }
         return std::nullopt;
     }
@@ -617,7 +618,6 @@ private:
 
     PortWatch& watch_;
     socket_t master_;
-    size_t first_request_;
     Begins begins_;
 
     bool at_end_{false};

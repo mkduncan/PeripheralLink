@@ -171,6 +171,9 @@ std::string compute_payload_sha256(const std::vector<RecordedEntry>& entries) {
 
 constexpr size_t kMaxRulesPerEntry = 256;
 constexpr size_t kMaxValuesPerRule = 256;
+constexpr size_t kMaxGrownLength = 65536;
+constexpr int64_t kMaxCountFrom = 9999999999;
+constexpr uint32_t kNewestFormat = 3;
 
 bool is_allowed_key(std::string_view k, std::initializer_list<std::string_view> allowed) {
     for (std::string_view a : allowed) {
@@ -455,6 +458,10 @@ JsonValue FieldRule::to_json() const {
     JsonValue j = JsonValue::object();
     j["offset"] = static_cast<int64_t>(offset);
     j["length"] = static_cast<int64_t>(length);
+    if (grows()) {
+        j["min_length"] = static_cast<int64_t>(min_length);
+        j["max_length"] = static_cast<int64_t>(max_length);
+    }
     j["kind"] = std::string(rule_kind_str(kind));
 
     if (kind == RuleKind::Hex && hex_case != HexCase::Any) {
@@ -493,6 +500,9 @@ JsonValue FieldRule::to_json() const {
     } else if (fill == FillKind::Time) {
         j["fill"] = "time";
         j["time_format"] = std::string(time_format_str(time_format));
+    } else if (fill == FillKind::Counter) {
+        j["fill"] = "counter";
+        j["count_from"] = static_cast<int64_t>(count_from);
     }
     return j;
 }
@@ -521,6 +531,19 @@ Result<FieldRule> FieldRule::from_json(const JsonValue& j) {
     else if (ks == "checksum") r.kind = RuleKind::Checksum;
     else {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown rule kind '" + ks + "'", "recorder", "parse_rule"));
+    }
+
+    const auto* min_v = j.find("min_length");
+    const auto* max_v = j.find("max_length");
+    if (min_v || max_v) {
+        if (!min_v || !min_v->is_int() || !max_v || !max_v->is_int() ||
+            min_v->as_int() < 1 || min_v->as_int() > len_v->as_int() ||
+            max_v->as_int() < len_v->as_int() || max_v->as_int() > static_cast<int64_t>(kMaxGrownLength)) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "Rule requires both 'min_length' and 'max_length', with 1 <= min_length <= length <= max_length <= 65536", "recorder", "parse_rule"));
+        }
+        r.min_length = static_cast<size_t>(min_v->as_int());
+        r.max_length = static_cast<size_t>(max_v->as_int());
     }
 
     // Optional fill (disallowed on checksum)
@@ -559,28 +582,36 @@ Result<FieldRule> FieldRule::from_json(const JsonValue& j) {
                     "Rule length " + std::to_string(r.length) + " does not match time_format '" + tfs + "' length " + std::to_string(time_format_length(r.time_format)),
                     "recorder", "parse_rule"));
             }
+        } else if (fs == "counter") {
+            r.fill = FillKind::Counter;
+            auto* cf = j.find("count_from");
+            if (!cf || !cf->is_int() || cf->as_int() < 0 || cf->as_int() > kMaxCountFrom) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "Rule fill='counter' requires 'count_from' (0..9999999999)", "recorder", "parse_rule"));
+            }
+            r.count_from = static_cast<uint64_t>(cf->as_int());
         } else {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown fill mode '" + fs + "'", "recorder", "parse_rule"));
         }
-    } else if (j.contains("from_offset") || j.contains("time_format")) {
-        return std::unexpected(Error::make(ErrorCode::Protocol, "'from_offset'/'time_format' require matching 'fill'", "recorder", "parse_rule"));
+    } else if (j.contains("from_offset") || j.contains("time_format") || j.contains("count_from")) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "'from_offset'/'time_format'/'count_from' require matching 'fill'", "recorder", "parse_rule"));
     }
 
     auto allowed_fill_key = [&](std::string_view k) -> bool {
         if (r.fill == FillKind::Request) return k == "fill" || k == "from_offset";
         if (r.fill == FillKind::Time) return k == "fill" || k == "time_format";
+        if (r.fill == FillKind::Counter) return k == "fill" || k == "count_from";
         return false;
     };
 
     if (r.kind == RuleKind::Any || r.kind == RuleKind::Digits) {
         for (const auto& [k, _] : j.as_object()) {
-            if (!is_allowed_key(k, {"offset", "length", "kind"}) && !allowed_fill_key(k)) {
+            if (!is_allowed_key(k, {"offset", "length", "min_length", "max_length", "kind"}) && !allowed_fill_key(k)) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in " + ks + " rule", "recorder", "parse_rule"));
             }
         }
     } else if (r.kind == RuleKind::Hex) {
         for (const auto& [k, _] : j.as_object()) {
-            if (!is_allowed_key(k, {"offset", "length", "kind", "case"}) && !allowed_fill_key(k)) {
+            if (!is_allowed_key(k, {"offset", "length", "min_length", "max_length", "kind", "case"}) && !allowed_fill_key(k)) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Unknown field '" + k + "' in hex rule", "recorder", "parse_rule"));
             }
         }
@@ -743,7 +774,8 @@ std::string FieldRule::describe() const {
         out += checksum_enc_str(checksum_encoding);
         out += " over [" + std::to_string(cover_offset) + ".." + std::to_string(cover_offset + cover_length) + ")";
     }
-    out += " at offset " + std::to_string(offset) + ", length " + std::to_string(length);
+    out += " at offset " + std::to_string(offset) + ", length ";
+    out += grows() ? std::to_string(min_length) + " to " + std::to_string(max_length) : std::to_string(length);
     return out;
 }
 
@@ -764,7 +796,191 @@ Result<std::vector<FieldRule>> parse_rules_from_json(const JsonValue& j) {
     return out;
 }
 
-VoidResult validate_entry_rules(size_t payload_len,
+namespace {
+
+VoidResult validate_growing_field(std::span<const uint8_t> payload, const FieldRule& r) {
+    const auto refuse = [](std::string why) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, std::move(why), "recorder", "validate_rules"));
+    };
+    const std::string field = "The field at offset " + std::to_string(r.offset) + ", which grows,";
+    if (r.kind != RuleKind::Any && r.kind != RuleKind::Digits && r.kind != RuleKind::Hex) {
+        return refuse(field + " must be of kind any, digits, or hex");
+    }
+    if (r.min_length < 1 || r.min_length > r.length || r.max_length < r.length || r.max_length > kMaxGrownLength) {
+        return refuse(field + " needs 1 <= min_length <= length <= max_length <= 65536");
+    }
+    if (r.fill == FillKind::Time) return refuse(field + " cannot be filled with the time, whose length is fixed");
+    const size_t end = r.offset + r.length;
+    if (end == payload.size()) return refuse(field + " needs a byte after it in the same message, which ends it");
+    const uint8_t delimiter = payload[end];
+    if (r.kind != RuleKind::Any && field_takes(r, delimiter, delimiter)) return refuse(field + " could contain the byte that follows it");
+    for (const uint8_t b : payload.subspan(r.offset, r.length)) {
+        if (!field_takes(r, b, delimiter)) {
+            return refuse(field + (r.kind == RuleKind::Any ? " contains the byte that ends it" : " contains a byte that its kind does not accept"));
+        }
+    }
+    return {};
+}
+
+/* Digits of the longest number that fits into a counter. */
+size_t counter_width(const FieldRule& r) { return r.grows() ? r.max_length : r.length; }
+
+std::string counter_text(const FieldRule& r, uint64_t answered_before) {
+    uint64_t value = r.count_from + answered_before;
+    if (counter_width(r) < 20) { // every number of 64 bits has at most 20 digits
+        uint64_t limit = 1;
+        for (size_t i = 0; i < counter_width(r); ++i) limit *= 10;
+        value %= limit;
+    }
+    std::string text = std::to_string(value);
+    const size_t shortest = r.grows() ? r.min_length : r.length;
+    if (text.size() < shortest) text.insert(0, shortest - text.size(), '0');
+    return text;
+}
+
+bool begins_or_ends_inside(size_t offset, size_t length, const FieldRule& field) {
+    const auto inside = [&](size_t at) { return at > field.offset && at < field.offset + field.length; };
+    return inside(offset) || inside(offset + length);
+}
+
+/* Where the places of a recorded message are in a live one, whose growing fields can have another length. */
+class Moved {
+public:
+    void field_ends(size_t recorded, size_t live) { ends_.emplace_back(recorded, live); }
+
+    /* For every place that is not inside a growing field. */
+    [[nodiscard]] size_t at(size_t recorded) const {
+        size_t live = recorded;
+        for (const auto& [end, live_end] : ends_) {
+            if (end > recorded) break;
+            live = live_end + (recorded - end);
+        }
+        return live;
+    }
+
+    [[nodiscard]] FieldRule at(FieldRule checksum) const {
+        const size_t cover_end = at(checksum.cover_offset + checksum.cover_length);
+        checksum.offset = at(checksum.offset);
+        checksum.cover_offset = at(checksum.cover_offset);
+        checksum.cover_length = cover_end - checksum.cover_offset;
+        return checksum;
+    }
+
+private:
+    std::vector<std::pair<size_t, size_t>> ends_;
+};
+
+std::vector<const FieldRule*> in_order(std::span<const FieldRule> rules) {
+    std::vector<const FieldRule*> sorted;
+    sorted.reserve(rules.size());
+    for (const auto& r : rules) sorted.push_back(&r);
+    std::ranges::sort(sorted, {}, &FieldRule::offset);
+    return sorted;
+}
+
+size_t count_differences(std::span<const uint8_t> recorded, std::span<const uint8_t> live) {
+    const size_t common = std::min(recorded.size(), live.size());
+    size_t n = std::max(recorded.size(), live.size()) - common;
+    for (size_t i = 0; i < common; ++i) n += recorded[i] != live[i] ? 1u : 0u;
+    return n;
+}
+
+/* `open` is the growing field in which `data` ends. */
+RuleCompareResult match(std::span<const uint8_t> expected, std::span<const FieldRule> rules, std::span<const uint8_t> data,
+                        Moved& moved, const FieldRule*& open) {
+    RuleCompareResult res;
+    const auto fail = [&](size_t at, const FieldRule* rule) {
+        res.ok = false;
+        res.mismatch_offset = at;
+        if (rule) res.failed_rule = *rule;
+        return res;
+    };
+    if (!validate_entry_rules(expected, RecordDirection::Rx, rules, false)) return fail(0, nullptr);
+
+    const auto sorted = in_order(rules);
+    size_t next = 0;
+    size_t rec = 0;  // up to here all has arrived
+    size_t live = 0; // and here it ends in `data`
+    while (rec < expected.size()) {
+        if (next == sorted.size() || rec < sorted[next]->offset) {
+            const size_t end = next < sorted.size() ? sorted[next]->offset : expected.size();
+            for (; rec < end && live < data.size(); ++rec, ++live) {
+                if (data[live] != expected[rec]) return fail(live, nullptr);
+            }
+            if (rec < end) break;
+            continue;
+        }
+        const FieldRule& r = *sorted[next];
+        const auto rest = data.subspan(live);
+        if (r.grows()) {
+            const uint8_t delimiter = expected[rec + r.length];
+            size_t n = 0;
+            while (n < rest.size() && n <= r.max_length && field_takes(r, rest[n], delimiter)) ++n;
+            if (n > r.max_length) return fail(live + r.max_length, &r);
+            if (n < rest.size() && (n < r.min_length || rest[n] != delimiter)) return fail(live + n, &r);
+            res.allowed_differences += count_differences(expected.subspan(rec, r.length), rest.first(n));
+            live += n;
+            if (n == rest.size()) {
+                open = &r;
+                res.missing = std::max(r.min_length, n) - n;
+                if (res.missing == 0) {
+                    res.open_field = r;
+                    res.open_room = r.max_length - n;
+                }
+                break;
+            }
+            moved.field_ends(rec + r.length, live);
+        } else {
+            const size_t n = std::min(r.length, rest.size());
+            const auto field = rest.first(n);
+            if (r.kind == RuleKind::Digits || r.kind == RuleKind::Hex) {
+                const auto wrong = std::ranges::find_if_not(field, [&](uint8_t b) { return field_takes(r, b, 0); });
+                if (wrong != field.end()) return fail(live + static_cast<size_t>(wrong - field.begin()), &r);
+            } else if (r.kind == RuleKind::Values && n > 0 &&
+                       std::ranges::none_of(r.values, [&](const auto& v) { return std::ranges::equal(field, std::span(v).first(n)); })) {
+                return fail(live, &r);
+            }
+            res.allowed_differences += count_differences(expected.subspan(rec, n), field);
+            live += n;
+            if (n < r.length) {
+                rec += n;
+                break;
+            }
+        }
+        rec += r.length;
+        ++next;
+    }
+    res.length = live;
+
+    for (const auto& r : rules) {
+        if (r.kind != RuleKind::Checksum) continue;
+        if (r.offset + r.length > rec || r.cover_offset + r.cover_length > rec) continue;
+        const FieldRule here = moved.at(r);
+        std::vector<uint8_t> want = encode_checksum(here, data);
+        const auto got = data.subspan(here.offset, here.length);
+        if (!std::ranges::equal(want, got)) {
+            const auto differ = std::ranges::mismatch(want, got);
+            res.expected_checksum = want;
+            return fail(here.offset + static_cast<size_t>(differ.in1 - want.begin()), &r);
+        }
+    }
+
+    size_t rest_at = rec;
+    if (open) {
+        rest_at += open->length;
+        ++next;
+    }
+    res.missing += expected.size() - rest_at;
+    for (; next < sorted.size(); ++next) {
+        if (sorted[next]->grows()) res.missing -= sorted[next]->length - sorted[next]->min_length;
+    }
+    res.incomplete = res.missing > 0;
+    return res;
+}
+
+} // namespace
+
+VoidResult validate_entry_rules(std::span<const uint8_t> payload,
                                 RecordDirection dir,
                                 std::span<const FieldRule> rules,
                                 bool enforce_max_rules) {
@@ -774,10 +990,10 @@ VoidResult validate_entry_rules(size_t payload_len,
     std::vector<std::pair<size_t, size_t>> spans;
     spans.reserve(rules.size());
     for (const auto& r : rules) {
-        if (r.length == 0 || r.offset > payload_len || r.length > payload_len - r.offset) {
+        if (r.length == 0 || r.offset > payload.size() || r.length > payload.size() - r.offset) {
             return std::unexpected(Error::make(ErrorCode::Protocol,
                 "Rule range [" + std::to_string(r.offset) + ", +" + std::to_string(r.length) +
-                ") out of bounds for payload of length " + std::to_string(payload_len),
+                ") out of bounds for payload of length " + std::to_string(payload.size()),
                 "recorder", "validate_rules"));
         }
         if (r.fill != FillKind::None) {
@@ -790,6 +1006,12 @@ VoidResult validate_entry_rules(size_t payload_len,
             if (r.fill == FillKind::Time && r.length != time_format_length(r.time_format)) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Time fill length mismatch", "recorder", "validate_rules"));
             }
+            if (r.fill == FillKind::Counter && (r.kind != RuleKind::Digits || std::to_string(r.count_from).size() > counter_width(r))) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, "A counter needs a field of kind digits in which its first number fits", "recorder", "validate_rules"));
+            }
+        }
+        if (r.grows() || r.min_length != 0) {
+            if (auto ok = validate_growing_field(payload, r); !ok) return ok;
         }
         if (r.kind == RuleKind::Values) {
             if (r.values.empty() || r.values.size() > kMaxValuesPerRule) {
@@ -804,7 +1026,7 @@ VoidResult validate_entry_rules(size_t payload_len,
             if (!checksum_width_ok(r.checksum_alg, r.checksum_encoding, r.length)) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum encoding/length mismatch", "recorder", "validate_rules"));
             }
-            if (r.cover_length == 0 || r.cover_offset > payload_len || r.cover_length > payload_len - r.cover_offset) {
+            if (r.cover_length == 0 || r.cover_offset > payload.size() || r.cover_length > payload.size() - r.cover_offset) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum cover range out of payload bounds", "recorder", "validate_rules"));
             }
             if (ranges_overlap(r.offset, r.length, r.cover_offset, r.cover_length)) {
@@ -819,181 +1041,170 @@ VoidResult validate_entry_rules(size_t payload_len,
             return std::unexpected(Error::make(ErrorCode::Protocol, "Overlapping rules on the same entry", "recorder", "validate_rules"));
         }
     }
+    for (const auto& r : rules) {
+        if (r.grows() && std::ranges::binary_search(spans, r.offset + r.length, {}, &std::pair<size_t, size_t>::first)) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "The byte that ends the field at offset " + std::to_string(r.offset) + ", which grows, has a rule of its own", "recorder", "validate_rules"));
+        }
+    }
     // Checksum cover range must not overlap any checksum field (prevents circular/order-dependent checksums).
     for (const auto& r : rules) {
         if (r.kind != RuleKind::Checksum) continue;
         for (const auto& other : rules) {
-            if (other.kind != RuleKind::Checksum) continue;
-            if (ranges_overlap(r.cover_offset, r.cover_length, other.offset, other.length)) {
+            if (other.kind == RuleKind::Checksum && ranges_overlap(r.cover_offset, r.cover_length, other.offset, other.length)) {
                 return std::unexpected(Error::make(ErrorCode::Protocol, "Checksum cover range overlaps a checksum field", "recorder", "validate_rules"));
+            }
+            if (other.grows() && begins_or_ends_inside(r.cover_offset, r.cover_length, other)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol,
+                    "Checksum cover range begins or ends inside the field at offset " + std::to_string(other.offset) + ", which grows", "recorder", "validate_rules"));
             }
         }
     }
     return {};
 }
 
+VoidResult validate_request_copies(size_t request_len,
+                                   std::span<const FieldRule> request_rules,
+                                   std::span<const FieldRule> reply_rules) {
+    for (const auto& r : reply_rules) {
+        if (r.fill != FillKind::Request) continue;
+        const std::string range = "reply fill='request' range [" + std::to_string(r.from_offset) + ", +" + std::to_string(r.length) + ")";
+        if (r.from_offset > request_len || r.length > request_len - r.from_offset) {
+            return std::unexpected(Error::make(ErrorCode::Protocol, range + " exceeds request length " + std::to_string(request_len), "recorder", "validate_rules"));
+        }
+        for (const auto& field : request_rules) {
+            if (!field.grows() || !ranges_overlap(r.from_offset, r.length, field.offset, field.length)) continue;
+            const std::string where = " the request's field at offset " + std::to_string(field.offset) + ", which grows";
+            if (begins_or_ends_inside(r.from_offset, r.length, field)) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, range + " begins or ends inside" + where, "recorder", "validate_rules"));
+            }
+            if (!r.grows()) {
+                return std::unexpected(Error::make(ErrorCode::Protocol, range + " holds" + where + ", so the reply's field must grow too", "recorder", "validate_rules"));
+            }
+        }
+    }
+    return {};
+}
+
+uint32_t format_version_for(std::span<const FieldRule> rules) noexcept {
+    if (rules.empty()) return 1u;
+    return std::ranges::any_of(rules, [](const FieldRule& r) { return r.grows() || r.fill == FillKind::Counter; }) ? 3u : 2u;
+}
+
+bool field_takes(const FieldRule& rule, uint8_t byte, uint8_t delimiter) noexcept {
+    if (rule.kind == RuleKind::Digits) return is_ascii_digit(byte);
+    if (rule.kind == RuleKind::Hex) return is_ascii_hex(byte, rule.hex_case);
+    return byte != delimiter;
+}
+
+RuleCompareResult match_with_rules(std::span<const uint8_t> expected,
+                                   std::span<const FieldRule> rules,
+                                   std::span<const uint8_t> data) {
+    Moved moved;
+    const FieldRule* open = nullptr;
+    return match(expected, rules, data, moved, open);
+}
+
+std::vector<uint8_t> with_recorded_fields(std::span<const uint8_t> expected,
+                                          std::span<const FieldRule> rules,
+                                          std::span<const uint8_t> data) {
+    std::vector<uint8_t> out;
+    size_t rec = 0;
+    size_t live = 0;
+    const auto take = [&](size_t n) {
+        n = std::min(n, data.size() - live);
+        out.insert(out.end(), data.begin() + static_cast<ptrdiff_t>(live), data.begin() + static_cast<ptrdiff_t>(live + n));
+        live += n;
+    };
+    for (const FieldRule* r : in_order(rules)) {
+        if (!r->grows()) continue;
+        take(r->offset - rec);
+        rec = r->offset + r->length;
+        const uint8_t delimiter = expected[rec];
+        while (live < data.size() && field_takes(*r, data[live], delimiter)) ++live;
+        const auto field = expected.subspan(r->offset, r->length);
+        out.insert(out.end(), field.begin(), field.end());
+    }
+    take(data.size());
+    return out;
+}
+
 RuleCompareResult check_prefix_with_rules(std::span<const uint8_t> expected,
                                           std::span<const FieldRule> rules,
                                           std::span<const uint8_t> prefix) {
-    RuleCompareResult res;
-    if (prefix.size() > expected.size()) {
+    RuleCompareResult res = match_with_rules(expected, rules, prefix);
+    if (res.ok && res.length < prefix.size()) {
         res.ok = false;
-        res.mismatch_offset = expected.size();
-        return res;
+        res.mismatch_offset = res.length;
     }
-
-    std::vector<const FieldRule*> sorted_rules;
-    sorted_rules.reserve(rules.size());
-    for (const auto& r : rules) sorted_rules.push_back(&r);
-    std::ranges::sort(sorted_rules, {}, &FieldRule::offset);
-    size_t ri = 0;
-
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        while (ri < sorted_rules.size() && sorted_rules[ri]->offset <= i &&
-               i - sorted_rules[ri]->offset >= sorted_rules[ri]->length) {
-            ++ri;
-        }
-        const FieldRule* r = (ri < sorted_rules.size() && i >= sorted_rules[ri]->offset &&
-                              i - sorted_rules[ri]->offset < sorted_rules[ri]->length)
-                                 ? sorted_rules[ri]
-                                 : nullptr;
-        if (!r) {
-            if (prefix[i] != expected[i]) {
-                res.ok = false;
-                res.mismatch_offset = i;
-                return res;
-            }
-            continue;
-        }
-        if (prefix[i] != expected[i]) {
-            ++res.allowed_differences;
-        }
-        if (r->kind == RuleKind::Any) {
-            continue;
-        }
-        if (r->kind == RuleKind::Digits) {
-            if (!is_ascii_digit(prefix[i])) {
-                res.ok = false;
-                res.mismatch_offset = i;
-                res.failed_rule = *r;
-                return res;
-            }
-        } else if (r->kind == RuleKind::Hex) {
-            if (!is_ascii_hex(prefix[i], r->hex_case)) {
-                res.ok = false;
-                res.mismatch_offset = i;
-                res.failed_rule = *r;
-                return res;
-            }
-        } else if (r->kind == RuleKind::Values) {
-            const size_t r_end = (r->offset <= prefix.size() && r->length <= prefix.size() - r->offset)
-                                     ? (r->offset + r->length)
-                                     : prefix.size();
-            if (i + 1 == r_end) {
-                const auto slice = prefix.subspan(r->offset, r_end - r->offset);
-                bool matched_prefix = false;
-                for (const auto& candidate : r->values) {
-                    if (candidate.size() == r->length && std::equal(slice.begin(), slice.end(), candidate.begin())) {
-                        matched_prefix = true;
-                        break;
-                    }
-                }
-                if (!matched_prefix) {
-                    res.ok = false;
-                    res.mismatch_offset = r->offset;
-                    res.failed_rule = *r;
-                    return res;
-                }
-            }
-        }
-    }
-
-    // Check any checksum rule whose field AND covered range have fully arrived in prefix.
-    for (const auto& r : rules) {
-        if (r.kind != RuleKind::Checksum) continue;
-        if (r.offset > prefix.size() || r.length > prefix.size() - r.offset) continue;
-        if (r.cover_offset > prefix.size() || r.cover_length > prefix.size() - r.cover_offset) continue;
-        std::vector<uint8_t> want = encode_checksum(r, prefix);
-        const auto got = prefix.subspan(r.offset, r.length);
-        if (want.size() != got.size() || !std::equal(want.begin(), want.end(), got.begin())) {
-            size_t diff_off = r.offset;
-            const size_t mlen = std::min(want.size(), got.size());
-            size_t k = 0;
-            while (k < mlen && want[k] == got[k]) ++k;
-            diff_off = r.offset + k;
-            res.ok = false;
-            res.mismatch_offset = diff_off;
-            res.failed_rule = r;
-            res.expected_checksum = std::move(want);
-            return res;
-        }
-    }
-
-    res.ok = true;
-    res.incomplete = (prefix.size() < expected.size());
     return res;
 }
 
 RuleCompareResult compare_with_rules(std::span<const uint8_t> expected,
                                      std::span<const FieldRule> rules,
                                      std::span<const uint8_t> actual) {
-    const size_t common = std::min(expected.size(), actual.size());
-    RuleCompareResult res = check_prefix_with_rules(expected, rules, actual.subspan(0, common));
-    if (!res.ok) return res;
-    if (actual.size() < expected.size()) {
+    Moved moved;
+    const FieldRule* open = nullptr;
+    RuleCompareResult res = match(expected, rules, actual, moved, open);
+    if (res.ok && (res.incomplete || res.length < actual.size())) {
         res.ok = false;
-        res.incomplete = true;
-        res.mismatch_offset = actual.size();
-        return res;
+        res.mismatch_offset = res.length;
+        if (open) res.failed_rule = *open;
     }
-    if (actual.size() > expected.size()) {
-        res.ok = false;
-        res.incomplete = false;
-        res.mismatch_offset = expected.size();
-        return res;
-    }
-    res.ok = true;
-    res.incomplete = false;
     return res;
 }
 
 Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_reply,
                                               std::span<const FieldRule> reply_rules,
-                                              std::span<const uint8_t> live_request,
+                                              const LiveRequest& request,
                                               int64_t unix_seconds,
                                               bool enforce_max_rules) {
-    if (auto valid = validate_entry_rules(recorded_reply.size(), RecordDirection::Rx, reply_rules, enforce_max_rules); !valid) {
+    if (auto valid = validate_entry_rules(recorded_reply, RecordDirection::Rx, reply_rules, enforce_max_rules); !valid) {
         return std::unexpected(valid.error());
     }
-    std::vector<uint8_t> out(recorded_reply.begin(), recorded_reply.end());
-    // Pass 1: request slices and UTC time fields.
-    for (const auto& r : reply_rules) {
-        if (r.fill == FillKind::Request) {
-            if (r.from_offset > live_request.size() || r.length > live_request.size() - r.from_offset) {
-                return std::unexpected(Error::make(ErrorCode::Protocol,
-                    "Reply fill='request' range [" + std::to_string(r.from_offset) + ", +" + std::to_string(r.length) +
-                    ") out of bounds for request of length " + std::to_string(live_request.size()),
-                    "recorder", "synthesize_reply"));
-            }
-            std::copy_n(live_request.begin() + static_cast<ptrdiff_t>(r.from_offset),
-                        r.length,
-                        out.begin() + static_cast<ptrdiff_t>(r.offset));
-        } else if (r.fill == FillKind::Time) {
-            const std::string ts = format_utc_time(r.time_format, unix_seconds);
-            if (ts.size() != r.length) {
-                return std::unexpected(Error::make(ErrorCode::Protocol, "Formatted time length mismatch", "recorder", "synthesize_reply"));
-            }
-            std::copy_n(ts.begin(), r.length, out.begin() + static_cast<ptrdiff_t>(r.offset));
-        }
+    if (auto valid = validate_request_copies(request.recorded.size(), request.rules, reply_rules); !valid) {
+        return std::unexpected(valid.error());
     }
-    // Pass 2: checksums over the filled reply buffer.
+    Moved in_request;
+    const FieldRule* open = nullptr;
+    if (const auto same = match(request.recorded, request.rules, request.received, in_request, open); !same.ok || same.incomplete) {
+        return std::unexpected(Error::make(ErrorCode::Protocol, "The request does not match the recorded one", "recorder", "synthesize_reply"));
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(recorded_reply.size());
+    const auto append = [&](std::span<const uint8_t> bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
+    Moved in_reply;
+    size_t rec = 0;
+    for (const FieldRule* r : in_order(reply_rules)) {
+        append(recorded_reply.subspan(rec, r->offset - rec));
+        rec = r->offset + r->length;
+        auto value = recorded_reply.subspan(r->offset, r->length);
+        std::string text;
+        if (r->fill == FillKind::Request) {
+            const size_t from = in_request.at(r->from_offset);
+            value = request.received.subspan(from, in_request.at(r->from_offset + r->length) - from);
+        } else if (r->fill != FillKind::None) {
+            text = r->fill == FillKind::Time ? format_utc_time(r->time_format, unix_seconds) : counter_text(*r, request.answered_before);
+            value = std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        }
+        if (r->grows()) {
+            const uint8_t delimiter = recorded_reply[rec];
+            if (value.size() < r->min_length || value.size() > r->max_length ||
+                !std::ranges::all_of(value, [&](uint8_t b) { return field_takes(*r, b, delimiter); })) {
+                return std::unexpected(Error::make(ErrorCode::Protocol,
+                    "What the reply copies from the request does not fit its field: " + r->describe(), "recorder", "synthesize_reply"));
+            }
+        }
+        append(value);
+        if (r->grows()) in_reply.field_ends(rec, out.size());
+    }
+    append(recorded_reply.subspan(rec));
+
     for (const auto& r : reply_rules) {
         if (r.kind != RuleKind::Checksum) continue;
-        const std::vector<uint8_t> csum = encode_checksum(r, out);
-        if (csum.size() != r.length) {
-            return std::unexpected(Error::make(ErrorCode::Protocol, "Computed checksum length mismatch", "recorder", "synthesize_reply"));
-        }
-        std::copy_n(csum.begin(), r.length, out.begin() + static_cast<ptrdiff_t>(r.offset));
+        const FieldRule here = in_reply.at(r);
+        std::ranges::copy(encode_checksum(here, out), out.begin() + static_cast<ptrdiff_t>(here.offset));
     }
     return out;
 }
@@ -1144,19 +1355,18 @@ VoidResult write_session(std::string_view file_path,
                          detail::IfBlocked if_blocked,
                          std::string* out_entries_sha256,
                          std::string* out_payload_sha256) {
-    if ((session.meta.format_version != 1 && session.meta.format_version != 2) || session.meta.target_uri.empty()) {
+    if (session.meta.format_version < 1 || session.meta.format_version > kNewestFormat || session.meta.target_uri.empty()) {
         return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid session metadata", "recorder", "write_verified_jsonl"));
     }
-    bool any_rules = false;
+    uint32_t out_ver = 1;
     for (const auto& e : session.entries) {
+        out_ver = std::max(out_ver, format_version_for(e.rules));
         if (!e.rules.empty()) {
-            any_rules = true;
-            if (auto ok = validate_entry_rules(e.payload.size(), e.direction, e.rules); !ok) {
+            if (auto ok = validate_entry_rules(e.payload, e.direction, e.rules); !ok) {
                 return std::unexpected(ok.error());
             }
         }
     }
-    const uint32_t out_ver = any_rules ? 2u : 1u;
 
     JsonValue hdr = JsonValue::object();
     hdr["record_type"] = "pl_session_header";
@@ -1261,7 +1471,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     auto* hdr_ver = hdr_j->find("format_version");
     auto* hdr_uri = hdr_j->find("target_uri");
     if (!hdr_rt || !hdr_rt->is_string() || hdr_rt->as_string() != "pl_session_header" ||
-        !hdr_ver || !hdr_ver->is_int() || (hdr_ver->as_int() != 1 && hdr_ver->as_int() != 2) ||
+        !hdr_ver || !hdr_ver->is_int() || hdr_ver->as_int() < 1 || hdr_ver->as_int() > static_cast<int64_t>(kNewestFormat) ||
         !hdr_uri || !hdr_uri->is_string() || hdr_uri->as_string().empty()) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed or unsupported session header", "recorder", "import_verified_jsonl"));
     }
@@ -1269,8 +1479,8 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     if (fmt_ver == 1 && hdr_j->contains("rules")) {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Format 1 recording cannot contain rules", "recorder", "import_verified_jsonl"));
     }
-    if (fmt_ver == 2) {
-        if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "format 2 session header"); !ok) {
+    if (fmt_ver >= 2) {
+        if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "session header"); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -1283,8 +1493,8 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     if (!ftr_rt || !ftr_rt->is_string() || ftr_rt->as_string() != "pl_session_footer") {
         return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed session footer or SHA-256 field", "recorder", "import_verified_jsonl"));
     }
-    if (fmt_ver == 2) {
-        if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "format 2 session footer"); !ok) {
+    if (fmt_ver >= 2) {
+        if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "session footer"); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -1324,7 +1534,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     out.entries_sha256 = actual_esha;
 
     uint64_t prev_seq = 0;
-    bool any_rules = false;
+    uint32_t needed_version = 1;
     out.entries.reserve(entry_lines);
     for (size_t i = 1; i + 1 < lines.size(); ++i) {
         auto ej = parse_json(lines[i]);
@@ -1338,10 +1548,10 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         if (has_rules && fmt_ver == 1 && !seal_mode) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Format 1 recording cannot contain rules", "recorder", "import_verified_jsonl"));
         }
-        if (fmt_ver == 2 || (seal_mode && has_rules)) {
+        if (fmt_ver >= 2 || (seal_mode && has_rules)) {
             if (auto ok = check_only_keys(*ej,
                 {"seq", "timestamp_ns", "correlation_id", "device_id", "transport", "direction", "summary", "payload_hex", "redacted", "rules"},
-                "format 2 entry"); !ok) {
+                "entry with rules"); !ok) {
                 return std::unexpected(ok.error());
             }
         }
@@ -1360,9 +1570,13 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         auto e = RecordedEntry::from_json(*ej);
         if (!e) return std::unexpected(e.error());
         e->payload = std::move(strict_payload);
+        needed_version = std::max(needed_version, format_version_for(e->rules));
+        if (needed_version > fmt_ver && !seal_mode) {
+            return std::unexpected(Error::make(ErrorCode::Protocol,
+                "Format 2 recording cannot contain fields that grow or counters", "recorder", "import_verified_jsonl"));
+        }
         if (!e->rules.empty()) {
-            any_rules = true;
-            if (auto ok = validate_entry_rules(e->payload.size(), e->direction, e->rules); !ok) {
+            if (auto ok = validate_entry_rules(e->payload, e->direction, e->rules); !ok) {
                 return std::unexpected(ok.error());
             }
         }
@@ -1374,15 +1588,15 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     }
 
     if (seal_mode) {
-        if (any_rules) {
-            if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "format 2 session header"); !ok) {
+        if (needed_version > 1) {
+            if (auto ok = check_only_keys(*hdr_j, {"record_type", "format_version", "target_uri", "profile_id", "sim_seed", "sdk_version"}, "session header"); !ok) {
                 return std::unexpected(ok.error());
             }
-            if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "format 2 session footer"); !ok) {
+            if (auto ok = check_only_keys(*ftr_j, {"record_type", "entry_count", "entries_sha256", "payload_sha256"}, "session footer"); !ok) {
                 return std::unexpected(ok.error());
             }
         }
-        out.meta.format_version = any_rules ? 2u : 1u;
+        out.meta.format_version = needed_version;
         JsonValue hdr = JsonValue::object();
         hdr["record_type"] = "pl_session_header";
         hdr["format_version"] = static_cast<int64_t>(out.meta.format_version);

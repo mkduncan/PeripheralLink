@@ -4,7 +4,7 @@
         with peripherallink.testing.serve("scale.jsonl") as scale:
             assert my_program.read_weight(scale.address) == "12.5 kg"
 
-`python -m peripherallink record` makes the recording, `recording allow` adds rules for fields that change, and
+`python -m peripherallink record` makes the recording, `recording allow --learn` finds the fields that change, and
 `peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. pytest needs no
 setting for this, and other test runners work too.
 """
@@ -95,7 +95,7 @@ def diff(old: str | os.PathLike[str], new: str | os.PathLike[str]) -> list[Diffe
 def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: str | None = None) -> Iterator[RecordedDevice]:
     """The recorded device, for one connection of the program, on a free port of this computer.
 
-    Honours Format 2 field rules (including request echo, UTC clock fill, and checksums). At the end it raises an
+    Honours the recording's rules (with request echo, UTC clock, counter, and checksums). At the end it raises an
     `AssertionError` that names the exchange if the program has sent something else than in the recording or outside
     what its rules allow, or more, or less. `transport` is `tcp`, `udp`, or on Linux and macOS `terminal`. `fault` is
     a name from `python -m peripherallink fault list`, such as `accept_never_reply`; what the program sends after it

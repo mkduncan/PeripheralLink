@@ -41,6 +41,7 @@ import zipfile
 from pathlib import Path
 
 import test_cli_record_proxy
+import test_cli_growing
 import test_cli_rules
 import test_cli_send
 import test_cli_serve
@@ -523,7 +524,7 @@ def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,PKG-RFC2217,0.12.0\r\n"
+        return "PL-REF-LP1,PKG-RFC2217,0.13.0\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val
@@ -2027,6 +2028,7 @@ def _verify_packaged_recording_rules(cli_path: Path) -> tuple[list[str], list[st
     try:
         with tempfile.TemporaryDirectory(prefix="pl_pkg_rules_") as td:
             transports = test_cli_rules.verify_packaged_rules(str(cli_path), Path(td))
+            test_cli_growing.verify_growing_fields(str(cli_path), Path(td))
             return [], transports
     except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
         return [f"packaged recording rules/diff verification failed: {exc}"], []
@@ -2059,7 +2061,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "tcp:127.0.0.1:9100",
             "profile_id": "custom-bulk-test",
             "sim_seed": 0,
-            "sdk_version": "0.12.0",
+            "sdk_version": "0.13.0",
         }
         e_tx = {
             "seq": 1,
@@ -2433,7 +2435,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "udp:127.0.0.1:9100",
             "profile_id": "pkg-udp-test",
             "sim_seed": 0,
-            "sdk_version": "0.12.0",
+            "sdk_version": "0.13.0",
         }
         u_lines = [json.dumps(u_hdr, separators=(",", ":"))]
         u_ph = hashlib.sha256()

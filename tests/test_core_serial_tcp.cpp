@@ -386,6 +386,158 @@ void test_simulator_determinism_and_faults() {
     CHECK(hub->engine->faults().activations().size() == 1);
 }
 
+/* Format 3: fields whose length changes, and counters */
+static void test_growing_fields() {
+    const auto bytes = [](std::string_view s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    const auto growing = [](size_t offset, size_t length, size_t min, size_t max, pl::RuleKind kind = pl::RuleKind::Digits) {
+        pl::FieldRule r;
+        r.offset = offset; r.length = length; r.min_length = min; r.max_length = max; r.kind = kind;
+        return r;
+    };
+    const auto crc_over = [](size_t length) {
+        pl::FieldRule r;
+        r.offset = length; r.length = 4; r.kind = pl::RuleKind::Checksum;
+        r.checksum_alg = pl::ChecksumAlgorithm::Crc16; r.checksum_encoding = pl::ChecksumEncoding::HexUpper;
+        r.cover_offset = 0; r.cover_length = length;
+        return r;
+    };
+    const auto with_crc = [&](const std::string& text) {
+        auto message = bytes(text);
+        const auto crc = pl::encode_checksum(crc_over(text.size()), message);
+        message.insert(message.end(), crc.begin(), crc.end());
+        message.push_back('\r'); message.push_back('\n');
+        return message;
+    };
+
+    const auto recorded = with_crc("JOBS=9 C=");
+    const std::vector<pl::FieldRule> rules = {crc_over(9), growing(5, 1, 1, 4)}; // in any order
+    CHECK(pl::validate_entry_rules(recorded, pl::RecordDirection::Rx, rules).has_value());
+    CHECK(pl::format_version_for(rules) == 3u && pl::format_version_for(std::span(rules).first(1)) == 2u && pl::format_version_for({}) == 1u);
+    for (const char* text : {"JOBS=9 C=", "JOBS=0 C=", "JOBS=10 C=", "JOBS=1024 C="}) {
+        const auto live = with_crc(text);
+        const auto whole = pl::compare_with_rules(recorded, rules, live);
+        CHECK(whole.ok && !whole.incomplete && whole.length == live.size() && whole.missing == 0);
+        size_t missing = pl::match_with_rules(recorded, rules, {}).missing;
+        CHECK(missing == recorded.size());
+        for (size_t k = 1; k <= live.size(); ++k) {
+            const auto part = pl::check_prefix_with_rules(recorded, rules, std::span(live).first(k));
+            CHECK(part.ok && part.incomplete == (k < live.size()) && k + part.missing <= live.size() && part.missing + 1 >= missing);
+            const bool in_field = k > 5 && k <= live.size() - 9;
+            CHECK(part.open_field.has_value() == in_field && part.open_room == (in_field ? 9 - k : 0));
+            missing = part.missing;
+        }
+        // What follows does not belong to the message.
+        auto more = live;
+        more.push_back('J');
+        CHECK(pl::match_with_rules(recorded, rules, more).ok && pl::match_with_rules(recorded, rules, more).length == live.size());
+        CHECK(!pl::compare_with_rules(recorded, rules, more).ok && pl::compare_with_rules(recorded, rules, more).mismatch_offset == live.size());
+        CHECK(pl::with_recorded_fields(recorded, rules, live).size() == recorded.size());
+    }
+
+    auto wrong_crc = with_crc("JOBS=1024 C=");
+    wrong_crc[13] = wrong_crc[13] == '0' ? '1' : '0';
+    const auto crc_cmp = pl::compare_with_rules(recorded, rules, wrong_crc);
+    CHECK(!crc_cmp.ok && crc_cmp.failed_rule && crc_cmp.failed_rule->kind == pl::RuleKind::Checksum && crc_cmp.mismatch_offset == 13);
+    CHECK(crc_cmp.failed_rule->offset == 9); // the rule as it is in the recording
+    const auto too_long = pl::compare_with_rules(recorded, rules, with_crc("JOBS=12345 C="));
+    CHECK(!too_long.ok && !too_long.incomplete && too_long.mismatch_offset == 9 && too_long.failed_rule && too_long.failed_rule->grows());
+    const auto no_digit = pl::compare_with_rules(recorded, rules, with_crc("JOBS= C="));
+    CHECK(!no_digit.ok && !no_digit.incomplete && no_digit.mismatch_offset == 5 && no_digit.failed_rule);
+    const auto no_delimiter = pl::compare_with_rules(recorded, rules, with_crc("JOBS=12;C="));
+    CHECK(!no_delimiter.ok && no_delimiter.mismatch_offset == 7 && no_delimiter.failed_rule);
+    const auto cut_off = pl::compare_with_rules(recorded, rules, bytes("JOBS=12"));
+    CHECK(!cut_off.ok && cut_off.incomplete && cut_off.mismatch_offset == 7 && cut_off.failed_rule && cut_off.failed_rule->grows());
+
+    // Rules that cannot say where a message ends
+    const auto refused = [&](std::string_view text, std::vector<pl::FieldRule> r) {
+        return !pl::validate_entry_rules(bytes(text), pl::RecordDirection::Rx, r).has_value();
+    };
+    CHECK(refused("JOBS=9", {growing(5, 1, 1, 4)}));                                     // nothing after it
+    CHECK(refused("JOBS=99;", {growing(5, 1, 1, 4)}));                                   // a digit after it
+    CHECK(refused("ID=1FA;", {growing(3, 1, 1, 4, pl::RuleKind::Hex)}));                 // a hexadecimal digit after it
+    CHECK(refused("N=a;b;", {growing(2, 3, 1, 4, pl::RuleKind::Any)}));                  // the delimiter is in it
+    CHECK(!refused("N=ab;", {growing(2, 2, 1, 4, pl::RuleKind::Any)}));
+    CHECK(refused("JOBS=9;", {growing(5, 1, 2, 4)}) && refused("JOBS=9;", {growing(5, 1, 0, 4)}));
+    CHECK(refused("JOBS=99;", {growing(5, 2, 1, 1)}) && refused("JOBS=9;", {growing(5, 1, 1, 65537)}));
+    auto delimiter = growing(6, 1, 0, 0);
+    delimiter.kind = pl::RuleKind::Any;
+    CHECK(refused("JOBS=9;", {growing(5, 1, 1, 4), delimiter}));
+    auto half_covered = crc_over(9);
+    half_covered.cover_offset = 6; half_covered.cover_length = 3;
+    CHECK(refused("JOBS=99 C=0000", {growing(5, 2, 1, 4), [&] { auto r = half_covered; r.offset = 10; return r; }()}));
+
+    // A copy takes the length of the moment.
+    const auto request = bytes("GET 9 X=5\r\n");
+    const std::vector<pl::FieldRule> request_rules = {growing(4, 1, 1, 4), growing(8, 1, 1, 10)};
+    auto copy = growing(2, 1, 1, 4);
+    copy.fill = pl::FillKind::Request; copy.from_offset = 4;
+    const std::vector<pl::FieldRule> reply_rules = {copy, crc_over(6)};
+    const auto live_request = bytes("GET 1234 X=77\r\n");
+    const auto reply = pl::synthesize_reply(with_crc("N=9 C="), reply_rules, {request, request_rules, live_request}, 0);
+    CHECK(reply.has_value() && *reply == with_crc("N=1234 C="));
+    copy.from_offset = 8;
+    const auto later = pl::synthesize_reply(with_crc("N=5 C="), std::vector{copy, crc_over(6)}, {request, request_rules, live_request}, 0);
+    CHECK(later.has_value() && *later == with_crc("N=77 C="));
+    const auto too_long_copy = pl::synthesize_reply(with_crc("N=5 C="), std::vector{copy, crc_over(6)},
+                                                    {request, request_rules, bytes("GET 1 X=12345\r\n")}, 0);
+    CHECK(!too_long_copy.has_value());
+    auto fixed_copy = copy;
+    fixed_copy.min_length = fixed_copy.max_length = 0;
+    CHECK(!pl::validate_request_copies(request.size(), request_rules, std::vector{fixed_copy}).has_value());
+    auto part_copy = copy;
+    part_copy.from_offset = 3; part_copy.length = 1;
+    CHECK(pl::validate_request_copies(request.size(), request_rules, std::vector{part_copy}).has_value());
+    part_copy.length = 2; // begins before the field and ends within it, if that is two long
+    CHECK(!pl::validate_request_copies(12, std::vector{growing(4, 2, 1, 4)}, std::vector{part_copy}).has_value());
+
+    // Counters
+    auto counter = growing(5, 1, 1, 4);
+    counter.fill = pl::FillKind::Counter; counter.count_from = 9;
+    const auto counted = [&](const pl::FieldRule& rule, std::string_view text, uint64_t before) {
+        const auto r = pl::synthesize_reply(bytes(text), std::vector{rule}, {bytes("?"), {}, bytes("?"), before}, 0);
+        return r ? std::string(r->begin(), r->end()) : "refused";
+    };
+    CHECK(counted(counter, "JOBS=9;", 0) == "JOBS=9;" && counted(counter, "JOBS=9;", 1) == "JOBS=10;");
+    CHECK(counted(counter, "JOBS=9;", 9990) == "JOBS=9999;" && counted(counter, "JOBS=9;", 9991) == "JOBS=0;");
+    auto fixed_counter = counter;
+    fixed_counter.length = 3; fixed_counter.min_length = fixed_counter.max_length = 0;
+    CHECK(counted(fixed_counter, "JOBS=009;", 1) == "JOBS=010;" && counted(fixed_counter, "JOBS=009;", 991) == "JOBS=000;");
+    counter.count_from = 12345;
+    CHECK(counted(counter, "JOBS=9;", 0) == "refused");
+    counter.count_from = 9;
+    CHECK(!pl::validate_entry_rules(bytes("JOBS=9;"), pl::RecordDirection::Tx, std::vector{counter}).has_value());
+
+    // The file
+    pl::VerifiedSession session;
+    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "printer", 0, "0.13.0"};
+    session.entries.resize(2);
+    session.entries[0].seq = 1; session.entries[0].direction = pl::RecordDirection::Tx; session.entries[0].payload = bytes("?\n");
+    session.entries[1].seq = 2; session.entries[1].direction = pl::RecordDirection::Rx; session.entries[1].payload = recorded;
+    session.entries[1].rules = {counter, crc_over(9)};
+    const auto file = std::filesystem::temp_directory_path() / "pl_test_fmt3.jsonl";
+    CHECK(pl::TrafficRecorder::write_verified_jsonl(file.string(), session).has_value());
+    std::ifstream in(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(file);
+    const auto loaded = pl::TrafficRecorder::import_verified_jsonl_text(text);
+    CHECK(loaded.has_value() && loaded->meta.format_version == 3 && loaded->entries[1].rules.size() == 2);
+    CHECK(loaded->entries[1].rules[0].max_length == 4 && loaded->entries[1].rules[0].count_from == 9);
+    const auto edited = [&](std::string_view from, std::string_view to) {
+        std::string changed = text;
+        const auto found = changed.find(from);
+        CHECK(found != std::string::npos);
+        changed.replace(found, from.size(), to);
+        return changed;
+    };
+    const auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"format_version\":3", "\"format_version\":2"));
+    CHECK(sealed.has_value() && sealed->meta.format_version == 3);
+    CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"format_version\":3", "\"format_version\":4")).has_value());
+    CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"min_length\":1,", "")).has_value());
+    CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9", "\"count_from\":10000000000")).has_value());
+    CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9,", "")).has_value());
+}
+
 void test_recorder_pcapng_btsnoop_and_redaction() {
     pl::TrafficRecorder rec(100);
     std::string secret_payload = "USER testuser\r\nPASS supersecret123\r\n";
@@ -452,7 +604,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.12.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.13.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -499,7 +651,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     /* Format 2 rules: round-trip, seal, strict schema rejection, streaming compare & reply synthesis */
     {
         pl::VerifiedSession s2;
-        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.12.0"};
+        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.13.0"};
         const std::string req_s = "SEQ=0001 W? C=0000\r\n";
         const std::string rep_s = "SEQ=0001 T=00:00:00 W=012.50 C=0000\r\n";
 
@@ -597,7 +749,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         }
 
         // Synthesize reply fills sequence from request, UTC time, and recomputes CRC-16
-        auto synth = pl::synthesize_reply(rx_e.payload, rx_e.rules, live_req, 3661); // 01:01:01
+        auto synth = pl::synthesize_reply(rx_e.payload, rx_e.rules, {tx_e.payload, tx_e.rules, live_req}, 3661); // 01:01:01
         CHECK(synth.has_value());
         std::string synth_s(synth->begin(), synth->end());
         CHECK(synth_s.substr(0, 20) == "SEQ=0042 T=01:01:01 ");
@@ -632,6 +784,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(bad_key).has_value());
         std::filesystem::remove(f2);
     }
+    test_growing_fields();
 }
 
 void test_conformance_kit_and_c_abi() {
@@ -917,7 +1070,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.12.0";
+    mock.version = "0.13.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -1230,7 +1383,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.12.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.13.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);

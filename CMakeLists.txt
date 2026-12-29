@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.12.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.13.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -181,7 +181,7 @@ endfunction()
 pl_apply_flags(peripherallink)
 
 if(PL_BUILD_CLI)
-    add_executable(pl-cli src/cli/main.cpp)
+    add_executable(pl-cli src/cli/main.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp)
     target_link_libraries(pl-cli PRIVATE peripherallink)
     pl_apply_flags(pl-cli)
 endif()
@@ -306,6 +306,9 @@ if(PL_BUILD_TESTS)
                              "$<TARGET_FILE:pl-cli>")
             add_test(NAME cli_recording_rules
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_rules.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_growing_fields
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_growing.py"
                              "$<TARGET_FILE:pl-cli>")
         endif()
     endif()
