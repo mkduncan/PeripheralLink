@@ -33,9 +33,9 @@ jobs:
       - name: Build
         run: |
           case "$RUNNER_OS" in
-            Linux) cmake --preset linux-x64-modern && cmake --build build/linux-x64-modern --target pl-cli --parallel 4;;
-            macOS) cmake --preset macos-arm64-modern && cmake --build build/macos-arm64-modern --target pl-cli --parallel 4;;
-            Windows) cmake -S . -B build/win -A x64 && cmake --build build/win --config Release --target pl-cli --parallel 4;;
+            Linux) cmake --preset linux-x64-modern -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON && cmake --build build/linux-x64-modern --target pl-cli peripherallink_c --parallel 4;;
+            macOS) cmake --preset macos-arm64-modern -DPL_BUILD_PYTHON=ON && cmake --build build/macos-arm64-modern --target pl-cli peripherallink_c --parallel 4;;
+            Windows) cmake -S . -B build/win -A x64 -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON && cmake --build build/win --config Release --target pl-cli peripherallink_c --parallel 4;;
           esac
       - name: Ask the device
         run: |
@@ -47,3 +47,11 @@ jobs:
         run: |
           cli=$(find build -name pl-cli -type f -o -name pl-cli.exe | head -1)
           time python3 scripts/test_cli_any_order.py "$cli"
+      - name: Python
+        if: always()
+        run: |
+          cli=$(find build -name pl-cli -type f -o -name pl-cli.exe | head -1)
+          lib=$(find build -name "libperipherallink_c.so" -o -name "libperipherallink_c.dylib" -o -name peripherallink_c.dll | head -1); echo "$lib"
+          case "$RUNNER_OS" in Linux) p=linux-x64;; macOS) p=macos-arm64;; Windows) p=windows-x64;; esac
+          python3 scripts/build_python_wheel.py --library "$lib" --cli "$cli" --platform $p --out-dir wheel-out
+          time python3 scripts/test_python_package.py --wheel wheel-out
