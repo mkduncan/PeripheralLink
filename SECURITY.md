@@ -4,9 +4,9 @@
 
 | Version | Supported |
 |---|---|
-| `0.13.x` | Pre-1.0 preview (best-effort fixes) |
+| `0.14.x` | Pre-1.0 preview (best-effort fixes) |
 
-## Hardware & Host Safety Invariants (`v0.13.0`)
+## Hardware & Host Safety Invariants (`v0.14.0`)
 
 PeripheralLink is designed to avoid unsolicited host mutations when run against virtual or physical peripherals:
 

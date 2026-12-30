@@ -6,7 +6,7 @@ every check passes. Builds nothing.
 Checks run in order (stopping at the first failure):
   1. Full-history hygiene scan with external private denylist (fails if 0 rules loaded)
   2. README version freshness check (--self-test and --online)
-  3. C API & Extension ABI compatibility check against v0.12.0 (--require-clang + --self-test)
+  3. C API & Extension ABI compatibility check against v0.13.0 (--require-clang + --self-test)
   4. Short CI job script self-tests
   5. Syntax-only check of each changed C++ source file (WSL g++ -std=c++23 -fsyntax-only,
      native g++ on Linux, or clang-cl /std:c++latest /Zs fallback on Windows)
@@ -32,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ABI_BASELINE = "v0.12.0"
+ABI_BASELINE = "v0.13.0"
 DENYLIST_RULE_COUNT_RE = re.compile(r"(\d+)\s+external denylist rule\(s\)")
 MOJIBAKE_TOKENS = ("â€”", "â€“", "â€˜", "â€™", "â€œ", "â€", "Ã—", "\ufffd")
 PROVIDER_DEFS = (
@@ -442,7 +442,7 @@ def main() -> int:
         env=env,
     )
 
-    # 3. ABI compatibility against v0.12.0
+    # 3. ABI compatibility against v0.13.0
     check_no_competing_build_tools()
     clang_exe = find_clang_exe()
     abi_base = [
