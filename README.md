@@ -445,7 +445,7 @@ The package talks to devices that send and take a stream of bytes, so not to `ud
 
 #### Testing Your Program Without the Device
 
-`peripherallink.testing.serve` starts a recorded device in place of the real one, honouring the recording's rules, and `peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. At the end of a `serve` block it fails the test if the program has sent something outside the recording or its rules, or more, or less, and names the exchange.
+`peripherallink.testing.serve` starts a recorded device in place of the real one, honouring the recording's rules, and `peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. `learn(recordings, output)`, `show(recording)`, and `forbid(recording, ...)` do what `recording allow --learn`, `show`, and `forbid` do on the command line, and return the rules and messages as Python objects. At the end of a `serve` block it fails the test if the program has sent something outside the recording or its rules, or more, or less, and names the exchange.
 
 Here is a program `job.py` that prints a chosen number of labels and checks printer status, and a [pytest](https://docs.pytest.org) test `test_job.py`:
 
