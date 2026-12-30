@@ -124,7 +124,7 @@ Bytes bytes_that(auto&& accepts) {
     return out;
 }
 
-/* What can stand at each byte of a field. Of a checksum only its digits are known. */
+/* What can stand at each byte of a field. Of a checksum over other fields only its digits are known. */
 Bytes taken_at(const pl::FieldRule& r, size_t at, uint8_t delimiter) {
     pl::FieldRule digits;
     digits.kind = pl::RuleKind::Hex;
@@ -190,6 +190,11 @@ Places places_of(const RecordedMessage& message) {
     };
     std::vector<pl::FieldRule> rules = message.rules;
     std::ranges::sort(rules, {}, &pl::FieldRule::offset);
+    const auto covers_no_field = [&](const pl::FieldRule& checksum) {
+        return std::ranges::none_of(rules, [&](const pl::FieldRule& r) {
+            return r.offset < checksum.cover_offset + checksum.cover_length && checksum.cover_offset < r.offset + r.length;
+        });
+    };
     auto rule = rules.begin();
     for (size_t i = 0; i < message.bytes.size();) {
         if (rule == rules.end() || i < rule->offset) {
@@ -200,6 +205,8 @@ Places places_of(const RecordedMessage& message) {
         const uint8_t delimiter = end < message.bytes.size() ? message.bytes[end] : uint8_t{0};
         if (rule->kind == pl::RuleKind::Values && rule->length > 1u) {
             add_values(rule->values);
+        } else if (rule->kind == pl::RuleKind::Checksum && covers_no_field(*rule)) {
+            for (const uint8_t b : pl::encode_checksum(*rule, message.bytes)) add({.byte = 0, .in_field = true, .takes = Bytes{}.set(b)});
         } else if (rule->grows()) {
             add({.byte = 0,
                  .in_field = true,

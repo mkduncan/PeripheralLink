@@ -251,6 +251,18 @@ def test_ambiguous(cli_exe: str, tmp: Path) -> None:
         said = parse_ndjson_lines(r.stdout)[0]
         assert (said.get("ambiguous_exchanges") == [1, 2]) == both_fit and (said.get("event") == "ready") != both_fit, (of_the_second, said)
 
+    # A checksum over bytes that do not change has one value: both of these are 03 for AB, and 83 is the sum.
+    for of_the_second, both_fit in (("sum", False), ("xor", True)):
+        write_verified_pairs_recording(rec, [(b"AB03", b"one"), (b"AB83" if of_the_second == "sum" else b"AB03", b"two")])
+        for exchange, algorithm in ((1, "xor"), (2, of_the_second)):
+            ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", str(exchange), "--direction", "tx", "--offset", "2", "--length", "2",
+                    "--kind", "checksum", "--algorithm", algorithm, "--encoding", "hex_upper", "--cover-offset", "0", "--cover-length", "2")
+        if both_fit:  # the same request twice otherwise
+            ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", "2", "--direction", "tx", "--offset", "0", "--length", "1", "--kind", "any")
+        r = subprocess.run([cli_exe, "--json", "--timeout", "200", "serve", str(rec), "--tcp", "127.0.0.1:0", "--any-order"], capture_output=True, text=True, timeout=30)
+        said = parse_ndjson_lines(r.stdout)[0]
+        assert said.get("event") == "ready", (of_the_second, said)
+
     # Of fields that grow, the lengths have to be possible in both. The numbers are offset, length, shortest and longest.
     for first, second, both_fit in (
         ((b"X1!\n", [(1, 1, 1, 2, "digits")]), (b"X123!\n", [(1, 3, 3, 4, "digits")]), False),
