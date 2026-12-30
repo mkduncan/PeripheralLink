@@ -4254,6 +4254,14 @@ int main(int argc, char** argv) {
         // not keep the device here.
         size_t looks_after_stop = 4096;
         const auto look_after_stop = [&]() { return opt.any_order && stop_requested() && looks_after_stop > 0 && looks_after_stop-- > 0; };
+        // The system may still have to hand over what a client sent just before the end: all these looks together wait
+        // that long for it.
+        constexpr auto kOnItsWay = std::chrono::milliseconds(50);
+        std::optional<Clock::time_point> stop_seen;
+        const auto wait_after_stop_ms = [&]() {
+            if (!stop_seen) stop_seen = Clock::now();
+            return wait_slice_ms(*stop_seen + kOnItsWay);
+        };
         struct AnyOrderClient {
             ClientMemory memory;
             size_t requests{0};
@@ -5007,8 +5015,10 @@ int main(int argc, char** argv) {
                 };
 
                 while (!server_failed && (clients < most_clients || !senders.empty())) {
+                    const bool stopped = stop_requested();
+                    if (stopped) (void)poll_socket(sock, false, wait_after_stop_ms());
                     RecvResult got = take_datagram();
-                    if (got == RecvResult::Nothing && stop_requested()) break;
+                    if (got == RecvResult::Nothing && stopped) break;
                     const auto now = Clock::now();
                     // Also while others keep sending, and before a datagram of the quiet one itself begins its next session.
                     bool some_ended = false;
@@ -5310,7 +5320,10 @@ int main(int argc, char** argv) {
             return serve_clients(endpoint, [&](bool last) -> int {
                 Socket cli;
                 Ready came = accept_client(srv, opt.loop ? Clock::time_point::max() : deadline_end, cli);
-                if (came == Ready::No && look_after_stop()) came = accept_now(srv, cli);
+                if (came == Ready::No && look_after_stop()) {
+                    (void)poll_socket(srv, false, wait_after_stop_ms());
+                    came = accept_now(srv, cli);
+                }
                 if (came == Ready::No && stop_requested()) return kNoClient;
                 if (came != Ready::Yes) {
                     server_failed = true;
@@ -5339,7 +5352,9 @@ int main(int argc, char** argv) {
                     return more;
                 };
                 const auto read_some = [&](uint8_t* buf, size_t max_len, Clock::time_point until) {
-                    return look_after_stop() ? receive_now(cli, buf, max_len) : receive_some(cli, buf, max_len, until);
+                    if (const int n = receive_some(cli, buf, max_len, until); n >= 0 || !look_after_stop()) return n;
+                    (void)poll_socket(cli, false, wait_after_stop_ms());
+                    return receive_now(cli, buf, max_len);
                 };
                 const auto write_all = [&](const uint8_t* data, size_t len) -> bool {
                     const Sent sent = send_all(cli, data, len, deadline_end, renew_deadline);
@@ -5492,7 +5507,11 @@ int main(int argc, char** argv) {
                     if (!(opt.loop && nobody_yet) && Clock::now() >= until) return -1;
                 }
                 if (look_after_stop()) {
-                    if (arrived.empty()) (void)input.read();
+                    if (arrived.empty()) {
+                        struct pollfd pfd{mfd, POLLIN, 0};
+                        (void)::poll(&pfd, 1, wait_after_stop_ms());
+                        (void)input.read();
+                    }
                     if (const int n = take_arrived(buf, max_len); n > 0) return n;
                 }
                 return -1;

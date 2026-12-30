@@ -1,4 +1,4 @@
-# Verification Ledger - `PeripheralLink` (`v0.13.0`)
+# Verification Ledger - `PeripheralLink` (`v0.14.0`)
 
 Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees using standard free GitHub-hosted runners and local host verification.
 
@@ -281,6 +281,17 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **Release `v0.13.0`** | tag `v0.13.0` (`d47bf55`) | Published, 14 files | Win/Linux/macOS | 2026-12-29 | 14/0/0 | `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52490915803 |
 | **Published files, 1 round** | tag `v0.13.0` (`repeat-tests.yml`) | Every script, and the README's commands | Win/Linux | 2026-12-29 | 14/0/0 | `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52496287886 |
 | **Published files, macOS - NOT RUN** | tag `v0.13.0` (`repeat-tests.yml`) | No macOS machine in two attempts | `macos-15` | 2026-12-29 | 1/0/1 | None; the release run tested the macOS archive | https://github.com/mkduncan/PeripheralLink/actions/runs/52496301433 |
+| **Requests in any order (`e834464`) - FAIL** | `exp/0.14.0-any-order` (never merged) | `cli_any_order`: a new UDP client got the port, and so the place in the answers, of one that had just left. The test keeps its ports since then | Win/Linux/macOS | 2026-12-30 | 1/1/1 | Trial | https://github.com/mkduncan/PeripheralLink/actions/runs/52674121837 |
+| **PR #94 quick checks (`fb78375`)** | `feat/0.14.0-any-order` (PR #94) | `hygiene`, Linux, and Windows x64 OK | Win/Linux | 2026-12-30 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/52678208289 |
+| **PR #94 macOS terminal (`fb78375`) - FAIL** | `feat/0.14.0-any-order` (PR #94) | `cli_any_order` over a terminal | `macos-15` | 2026-12-30 | 0/1/0 | Fixed | https://github.com/mkduncan/PeripheralLink/actions/runs/52678208343 |
+| **PR #94 quick checks (`efe1cf1`) - FAIL** | `feat/0.14.0-any-order` (PR #94) | The Python test got no result from `serve` over UDP | Win/Linux | 2026-12-30 | 2/1/9 | Fixed in `2dc908b` | https://github.com/mkduncan/PeripheralLink/actions/runs/52681296359 |
+| **PR #94 macOS terminal (`efe1cf1`) - FAIL** | `feat/0.14.0-any-order` (PR #94) | `cli_any_order` over a terminal | `macos-15` | 2026-12-30 | 0/1/0 | Fixed in `2dc908b` | https://github.com/mkduncan/PeripheralLink/actions/runs/52681296348 |
+| **PR #94 quick checks (`2dc908b`)** | `feat/0.14.0-any-order` (PR #94) | `hygiene`, Linux, and Windows x64 OK | Win/Linux | 2026-12-30 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/52685282390 |
+| **PR #94 macOS terminal (`2dc908b`)** | `feat/0.14.0-any-order` (PR #94) | `cli_any_order`: 200 clients over a terminal | `macos-15` | 2026-12-30 | 1/0/0 | V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52685282444 |
+| **PR #94 quick checks (`93e955c`)** | `feat/0.14.0-any-order` (PR #94) | `hygiene`, Linux, and Windows x64 OK | Win/Linux | 2026-12-30 | 3/0/9 | Quick checks | https://github.com/mkduncan/PeripheralLink/actions/runs/52697206684 |
+| **Asking the device (`4aaa1a4`) - FAIL** | `exp/0.14.0-ask-device` (never merged) | It did not compile on Windows: a macro of a system header | Win/Linux/macOS | 2026-12-30 | 2/1/0 | Fixed in `253299f` | https://github.com/mkduncan/PeripheralLink/actions/runs/52691492567 |
+| **Asking the device (`9b24562`)** | `exp/0.14.0-ask-device` (never merged) | `cli_ask_device` twice in a row | Win/Linux/macOS | 2026-12-30 | 3/0/0 | V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52693109101 |
+| **Asking the device, and Python (`2c086d4`)** | `exp/0.14.0-ask-device` (never merged) | `cli_ask_device` twice; `cli_any_order`: 200 clients, 6,000 requests; `learn`, `show`, `forbid`: the same bytes and refusals as the commands | Win/Linux/macOS | 2026-12-30 | 3/0/0 | V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52704784025 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
