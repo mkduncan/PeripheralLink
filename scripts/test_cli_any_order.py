@@ -283,6 +283,21 @@ def test_ambiguous(cli_exe: str, tmp: Path) -> None:
         assert (said.get("ambiguous_exchanges") == [1, 2]) == both_fit and (said.get("event") == "ready") != both_fit, (first, second, said)
 
 
+def test_values_written_differently(cli_exe: str, tmp: Path) -> None:
+    """The order and the notation of the values make no other request of it: its second answer follows the first one."""
+    rec = tmp / "values.jsonl"
+    for values in (["--values", "BB,AA"], ["--values", "BB,AA,BB"], ["--values-hex", "4242,4141"]):
+        write_verified_pairs_recording(rec, [(b"SET AA\n", b"one\n"), (b"SET BB\n", b"two\n")])
+        for exchange, of_it in ((1, ["--values", "AA,BB"]), (2, values)):
+            ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", str(exchange), "--direction", "tx", "--offset", "4", "--length", "2",
+                    "--kind", "values", *of_it)
+        with LoopServer(cli_exe, rec, "tcp", "--any-order", "--until-stdin-ends") as server:
+            client = new_client(server)
+            ask(client, b"SET BB\n", b"one\n")
+            ask(client, b"SET BB\n", b"two\n")
+            client.close()
+
+
 def test_unknown_request(cli_exe: str, tmp: Path, transport: str) -> None:
     """The session ends and names the most similar exchange. The next client, and over UDP every other one, is served as before."""
     rec = record_device(cli_exe, tmp, transport)
@@ -536,6 +551,7 @@ def test_ended_at_once(cli_exe: str, tmp: Path, transport: str) -> None:
 def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
     transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
     test_ambiguous(cli_exe, tmp)
+    test_values_written_differently(cli_exe, tmp)
     test_more_senders(cli_exe, tmp)
     test_quiet_beside_a_busy_one(cli_exe, tmp)
     for transport in transports:

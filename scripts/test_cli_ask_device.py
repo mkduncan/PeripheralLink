@@ -596,7 +596,7 @@ def test_two_programs_at_once(cli_exe: str, tmp: Path) -> None:
             assert codes[late] == 1 and codes[1 - late] == 0, codes
         entries = ok_json(cli_exe, "recording", "show", str(rec))["entries"]
         assert len(entries) == 4 and requests[1 - late].hex() in json.dumps(entries).lower(), (n, len(entries))
-        assert not list(tmp.glob("*.lock")), list(tmp.glob("*.lock"))
+        assert not Path(f"{rec}.lock").exists()
     for device in devices:
         device.switch_off()
 

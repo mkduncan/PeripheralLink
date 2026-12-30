@@ -65,8 +65,9 @@ void take_replies(const RecordedExchange& ex, std::vector<RecordedMessage>& repl
     }
 }
 
-/* The rules as if every field that grows were as short as it may be, so that they do not depend on what was recorded. */
-std::vector<pl::FieldRule> with_shortest_fields(std::vector<pl::FieldRule> rules) {
+/* The rules as if every field that grows were as short as it may be, and with values in one order and one notation, so that
+   they depend neither on what was recorded nor on how they were written. */
+std::vector<pl::FieldRule> in_one_form(std::vector<pl::FieldRule> rules) {
     std::ranges::sort(rules, {}, &pl::FieldRule::offset);
     const std::vector<pl::FieldRule> recorded = rules;
     const auto moved = [&](size_t at) {
@@ -84,6 +85,10 @@ std::vector<pl::FieldRule> with_shortest_fields(std::vector<pl::FieldRule> rules
         }
         r.offset = moved(r.offset);
         if (r.grows()) r.length = r.min_length;
+        std::ranges::sort(r.values);
+        const auto twice = std::ranges::unique(r.values);
+        r.values.erase(twice.begin(), twice.end());
+        r.values_as_hex = true;
     }
     return rules;
 }
@@ -93,7 +98,7 @@ std::string identity_of(const RecordedMessage& message) {
     std::string key;
     std::vector<bool> in_field(message.bytes.size());
     for (const auto& r : message.rules) std::fill_n(in_field.begin() + static_cast<ptrdiff_t>(r.offset), r.length, true);
-    for (const auto& r : with_shortest_fields(message.rules)) key += r.to_json().dump(-1);
+    for (const auto& r : in_one_form(message.rules)) key += r.to_json().dump(-1);
     key.push_back('\0');
     for (size_t i = 0; i < message.bytes.size(); ++i) {
         if (!in_field[i]) key.push_back(static_cast<char>(message.bytes[i]));
