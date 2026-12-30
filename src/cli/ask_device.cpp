@@ -17,6 +17,7 @@ constexpr uint32_t kLookMs = 5;
 constexpr std::chrono::milliseconds kPause{300};
 constexpr std::chrono::milliseconds kQuiet{1000};
 constexpr size_t kLongestReply = 16u * 1024u * 1024u;
+constexpr size_t kMostUnanswered = 64;
 
 int64_t system_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -96,6 +97,7 @@ AskedDevice::Outcome AskedDevice::ask(std::span<const uint8_t> request, const As
     why_.clear();
     if (!std::exchange(question_open_, false)) {
         parts_.clear();
+        forgot_requests_ = false;
         if (!reach()) return Outcome::NotReached;
     }
     parts_.push_back({RecordDirection::Tx, {request.begin(), request.end()}, system_now_ns()});
@@ -154,6 +156,10 @@ AskedDevice::Outcome AskedDevice::ask(std::span<const uint8_t> request, const As
             if (quiet >= timeout) return silent("the device gave no answer within " + std::to_string(target_.timeout_ms) + " ms");
             if (waits == Waits::ForDevice && quiet >= kPause) {
                 question_open_ = true;
+                size_t asked = 0;
+                for (const Part& part : parts_) asked += part.bytes.size();
+                if (parts_.size() > kMostUnanswered || asked > kLongestReply) forgot_requests_ = true;
+                if (forgot_requests_) parts_.clear();
                 return silent("the device had not answered yet when the next request for it came");
             }
             if (waits == Waits::ForServer && quiet >= kQuiet) {

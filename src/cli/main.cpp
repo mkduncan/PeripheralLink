@@ -4424,6 +4424,10 @@ int main(int argc, char** argv) {
             }
             ++client.from_device;
             ++all_from_device;
+            if (asked_device->forgot_requests()) {
+                not_added("too many requests before it had no reply");
+                return std::nullopt;
+            }
             const auto asked_before = std::ranges::count(loaded->entries, pl::RecordDirection::Tx, &pl::RecordedEntry::direction);
             auto entries = asked_device->entries(static_cast<size_t>(asked_before), opt.keep_credentials);
             if (std::ranges::any_of(entries, &pl::RecordedEntry::redacted)) {

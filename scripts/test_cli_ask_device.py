@@ -278,6 +278,26 @@ def test_silent_before_another(cli_exe: str, tmp: Path, transport: str) -> None:
     device.switch_off()
 
 
+def test_too_many_silent(cli_exe: str, tmp: Path) -> None:
+    """What was asked before a reply is not kept without end. Such a reply is passed on, and the next one is added again."""
+    device = Device("tcp")
+    rec = record(cli_exe, tmp, "tcp", device, "mute")
+    old = copy_of(rec)
+    with serve(cli_exe, rec, "tcp", device, timeout_ms=60_000) as server:
+        client = new_client(server)
+        for mute, learned in ((65, False), (64, True)):  # each waits for 0.3 seconds
+            reply = b"ECHO D\r\n"
+            assert b"".join(client.ask(b"MUTE\r\n" * mute + b"D\r\n", len(reply), wait_s=60)) == reply
+            for _ in range(mute):
+                expect_source(server, b"MUTE\r\n", "device", answered=False, added=False)
+            said = expect_source(server, b"D\r\n", "device", answered=True, added=learned)
+            assert learned or "too many" in said["reason"], said
+        client.close()
+        rc, _, summary = server.finish()
+    assert rc == 0 and summary["from_device"] == 2 and summary["added_exchanges"] == 1 and added(cli_exe, old, rec) == [4], (rc, summary)
+    device.switch_off()
+
+
 def test_silent_datagram_before_another(cli_exe: str, tmp: Path) -> None:
     """The same over UDP, where each request is an exchange. What another client sends does not follow such a request."""
     device = Device("udp")
@@ -550,6 +570,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
     test_request_without_reply_at_the_end(cli_exe, tmp)
     test_udp_replies(cli_exe, tmp)
     test_silent_datagram_before_another(cli_exe, tmp)
+    test_too_many_silent(cli_exe, tmp)
     test_killed(cli_exe, tmp)
     for transport in transports:
         test_two_new_requests(cli_exe, tmp, transport)
