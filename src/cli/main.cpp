@@ -1086,10 +1086,12 @@ struct ServeFaults {
 
     pl::FaultInjector injector;
     bool silent{false};
+    size_t fired{0}; // for this client; the injector keeps the first 16,384 of them
 
     /* The next client meets a device that answers again. Limits on the number of faults go on counting. */
     void begin_client() {
         silent = false;
+        fired = 0;
         injector.clear_activations();
     }
 
@@ -1112,13 +1114,15 @@ struct ServeFaults {
     }
 
     [[nodiscard]] bool active() const { return !injector.rules().empty(); }
-    [[nodiscard]] bool shown() const { return !injector.activations().empty(); }
+    [[nodiscard]] bool shown() const { return fired > 0; }
 
     /* Turns the recorded reply into what the client gets. */
     Answer answer(std::string_view transport, std::vector<uint8_t>& reply, Delivery& delivery) {
         pl::FaultRule rule;
         const auto fires = [&](pl::FaultKind kind) {
-            return injector.check_and_fire(kind, "*", transport, 0, &rule, "serve");
+            const bool fires_now = injector.check_and_fire(kind, "*", transport, 0, &rule, "serve");
+            fired += fires_now;
+            return fires_now;
         };
         if (silent) return Answer::NoReply;
         if (fires(pl::FaultKind::SurpriseRemoval)) return Answer::Disconnect;
@@ -4215,7 +4219,7 @@ int main(int argc, char** argv) {
                 const auto shown = activations_to_json(faults.injector);
                 summary = "Serve ENDED (" + serve_transport + ", " + std::to_string(served) + " of " +
                           std::to_string(exchanges.size()) + " exchanges answered, " +
-                          std::to_string(faults.injector.activations().size()) + " faults shown)";
+                          std::to_string(faults.fired) + " faults shown)";
                 out["complete"] = served == exchanges.size();
                 out["fault_activations"] = shown;
             }
@@ -4309,7 +4313,7 @@ int main(int argc, char** argv) {
             return pl::synthesize_reply(message.bytes, message.rules, {recorded.bytes, recorded.rules, received, requests_answered}, now_unix, false);
         };
         /* The client has left, or has been quiet for too long. */
-        const auto emit_any_order_done = [&](const AnyOrderClient& client, const std::string& endpoint, const pl::JsonValue& activations, bool timed_out) -> int {
+        const auto emit_any_order_done = [&](const AnyOrderClient& client, const std::string& endpoint, const pl::JsonValue& activations, size_t fired, bool timed_out) -> int {
             const auto unused = unused_requests([&](size_t i) { return client.memory.has_asked(i); });
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
@@ -4336,7 +4340,7 @@ int main(int argc, char** argv) {
                                   std::to_string(book->requests().size()) + " recorded requests did not come";
             if (faults.active()) {
                 out["fault_activations"] = activations;
-                summary += ", " + std::to_string(activations.as_array().size()) + " faults shown";
+                summary += ", " + std::to_string(fired) + " faults shown";
             }
             if (asked_device) {
                 summary += ", the device answered " + std::to_string(client.from_device) + ", " + std::to_string(client.added) + " exchanges added";
@@ -4505,7 +4509,7 @@ int main(int argc, char** argv) {
                 client_no = 0;
                 if (rc == kNoClient) break;
                 ++clients;
-                faults_shown += faults.injector.activations().size();
+                faults_shown += faults.fired;
                 worst = std::max(worst, rc);
             }
             return finish_loop(endpoint, clients, worst);
@@ -4556,7 +4560,7 @@ int main(int argc, char** argv) {
         /* Any request of the recording at any time, until the client leaves, or is quiet for --timeout. */
         const auto serve_in_any_order = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& endpoint) -> int {
             AnyOrderClient client{ClientMemory{*book}};
-            const auto done = [&](bool timed_out) { return emit_any_order_done(client, endpoint, activations_to_json(faults.injector), timed_out); };
+            const auto done = [&](bool timed_out) { return emit_any_order_done(client, endpoint, activations_to_json(faults.injector), faults.fired, timed_out); };
             /* Sends one message of the recording. A result ends the session. */
             const auto send = [&](const RecordedMessage& message, const RecordedMessage& recorded, std::span<const uint8_t> received,
                                   size_t exchange, bool asked) -> std::optional<int> {
@@ -4905,7 +4909,8 @@ int main(int argc, char** argv) {
                     size_t number{0};
                     AnyOrderClient client;
                     bool silent{false};
-                    std::vector<pl::FaultActivation> shown{};
+                    std::vector<pl::FaultActivation> shown{}; // as many as an injector keeps
+                    size_t fired{0};
                     Clock::time_point heard{};
                 };
                 std::list<Sender> senders; // the one that has been quiet for longest is the first
@@ -4923,7 +4928,7 @@ int main(int argc, char** argv) {
                     client_no = 0;
                 };
                 const auto end_session = [&](Sender& sender) {
-                    faults_shown += sender.shown.size();
+                    faults_shown += sender.fired;
                     const auto at = known.find(address(sender.at));
                     senders.erase(at->second);
                     known.erase(at);
@@ -5044,7 +5049,7 @@ int main(int argc, char** argv) {
                     bool some_ended = false;
                     while (!stop_requested() && !senders.empty() && now >= senders.front().heard + std::chrono::milliseconds(serve_timeout_ms)) {
                         Sender& quiet = senders.front();
-                        emit_as(quiet, [&] { return emit_any_order_done(quiet.client, endpoint, activations_to_json(quiet.shown), true); });
+                        emit_as(quiet, [&] { return emit_any_order_done(quiet.client, endpoint, activations_to_json(quiet.shown), quiet.fired, true); });
                         end_session(quiet);
                         some_ended = true;
                     }
@@ -5080,7 +5085,11 @@ int main(int argc, char** argv) {
                     renew_deadline();
                     const bool goes_on = take_request(sender);
                     sender.silent = faults.silent;
-                    std::ranges::move(faults.injector.activations(), std::back_inserter(sender.shown));
+                    sender.fired += faults.fired;
+                    constexpr size_t kMostShown = 16384;
+                    auto fresh = faults.injector.activations();
+                    fresh.resize(std::min(fresh.size(), kMostShown - sender.shown.size()));
+                    std::ranges::move(fresh, std::back_inserter(sender.shown));
                     if (!goes_on) {
                         end_session(sender);
                         continue;
@@ -5090,7 +5099,7 @@ int main(int argc, char** argv) {
                 }
                 while (!senders.empty()) {
                     Sender& sender = senders.front();
-                    emit_as(sender, [&] { return emit_any_order_done(sender.client, endpoint, activations_to_json(sender.shown), false); });
+                    emit_as(sender, [&] { return emit_any_order_done(sender.client, endpoint, activations_to_json(sender.shown), sender.fired, false); });
                     end_session(sender);
                 }
                 return opt.loop ? finish_loop(endpoint, clients, worst) : worst;

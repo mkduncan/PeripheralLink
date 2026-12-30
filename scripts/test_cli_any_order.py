@@ -449,6 +449,20 @@ def test_faults(cli_exe: str, tmp: Path, transport: str) -> None:
         assert rc == 0 and result["requests"] == 3 and len(result["fault_activations"]) == 1, (rc, result)
 
 
+def test_very_many_faults(cli_exe: str, tmp: Path, transport: str) -> None:
+    """All faults of a client count, and the first 16,384 are listed."""
+    rec = record_device(cli_exe, tmp, transport)
+    times = 16_400
+    with LoopServer(cli_exe, rec, transport, "--count", "1", "--any-order", "--fault", "byte_corruption", timeout_ms=3000) as server:
+        client = FaultClient(server.ready)
+        for _ in range(times):
+            assert len(b"".join(client.ask(b"ID?\r\n", 17, wait_s=WAIT_S))) == 17
+        client.close()
+        rc, lines, summary = server.finish()
+    assert rc == 0 and summary["faults_shown"] == times, (rc, summary)
+    assert [(line["requests"], len(line["fault_activations"])) for line in lines] == [(times, 16_384)], (rc, len(lines))
+
+
 def test_faults_after_a_greeting(cli_exe: str, tmp: Path) -> None:
     """--fault leaves the greeting as it is, and a counter counts it as it does without --any-order."""
     rec = tmp / "greeting.jsonl"
@@ -536,6 +550,8 @@ def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
         test_quiet_client(cli_exe, tmp, transport)
         test_unasked(cli_exe, tmp, transport)
         test_faults(cli_exe, tmp, transport)
+        if transport != "pty":
+            test_very_many_faults(cli_exe, tmp, transport)
         if transport == "tcp":
             test_faults_after_a_greeting(cli_exe, tmp)
         test_just_before_the_end(cli_exe, tmp, transport)
