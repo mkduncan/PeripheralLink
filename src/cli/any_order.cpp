@@ -422,7 +422,10 @@ RequestBook::Match RequestBook::find(std::span<const uint8_t> data) const {
 
 ClientMemory::ClientMemory(const RequestBook& book) : book_(book), asked_(book.requests().size()) {
     told_.reserve(book.requests().size());
-    for (const auto& request : book.requests()) told_.emplace_back(request.answers.size());
+    for (const auto& request : book.requests()) {
+        told_.emplace_back(request.answers.size());
+        for (const auto& answer : request.answers) longest_before_ = std::max(longest_before_, answer.before.size());
+    }
 }
 
 const RecordedAnswer& ClientMemory::ask(size_t request) {
@@ -441,7 +444,10 @@ const RecordedAnswer& ClientMemory::ask(size_t request) {
 bool ClientMemory::told() {
     const bool first_time = !told_[request_][answer_];
     told_[request_][answer_] = true;
-    if (book_.requests()[request_].answers[answer_].replies.empty()) before_.push_back(request_);
-    else before_.clear();
+    if (book_.requests()[request_].answers[answer_].replies.empty()) {
+        if (before_.size() <= longest_before_) before_.push_back(request_); // one more than the longest already fits none
+    } else {
+        before_.clear();
+    }
     return first_time;
 }

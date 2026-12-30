@@ -87,7 +87,8 @@ private:
     const RequestBook& book_;
     std::vector<bool> asked_;
     std::vector<std::vector<bool>> told_; // for each answer of each request
-    std::vector<size_t> before_;          // what it has sent since the last reply
+    std::vector<size_t> before_;          // what it has sent since the last reply, as far as an answer can depend on it
+    size_t longest_before_{0};
     size_t request_{0};
     size_t answer_{0};
 };
