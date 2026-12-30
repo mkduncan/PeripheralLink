@@ -2,6 +2,12 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`pl-cli serve --any-order` answers every request of a recording whenever it comes (`src/cli/any_order.cpp`, `src/cli/main.cpp`, `scripts/test_cli_any_order.py`):** until now, a program had to send what was recorded, in that order. Now one recording serves a program that polls, repeats itself, or asks for something else first, over TCP, UDP, and a terminal, with rules, counters, and faults. A request that was recorded several times gets its answers one after another, and then the last one again. A request that is not in the recording is named with the one that is most like it, and the exit code is `3`. If two requests of the recording cannot be told apart, `serve` does not start and names both.
+- **`peripherallink.testing.serve(..., any_order=True)` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** the same in a Python test. The device's `unused` lists the requests that never came.
+
 ## [0.13.0] - 2026-12-29
 
 ### Added

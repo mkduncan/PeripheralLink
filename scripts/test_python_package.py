@@ -421,6 +421,28 @@ def check_recorded_devices(pl) -> None:
         replies.update(pairs)
         assert failure(transport, [], "accept_never_reply") == "exchange 1: the program has not sent anything"
 
+    # In any order: only a request that is not in the recording is a failure.
+    for transport in transports:
+        with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+            program(transport, device, [weigh, identify, weigh, weigh])
+            program(transport, device, [identify])
+            assert device.unused == []
+        assert device.unused == [bye], (transport, device)
+        with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+            pass
+        assert device.unused == [identify, weigh, bye], (transport, device)
+        for requests, expected in (
+            ([weigh, b"WEIGHT?\r\n"], "the program has sent b'WEIGHT?\\r\\n', which is not in the recording; most like it is exchange 2, b'WEIGH\\r\\n'"),
+            ([weigh, b"WEI"], "the program has sent only b'WEI', the beginning of exchange 2, b'WEIGH\\r\\n'"),
+        ):
+            try:
+                with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+                    program(transport, device, requests)
+            except AssertionError as error:
+                assert str(error) == expected, (transport, str(error))
+            else:
+                raise AssertionError((transport, requests))
+
     # The test's own failure stays the one that is reported, unless the program has sent something wrong before it.
     for requests, expected in (([identify], ZeroDivisionError), ([b"WHO?\r\n"], AssertionError)):
         try:
@@ -574,10 +596,14 @@ def readme_block(readme: str, marker: str) -> str:
 def shell(readme: str, marker: str, allow_last_exit: bool = False) -> list[str]:
     """The README's commands for this system."""
     if os.name == "nt":
-        body = readme_block(readme, f"{marker}-powershell")
+        def checked(lines: list[str]) -> str:
+            # Windows PowerShell goes on after a program that fails.
+            return "\n".join(line + "\nif ($LASTEXITCODE) { [Console]::Error.WriteLine('Exit code ' + $LASTEXITCODE + ': ' + '"
+                             + line.replace("'", "''") + "'); exit $LASTEXITCODE }" for line in lines)
+
+        lines = [ln for ln in readme_block(readme, f"{marker}-powershell").splitlines() if ln.strip()]
         if allow_last_exit:
-            lines = [ln for ln in body.splitlines() if ln.strip()]
-            head = "\n".join(lines[:-1])
+            head = checked(lines[:-1])
             last = lines[-1] if lines else ""
             script = (
                 "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
@@ -591,7 +617,7 @@ def shell(readme: str, marker: str, allow_last_exit: bool = False) -> list[str]:
             script = (
                 "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
                 "$ErrorActionPreference = 'Stop'\n"
-                + body + "\n"
+                + checked(lines) + "\n"
             )
         return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
     return ["bash", "-euc", readme_block(readme, f"{marker}-bash")]

@@ -16,7 +16,7 @@ import os
 import signal
 import subprocess
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 __all__ = ["Difference", "RecordedDevice", "diff", "serve"]
@@ -34,6 +34,8 @@ class RecordedDevice:
     """Such as `127.0.0.1:49152`, or over a terminal the path of its port, such as `/dev/pts/3`."""
     uri: str
     """The same as an address of the SDK, such as `tcp:127.0.0.1:49152`."""
+    unused: list[bytes] = field(default_factory=list, compare=False)
+    """With `any_order`, and after the `with` block: the requests of the recording that never came."""
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,8 @@ def diff(old: str | os.PathLike[str], new: str | os.PathLike[str]) -> list[Diffe
 
 
 @contextlib.contextmanager
-def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: str | None = None) -> Iterator[RecordedDevice]:
+def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: str | None = None,
+          any_order: bool = False) -> Iterator[RecordedDevice]:
     """The recorded device, for one connection of the program, on a free port of this computer.
 
     Honours the recording's rules (with request echo, UTC clock, counter, and checksums). At the end it raises an
@@ -100,12 +103,17 @@ def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: s
     what its rules allow, or more, or less. `transport` is `tcp`, `udp`, or on Linux and macOS `terminal`. `fault` is
     a name from `python -m peripherallink fault list`, such as `accept_never_reply`; what the program sends after it
     is not judged.
+
+    With `any_order`, the program may send the requests of the recording in any order and as often as it likes, also over
+    several connections. A request gets its recorded answers one after another, and then the last one again. Only a
+    request that is not in the recording fails the test; `unused` lists those that never came.
     """
     if transport not in ("tcp", "udp", "terminal"):
         raise ValueError(f"transport is {transport!r}, not tcp, udp, or terminal")
     where = ["--pty"] if transport == "terminal" else [f"--{transport}", "127.0.0.1:0"]
     command = [str(_PL_CLI), "--json", "--timeout", str(_TIMEOUT_MS), "serve", os.fspath(recording), *where,
-               "--loop", "--count", "1", "--until-stdin-ends", *(["--fault", fault] if fault is not None else [])]
+               "--loop", "--until-stdin-ends", *(["--any-order"] if any_order else ["--count", "1"]),
+               *(["--fault", fault] if fault is not None else [])]
     # When this process ends, however it does, so does its end of the pipe, and with it the device.
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
     try:
@@ -114,11 +122,17 @@ def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: s
             raise ValueError(f"cannot serve {os.fspath(recording)}: {ready['error']}")
         address = ready["endpoint"]
         failure = None
+        device = RecordedDevice(address, f"serial:{address}@115200,8N1,none" if transport == "terminal" else f"{transport}:{address}")
         try:
-            yield RecordedDevice(address, f"serial:{address}@115200,8N1,none" if transport == "terminal" else f"{transport}:{address}")
+            yield device
         except Exception as error:
             failure = error
-        problem, only_less = _judge(_result(process))
+        if any_order:
+            *results, end = _all_results(process)
+            device.unused.extend(bytes.fromhex(request["request_hex"]) for request in end["unused_requests"])
+            problem, only_less = next((_judge_any_order(result) for result in results if not result["ok"]), (None, False))
+        else:
+            problem, only_less = _judge(_result(process))
         if failure is not None and (problem is None or only_less):
             raise failure  # a test that breaks off has not sent everything, and that is not why
         if problem is not None:
@@ -138,6 +152,14 @@ def _result(process: subprocess.Popen[str]) -> dict:
     return json.loads(lines.splitlines()[0])
 
 
+def _all_results(process: subprocess.Popen[str]) -> list[dict]:
+    """One for each client, and the end of the loop."""
+    if os.name == "posix":
+        process.send_signal(signal.SIGINT)  # another process that the test has started can hold the pipe open
+    lines, _ = process.communicate(timeout=30)
+    return [json.loads(line) for line in lines.splitlines()]
+
+
 def _judge(result: dict) -> tuple[str | None, bool]:
     """What the program did otherwise than in the recording, and whether it has only sent too little."""
     if result.get("event") == "loop_done":
@@ -152,9 +174,27 @@ def _judge(result: dict) -> tuple[str | None, bool]:
         return f"{exchange} is not in the recording: the program has sent {sent!r}", False
     if result.get("incomplete"):
         return f"{exchange}: the program has sent {f'only {sent!r}' if sent else 'nothing'} instead of {recorded!r}", True
-    if rule_desc := result.get("rule_description"):
-        detail = rule_desc
-        if csum_hex := result.get("expected_checksum_hex"):
-            detail += f" (expected {bytes.fromhex(csum_hex)!r})"
+    if detail := _rule(result):
         return f"{exchange}: the program has sent {sent!r}, outside allowed rule {detail}", False
     return f"{exchange}: the program has sent {sent!r} instead of {recorded!r}", False
+
+
+def _judge_any_order(result: dict) -> tuple[str, bool]:
+    if "actual_hex" not in result:  # it left before it had the reply
+        return result["error"], True
+    sent = bytes.fromhex(result["actual_hex"])
+    if "mismatch_exchange" not in result:
+        return f"the program has sent {sent!r}, and the recording has no request", False
+    like = f"exchange {result['mismatch_exchange']}, {bytes.fromhex(result['expected_hex'])!r}"
+    if result["incomplete"]:
+        return f"the program has sent only {sent!r}, the beginning of {like}", True
+    if detail := _rule(result):
+        like += f", but outside allowed rule {detail}"
+    return f"the program has sent {sent!r}, which is not in the recording; most like it is {like}", False
+
+
+def _rule(result: dict) -> str | None:
+    description = result.get("rule_description")
+    if description and (checksum := result.get("expected_checksum_hex")):
+        description += f" (expected {bytes.fromhex(checksum)!r})"
+    return description

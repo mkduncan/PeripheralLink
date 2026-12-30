@@ -272,6 +272,15 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **10m Repeat, macOS (`058512d`)** | `main` (`repeat-tests.yml`) | Every script passed 4 rounds | `macos-15` | 2026-12-29 | 2/0/0 | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52467184572 |
 | **Ctrl+C before a sleep (`dcc1303`, never merged)** | `proof/ctrl-c-before-a-sleep` | A plain Python program noticed all 40,000 | `ubuntu-24.04`, `-arm` | 2026-12-29 | 2/0/0 | Does not show the fault | https://github.com/mkduncan/PeripheralLink/actions/runs/52468930338 |
 | **Ctrl+C in a test (never merged)** | `proof/ctrl-c-before-a-sleep` | 3 of 43,668 rounds did not end; each stood in the test's sleep, the signal delivered | `ubuntu-24.04`, `-arm` | 2026-12-29 | 6/0/0 | Cause of the failure above | https://github.com/mkduncan/PeripheralLink/actions/runs/52469818655 |
+| **PR #92 Full (`1c32f0d`)** | `fix/0.13.0-tests-under-load` | 20 of 20 suites, 85.60% of lines | Win/Linux/macOS | 2026-12-29 | 18/0/0 | Merge of PR #92 | https://github.com/mkduncan/PeripheralLink/actions/runs/52475116166 |
+| **`main` Push (`d47bf55`)** | `main` (PR #92) | `hygiene` OK; same files as the full run | `ubuntu-24.04` | 2026-12-29 | 1/0/11 | Merge | https://github.com/mkduncan/PeripheralLink/actions/runs/52480624132 |
+| **Dry Run (`d47bf55`)** | `main` (`release.yml`) | All packages built and checked | Win/Linux/macOS | 2026-12-29 | 14/0/0 (Att 2; before, no macOS machine) | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52480624769 |
+| **10m Repeat (`d47bf55`)** | `main` (`repeat-tests.yml`) | Att 1: in 1 of 9 rounds on `windows-2022`, `pip install` ended without output before it had read the wheel. Att 2: all rounds | Win/Linux | 2026-12-29 | 14/0/0 (Att 2) | Before `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52484574493 |
+| **10m Repeat, macOS (`d47bf55`) - CANCELLED** | `main` (`repeat-tests.yml`) | No macOS machine came | `macos-15` | 2026-12-29 | 1/0/1 | None | https://github.com/mkduncan/PeripheralLink/actions/runs/52484590848 |
+| **`pip install` under load (never merged)** | `proof/pip-ends-silently` (PR #93) | All 823 installations ended with 0, 405 of them beside a Ctrl+Break | `windows-2022`, `windows-2025` | 2026-12-29 | 8/0/0 | The cause of the failure above is unknown | https://github.com/mkduncan/PeripheralLink/actions/runs/52486492558 |
+| **Release `v0.13.0`** | tag `v0.13.0` (`d47bf55`) | Published, 14 files | Win/Linux/macOS | 2026-12-29 | 14/0/0 | `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52490915803 |
+| **Published files, 1 round** | tag `v0.13.0` (`repeat-tests.yml`) | Every script, and the README's commands | Win/Linux | 2026-12-29 | 14/0/0 | `v0.13.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/52496287886 |
+| **Published files, macOS - NOT RUN** | tag `v0.13.0` (`repeat-tests.yml`) | No macOS machine in two attempts | `macos-15` | 2026-12-29 | 1/0/1 | None; the release run tested the macOS archive | https://github.com/mkduncan/PeripheralLink/actions/runs/52496301433 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -373,6 +382,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `proof/settle-80ms` | not merged | none | Counter-test of the 80 ms wait of 0.12.0, `52425444521`; deleted |
 | `fix/0.13.0-no-lost-recordings` | `b6fe10f` | PR #90 (merged `1b740cb`) | Merged & deleted; full `52451270950` (`18/18`) |
 | `feat/0.13.0-growing-fields` | `2eccc12` | PR #91 (merged `058512d`) | Merged & deleted; full `52458770639` Att 2 (`18/18`) |
+| `fix/0.13.0-tests-under-load` | `1c32f0d` | PR #92 (merged `d47bf55`) | Merged & deleted; full `52475116166` (`18/18`) |
+| `proof/ctrl-c-before-a-sleep`, `proof/pip-ends-silently` | | Never merged; PR #93 closed | Deleted; `52468930338`, `52469818655`, `52486492558` |
 
 ### Verified Release Asset Digests (`v0.12.0`)
 

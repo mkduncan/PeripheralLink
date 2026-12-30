@@ -197,6 +197,28 @@ pl-cli recording diff job.jsonl new.jsonl
 
 `diff` compares under the old recording's rules and lists what was added, removed, and changed. It exits with `0` when the two are equal and with `2` for a missing, damaged, or unknown file; `--suggest` proposes rules for fields of the same length. With more than 1,000 changes between two long recordings, it compares them by position and says so.
 
+#### A Program That Asks in Another Order
+
+So far, the program must send what was recorded, in that order. With `--any-order`, each request of the recording may come at any time and as often as the program likes, so one recording serves a program that polls, or many different tests:
+
+<!-- pl-recorded:any-order-serve -->
+```bash
+pl-cli serve job.jsonl --tcp 127.0.0.1:9200 --loop --any-order
+```
+
+In another terminal, ask for the status first, and then print:
+
+<!-- pl-recorded:any-order-send -->
+```bash
+pl-cli send tcp:127.0.0.1:9200 "@STAT?"
+pl-cli send tcp:127.0.0.1:9200 "@PRINT 1"
+pl-cli send tcp:127.0.0.1:9200 "@STAT?"
+```
+
+If a request was recorded several times, each client gets the answers one after another, and then the last one again, so a status that changed in the recording changes here too. A request that is not in the recording ends the session, names the exchange that is most like it, and makes the exit code `3`. Those that never came are no failure; with `--json`, the result lists them as `unused_requests`. If two requests of the recording fit the same bytes and their rules do not tell which one is meant, `serve` does not start and names both. Over UDP, every sender is a client of its own, and begins again after it was quiet for `--timeout`. The [specification](docs/specs/simulation-and-faults.md) has the details.
+
+#### Rules by Hand
+
 You can also write the rules yourself. `pl-cli recording allow <file>` takes a place (`--offset`, `--after <text>`, or `--match <text>`) and what may stand there: `--kind any`, `digits`, `hex`, one of some `values`, or a `checksum` over a range of the same entry (`xor`, `sum`, `crc8`, or `crc16`). A field keeps its length unless you give `--max-length <n>`. It then ends at the byte that follows it in the recording, so a counter that goes from `JOBS=9` to `JOBS=1024` still fits, and a checksum behind it is looked for in its new place. `serve` can fill a field of a reply: with a part of the request (`--from-request <offset>`), the current UTC time (`--fill-time <format>`), or a counter (`--count-from <n>`) that rises by one with every request, over all clients. When the counter is too long for its field, it starts again at zero. The checksum comes after that, and `--fault` last.
 
 `recording show <file>` prints each message with its rules, and `recording forbid` takes a rule back. If you edit rules by hand, run `pl-cli recording seal <file>` to check them and to renew the SHA-256 footer; without it, the file is refused as tampered. If the recorded bytes were changed too, `seal` says so and exits with `3`; with `--accept-edited-bytes` it seals them all the same. All of these write the new file beside the old one and then exchange the two, so a full disk leaves the recording as it was.
@@ -495,7 +517,7 @@ Windows (PowerShell):
 .\pl-venv\Scripts\python -m pytest
 ```
 
-`python -m peripherallink` is the `pl-cli` of the package, so it also records what your own program and its device say to each other (`record --proxy`, see [above](#a-recorded-device-in-place-of-the-real-one)). The device in a test has its `address`, such as `127.0.0.1:49152`, and its `uri` with the transport in front. It takes one connection. `serve(..., transport="udp")` is for a program that sends datagrams, and on Linux and macOS `transport="terminal"` takes the place of a serial port. `fault="accept_never_reply"`, or another name from `python -m peripherallink fault list`, shows how the program copes with it; what it sends after the fault is not judged. The device ends with the test, even if the test is interrupted or killed.
+`python -m peripherallink` is the `pl-cli` of the package, so it also records what your own program and its device say to each other (`record --proxy`, see [above](#a-recorded-device-in-place-of-the-real-one)). The device in a test has its `address`, such as `127.0.0.1:49152`, and its `uri` with the transport in front. It takes one connection. With `serve(..., any_order=True)`, it takes several, and the program may send the recorded requests in any order and as often as it likes; after the block, `printer.unused` lists those that never came. `serve(..., transport="udp")` is for a program that sends datagrams, and on Linux and macOS `transport="terminal"` takes the place of a serial port. `fault="accept_never_reply"`, or another name from `python -m peripherallink fault list`, shows how the program copes with it; what it sends after the fault is not judged. The device ends with the test, even if the test is interrupted or killed.
 
 ---
 

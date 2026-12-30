@@ -46,6 +46,8 @@ REQUIRED_MARKERS = (
     "pl-recorded:learn-bash",
     "pl-recorded:learn-powershell",
     "pl-recorded:diff",
+    "pl-recorded:any-order-serve",
+    "pl-recorded:any-order-send",
     "pl-example:cpp-cmake",
     "pl-example:cpp-main",
     "pl-example:cpp-build-bash",
@@ -467,6 +469,21 @@ def _run_recorded_device_blocks(
         return [f"[recorded-diff] expected exit 3 for the new firmware, got {dp.returncode} out={dp.stdout!r} err={dp.stderr!r}"]
     if "Recordings differ (1 difference(s))" not in dp.stdout or "exchange 1 reply differs" not in dp.stdout:
         return [f"[recorded-diff] unexpected diff output: {dp.stdout!r}"]
+
+    # 5. The same requests in another order, each from a client of its own.
+    any_proc = _start_bg(_shell_cmd(blocks["pl-recorded:any-order-serve"].strip(), is_windows), diff_dir, diff_env)
+    try:
+        a_ok, a_lines, _ = _drain_for_marker(any_proc, "SERVE_READY", timeout_s=10.0)
+        if not a_ok:
+            return [f"[recorded-any-order] pl-cli serve did not emit SERVE_READY: {''.join(a_lines)!r}"]
+        ap = subprocess.run(
+            _shell_cmd(blocks["pl-recorded:any-order-send"].strip(), is_windows),
+            cwd=str(diff_dir), env=diff_env, text=True, capture_output=True, timeout=60,
+        )
+        if ap.returncode != 0 or ap.stdout.count("PAPER=OK") != 2 or ap.stdout.count("OK PRINTED 1") != 1:
+            return [f"[recorded-any-order] got {ap.returncode} out={ap.stdout!r} err={ap.stderr!r}"]
+    finally:
+        _stop_proc(any_proc)
     return []
 
 
