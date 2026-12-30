@@ -112,6 +112,7 @@ def test_random_order(cli_exe: str, tmp: Path, transport: str) -> None:
     with LoopServer(cli_exe, rec, transport, "--any-order", "--until-stdin-ends", timeout_ms=60_000) as server:
         assert server.ready["any_order"] is True, server.ready
         results = []
+        senders = []  # over UDP, a later client with the same port would be the same client
         for _ in range(CLIENTS // together):
             group = [(new_client(server), Device()) for _ in range(together)]
             turns = [who for who in group for _ in range(REQUESTS_EACH)]
@@ -119,11 +120,15 @@ def test_random_order(cli_exe: str, tmp: Path, transport: str) -> None:
             for client, device in turns:
                 request = a_request(rng)
                 ask(client, request, device.reply_to(request))
+            if transport == "udp":
+                senders += group
+                continue
             for client, _ in group:
                 client.close()
-            if transport != "udp":
-                results.append(server.next_line())
+            results.append(server.next_line())
         rc, rest, summary = server.finish()
+        for client, _ in senders:
+            client.close()
     results = sorted(results + rest, key=lambda result: result["client"])
     assert rc == 0 and summary["ok"] is True and summary["clients"] == CLIENTS == len(results), (rc, summary, len(results))
     assert summary["unused_requests"] == [], summary
