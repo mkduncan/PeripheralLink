@@ -104,6 +104,15 @@ def send_at_once(client: FaultClient) -> None:
         client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
+def leave(client: FaultClient) -> None:
+    """Closes a client whose last request may have no reply, once the device has it (see check_what_a_closed_terminal_keeps)."""
+    if client.transport == "pty":
+        import termios
+
+        termios.tcdrain(client.fd)
+    client.close()
+
+
 def ask(client: FaultClient, request: bytes, reply: bytes) -> None:
     got = b"".join(client.ask(request, len(reply), wait_s=WAIT_S))
     assert got == reply, (client.transport, request, got, reply, client.ended)
@@ -128,7 +137,7 @@ def test_random_order(cli_exe: str, tmp: Path, transport: str) -> None:
                 senders += group
                 continue
             for client, _ in group:
-                client.close()
+                leave(client)
             results.append(server.next_line())
         rc, rest, summary = server.finish()
         for client, _ in senders:
