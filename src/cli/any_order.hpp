@@ -49,6 +49,8 @@ public:
     /* What the device sends as soon as a client is there. */
     [[nodiscard]] const std::vector<RecordedMessage>& greeting() const { return greeting_; }
     [[nodiscard]] std::optional<Ambiguous> ambiguous() const;
+    /* How many requests without a reply stand before a recorded answer at most. */
+    [[nodiscard]] size_t longest_before() const { return longest_before_; }
 
     enum class Found {
         Whole,       // a request, and no other begins with it
@@ -71,6 +73,7 @@ private:
     bool datagrams_;
     std::vector<RecordedMessage> greeting_;
     std::vector<Request> requests_;
+    size_t longest_before_{0};
     std::map<std::string, size_t, std::less<>> known_; // what is the same in all that fits a request
 };
 
@@ -94,7 +97,8 @@ private:
     const RequestBook& book_;
     std::vector<bool> asked_;
     std::vector<std::vector<bool>> told_; // for each answer of each request
-    std::vector<size_t> before_;          // what it has sent since the last reply
+    size_t unanswered_{0};                // what it has sent since the last reply
+    std::vector<size_t> before_;          // the first of these, as many as an answer can depend on
     size_t request_{0};
     size_t answer_{0};
 };

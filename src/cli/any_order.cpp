@@ -364,6 +364,7 @@ std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number)
         RecordedAnswer answer;
         answer.exchange = number;
         answer.before = requests;
+        longest_before_ = std::max(longest_before_, requests.size());
         answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
         if (last) {
             take_replies(ex, answer.replies, answer.unasked);
@@ -434,10 +435,13 @@ const RecordedAnswer& ClientMemory::ask(size_t request) {
         told_.resize(request + 1u);
     }
     told_[request].resize(answers.size());
-    const bool any_fits = std::ranges::any_of(answers, [&](const auto& a) { return a.before == before_; });
+    const auto fits = [&](const RecordedAnswer& a) {
+        return a.before.size() == unanswered_ && std::equal(before_.begin(), before_.end(), a.before.begin());
+    };
+    const bool any_fits = std::ranges::any_of(answers, fits);
     request_ = request;
     for (size_t i = 0; i < answers.size(); ++i) {
-        if (any_fits && answers[i].before != before_) continue;
+        if (any_fits && !fits(answers[i])) continue;
         answer_ = i;
         if (!told_[request][i]) break;
     }
@@ -448,7 +452,12 @@ const RecordedAnswer& ClientMemory::ask(size_t request) {
 bool ClientMemory::told() {
     const bool first_time = !told_[request_][answer_];
     told_[request_][answer_] = true;
-    if (book_.requests()[request_].answers[answer_].replies.empty()) before_.push_back(request_);
-    else before_.clear();
+    if (book_.requests()[request_].answers[answer_].replies.empty()) {
+        ++unanswered_;
+        if (unanswered_ <= book_.longest_before()) before_.push_back(request_); // more of them fit no answer
+    } else {
+        unanswered_ = 0;
+        before_.clear();
+    }
     return first_time;
 }

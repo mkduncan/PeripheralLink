@@ -311,6 +311,23 @@ def test_device_that_goes_on(cli_exe: str, tmp: Path, transport: str) -> None:
     device.switch_off()
 
 
+def test_ended_during_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
+    """Ctrl+C does not wait for a device that never stops talking, and what it has said so far is not added."""
+    device = Device(transport)
+    rec = record(cli_exe, tmp, transport, device, "ended")
+    before = rec.read_bytes()
+    with serve(cli_exe, rec, transport, device) as server:
+        client = new_client(server)
+        assert b"".join(client.ask(b"TALK\r\n", 6, wait_s=WAIT_S)).startswith(b"tick\r\n")
+        server.press_ctrl_c()
+        said = expect_source(server, b"TALK\r\n", "device", answered=False, added=False)
+        assert "still sending" in said["reason"], said
+        rc, _, summary = server.finish()
+        client.close()
+    assert rc == 0 and summary["added_exchanges"] == 0 and rec.read_bytes() == before, (rc, summary)
+    device.switch_off()
+
+
 def test_udp_replies(cli_exe: str, tmp: Path) -> None:
     """Each datagram of a reply is one in the recording, too. Another client is not lost while the device answers."""
     device = Device("udp")
@@ -348,6 +365,17 @@ def test_connection(cli_exe: str, tmp: Path) -> None:
         client.close()
         rc, _, summary = server.finish()
     assert rc == 0 and summary["added_exchanges"] == 3 and device.connections == 3, (rc, summary, device.connections)
+    device.switch_off()
+
+    device = Device("tcp")  # this one does not greet
+    with serve(cli_exe, rec, "tcp", device, "--accept-other-device", timeout_ms=1500) as server:
+        client = new_client(server)
+        ask(client, b"", b"HELLO\r\n")
+        ask(client, b"D\r\n", b"ECHO D\r\n")
+        expect_source(server, b"D\r\n", "device", answered=True, added=True, exchange=6)
+        client.close()
+        rc, _, summary = server.finish()
+    assert rc == 0 and summary["added_exchanges"] == 1, (rc, summary)
     device.switch_off()
 
 
@@ -499,6 +527,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
         test_two_new_requests(cli_exe, tmp, transport)
         test_silent_device(cli_exe, tmp, transport)
         test_ended_after_the_reply(cli_exe, tmp, transport)
+        test_ended_during_a_reply(cli_exe, tmp, transport)
         if transport != "udp":
             test_many_at_once(cli_exe, tmp, transport)
             test_in_pieces(cli_exe, tmp, transport)

@@ -376,6 +376,22 @@ def test_quiet_beside_a_busy_one(cli_exe: str, tmp: Path) -> None:
         busy.close()
 
 
+def test_requests_without_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
+    """An answer recorded after two requests without a reply is for exactly these two, however many a client sends."""
+    rec = tmp / f"no-reply-{transport}.jsonl"
+    write_messages(rec, [("tx", b"END\n", 0.0), ("rx", b"free\n", 0.1), ("tx", b"HOLD\n", 1.0), ("tx", b"HOLD\n", 1.1), ("tx", b"END\n", 1.2),
+                         ("rx", b"held\n", 1.3)])
+
+    def session(client: FaultClient) -> None:
+        for held, reply in ((100, b"free\n"), (0, b"free\n"), (2, b"held\n"), (0, b"free\n")):
+            for _ in range(held):
+                client.ask(b"HOLD\n", 0)
+            ask(client, b"END\n", reply)
+
+    rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], session, timeout_ms=3000)
+    assert rc == 0 and result["requests"] == 102 + 4, (rc, result)
+
+
 def test_unasked(cli_exe: str, tmp: Path, transport: str) -> None:
     """What the device sent more than a second after its reply comes once, after that reply; a greeting comes at the start."""
     rec = tmp / f"unasked-{transport}.jsonl"
@@ -479,6 +495,7 @@ def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
         test_ended_at_once(cli_exe, tmp, transport)
         if transport != "udp":
             test_single_bytes(cli_exe, tmp, transport)
+            test_requests_without_a_reply(cli_exe, tmp, transport)
         test_longer_and_shorter(cli_exe, tmp, transport)
         test_unknown_request(cli_exe, tmp, transport)
         test_quiet_client(cli_exe, tmp, transport)
