@@ -2,7 +2,7 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [0.14.0] - 2026-12-30
+## [0.14.0] - 2026-12-31
 
 ### Added
 - **`pl-cli serve --any-order` answers every request of a recording whenever it comes (`src/cli/any_order.cpp`, `src/cli/main.cpp`, `scripts/test_cli_any_order.py`):** until now, a program had to send what was recorded, in that order. Now one recording serves a program that polls, repeats itself, or asks for something else first, over TCP, UDP, and a terminal, with rules, counters, and faults. A request that was recorded several times gets its answers one after another, and then the last one again. A request that is not in the recording is named with the one that is most like it, and the exit code is `3`. If two requests of the recording cannot be told apart, `serve` does not start and names both.
@@ -12,6 +12,8 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ### Fixed
 - **`serve --loop` prints the line of a client however long it is (`src/cli/main.cpp`):** a line of more than 1 MiB, such as one that lists thousands of faults, was only counted in `results_dropped`, even when nothing else waited to be read.
+- **The first Ctrl+C always lets `pl-cli` finish on macOS (`src/cli/net.hpp`):** the Intel build on Apple silicon was now and then ended by it at once, without its results, most often while it served a recording over UDP. Now only a second Ctrl+C ends it at once, as on the other systems.
+- **`serve --loop` keeps its last results when the computer stands still (`src/cli/main.cpp`, `scripts/test_cli_serve.py`):** at the end it waits two seconds for whoever reads them, and a computer that was suspended or overloaded meanwhile could use up all of that time.
 
 ### Known not to work
 - **`serve --any-order` does not know the state of the device (`src/cli/any_order.cpp`):** a status request gets its recorded answers one after another, whether or not the program has sent the command that changed the status. Only a command that has no reply of its own decides which answer comes first.

@@ -796,14 +796,15 @@ public:
         if (thread_.joinable()) thread_.join();
     }
 
-    /* Waits until all is printed. False if nobody has read for two seconds: the thread then hangs in its write. */
+    /* Waits until all is printed. False if nobody has read for two seconds: the thread then hangs in its write. They are
+     * waited in steps, so that a computer that stands still meanwhile takes one step from the reader and not all of them. */
     [[nodiscard]] bool finish() {
         std::unique_lock lk(mu_);
-        while (printed_ < accepted_) {
+        for (int steps = 0; printed_ < accepted_ && steps < 20;) {
             const size_t before = printed_;
-            if (!changed_.wait_for(lk, std::chrono::seconds(2), [&] { return printed_ != before; })) return false;
+            steps = changed_.wait_for(lk, std::chrono::milliseconds(100), [&] { return printed_ != before; }) ? 0 : steps + 1;
         }
-        return true;
+        return printed_ == accepted_;
     }
 
     /* While nobody reads, the results of clients are kept up to a limit; after that they are only counted. One alone is

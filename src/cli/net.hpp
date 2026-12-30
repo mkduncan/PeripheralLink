@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -55,9 +56,16 @@ inline void finish_on_ctrl_c() {
         },
         TRUE);
 #else
+    // SA_RESETHAND would do for the second one what the handler does. With it, macOS now and then ended an Intel build on
+    // Apple silicon at the first one.
     struct sigaction action{};
-    action.sa_handler = [](int) { g_stop_requested.store(true); };
-    action.sa_flags = SA_RESETHAND;
+    action.sa_handler = [](int which) {
+        static std::array<std::atomic<bool>, 2> had_one{};
+        g_stop_requested.store(true);
+        if (!had_one[which == SIGTERM ? 1 : 0].exchange(true)) return;
+        (void)::signal(which, SIG_DFL);
+        (void)::raise(which);
+    };
     (void)::sigaction(SIGINT, &action, nullptr);
     (void)::sigaction(SIGTERM, &action, nullptr);
 #endif
