@@ -377,7 +377,8 @@ def test_quiet_beside_a_busy_one(cli_exe: str, tmp: Path) -> None:
 
 
 def test_requests_without_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
-    """An answer recorded after two requests without a reply is for exactly these two, however many a client sends."""
+    """An answer recorded after two requests without a reply is for exactly these two, however many a client sends.
+    A request that was sent again until its reply came is no such request for itself: later it gets the reply at once."""
     rec = tmp / f"no-reply-{transport}.jsonl"
     write_messages(rec, [("tx", b"END\n", 0.0), ("rx", b"free\n", 0.1), ("tx", b"HOLD\n", 1.0), ("tx", b"HOLD\n", 1.1), ("tx", b"END\n", 1.2),
                          ("rx", b"held\n", 1.3)])
@@ -390,6 +391,24 @@ def test_requests_without_a_reply(cli_exe: str, tmp: Path, transport: str) -> No
 
     rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], session, timeout_ms=3000)
     assert rc == 0 and result["requests"] == 102 + 4, (rc, result)
+
+    write_messages(rec, [("tx", b"HI
+", 0.0), ("tx", b"HI
+", 1.0), ("tx", b"HI
+", 2.0), ("rx", b"here
+", 2.1)])
+
+    def sent_again(client: FaultClient) -> None:
+        for _ in range(2):
+            client.ask(b"HI
+", 0)
+        for _ in range(3):
+            ask(client, b"HI
+", b"here
+")
+
+    rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], sent_again, timeout_ms=3000)
+    assert rc == 0 and result["requests"] == 5, (rc, result)
 
 
 def test_unasked(cli_exe: str, tmp: Path, transport: str) -> None:
@@ -518,7 +537,7 @@ def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
         test_ended_at_once(cli_exe, tmp, transport)
         if transport != "udp":
             test_single_bytes(cli_exe, tmp, transport)
-            test_requests_without_a_reply(cli_exe, tmp, transport)
+        test_requests_without_a_reply(cli_exe, tmp, transport)
         test_longer_and_shorter(cli_exe, tmp, transport)
         test_unknown_request(cli_exe, tmp, transport)
         test_quiet_client(cli_exe, tmp, transport)

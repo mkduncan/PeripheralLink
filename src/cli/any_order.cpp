@@ -339,6 +339,11 @@ BothFit both_fit(const Places& places_a, const Places& places_b) {
     return a_is_exact ? BothFit::FirstWins : BothFit::SecondWins;
 }
 
+std::vector<size_t> all_but(std::vector<size_t> requests, size_t one) {
+    std::erase(requests, one);
+    return requests;
+}
+
 } // namespace
 
 RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams) : datagrams_(datagrams) {
@@ -349,6 +354,7 @@ RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool da
         requests_[at->second].answers.push_back(std::move(answer));
         return at->second;
     };
+    std::vector<size_t> before; // over UDP, a request without a reply is an exchange of its own
     for (size_t i = 0; i < exchanges.size(); ++i) {
         const RecordedExchange& ex = exchanges[i];
         if (ex.request.empty() && !datagrams) { // the device spoke first
@@ -356,12 +362,10 @@ RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool da
             continue;
         }
         const std::vector<size_t> starts = datagrams ? std::vector<size_t>{0} : request_starts(ex);
-        std::vector<size_t> before;
         for (size_t s = 0; s < starts.size(); ++s) {
             const bool last = s + 1u == starts.size();
             RecordedAnswer answer;
             answer.exchange = i + 1u;
-            answer.before = before;
             answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
             if (last) {
                 take_replies(ex, answer.replies, answer.unasked);
@@ -373,7 +377,11 @@ RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool da
                     }
                 }
             }
-            before.push_back(add(std::move(answer)));
+            const bool replied = !answer.replies.empty();
+            const size_t request = add(std::move(answer));
+            requests_[request].answers.back().before = all_but(before, request);
+            if (replied) before.clear();
+            else before.push_back(request);
         }
     }
 }
@@ -430,10 +438,11 @@ ClientMemory::ClientMemory(const RequestBook& book) : book_(book), asked_(book.r
 
 const RecordedAnswer& ClientMemory::ask(size_t request) {
     const auto& answers = book_.requests()[request].answers;
-    const bool any_fits = std::ranges::any_of(answers, [&](const auto& a) { return a.before == before_; });
+    const std::vector<size_t> before = all_but(before_, request);
+    const bool any_fits = std::ranges::any_of(answers, [&](const auto& a) { return a.before == before; });
     request_ = request;
     for (size_t i = 0; i < answers.size(); ++i) {
-        if (any_fits && answers[i].before != before_) continue;
+        if (any_fits && answers[i].before != before) continue;
         answer_ = i;
         if (!told_[request][i]) break;
     }
@@ -445,7 +454,8 @@ bool ClientMemory::told() {
     const bool first_time = !told_[request_][answer_];
     told_[request_][answer_] = true;
     if (book_.requests()[request_].answers[answer_].replies.empty()) {
-        if (before_.size() <= longest_before_) before_.push_back(request_); // one more than the longest already fits none
+        // When there is one more of a request than in the longest, no answer of another request fits any more.
+        if (static_cast<size_t>(std::ranges::count(before_, request_)) <= longest_before_) before_.push_back(request_);
     } else {
         before_.clear();
     }

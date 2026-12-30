@@ -23,7 +23,7 @@ struct RecordedMessage {
 /* One exchange of the recording. */
 struct RecordedAnswer {
     size_t exchange{0}; // its number, from 1
-    std::vector<size_t> before; // the requests that were sent ahead of this one without a reply in between
+    std::vector<size_t> before; // the other requests that were sent ahead of this one without a reply in between
     RecordedMessage request;
     std::vector<RecordedMessage> replies; // one for each datagram; a stream has one at most
     std::vector<RecordedMessage> unasked; // what the device sent later, and nobody had asked for
@@ -74,7 +74,8 @@ public:
 
     /*
      * The client sends this request. Its answers come one after another, and then the last one again. Those that were
-     * recorded after the same requests without a reply go first: the end of a longer request can be in several of them.
+     * recorded after the same other requests without a reply go first: the end of a longer request can be in several of
+     * them. To send one again because no reply came is no other request.
      */
     const RecordedAnswer& ask(size_t request);
     /* It has the answer that ask() gave, or needs none. True if it is also to get what came unasked after it: that happens
