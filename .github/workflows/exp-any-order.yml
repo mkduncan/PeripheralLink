@@ -1,0 +1,49 @@
+name: exp-any-order
+on:
+  push:
+    branches: [exp/0.14.0-any-order]
+permissions:
+  contents: read
+concurrency:
+  group: exp-any-order
+  cancel-in-progress: true
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: PeripheralLink
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - id: lock
+        run: python3 -c "import json;print('sha='+next(s['sha'] for s in json.load(open('siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.sha }}
+          path: PeripheralLink-Contract
+      - name: Build
+        run: |
+          case "$RUNNER_OS" in
+            Linux) cmake --preset linux-x64-modern && cmake --build build/linux-x64-modern --target pl-cli --parallel 4;;
+            macOS) cmake --preset macos-arm64-modern && cmake --build build/macos-arm64-modern --target pl-cli --parallel 4;;
+            Windows) cmake -S . -B build/win -A x64 && cmake --build build/win --config Release --target pl-cli --parallel 4;;
+          esac
+      - name: Any order
+        run: |
+          cli=$(find build -name pl-cli -type f -o -name pl-cli.exe | head -1); echo "$cli"
+          time python3 scripts/test_cli_any_order.py "$cli"
+      - name: In order
+        if: always()
+        run: |
+          cli=$(find build -name pl-cli -type f -o -name pl-cli.exe | head -1)
+          time python3 scripts/test_cli_serve.py "$cli"
+          time python3 scripts/test_cli_growing.py "$cli"
