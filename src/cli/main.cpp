@@ -4583,12 +4583,12 @@ int main(int argc, char** argv) {
                 ++requests_answered; // a counter in the file gives the same numbers without --any-order
             }
 
+            constexpr size_t kMostPending = 1024u * 1024u;
             std::vector<uint8_t> pending;
             bool no_more = false; // of the request that has come
             bool client_gone = false; // seen while the device was asked
             /* Sends a request to the device, and its reply to the client. A result ends the session. */
             const auto ask_device = [&](const std::vector<uint8_t>& request, const RequestBook::Match& match) -> std::optional<int> {
-                constexpr size_t kMostPending = 1024u * 1024u;
                 client.tx_bytes += request.size();
                 ++client.requests;
                 const auto who_waits = [&]() {
@@ -4627,10 +4627,11 @@ int main(int argc, char** argv) {
                 const auto match = pending.empty() ? RequestBook::Match{} : book->find(pending);
                 const bool can_go_on = match.found == RequestBook::Found::WholeOrMore && !no_more;
                 // With --ask, a request that is not in the recording has ended with its line, or when the client pauses.
+                // Of a longer one the device gets what has come, and the rest as the next request.
                 const bool can_ask = asked_device && !pending.empty() && !stop_requested();
                 const bool to_ask = can_ask && match.found == RequestBook::Found::Unknown;
                 const auto line = to_ask ? end_of_line(pending) : std::nullopt;
-                const bool ends_later = to_ask && !line && !no_more;
+                const bool ends_later = to_ask && !line && !no_more && pending.size() < kMostPending;
                 const bool in_part = match.found == RequestBook::Found::Part && !(can_ask && no_more);
                 if (pending.empty() || in_part || can_go_on || ends_later) {
                     uint8_t buf[4096];

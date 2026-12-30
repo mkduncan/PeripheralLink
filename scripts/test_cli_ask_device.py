@@ -65,6 +65,8 @@ class Device:
             return [b"tick\r\n"] * 500
         if request == BINARY:
             return [BINARY_REPLY]
+        if len(request) > 4096:
+            return [b"GOT %d\r\n" % len(request)]
         return [b"ECHO " + request]
 
     def say(self, pieces: list[bytes], send) -> None:
@@ -298,6 +300,30 @@ def test_too_many_silent(cli_exe: str, tmp: Path) -> None:
     device.switch_off()
 
 
+def test_long_request(cli_exe: str, tmp: Path) -> None:
+    """A request that does not end goes to the device in parts of 1 MiB. In the recording it is one exchange."""
+    device = Device("tcp")
+    rec = record(cli_exe, tmp, "tcp", device, "long")
+    old = copy_of(rec)
+    request, reply = b"x" * 2_500_000 + b"\r\n", b"GOT 2500002\r\n"
+    for source in ("device", "recording"):
+        with serve(cli_exe, rec, "tcp", device, timeout_ms=60_000) as server:
+            client = new_client(server)
+            client.sock.sendall(request[:-2])
+            assert b"".join(client.ask(request[-2:], len(reply), wait_s=60)) == reply
+            said = [server.next_line()]
+            while not said[-1].get("added", True):
+                said.append(server.next_line())
+            client.close()
+            rc, _, summary = server.finish()
+        sizes = [part["request_bytes"] for part in said]
+        assert all(part["source"] == source for part in said) and sum(sizes) == len(request), (source, said)
+        assert (len(said) >= 3 and max(sizes) < 1_100_000) if source == "device" else len(said) == 1, (source, said)
+        assert rc == 0 and summary["added_exchanges"] == int(source == "device") and said[-1]["exchange"] == 4, (rc, summary, said)
+    assert added(cli_exe, old, rec) == [4] and device.asked == [request]
+    device.switch_off()
+
+
 def test_silent_datagram_before_another(cli_exe: str, tmp: Path) -> None:
     """The same over UDP, where each request is an exchange. What another client sends does not follow such a request."""
     device = Device("udp")
@@ -451,17 +477,23 @@ def test_credentials(cli_exe: str, tmp: Path) -> None:
     device = Device("tcp")
     rec = record(cli_exe, tmp, "tcp", device, "secret")
     old = copy_of(rec)
-    login = b"LOGIN password=letmein\r\n"
+    logins = [b"LOGIN password=letmein\r\n"], [b"PA", b"SS letmein\r\n"]  # the second with a pause in between
     for options, is_added in ((), False), (("--keep-credentials",), True):
         with serve(cli_exe, rec, "tcp", device, *options) as server:
             client = new_client(server)
-            ask(client, login, b"ECHO " + login)
-            expect_source(server, login, "device", answered=True, added=is_added)
+            for *parts, last in logins:
+                for part in parts:
+                    assert client.ask(part, 0) == []
+                    time.sleep(1)
+                ask(client, last, b"ECHO " + b"".join([*parts, last]))
+                for part in parts:
+                    expect_source(server, part, "device", answered=False, added=False)
+                expect_source(server, last, "device", answered=True, added=is_added)
             client.close()
             rc, _, summary = server.finish()
-        assert rc == 0 and summary["from_device"] == 1 and summary["added_exchanges"] == int(is_added), (rc, summary)
+        assert rc == 0 and summary["from_device"] == 2 and summary["added_exchanges"] == 2 * int(is_added), (rc, summary)
         assert (b"letmein".hex().encode() in rec.read_bytes()) == is_added
-    assert added(cli_exe, old, rec) == [4]
+    assert added(cli_exe, old, rec) == [4, 5]
     device.switch_off()
 
 
@@ -571,6 +603,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
     test_udp_replies(cli_exe, tmp)
     test_silent_datagram_before_another(cli_exe, tmp)
     test_too_many_silent(cli_exe, tmp)
+    test_long_request(cli_exe, tmp)
     test_killed(cli_exe, tmp)
     for transport in transports:
         test_two_new_requests(cli_exe, tmp, transport)

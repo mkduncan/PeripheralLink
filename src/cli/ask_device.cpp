@@ -3,6 +3,8 @@
 #endif
 #include "ask_device.hpp"
 
+#include "pl/diagnostics.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <iterator>
@@ -180,12 +182,17 @@ std::vector<RecordedEntry> AskedDevice::entries(size_t requests_before, bool kee
     TrafficRecorder recorder(parts_.size() + 1u);
     recorder.set_redact_credentials(!keep_credentials);
     size_t request = requests_before;
+    std::string asked;
     for (const Part& part : parts_) {
         const bool asks = part.direction == RecordDirection::Tx;
         if (asks) ++request;
+        if (asks && !target_.datagrams) asked.append(part.bytes.begin(), part.bytes.end());
         recorder.record("cli-rec-" + std::to_string(request), target_.id, target_.uri, part.direction, asks ? "tx" : "rx", part.bytes, part.at_ns);
     }
-    return recorder.filter();
+    auto entries = recorder.filter();
+    // A program that pauses within a credential sends it in two requests, and neither of them looks like one.
+    if (!keep_credentials && !entries.empty() && DiagnosticsBus::redact_sensitive(asked) != asked) entries.front().redacted = true;
+    return entries;
 }
 
 std::optional<size_t> end_of_line(std::span<const uint8_t> data) {
