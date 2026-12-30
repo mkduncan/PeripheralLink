@@ -95,9 +95,13 @@ def write_messages(path: Path, messages: list[tuple[str, bytes, float]]) -> None
 
 def new_client(server: LoopServer) -> FaultClient:
     client = FaultClient(server.ready)
+    send_at_once(client)
+    return client
+
+
+def send_at_once(client: FaultClient) -> None:
     if client.transport == "tcp":
         client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    return client
 
 
 def ask(client: FaultClient, request: bytes, reply: bytes) -> None:
@@ -179,12 +183,34 @@ def test_longer_and_shorter(cli_exe: str, tmp: Path, transport: str) -> None:
         for request, reply in ((b"RESET", b"long\n"), (b"R", b"short\n"), (b"GET 5\n", b"five\n"), (b"GET 6\n", b"any\n"), (b"R", b"short\n")):
             ask(client, request, reply)
         if transport != "udp":
-            client.ask(b"R", 0)  # and the rest soon after it
-            ask(client, b"ESET", b"long\n")
             ask(client, b"GET 5\nRR", b"five\nshort\nshort\n")
 
     rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], session, timeout_ms=3000)
-    assert rc == 0 and result["requests"] == (5 if transport == "udp" else 9), (rc, result)
+    assert rc == 0 and result["requests"] == (5 if transport == "udp" else 8), (rc, result)
+    if transport == "udp":
+        return
+
+    def in_parts(client: FaultClient) -> None:
+        nonlocal began, sent, got
+        send_at_once(client)
+        began = time.monotonic()
+        client.ask(b"R", 0)
+        client.ask(b"ES", 0)
+        client.ask(b"ET", 0)
+        sent = time.monotonic()
+        got = b"".join(client.ask(b"", 5, wait_s=WAIT_S))
+
+    in_time = 0
+    for _ in range(60):
+        began, sent, got = 0.0, 0.0, b""
+        rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], in_parts, timeout_ms=3000)
+        if sent - began > 0.1:  # a third of what `serve` waits: this computer is too busy to say
+            continue
+        assert rc == 0 and got == b"long\n" and result["requests"] == 1, (rc, got, sent - began, result)
+        in_time += 1
+        if in_time == 20:
+            break
+    assert in_time > 0, "no request was sent within 0.1 s"
 
 
 def test_ambiguous(cli_exe: str, tmp: Path) -> None:
