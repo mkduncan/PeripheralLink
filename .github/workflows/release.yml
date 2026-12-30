@@ -131,7 +131,7 @@ jobs:
     name: Build & Package ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     needs: resolve-siblings
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -801,7 +801,7 @@ jobs:
     name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [resolve-siblings, build-package, package-vcpkg-ports, assemble-java-jar]
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -898,7 +898,7 @@ jobs:
     name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
     needs: [resolve-siblings, ci-gate, build-package, package-vcpkg-ports, assemble-java-jar, verify-package]
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

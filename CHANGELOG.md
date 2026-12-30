@@ -2,6 +2,27 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [0.14.0] - 2026-12-31
+
+### Added
+- **`pl-cli serve --any-order` answers every request of a recording whenever it comes (`src/cli/any_order.cpp`, `src/cli/main.cpp`, `scripts/test_cli_any_order.py`):** until now, a program had to send what was recorded, in that order. Now one recording serves a program that polls, repeats itself, or asks for something else first, over TCP, UDP, and a terminal, with rules, counters, and faults. A request that was recorded several times gets its answers one after another, and then the last one again. A request that is not in the recording is named with the one that is most like it, and the exit code is `3`. If two requests of the recording cannot be told apart, `serve` does not start and names both.
+- **`pl-cli serve --any-order --ask <device>` completes a recording (`src/cli/ask_device.cpp`, `src/cli/main.cpp`, `scripts/test_cli_ask_device.py`):** a request that is not in the recording goes to the real device, the program gets the reply, and the recording has both from then on, so the next run needs no device. Each request is reported with its source. Nothing is added without a complete reply, credentials are neither added nor shown unless `--keep-credentials` is given, and another device than the recorded one is refused unless `--accept-other-device` is given. The file is replaced as a whole, so it is never half-written, and of two programs that add to it at the same moment, one says that it could not.
+- **`peripherallink.testing.serve(..., any_order=True)` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** the same in a Python test. The device's `unused` lists the requests that never came.
+- **`peripherallink.testing.learn`, `show`, and `forbid` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** the commands of the same names for a Python program: find the rules in several recordings, list the messages with their rules, and take a rule back. They write the same bytes as the commands.
+
+### Fixed
+- **`serve --loop` prints the line of a client however long it is (`src/cli/main.cpp`):** a line of more than 1 MiB, such as one that lists thousands of faults, was only counted in `results_dropped`, even when nothing else waited to be read.
+- **The first Ctrl+C always lets `pl-cli` finish on macOS (`src/cli/net.hpp`):** the Intel build on Apple silicon was now and then ended by it at once, without its results, most often while it served a recording over UDP. Now only a second Ctrl+C ends it at once, as on the other systems.
+- **`serve --loop` keeps its last results when the computer stands still (`src/cli/main.cpp`, `scripts/test_cli_serve.py`):** at the end it waits two seconds for whoever reads them, and a computer that was suspended or overloaded meanwhile could use up all of that time.
+- **`serve --pty --loop` on Linux no longer misses that a client has left (`src/cli/net.hpp`, `scripts/test_cli_serve.py`):** very rarely, 266 of 1.6 million times in a test, a client that opened the terminal right after another one was taken for that one and got no reply. Linux loses what happens to a file while a program changes what it wants to be told about it, and the device did that between two clients. Now it says so once.
+
+### Known not to work
+- **`serve --any-order` does not know the state of the device (`src/cli/any_order.cpp`):** a status request gets its recorded answers one after another, whether or not the program has sent the command that changed the status. Only a command that has no reply of its own decides which answer comes first.
+- **`--ask` learns from a device that answers (`src/cli/ask_device.cpp`):** a request without a complete reply is not added, and `--fault` cannot be combined with it.
+
+### Changed
+- **Version bump and `v0.13.0` baselines:** version `0.13.0 -> 0.14.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.13.0`.
+
 ## [0.13.0] - 2026-12-29
 
 ### Added

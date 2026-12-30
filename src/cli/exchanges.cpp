@@ -50,16 +50,16 @@ bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagra
             ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
             const size_t shift = ex.request.size();
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
-            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
+            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size(), e.timestamp_ns});
             append_shifted_rules(ex.request_rules, e.rules, shift);
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
             ex.reply_rules.push_back(e.rules);
-            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size()}});
+            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size(), e.timestamp_ns}});
         } else {
             const size_t shift = ex.replies.front().size();
             ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
-            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size()});
+            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size(), e.timestamp_ns});
             append_shifted_rules(ex.reply_rules.front(), e.rules, shift);
         }
     }

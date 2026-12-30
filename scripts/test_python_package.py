@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import random
 import re
@@ -349,7 +350,7 @@ def inside(args: argparse.Namespace) -> None:
     checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
-    checks.append(check_recorded_devices)
+    checks += [check_recorded_devices, check_learn_show_and_forbid]
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
     for check in checks:
@@ -420,6 +421,28 @@ def check_recorded_devices(pl) -> None:
             time.sleep(0.5)
         replies.update(pairs)
         assert failure(transport, [], "accept_never_reply") == "exchange 1: the program has not sent anything"
+
+    # In any order: only a request that is not in the recording is a failure.
+    for transport in transports:
+        with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+            program(transport, device, [weigh, identify, weigh, weigh])
+            program(transport, device, [identify])
+            assert device.unused == []
+        assert device.unused == [bye], (transport, device)
+        with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+            pass
+        assert device.unused == [identify, weigh, bye], (transport, device)
+        for requests, expected in (
+            ([weigh, b"WEIGHT?\r\n"], "the program has sent b'WEIGHT?\\r\\n', which is not in the recording; most like it is exchange 2, b'WEIGH\\r\\n'"),
+            ([weigh, b"WEI"], "the program has sent only b'WEI', the beginning of exchange 2, b'WEIGH\\r\\n'"),
+        ):
+            try:
+                with peripherallink.testing.serve("device.jsonl", transport=transport, any_order=True) as device:
+                    program(transport, device, requests)
+            except AssertionError as error:
+                assert str(error) == expected, (transport, str(error))
+            else:
+                raise AssertionError((transport, requests))
 
     # The test's own failure stays the one that is reported, unless the program has sent something wrong before it.
     for requests, expected in (([identify], ZeroDivisionError), ([b"WHO?\r\n"], AssertionError)):
@@ -563,6 +586,84 @@ def check_recorded_devices(pl) -> None:
         pass
 
 
+def check_learn_show_and_forbid(pl) -> None:
+    """The tests of the commands, and beside each command the function, which has to do the same to a copy."""
+    import peripherallink.testing as recorded
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import test_cli_growing
+
+    cli_exe = str(recorded._PL_CLI)
+    command_line = test_cli_growing.run_cli
+    copies = Path("python-copies")
+    copies.mkdir()
+    done = {"allow": 0, "show": 0, "forbid": 0}
+
+    def outcome(function, *arguments, **named):
+        try:
+            return function(*arguments, **named)
+        except ValueError as error:
+            assert str(error)
+            return None
+
+    def both(program: str, args: list[str], **options) -> subprocess.CompletedProcess[str]:
+        what = args[args.index("recording") + 1] if "recording" in args else None
+        rest = args[args.index("recording") + 2:] if what else []
+        copy = copies / f"{sum(done.values())}.jsonl"
+        if what == "forbid":
+            shutil.copy(rest[0], copy)
+        result = command_line(program, args, **options)
+        said = json.loads(result.stdout) if "--json" in args and what in done else {}
+        if not said and result.returncode == 0:
+            return result  # text for people
+        if what == "allow" and rest[0] == "--learn":
+            output = Path(rest[rest.index("--output") + 1]) if "--output" in rest else None
+            files = rest[1:rest.index("--output")] if output else rest[1:]
+            to = None if output is None else output if str(output) in files else copy
+            learned = outcome(recorded.learn, files, to)
+            assert (learned is None) == (result.returncode == 2), (args, learned, said)
+            if learned is not None:
+                assert [(r.exchange, r.direction, r.entry, r.rule, r.first.hex(), r.other.hex()) for r in learned.rules] == [
+                    (r["exchange"], r["direction"], r["entry"], r["rule"], r["first_hex"].lower(), r["other_hex"].lower()) for r in said["rules"]]
+                assert [(u.exchange, u.direction, u.offset, u.reason) for u in learned.unexplained] == [
+                    (u["exchange"], u["direction"], u["offset"], u["reason"]) for u in said["unexplained"]]
+                assert bool(learned.unexplained) == (result.returncode == 3), (learned, result.returncode)
+                assert copy.exists() == (output is not None), args
+                assert output is None or copy.read_bytes() == output.read_bytes(), args
+        elif what == "show":
+            messages = recorded.show(rest[0])
+            assert [(m.exchange, m.direction, m.entry, m.payload.hex(), m.redacted, m.rules) for m in messages] == [
+                (e["exchange"], e["direction"], e["entry"], e["payload_hex"].lower(), e["redacted"], e["rules"]) for e in said["entries"]]
+        elif what == "forbid":
+            named = {name[2:]: value if name == "--direction" else int(value) for name, value in zip(rest[1::2], rest[2::2])}
+            if "offset" not in named:
+                return result  # Python itself refuses the call
+            removed = outcome(recorded.forbid, copy, **named)
+            assert (removed is None) == (result.returncode == 2) and removed == said.get("removed"), (args, removed, said)
+            assert copy.read_bytes() == Path(rest[0]).read_bytes(), args
+        else:
+            return result
+        done[what] += 1
+        return result
+
+    test_cli_growing.run_cli = both
+    try:
+        with tempfile.TemporaryDirectory(prefix="pl_python_learn_") as td:
+            test_cli_growing.test_learn(cli_exe, Path(td))
+            test_cli_growing.test_show_and_forbid(cli_exe, Path(td))
+    finally:
+        test_cli_growing.run_cli = command_line
+    assert done["allow"] >= 7 and done["show"] >= 2 and done["forbid"] >= 5, done
+
+    # pathlib's paths and a name that begins like an option are files too.
+    odd = Path("--learned.jsonl")
+    test_cli_growing.write_verified_pairs_recording(Path("n1.jsonl"), [(b"N=1\n", b"1 OK\n")], target_uri="tcp:127.0.0.1:9100")
+    test_cli_growing.write_verified_pairs_recording(Path("n2.jsonl"), [(b"N=2\n", b"2 OK\n")], target_uri="tcp:127.0.0.1:9100")
+    assert len(recorded.learn([Path("n1.jsonl"), Path("n2.jsonl")], odd).rules) == 2 and [len(m.rules) for m in recorded.show(odd)] == [1, 1]
+    assert outcome(recorded.show, "no-such-file.jsonl") is None and outcome(recorded.learn, ["n1.jsonl"]) is None
+    print(f"PYTHON_LEARN_SHOW_FORBID_OK learn={done['allow']} show={done['show']} forbid={done['forbid']}")
+
+
 # ---------------------------------------------------------------- outside
 
 def readme_block(readme: str, marker: str) -> str:
@@ -574,10 +675,14 @@ def readme_block(readme: str, marker: str) -> str:
 def shell(readme: str, marker: str, allow_last_exit: bool = False) -> list[str]:
     """The README's commands for this system."""
     if os.name == "nt":
-        body = readme_block(readme, f"{marker}-powershell")
+        def checked(lines: list[str]) -> str:
+            # Windows PowerShell goes on after a program that fails.
+            return "\n".join(line + "\nif ($LASTEXITCODE) { [Console]::Error.WriteLine('Exit code ' + $LASTEXITCODE + ': ' + '"
+                             + line.replace("'", "''") + "'); exit $LASTEXITCODE }" for line in lines)
+
+        lines = [ln for ln in readme_block(readme, f"{marker}-powershell").splitlines() if ln.strip()]
         if allow_last_exit:
-            lines = [ln for ln in body.splitlines() if ln.strip()]
-            head = "\n".join(lines[:-1])
+            head = checked(lines[:-1])
             last = lines[-1] if lines else ""
             script = (
                 "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
@@ -591,7 +696,7 @@ def shell(readme: str, marker: str, allow_last_exit: bool = False) -> list[str]:
             script = (
                 "if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $true }\n"
                 "$ErrorActionPreference = 'Stop'\n"
-                + body + "\n"
+                + checked(lines) + "\n"
             )
         return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
     return ["bash", "-euc", readme_block(readme, f"{marker}-bash")]

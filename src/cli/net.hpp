@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #endif
 #endif
 
@@ -55,9 +57,16 @@ inline void finish_on_ctrl_c() {
         },
         TRUE);
 #else
+    // SA_RESETHAND would do for the second one what the handler does. With it, macOS now and then ended an Intel build on
+    // Apple silicon at the first one.
     struct sigaction action{};
-    action.sa_handler = [](int) { g_stop_requested.store(true); };
-    action.sa_flags = SA_RESETHAND;
+    action.sa_handler = [](int which) {
+        static std::array<std::atomic<bool>, 2> had_one{};
+        g_stop_requested.store(true);
+        if (!had_one[which == SIGTERM ? 1 : 0].exchange(true)) return;
+        (void)::signal(which, SIG_DFL);
+        (void)::raise(which);
+    };
     (void)::sigaction(SIGINT, &action, nullptr);
     (void)::sigaction(SIGTERM, &action, nullptr);
 #endif
@@ -357,6 +366,8 @@ private:
  * port before. On a busy machine a program can be stopped in between, so the report can come any time later. A program
  * does nothing else in the meantime, so its reports come in order, and all from one visit before those of the next.
  *
+ * What is to be reported is said once and never changed: Linux loses what happens while it takes over the change.
+ *
  * Elsewhere, and if the system refuses to watch the port, there are no visits.
  */
 class PortWatch {
@@ -365,7 +376,7 @@ public:
 #ifdef __linux__
         port_path_ = std::move(port_path);
         reports_ = Socket{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
-        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE | IN_MODIFY)) reports_.close();
+        if (reports_.is_open() && ::inotify_add_watch(reports_, port_path_.c_str(), IN_OPEN | IN_CLOSE | IN_MODIFY | IN_ATTRIB) < 0) reports_.close();
 #endif
     }
 
@@ -410,12 +421,13 @@ public:
     void not_a_visit([[maybe_unused]] socket_t master, auto&& act) {
 #ifdef __linux__
         look(master);
-        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE | IN_MODIFY);
         act();
-        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE | IN_MODIFY);
-        some_not_reported_ = true;
+        // The new times are reported as well, and so mark the end of what act() has caused. Until there, the reports do not
+        // tell who has opened the port.
+        (void)::utimensat(AT_FDCWD, port_path_.c_str(), nullptr, 0);
+        some_not_reported_ = own_until_mark_ = true;
         look(master);
-        some_not_reported_ = false;
+        some_not_reported_ = own_until_mark_ = false;
 #else
         act();
 #endif
@@ -423,8 +435,6 @@ public:
 
 private:
 #ifdef __linux__
-    bool report(uint32_t what) { return ::inotify_add_watch(reports_, port_path_.c_str(), what) >= 0; }
-
     void begin() {
         ended_ = begun_++;
         last_spoke_ = false;
@@ -446,6 +456,8 @@ private:
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buf + at);
                 at += static_cast<ssize_t>(sizeof(*event) + event->len);
                 any = true;
+                if (event->mask & IN_ATTRIB) own_until_mark_ = false;
+                if (own_until_mark_ && (event->mask & (IN_OPEN | IN_CLOSE_NOWRITE))) continue;
                 if (event->mask & IN_OPEN) {
                     if (std::exchange(open_report_may_come_, false)) continue; // that of the one whom look() has found
                     if (open_++ == 0) begin();
@@ -463,6 +475,7 @@ private:
     std::string port_path_;
     int open_{0}; // how often it is open now
     bool some_not_reported_{false};
+    bool own_until_mark_{false};
     bool open_report_may_come_{false};
 #endif
 
@@ -636,19 +649,24 @@ private:
 };
 #endif
 
+/* Takes the next client of a listening socket, if one is there. */
+[[nodiscard]] inline Ready accept_now(socket_t listener, Socket& client) {
+    client = Socket{::accept(listener, nullptr, nullptr)};
+    if (!client.is_open()) {
+        const int error = socket_error();
+        return try_again(error) || other_side_gone(error) ? Ready::No : Ready::Error;
+    }
+#ifdef SO_NOSIGPIPE
+    set_option(client, SOL_SOCKET, SO_NOSIGPIPE, int{1});
+#endif
+    return set_nonblocking(client) ? Ready::Yes : Ready::Error;
+}
+
 /* Waits for the next client of a listening socket. */
 [[nodiscard]] inline Ready accept_client(socket_t listener, Clock::time_point until, Socket& client) {
     while (true) {
-        const Ready ready = wait_socket(listener, false, until);
-        if (ready != Ready::Yes) return ready;
-        client = Socket{::accept(listener, nullptr, nullptr)};
-        if (client.is_open()) {
-#ifdef SO_NOSIGPIPE
-            set_option(client, SOL_SOCKET, SO_NOSIGPIPE, int{1});
-#endif
-            return set_nonblocking(client) ? Ready::Yes : Ready::Error;
-        }
-        if (const int error = socket_error(); !try_again(error) && !other_side_gone(error)) return Ready::Error;
+        if (const Ready ready = wait_socket(listener, false, until); ready != Ready::Yes) return ready;
+        if (const Ready came = accept_now(listener, client); came != Ready::No) return came;
     }
 }
 
@@ -665,6 +683,12 @@ inline void finish_sending(socket_t s) {
 inline void reset_on_close(socket_t s) {
     const linger reset{1, 0};
     set_option(s, SOL_SOCKET, SO_LINGER, reset);
+}
+
+/* What is there from a stream socket: the number of bytes, 0 if the other side has closed, -1 if there is nothing. */
+[[nodiscard]] inline int receive_now(socket_t s, uint8_t* buf, size_t size) {
+    const auto n = ::recv(s, reinterpret_cast<char*>(buf), static_cast<int>(size), 0);
+    return n < 0 ? -1 : static_cast<int>(n);
 }
 
 /* The next bytes from a stream socket: their number, 0 if the other side has closed, -1 if nothing came. */

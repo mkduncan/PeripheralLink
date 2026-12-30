@@ -23,6 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/macos-terminal.yml"
 TESTS = (
+    "scripts/test_cli_any_order.py",
+    "scripts/test_cli_ask_device.py",
     "scripts/test_cli_growing.py",
     "scripts/test_cli_record_proxy.py",
     "scripts/test_cli_record_replay.py",
