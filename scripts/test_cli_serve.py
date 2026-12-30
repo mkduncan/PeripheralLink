@@ -1126,6 +1126,7 @@ class LoopServer:
         t_err.join(timeout=5)
         rest = "".join(out_chunks)
         stderr = "".join(err_chunks)
+        assert rest, f"printed nothing more: exit code {self.proc.returncode}, stderr {stderr!r}"
         lines = parse_ndjson_lines(rest)
         assert lines[-1]["event"] == "loop_done", (lines[-1], stderr)
         return self.proc.returncode, lines[:-1], lines[-1]
@@ -1585,6 +1586,24 @@ def test_serve_loop(cli_exe: str, tmp: Path, transport: str) -> None:
             assert rc == 3 and [(l["client"], l["ok"]) for l in lines] == [(2, True)], (rc, lines, summary)
 
 
+def test_computer_stands_still(cli_exe: str, tmp: Path) -> None:
+    """The device waits two seconds for whoever reads its results. A computer that stands still does not take them away."""
+    rec = tmp / "loop-still.jsonl"
+    write_verified_pairs_recording(rec, [(b"X" * 50_000, b"ok")])  # five results are more than a pipe holds
+    with LoopServer(cli_exe, rec, "tcp", "--count", "5") as server:
+        for _ in range(5):
+            client = FaultClient(server.ready)
+            assert client.ask(b"?", 1) == []
+            client.close()
+        time.sleep(0.3)
+        assert server.proc.poll() is None
+        server.proc.send_signal(signal.SIGSTOP)
+        time.sleep(2.5)
+        server.proc.send_signal(signal.SIGCONT)
+        rc, lines, summary = server.finish()
+        assert rc == 3 and len(lines) == summary["clients"] == 5, (rc, len(lines), summary)
+
+
 def test_until_stdin_ends(cli_exe: str, tmp: Path, transport: str) -> None:
     """The device ends with the test that has started it, however that one ends."""
     request, reply = b"ID?\r\n", b"LOOP-DEVICE\r\n"
@@ -1653,6 +1672,7 @@ def main() -> int:
         test_udp_arg_and_tamper_guards(cli_exe, nonsim_udp_rec, tmp)
         if os.name == "posix":
             check_what_a_closed_terminal_keeps()
+            test_computer_stands_still(cli_exe, tmp)
         fault_transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
         faults_ok = " ".join(f"{t}_faults={test_serve_faults(cli_exe, tmp, t)}" for t in fault_transports)
         for transport in fault_transports:
