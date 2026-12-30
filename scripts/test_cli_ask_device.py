@@ -481,20 +481,30 @@ def test_credentials(cli_exe: str, tmp: Path) -> None:
     for options, is_added in ((), False), (("--keep-credentials",), True):
         with serve(cli_exe, rec, "tcp", device, *options) as server:
             client = new_client(server)
-            for *parts, last in logins:
+            for shown, (*parts, last) in zip((b"LOGIN password=[REDACTED]\r\n", b"[REDACTED]"), logins):
                 for part in parts:
                     assert client.ask(part, 0) == []
                     time.sleep(1)
                 ask(client, last, b"ECHO " + b"".join([*parts, last]))
                 for part in parts:
                     expect_source(server, part, "device", answered=False, added=False)
-                expect_source(server, last, "device", answered=True, added=is_added)
+                redacted = None if is_added else True
+                expect_source(server, last if is_added else shown, "device", answered=True, added=is_added, redacted=redacted)
             client.close()
             rc, _, summary = server.finish()
         assert rc == 0 and summary["from_device"] == 2 and summary["added_exchanges"] == 2 * int(is_added), (rc, summary)
         assert (b"letmein".hex().encode() in rec.read_bytes()) == is_added
     assert added(cli_exe, old, rec) == [4, 5]
     device.switch_off()
+    for options in (), ("--keep-credentials",):
+        with serve(cli_exe, rec, "tcp", device, *options) as server:
+            client = new_client(server)
+            client.ask(b"LOGIN password=hunter2\r\n", 0)
+            said = server.next_line()
+            assert said["ok"] is False and said["ask_error"] and (b"hunter2".hex() in said["actual_hex"]) == bool(options), said
+            assert ("hunter2" in said["error"]) == bool(options), said
+            client.close()
+            server.finish()
 
 
 def test_not_this_device(cli_exe: str, tmp: Path) -> None:

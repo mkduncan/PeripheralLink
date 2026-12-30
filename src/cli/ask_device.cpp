@@ -182,17 +182,26 @@ std::vector<RecordedEntry> AskedDevice::entries(size_t requests_before, bool kee
     TrafficRecorder recorder(parts_.size() + 1u);
     recorder.set_redact_credentials(!keep_credentials);
     size_t request = requests_before;
-    std::string asked;
     for (const Part& part : parts_) {
         const bool asks = part.direction == RecordDirection::Tx;
         if (asks) ++request;
-        if (asks && !target_.datagrams) asked.append(part.bytes.begin(), part.bytes.end());
         recorder.record("cli-rec-" + std::to_string(request), target_.id, target_.uri, part.direction, asks ? "tx" : "rx", part.bytes, part.at_ns);
     }
     auto entries = recorder.filter();
-    // A program that pauses within a credential sends it in two requests, and neither of them looks like one.
-    if (!keep_credentials && !entries.empty() && DiagnosticsBus::redact_sensitive(asked) != asked) entries.front().redacted = true;
+    if (!keep_credentials && !entries.empty() && asked_with_credentials()) entries.front().redacted = true;
     return entries;
+}
+
+bool AskedDevice::asked_with_credentials() const {
+    // A program that pauses within a credential sends it in two requests, and neither of them looks like one.
+    std::string asked;
+    for (const Part& part : parts_) {
+        if (part.direction != RecordDirection::Tx) continue;
+        if (target_.datagrams) asked.clear();
+        asked.append(part.bytes.begin(), part.bytes.end());
+        if (target_.datagrams && DiagnosticsBus::redact_sensitive(asked) != asked) return true;
+    }
+    return DiagnosticsBus::redact_sensitive(asked) != asked;
 }
 
 std::optional<size_t> end_of_line(std::span<const uint8_t> data) {

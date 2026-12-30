@@ -60,6 +60,8 @@ public:
     [[nodiscard]] const std::string& why() const noexcept { return why_; }
     /* The last reply and what was asked for it. `requests_before` counts those of the recording. */
     [[nodiscard]] std::vector<RecordedEntry> entries(size_t requests_before, bool keep_credentials) const;
+    /* Whether what was asked since the reply before, one request after another, holds credentials. */
+    [[nodiscard]] bool asked_with_credentials() const;
     /* Whether so many requests before the last reply had none that they are not all in entries(). */
     [[nodiscard]] bool forgot_requests() const noexcept { return forgot_requests_; }
 

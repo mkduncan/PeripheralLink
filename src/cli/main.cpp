@@ -4351,6 +4351,17 @@ int main(int argc, char** argv) {
             ++clients_complete;
             return 0;
         };
+        /* With --ask: what is shown in place of a request that holds credentials, unless --keep-credentials was given. */
+        const auto without_credentials = [&](std::span<const uint8_t> request, bool from_device) -> std::optional<std::vector<uint8_t>> {
+            if (!asked_device || opt.keep_credentials) return std::nullopt;
+            const std::string text(request.begin(), request.end());
+            std::string shown = pl::DiagnosticsBus::redact_sensitive(text);
+            if (shown == text) {
+                if (!from_device || !asked_device->asked_with_credentials()) return std::nullopt;
+                shown = "[REDACTED]"; // a part of them
+            }
+            return std::vector<uint8_t>(shown.begin(), shown.end());
+        };
         /* The recording has no such request, or only its beginning has come. `why` says so in the second case. */
         const auto emit_unknown_request = [&](const RequestBook::Match& match, const std::vector<uint8_t>& received, const std::string& endpoint,
                                               const std::string& why, bool timed_out, const pl::JsonValue& activations) -> int {
@@ -4358,8 +4369,11 @@ int main(int argc, char** argv) {
             err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
             err["transport"] = serve_transport; err["endpoint"] = endpoint;
             err["any_order"] = true;
-            err["actual_hex"] = bytes_to_hex_cli(received);
-            std::string msg = (why.empty() ? "Unexpected request " : "Incomplete request ") + shown_bytes(received) + why;
+            const auto shown = without_credentials(received, false);
+            err["actual_hex"] = bytes_to_hex_cli(shown ? *shown : received);
+            if (shown) err["redacted"] = true;
+            std::string msg = (why.empty() ? "Unexpected request " : "Incomplete request ") + shown_bytes(shown ? *shown : received) +
+                              (shown ? " (credentials redacted)" : "") + why;
             if (book->requests().empty()) {
                 msg += ": the recording has none";
             } else {
@@ -4398,13 +4412,16 @@ int main(int argc, char** argv) {
         /* With --ask: where the reply to a request comes from. */
         const auto tell_request = [&](std::span<const uint8_t> request, pl::JsonValue j, const std::string& how) {
             if (!asked_device) return;
-            const auto shown = request.first(std::min(request.size(), kShownBytes));
+            const auto redacted = without_credentials(request, j["source"].as_string() == "device");
+            const std::span<const uint8_t> told = redacted ? std::span<const uint8_t>(*redacted) : request;
+            const auto shown = told.first(std::min(told.size(), kShownBytes));
             j["ok"] = true;
             j["command"] = "serve";
             j["event"] = "request";
             j["request_hex"] = bytes_to_hex_cli({shown.begin(), shown.end()});
             j["request_bytes"] = static_cast<int64_t>(request.size());
-            emit_serve_result(std::move(j), "Request " + shown_bytes(request) + ": " + how);
+            if (redacted) j["redacted"] = true;
+            emit_serve_result(std::move(j), "Request " + shown_bytes(told) + (redacted ? " (credentials redacted)" : "") + ": " + how);
         };
         const auto tell_recorded = [&](std::span<const uint8_t> request, size_t exchange) {
             pl::JsonValue j = pl::JsonValue::object();
