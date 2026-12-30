@@ -5,7 +5,7 @@ Independent Python client verification for `pl-cli serve <recording> --any-order
 Over TCP, UDP, and (POSIX) a terminal: what the recording does not have is answered by a device in this script, and by the
 recording from then on, with the device switched off. Further: several requests at once, requests and replies in pieces,
 devices that stay silent, greet, close the connection, or go on talking, credentials, another device than the recorded one,
-a recording that changes meanwhile, and `pl-cli` killed around the moment at which it writes the recording.
+a recording that changes meanwhile or that two programs complete at once, and `pl-cli` killed around the moment at which it writes the recording.
 
 Usage: test_cli_ask_device.py <path-to-pl-cli>
 """
@@ -572,6 +572,55 @@ def test_changed_meanwhile(cli_exe: str, tmp: Path) -> None:
     device.switch_off()
 
 
+def test_two_programs_at_once(cli_exe: str, tmp: Path) -> None:
+    """One of them adds its exchange, and the other one says that it could not. Its program has its reply all the same."""
+    devices = [Device("tcp"), Device("tcp")]
+    for n in range(4):
+        rec = tmp / f"ask-at-once-{n}.jsonl"
+        write_verified_pairs_recording(rec, [(b"PICTURE?\r\n", b"x" * (1 << 20) + b"\r\n")], target_uri=devices[0].uri)
+        with serve(cli_exe, rec, "tcp", devices[0]) as one, serve(cli_exe, rec, "tcp", devices[1], "--accept-other-device") as other:
+            servers = [one, other]
+            clients = [new_client(server) for server in servers]
+            requests = [b"NEW %d\r\n" % (10 * n + i) for i in range(2)]
+            for client, request in zip(clients, requests):
+                ask(client, request, b"ECHO " + request)
+            for client in clients:
+                client.close()  # both replies count as complete 0.3 seconds later
+            said = [expect_source(server, request, "device", answered=True) for server, request in zip(servers, requests)]
+            assert sorted(s["added"] for s in said) == [False, True], said
+            late = 0 if said[1]["added"] else 1
+            assert "changed" in said[late]["reason"], said
+            failed = servers[late].next_line()
+            assert failed["ok"] is False and "changed" in failed["error"], failed
+            codes = [server.finish()[0] for server in servers]
+            assert codes[late] == 1 and codes[1 - late] == 0, codes
+        entries = ok_json(cli_exe, "recording", "show", str(rec))["entries"]
+        assert len(entries) == 4 and requests[1 - late].hex() in json.dumps(entries).lower(), (n, len(entries))
+        assert not list(tmp.glob("*.lock")), list(tmp.glob("*.lock"))
+    for device in devices:
+        device.switch_off()
+
+
+def test_counter(cli_exe: str, tmp: Path, transport: str) -> None:
+    """A request that the device answered counts like one that the recording answers."""
+    device = Device(transport)
+    rec = tmp / f"ask-counter-{transport}.jsonl"
+    write_verified_pairs_recording(rec, [(b"JOBS?\r\n", b"JOBS=00\r\n")], target_uri=device.uri)
+    ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", "1", "--direction", "rx", "--after", "JOBS=", "--kind", "digits",
+            "--length", "2", "--count-from", "0")
+    with serve(cli_exe, rec, transport, device) as server:
+        client = new_client(server)
+        for source, jobs in (("device", b"JOBS=01\r\n"), ("recording", b"JOBS=03\r\n")):
+            ask(client, b"NEW\r\n", b"ECHO NEW\r\n")
+            expect_source(server, b"NEW\r\n", source)
+            ask(client, b"JOBS?\r\n", jobs)
+            expect_source(server, b"JOBS?\r\n", "recording")
+        client.close()
+        rc, _, summary = server.finish()
+    assert rc == 0 and summary["added_exchanges"] == 1, (rc, summary)
+    device.switch_off()
+
+
 def test_killed(cli_exe: str, tmp: Path) -> None:
     """Killed at any moment around the write, the old recording is there or the new one."""
     device = Device("tcp")
@@ -607,6 +656,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
     test_not_this_device(cli_exe, tmp)
     test_unreachable(cli_exe, tmp)
     test_changed_meanwhile(cli_exe, tmp)
+    test_two_programs_at_once(cli_exe, tmp)
     test_credentials(cli_exe, tmp)
     test_connection(cli_exe, tmp)
     test_request_without_reply_at_the_end(cli_exe, tmp)
@@ -617,6 +667,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
     test_killed(cli_exe, tmp)
     for transport in transports:
         test_two_new_requests(cli_exe, tmp, transport)
+        test_counter(cli_exe, tmp, transport)
         test_silent_device(cli_exe, tmp, transport)
         test_ended_after_the_reply(cli_exe, tmp, transport)
         test_ended_during_a_reply(cli_exe, tmp, transport)

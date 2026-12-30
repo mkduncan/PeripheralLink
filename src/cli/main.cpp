@@ -4475,6 +4475,7 @@ int main(int argc, char** argv) {
                 (void)client.memory.told();
                 asked_by_anybody[r] = true;
             }
+            ++requests_answered;
             client.added += one.size();
             all_added += one.size();
             j["added"] = true;

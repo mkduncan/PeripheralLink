@@ -7,9 +7,24 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iterator>
+#include <system_error>
 #include <thread>
 #include <utility>
+
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#else
+  #include <cerrno>
+  #include <fcntl.h>
+  #include <sys/file.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 namespace pl::cli {
 
@@ -24,6 +39,62 @@ constexpr size_t kMostUnanswered = 64;
 int64_t system_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+/*
+ * Held while the recording is read, compared, and replaced, so that programs that add to it take turns. Where the file
+ * system has no locks, they do not.
+ */
+class RecordingLock {
+public:
+    explicit RecordingLock(const std::string& path) {
+#ifdef _WIN32
+        // The recording itself could not be replaced while it is open. The system deletes this file when it is closed, also
+        // when the program is killed.
+        std::error_code ec;
+        std::filesystem::path name = std::filesystem::weakly_canonical(path, ec);
+        name += L".lock";
+        int denied = 0;
+        while (!ec && denied < 200) {
+            file_ = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            const DWORD why = file_ == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            if (why != ERROR_SHARING_VIOLATION && why != ERROR_ACCESS_DENIED) return;
+            // Access is denied for a moment, too, while the system deletes the file.
+            if (why == ERROR_ACCESS_DENIED) ++denied;
+            Sleep(10);
+        }
+#else
+        while (true) {
+            file_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (file_ < 0) return;
+            int locked = 0;
+            do {
+                locked = ::flock(file_, LOCK_EX);
+            } while (locked != 0 && errno == EINTR);
+            struct stat mine {};
+            struct stat now {};
+            if (locked != 0 || ::fstat(file_, &mine) != 0) return;
+            if (::stat(path.c_str(), &now) == 0 && mine.st_dev == now.st_dev && mine.st_ino == now.st_ino) return;
+            ::close(file_); // it was replaced meanwhile
+        }
+#endif
+    }
+    ~RecordingLock() {
+#ifdef _WIN32
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+        if (file_ >= 0) ::close(file_);
+#endif
+    }
+    RecordingLock(const RecordingLock&) = delete;
+    RecordingLock& operator=(const RecordingLock&) = delete;
+
+private:
+#ifdef _WIN32
+    HANDLE file_{INVALID_HANDLE_VALUE};
+#else
+    int file_{-1};
+#endif
+};
 
 } // namespace
 
@@ -217,6 +288,7 @@ std::optional<size_t> end_of_line(std::span<const uint8_t> data) {
 
 std::optional<size_t> add_to_recording(const std::string& path, VerifiedSession& session, std::vector<RecordedEntry> added, bool datagrams,
                                        std::string& error) {
+    const RecordingLock lock(path);
     const auto on_disk = TrafficRecorder::import_verified_jsonl(path);
     if (!on_disk || on_disk->entries_sha256 != session.entries_sha256) {
         error = on_disk ? "another program has changed it meanwhile" : on_disk.error().message;
