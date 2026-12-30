@@ -392,20 +392,13 @@ def test_requests_without_a_reply(cli_exe: str, tmp: Path, transport: str) -> No
     rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], session, timeout_ms=3000)
     assert rc == 0 and result["requests"] == 102 + 4, (rc, result)
 
-    write_messages(rec, [("tx", b"HI
-", 0.0), ("tx", b"HI
-", 1.0), ("tx", b"HI
-", 2.0), ("rx", b"here
-", 2.1)])
+    write_messages(rec, [("tx", b"HI\n", 0.0), ("tx", b"HI\n", 1.0), ("tx", b"HI\n", 2.0), ("rx", b"here\n", 2.1)])
 
     def sent_again(client: FaultClient) -> None:
         for _ in range(2):
-            client.ask(b"HI
-", 0)
+            client.ask(b"HI\n", 0)
         for _ in range(3):
-            ask(client, b"HI
-", b"here
-")
+            ask(client, b"HI\n", b"here\n")
 
     rc, result = run_with_faults(cli_exe, rec, transport, ["--any-order"], sent_again, timeout_ms=3000)
     assert rc == 0 and result["requests"] == 5, (rc, result)
