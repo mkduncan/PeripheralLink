@@ -1,0 +1,40 @@
+name: exp-ended
+on:
+  push:
+    branches: [ 'exp/0.14.0-ended' ]
+permissions:
+  contents: read
+jobs:
+  ended:
+    name: Ended at once (macOS, Intel build)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Pins
+        id: pins
+        working-directory: PeripheralLink
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat siblings.lock
+          grep -E "PeripheralLink-Contract" siblings.lock | grep -oE "[0-9a-f]{40}" | head -1 | sed 's/^/contract=/' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.pins.outputs.contract }}
+          path: PeripheralLink-Contract
+      - name: Build
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          brew install ninja
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
+          cmake --preset macos-x86_64-legacy -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
+          cmake --build build/macos-x86_64-legacy --parallel 4 --target pl-cli
+      - name: Repeat
+        working-directory: PeripheralLink
+        run: /tmp/pl-venv/bin/python -u scripts/exp_ended.py build/macos-x86_64-legacy/pl-cli 1200
