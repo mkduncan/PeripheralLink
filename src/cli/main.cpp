@@ -4082,6 +4082,15 @@ int main(int argc, char** argv) {
         };
 
         auto emit_ready = [&](const std::string& transport, const std::string& endpoint, uint16_t actual_port) {
+            // Whoever reads that the device is ready may end it at once.
+            if (opt.loop) {
+                finish_on_ctrl_c();
+                if (opt.until_stdin_ends) finish_when_stdin_ends();
+#ifndef _WIN32
+                // Whoever reads the results may leave before the device does.
+                (void)std::signal(SIGPIPE, SIG_IGN);
+#endif
+            }
             if (opt.json_output) {
                 pl::JsonValue rdy = pl::JsonValue::object();
                 rdy["ok"] = true;
@@ -4177,15 +4186,6 @@ int main(int argc, char** argv) {
         bool client_here = false;
         bool server_failed = false; // no other client can be served
         constexpr int kNoClient = -1;
-        const auto begin_loop = [&]() {
-            finish_on_ctrl_c();
-            if (opt.until_stdin_ends) finish_when_stdin_ends();
-#ifndef _WIN32
-            // Whoever reads the results may leave before the device does.
-            (void)std::signal(SIGPIPE, SIG_IGN);
-#endif
-        };
-
         /* What only --any-order has. */
         std::optional<RequestBook> book;
         std::vector<bool> asked_by_anybody;
@@ -4332,7 +4332,6 @@ int main(int argc, char** argv) {
         /* Calls serve_client(last) for the one client, or with --loop for one after another. */
         auto serve_clients = [&](const std::string& endpoint, auto&& serve_client) -> int {
             if (!opt.loop) return serve_client(true);
-            begin_loop();
             int worst = 0;
             size_t clients = 0;
             // In any order, also what has come before the end of the input is judged.
@@ -4730,7 +4729,12 @@ int main(int argc, char** argv) {
                             all_sent = false;
                             continue;
                         }
-                        (void)wait_before_reply(delivery.delay_ms, only_wait);
+                        if (delivery.delay_ms > 0) {
+                            const auto before = Clock::now();
+                            (void)wait_before_reply(delivery.delay_ms, only_wait);
+                            // The others were not quiet in this time: nobody listened to them.
+                            for (auto& other : senders) other.heard += Clock::now() - before;
+                        }
                         const SendResult sent = send_datagram(sender.at, reply);
                         if (sent != SendResult::Ok && !stop_requested()) {
                             const bool timed_out = sent == SendResult::TimedOut;
@@ -4767,12 +4771,20 @@ int main(int argc, char** argv) {
                     return send_messages(sender, answer.unasked, answer.request, answer.exchange, false, all_sent);
                 };
 
-                if (opt.loop) begin_loop();
                 while (!server_failed && (clients < most_clients || !senders.empty())) {
                     RecvResult got = take_datagram();
+                    if (got == RecvResult::Nothing && stop_requested()) break;
+                    const auto now = Clock::now();
+                    // Also while others keep sending, and before a datagram of the quiet one itself begins its next session.
+                    bool some_ended = false;
+                    while (!stop_requested() && !senders.empty() && now >= senders.front().heard + std::chrono::milliseconds(serve_timeout_ms)) {
+                        Sender& quiet = senders.front();
+                        emit_as(quiet, [&] { return emit_any_order_done(quiet.client, endpoint, activations_to_json(quiet.shown), true); });
+                        end_session(quiet);
+                        some_ended = true;
+                    }
                     if (got == RecvResult::Nothing) {
-                        if (stop_requested()) break;
-                        const auto now = Clock::now();
+                        if (some_ended) continue;
                         if (senders.empty() && !opt.loop && now >= deadline_end) {
                             worst = emit_not_answered("Timed out waiting for a datagram of a client", endpoint, true);
                             break;
@@ -4780,12 +4792,6 @@ int main(int argc, char** argv) {
                         const auto until = !senders.empty() ? senders.front().heard + std::chrono::milliseconds(serve_timeout_ms)
                                            : opt.loop       ? Clock::time_point::max()
                                                             : deadline_end;
-                        if (!senders.empty() && now >= until) {
-                            Sender& quiet = senders.front();
-                            emit_as(quiet, [&] { return emit_any_order_done(quiet.client, endpoint, activations_to_json(quiet.shown), true); });
-                            end_session(quiet);
-                            continue;
-                        }
                         if (wait_socket(sock, false, until) == Ready::Error) got = RecvResult::PollFailed;
                         else continue;
                     }

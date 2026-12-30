@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -154,13 +155,16 @@ def test_unused_requests(cli_exe: str, tmp: Path, transport: str) -> None:
     """A client need not ask everything. What it has not asked is said, for it and for all together."""
     rec = record_device(cli_exe, tmp, transport)
     with LoopServer(cli_exe, rec, transport, "--any-order", "--until-stdin-ends", timeout_ms=60_000) as server:
+        results = []
         for request in (b"MODE?\r\n", b"STATUS?\r\n"):
             client = new_client(server)
             ask(client, request, Device().reply_to(request))
             client.close()
-        rc, results, summary = server.finish()
+            if transport != "udp":  # whoever opens a terminal before the device has seen it closed is the same client
+                results.append(server.next_line())
+        rc, rest, summary = server.finish()
     assert rc == 0, summary
-    first, second, both = ([u["exchange"] for u in r["unused_requests"]] for r in (*results, summary))
+    first, second, both = ([u["exchange"] for u in r["unused_requests"]] for r in (*results, *rest, summary))
     # Over a stream, MODE 1 and MODE? are in one exchange, because nothing came between them.
     assert (first, second, both) == (([1, 2, 3, 4, 6, 8], [1, 2, 4, 6, 7, 8], [1, 2, 4, 6, 8]) if transport == "udp" else
                                      ([1, 2, 3, 4, 6, 7], [1, 2, 4, 6, 6, 7], [1, 2, 4, 6, 7])), (transport, first, second, both)
@@ -237,6 +241,16 @@ def test_ambiguous(cli_exe: str, tmp: Path) -> None:
     in_order = subprocess.run([cli_exe, "--json", "--timeout", "200", "serve", str(rec), "--tcp", "127.0.0.1:0"], capture_output=True, text=True, timeout=30)
     assert parse_ndjson_lines(in_order.stdout)[0]["event"] == "ready", in_order.stdout
 
+    # Of values, whole ones have to be the same.
+    for of_the_second, both_fit in (("AB,BA", False), ("AB,BB", True), ("AB,BA,CC,AA", True)):
+        write_verified_pairs_recording(rec, [(b"SET AA\n", b"one\n"), (b"SET AB\n", b"two\n")])
+        for exchange, values in ((1, "AA,BB"), (2, of_the_second)):
+            ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", str(exchange), "--direction", "tx", "--offset", "4", "--length", "2",
+                    "--kind", "values", "--values", values)
+        r = subprocess.run([cli_exe, "--json", "--timeout", "200", "serve", str(rec), "--tcp", "127.0.0.1:0", "--any-order"], capture_output=True, text=True, timeout=30)
+        said = parse_ndjson_lines(r.stdout)[0]
+        assert (said.get("ambiguous_exchanges") == [1, 2]) == both_fit and (said.get("event") == "ready") != both_fit, (of_the_second, said)
+
 
 def test_unknown_request(cli_exe: str, tmp: Path, transport: str) -> None:
     """The session ends and names the most similar exchange. The next client, and over UDP every other one, is served as before."""
@@ -296,6 +310,39 @@ def test_quiet_client(cli_exe: str, tmp: Path, transport: str) -> None:
     r = subprocess.run([cli_exe, "--json", "--timeout", "200", "serve", str(rec), *where, "--any-order"], capture_output=True, text=True, timeout=30)
     said = parse_ndjson_lines(r.stdout, expected_count=2)[1]
     assert r.returncode == 1 and said["timed_out"] is True, (r.returncode, said)
+
+
+def test_quiet_beside_a_busy_one(cli_exe: str, tmp: Path) -> None:
+    """Over UDP, a client that was quiet for --timeout begins again, also while another one never stops sending."""
+    rec = record_device(cli_exe, tmp, "udp")
+    with LoopServer(cli_exe, rec, "udp", "--any-order", "--until-stdin-ends", timeout_ms=1000) as server:
+        quiet, busy = new_client(server), new_client(server)
+        ask(quiet, b"STATUS?\r\n", b"BUSY\r\n")
+        stop = threading.Event()
+
+        def send_all_the_time() -> None:
+            while not stop.is_set():
+                try:
+                    busy.sock.send(b"MODE?\r\n")
+                except OSError:  # the system has no room for it just now
+                    time.sleep(0.001)
+
+        sender = threading.Thread(target=send_all_the_time)
+        sender.start()
+        try:
+            time.sleep(3.0)
+            reply = b""
+            until = time.monotonic() + WAIT_S
+            while not reply and time.monotonic() < until:  # the system may drop a datagram
+                reply = b"".join(quiet.ask(b"STATUS?\r\n", 6, wait_s=0.5))
+        finally:
+            stop.set()
+            sender.join()
+        assert reply == b"BUSY\r\n", reply
+        first = server.next_line()
+        assert first["client"] == 1 and first["timed_out"] is True and first["requests"] == 1, first
+        quiet.close()
+        busy.close()
 
 
 def test_unasked(cli_exe: str, tmp: Path, transport: str) -> None:
@@ -380,13 +427,25 @@ def test_more_senders(cli_exe: str, tmp: Path) -> None:
         assert lines[-1]["ignored_other_sender_datagrams"] == 1, lines
 
 
+def test_ended_at_once(cli_exe: str, tmp: Path, transport: str) -> None:
+    """Whoever has read that the device is ready may end it: it still says what it has seen."""
+    rec = record_device(cli_exe, tmp, transport)
+    for _ in range(20):
+        with LoopServer(cli_exe, rec, transport, "--any-order") as server:
+            server.press_ctrl_c()
+            rc, results, summary = server.finish()
+        assert rc == 0 and results == [] and summary["clients"] == 0, (transport, rc, results, summary)
+
+
 def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
     transports = ["tcp", "udp", *(["pty"] if os.name == "posix" else [])]
     test_ambiguous(cli_exe, tmp)
     test_more_senders(cli_exe, tmp)
+    test_quiet_beside_a_busy_one(cli_exe, tmp)
     for transport in transports:
         test_random_order(cli_exe, tmp, transport)
         test_unused_requests(cli_exe, tmp, transport)
+        test_ended_at_once(cli_exe, tmp, transport)
         if transport != "udp":
             test_single_bytes(cli_exe, tmp, transport)
         test_longer_and_shorter(cli_exe, tmp, transport)

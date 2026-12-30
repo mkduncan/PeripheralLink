@@ -107,6 +107,7 @@ struct Place {
     bool in_field{false};
     bool repeats{false};
     Bytes takes; // if in a field
+    std::vector<size_t> next{}; // the places that can follow
 
     [[nodiscard]] bool meets(const Place& other) const {
         if (!in_field && !other.in_field) return byte == other.byte;
@@ -141,25 +142,72 @@ Bytes taken_at(const pl::FieldRule& r, size_t at, uint8_t delimiter) {
     }
 }
 
-std::vector<Place> places_of(const RecordedMessage& message) {
-    std::vector<Place> places;
-    places.reserve(message.bytes.size());
+/* Every message that fits is a way from a place in `first` to the end, whose number is the number of places. */
+struct Places {
+    std::vector<Place> all;
+    std::vector<size_t> first;
+    size_t length{0};     // of the messages, if no field grows
+    bool grows{false};
+    bool branches{false}; // a field takes one of several values
+};
+
+Places places_of(const RecordedMessage& message) {
+    Places places;
+    places.length = message.bytes.size();
+    std::vector<size_t> ends; // the places before the one that is added next
+    const auto follow_with = [&](const std::vector<size_t>& starts) {
+        if (places.first.empty()) places.first = starts;
+        for (const size_t end : ends) places.all[end].next = starts;
+    };
+    const auto add = [&](Place place) {
+        follow_with({places.all.size()});
+        ends = {places.all.size()};
+        places.all.push_back(std::move(place));
+    };
+    /* Values with the same beginning share its places. So there is one way for each value. */
+    const auto add_values = [&](std::vector<std::vector<uint8_t>> values) {
+        std::ranges::sort(values);
+        const auto twice = std::ranges::unique(values);
+        values.erase(twice.begin(), twice.end());
+        std::vector<size_t> starts;
+        std::vector<size_t> last;
+        std::vector<size_t> way;
+        for (size_t v = 0; v < values.size(); ++v) {
+            const auto same = v == 0 ? 0u : static_cast<size_t>(std::ranges::mismatch(values[v - 1u], values[v]).in2 - values[v].begin());
+            way.resize(same);
+            for (size_t at = same; at < values[v].size(); ++at) {
+                (at == 0 ? starts : places.all[way.back()].next).push_back(places.all.size());
+                way.push_back(places.all.size());
+                places.all.push_back({.byte = 0, .in_field = true, .repeats = false, .takes = Bytes{}.set(values[v][at])});
+            }
+            last.push_back(way.back());
+        }
+        follow_with(starts);
+        ends = last;
+        places.branches = true;
+    };
     std::vector<pl::FieldRule> rules = message.rules;
     std::ranges::sort(rules, {}, &pl::FieldRule::offset);
     auto rule = rules.begin();
     for (size_t i = 0; i < message.bytes.size();) {
         if (rule == rules.end() || i < rule->offset) {
-            places.push_back({.byte = message.bytes[i++], .in_field = false, .repeats = false, .takes = {}});
+            add({.byte = message.bytes[i++], .in_field = false, .repeats = false, .takes = {}});
             continue;
         }
         const size_t end = rule->offset + rule->length;
         const uint8_t delimiter = end < message.bytes.size() ? message.bytes[end] : uint8_t{0};
-        for (size_t at = 0; at < (rule->grows() ? 1u : rule->length); ++at) {
-            places.push_back({.byte = 0, .in_field = true, .repeats = rule->grows(), .takes = taken_at(*rule, at, delimiter)});
+        if (rule->kind == pl::RuleKind::Values && rule->length > 1u) {
+            add_values(rule->values);
+        } else {
+            for (size_t at = 0; at < (rule->grows() ? 1u : rule->length); ++at) {
+                add({.byte = 0, .in_field = true, .repeats = rule->grows(), .takes = taken_at(*rule, at, delimiter)});
+            }
         }
+        places.grows = places.grows || rule->grows();
         i = end;
         ++rule;
     }
+    follow_with({places.all.size()});
     return places;
 }
 
@@ -169,16 +217,17 @@ enum class BothFit { Never, FirstWins, SecondWins, Undecided };
  * Whether one message can fit both, and which of them it then means: the one that has no field where the other has one.
  * Lengths of fields that grow are not compared, so two that differ only in these count as one message that fits both.
  */
-BothFit both_fit(const std::vector<Place>& a, const std::vector<Place>& b) {
-    const auto repeats = [](const Place& p) { return p.repeats; };
+BothFit both_fit(const Places& places_a, const Places& places_b) {
+    const auto& a = places_a.all;
+    const auto& b = places_b.all;
+    if (!places_a.grows && !places_b.grows && places_a.length != places_b.length) return BothFit::Never;
     bool a_is_exact = false; // somewhere where b has a field
     bool b_is_exact = false;
     const auto compare = [&](const Place& at_a, const Place& at_b) {
         a_is_exact = a_is_exact || (!at_a.in_field && at_b.in_field);
         b_is_exact = b_is_exact || (at_a.in_field && !at_b.in_field);
     };
-    if (std::ranges::none_of(a, repeats) && std::ranges::none_of(b, repeats)) {
-        if (a.size() != b.size()) return BothFit::Never;
+    if (!places_a.grows && !places_b.grows && !places_a.branches && !places_b.branches) {
         for (size_t i = 0; i < a.size(); ++i) {
             if (!a[i].meets(b[i])) return BothFit::Never;
         }
@@ -187,8 +236,13 @@ BothFit both_fit(const std::vector<Place>& a, const std::vector<Place>& b) {
         // Every pair of places that the next byte of one message can have reached, and from where.
         using At = std::pair<size_t, size_t>;
         std::map<At, std::vector<At>> reached_from;
-        std::vector<At> open{{0, 0}};
-        reached_from[{0, 0}];
+        std::vector<At> open;
+        for (const size_t i : places_a.first) {
+            for (const size_t j : places_b.first) {
+                open.push_back({i, j});
+                reached_from[{i, j}];
+            }
+        }
         while (!open.empty()) {
             const At at = open.back();
             open.pop_back();
@@ -198,9 +252,15 @@ BothFit both_fit(const std::vector<Place>& a, const std::vector<Place>& b) {
                 next->second.push_back(at);
                 if (is_new) open.push_back({i, j});
             };
-            step(at.first + 1, at.second + 1);
-            if (a[at.first].repeats) step(at.first, at.second + 1);
-            if (b[at.second].repeats) step(at.first + 1, at.second);
+            for (const size_t i : a[at.first].next) {
+                for (const size_t j : b[at.second].next) step(i, j);
+            }
+            if (a[at.first].repeats) {
+                for (const size_t j : b[at.second].next) step(at.first, j);
+            }
+            if (b[at.second].repeats) {
+                for (const size_t i : a[at.first].next) step(i, at.second);
+            }
         }
         if (!reached_from.contains({a.size(), b.size()})) return BothFit::Never;
         // Only the ways that lead to the end of both count.
@@ -259,7 +319,7 @@ RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool da
 }
 
 std::optional<RequestBook::Ambiguous> RequestBook::ambiguous() const {
-    std::vector<std::vector<Place>> places;
+    std::vector<Places> places;
     places.reserve(requests_.size());
     for (const auto& request : requests_) places.push_back(places_of(request.message()));
     for (size_t i = 0; i < requests_.size(); ++i) {
