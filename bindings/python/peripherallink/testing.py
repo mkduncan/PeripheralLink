@@ -4,9 +4,9 @@
         with peripherallink.testing.serve("scale.jsonl") as scale:
             assert my_program.read_weight(scale.address) == "12.5 kg"
 
-`python -m peripherallink record` makes the recording, `recording allow --learn` finds the fields that change, and
-`peripherallink.testing.diff(old, new)` compares two recordings under the old recording's rules. pytest needs no
-setting for this, and other test runners work too.
+`python -m peripherallink record` makes the recording. Two or more of the same conversation give `learn` the fields that
+change, `show` lists the messages with their rules, `forbid` takes a rule back, and `diff` compares two recordings under
+the rules of the first. pytest needs no setting for this, and other test runners work too.
 """
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ import json
 import os
 import signal
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__all__ = ["Difference", "RecordedDevice", "diff", "serve"]
+__all__ = ["Difference", "Learned", "LearnedRule", "Message", "RecordedDevice", "Unexplained", "diff", "forbid", "learn", "serve", "show"]
 
 _PL_CLI = Path(__file__).with_name("pl-cli.exe" if os.name == "nt" else "pl-cli")
 # A program under test may stand at a breakpoint for a while. The device ends with its test in any case.
@@ -52,23 +52,102 @@ class Difference:
     rule: str | None = None
 
 
+@dataclass(frozen=True)
+class LearnedRule:
+    exchange: int
+    direction: str
+    """`"tx"` for the request and `"rx"` for the reply."""
+    entry: int
+    rule: dict
+    """As in the recording, with its `offset` in the entry, its `length`, and its `kind`."""
+    first: bytes
+    """What the field holds in the first recording."""
+    other: bytes
+    """And in one where it is something else."""
+
+
+@dataclass(frozen=True)
+class Unexplained:
+    exchange: int
+    direction: str
+    offset: int
+    reason: str
+    first: bytes
+    other: bytes
+
+
+@dataclass(frozen=True)
+class Learned:
+    rules: list[LearnedRule]
+    unexplained: list[Unexplained]
+    """What differs and fits no rule, such as a new firmware version."""
+
+
+@dataclass(frozen=True)
+class Message:
+    exchange: int
+    direction: str
+    """`"tx"` for the request and `"rx"` for the reply."""
+    entry: int
+    payload: bytes
+    redacted: bool
+    rules: list[dict]
+
+
+def learn(recordings: Iterable[str | os.PathLike[str]], output: str | os.PathLike[str] | None = None) -> Learned:
+    """Find the rules in two or more recordings of the same conversation.
+
+    With `output`, writes the first recording with these rules to that file, also when something is left unexplained.
+    The same as `recording allow --learn`. Raises `ValueError` if a file is no recording or has rules already, or if
+    `output` is one of them.
+    """
+    files = [os.path.abspath(recording) for recording in recordings]
+    data = _recording("allow", "--learn", *files, *([] if output is None else ["--output", os.path.abspath(output)]))
+
+    def common(item: dict) -> dict:
+        return {"exchange": item["exchange"], "direction": item["direction"],
+                "first": bytes.fromhex(item["first_hex"]), "other": bytes.fromhex(item["other_hex"])}
+
+    return Learned([LearnedRule(entry=item["entry"], rule=item["rule"], **common(item)) for item in data["rules"]],
+                   [Unexplained(offset=item["offset"], reason=item["reason"], **common(item)) for item in data["unexplained"]])
+
+
+def show(recording: str | os.PathLike[str]) -> list[Message]:
+    """The messages of a recording with their rules. Raises `ValueError` if the file is not a recording."""
+    return [Message(item["exchange"], item["direction"], item["entry"], bytes.fromhex(item["payload_hex"]), item["redacted"], item["rules"])
+            for item in _recording("show", os.path.abspath(recording))["entries"]]
+
+
+def forbid(recording: str | os.PathLike[str], *, offset: int, entry: int | None = None, exchange: int | None = None,
+           direction: str | None = None) -> str:
+    """Take back the rule that begins at `offset`, and return its description. The file is written anew.
+
+    Name the message by its `entry`, or by `exchange` and `direction` (`"tx"` or `"rx"`), as `show` gives them. Raises
+    `ValueError` if there is no such rule, or if another rule needs it.
+    """
+    names = {"--entry": entry, "--exchange": exchange, "--direction": direction, "--offset": offset}
+    given = [text for name, value in names.items() if value is not None for text in (name, str(value))]
+    return _recording("forbid", os.path.abspath(recording), *given)["removed"]
+
+
+def _recording(*command: str) -> dict:
+    """What `pl-cli recording` says. Its exit code is 3 if recordings differ."""
+    proc = subprocess.run([str(_PL_CLI), "--json", "recording", *command], capture_output=True, encoding="utf-8", timeout=120)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise ValueError(f"pl-cli recording {command[0]} failed (exit {proc.returncode}): {proc.stderr or proc.stdout}") from exc
+    if proc.returncode not in (0, 3):
+        raise ValueError(data.get("error") or f"pl-cli recording {command[0]} failed (exit {proc.returncode})")
+    return data
+
+
 def diff(old: str | os.PathLike[str], new: str | os.PathLike[str]) -> list[Difference]:
     """Compare two recordings using the rules of `old`. Returns an empty list when equal.
 
     Raises `ValueError` if either file is missing, damaged, tampered, or of an unknown format.
     """
-    proc = subprocess.run(
-        [str(_PL_CLI), "--json", "recording", "diff", os.fspath(old), os.fspath(new)],
-        capture_output=True,
-        encoding="utf-8",
-        timeout=120,
-    )
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise ValueError(f"pl-cli recording diff failed (exit {proc.returncode}): {proc.stderr or proc.stdout}") from exc
-    if proc.returncode == 2 or proc.returncode not in (0, 3):
-        raise ValueError(data.get("error") or f"cannot diff recordings (exit {proc.returncode})")
+    data = _recording("diff", os.fspath(old), os.fspath(new))
     out: list[Difference] = []
     for item in data.get("differences", []):
         kind = item["kind"]

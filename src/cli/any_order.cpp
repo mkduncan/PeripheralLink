@@ -339,20 +339,27 @@ BothFit both_fit(const Places& places_a, const Places& places_b) {
     return a_is_exact ? BothFit::FirstWins : BothFit::SecondWins;
 }
 
+std::vector<size_t> all_but(std::vector<size_t> requests, size_t one) {
+    std::erase(requests, one);
+    return requests;
+}
+
 } // namespace
 
 RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams) : datagrams_(datagrams) {
-    for (size_t i = 0; i < exchanges.size(); ++i) (void)take(exchanges[i], i + 1u);
+    std::vector<size_t> before; // over UDP, a request without a reply is an exchange of its own
+    for (size_t i = 0; i < exchanges.size(); ++i) (void)take(exchanges[i], i + 1u, before);
 }
 
 std::vector<size_t> RequestBook::add(const RecordedExchange& ex, size_t number) {
     for (auto& request : requests_) {
         for (auto& answer : request.answers) answer.exchange += answer.exchange >= number ? 1u : 0u;
     }
-    return take(ex, number);
+    std::vector<size_t> before;
+    return take(ex, number, before);
 }
 
-std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number) {
+std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number, std::vector<size_t>& before) {
     if (ex.request.empty() && !datagrams_) { // the device spoke first
         for (size_t r = 0; r < ex.replies.size(); ++r) greeting_.push_back({ex.replies[r], ex.reply_rules[r]});
         return {};
@@ -363,8 +370,6 @@ std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number)
         const bool last = s + 1u == starts.size();
         RecordedAnswer answer;
         answer.exchange = number;
-        answer.before = requests;
-        longest_before_ = std::max(longest_before_, requests.size());
         answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
         if (last) {
             take_replies(ex, answer.replies, answer.unasked);
@@ -376,10 +381,14 @@ std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number)
                 }
             }
         }
-        const auto [at, is_new] = known_.try_emplace(identity_of(answer.request), requests_.size());
-        if (is_new) requests_.emplace_back();
-        requests_[at->second].answers.push_back(std::move(answer));
-        requests.push_back(at->second);
+        const size_t request = known_.try_emplace(identity_of(answer.request), requests_.size()).first->second;
+        if (request == requests_.size()) requests_.emplace_back();
+        answer.before = all_but(before, request);
+        longest_before_ = std::max(longest_before_, answer.before.size());
+        if (answer.replies.empty()) before.push_back(request);
+        else before.clear();
+        requests_[request].answers.push_back(std::move(answer));
+        requests.push_back(request);
     }
     return requests;
 }
@@ -435,9 +444,8 @@ const RecordedAnswer& ClientMemory::ask(size_t request) {
         told_.resize(request + 1u);
     }
     told_[request].resize(answers.size());
-    const auto fits = [&](const RecordedAnswer& a) {
-        return a.before.size() == unanswered_ && std::equal(before_.begin(), before_.end(), a.before.begin());
-    };
+    const std::vector<size_t> before = all_but(before_, request);
+    const auto fits = [&](const RecordedAnswer& a) { return a.before == before; };
     const bool any_fits = std::ranges::any_of(answers, fits);
     request_ = request;
     for (size_t i = 0; i < answers.size(); ++i) {
@@ -453,10 +461,9 @@ bool ClientMemory::told() {
     const bool first_time = !told_[request_][answer_];
     told_[request_][answer_] = true;
     if (book_.requests()[request_].answers[answer_].replies.empty()) {
-        ++unanswered_;
-        if (unanswered_ <= book_.longest_before()) before_.push_back(request_); // more of them fit no answer
+        // When there is one more of a request than in the longest, no answer of another request fits any more.
+        if (static_cast<size_t>(std::ranges::count(before_, request_)) <= book_.longest_before()) before_.push_back(request_);
     } else {
-        unanswered_ = 0;
         before_.clear();
     }
     return first_time;

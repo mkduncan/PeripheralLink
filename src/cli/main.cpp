@@ -4565,7 +4565,8 @@ int main(int argc, char** argv) {
                 return emit_not_answered((timed_out ? "Timed out writing the recorded reply" : "Failed to write the recorded reply") + at, endpoint, timed_out);
             };
             for (const auto& message : book->greeting()) {
-                if (const auto ended = send(message, {}, {}, 0, true)) return *ended;
+                if (const auto ended = send(message, {}, {}, 0, false)) return *ended;
+                ++requests_answered; // a counter in the file gives the same numbers without --any-order
             }
 
             std::vector<uint8_t> pending;
@@ -4914,7 +4915,7 @@ int main(int argc, char** argv) {
                 /* Sends the messages. False if that ended the session. */
                 const auto send_messages = [&](Sender& sender, const std::vector<RecordedMessage>& messages, const RecordedMessage& recorded,
                                                size_t exchange, bool asked, bool& all_sent) {
-                    const std::string at = exchange > 0 ? " of exchange " + std::to_string(exchange) : " at the start";
+                    const std::string at = " of exchange " + std::to_string(exchange);
                     std::vector<std::vector<uint8_t>> prepared;
                     for (const auto& message : messages) {
                         auto reply = prepare_message(message, recorded, dgram_span());
@@ -4950,10 +4951,6 @@ int main(int argc, char** argv) {
                 };
                 /* What the device does with the datagram that has come. False if it ended the session. */
                 const auto take_request = [&](Sender& sender) {
-                    if (sender.client.requests == 0 && sender.client.tx_bytes == 0) {
-                        bool all_sent = true;
-                        if (!send_messages(sender, book->greeting(), {}, 0, true, all_sent)) return false;
-                    }
                     const auto match = book->find(dgram_span());
                     if (match.found != RequestBook::Found::Whole && asked_device && !stop_requested()) {
                         const std::vector<uint8_t> request(dgram_span().begin(), dgram_span().end());

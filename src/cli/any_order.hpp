@@ -24,7 +24,7 @@ struct RecordedMessage {
 /* One exchange of the recording. */
 struct RecordedAnswer {
     size_t exchange{0}; // its number, from 1
-    std::vector<size_t> before; // the requests that were sent ahead of this one without a reply in between
+    std::vector<size_t> before; // the other requests that were sent ahead of this one without a reply in between
     RecordedMessage request;
     std::vector<RecordedMessage> replies; // one for each datagram; a stream has one at most
     std::vector<RecordedMessage> unasked; // what the device sent later, and nobody had asked for
@@ -68,7 +68,7 @@ public:
     [[nodiscard]] Match find(std::span<const uint8_t> data) const;
 
 private:
-    std::vector<size_t> take(const RecordedExchange& ex, size_t number);
+    std::vector<size_t> take(const RecordedExchange& ex, size_t number, std::vector<size_t>& before);
 
     bool datagrams_;
     std::vector<RecordedMessage> greeting_;
@@ -84,7 +84,8 @@ public:
 
     /*
      * The client sends this request. Its answers come one after another, and then the last one again. Those that were
-     * recorded after the same requests without a reply go first: the end of a longer request can be in several of them.
+     * recorded after the same other requests without a reply go first: the end of a longer request can be in several of
+     * them. To send one again because no reply came is no other request.
      */
     const RecordedAnswer& ask(size_t request);
     /* It has the answer that ask() gave, or needs none. True if it is also to get what came unasked after it: that happens
@@ -97,8 +98,7 @@ private:
     const RequestBook& book_;
     std::vector<bool> asked_;
     std::vector<std::vector<bool>> told_; // for each answer of each request
-    size_t unanswered_{0};                // what it has sent since the last reply
-    std::vector<size_t> before_;          // the first of these, as many as an answer can depend on
+    std::vector<size_t> before_;          // what it has sent since the last reply, as far as an answer can depend on it
     size_t request_{0};
     size_t answer_{0};
 };
