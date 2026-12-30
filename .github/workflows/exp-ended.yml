@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           cat siblings.lock
-          grep -E "PeripheralLink-Contract" siblings.lock | grep -oE "[0-9a-f]{40}" | head -1 | sed 's/^/contract=/' >> "$GITHUB_OUTPUT"
+          python3 -c "import json; print('contract=' + [s['sha'] for s in json.load(open('siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')][0])" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
