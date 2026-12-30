@@ -607,13 +607,15 @@ def check_learn_show_and_forbid(pl) -> None:
             return None
 
     def both(program: str, args: list[str], **options) -> subprocess.CompletedProcess[str]:
-        what = args[args.index("recording") + 1] if "--json" in args and "recording" in args else None
+        what = args[args.index("recording") + 1] if "recording" in args else None
         rest = args[args.index("recording") + 2:] if what else []
         copy = copies / f"{sum(done.values())}.jsonl"
         if what == "forbid":
             shutil.copy(rest[0], copy)
         result = command_line(program, args, **options)
-        said = json.loads(result.stdout) if what in done else {}
+        said = json.loads(result.stdout) if "--json" in args and what in done else {}
+        if not said and result.returncode == 0:
+            return result  # text for people
         if what == "allow" and rest[0] == "--learn":
             output = Path(rest[rest.index("--output") + 1]) if "--output" in rest else None
             files = rest[1:rest.index("--output")] if output else rest[1:]
@@ -634,10 +636,11 @@ def check_learn_show_and_forbid(pl) -> None:
                 (e["exchange"], e["direction"], e["entry"], e["payload_hex"].lower(), e["redacted"], e["rules"]) for e in said["entries"]]
         elif what == "forbid":
             named = {name[2:]: value if name == "--direction" else int(value) for name, value in zip(rest[1::2], rest[2::2])}
-            if "offset" in named:  # without it, Python itself refuses the call
-                removed = outcome(recorded.forbid, copy, **named)
-                assert (removed is None) == (result.returncode == 2) and removed == said.get("removed"), (args, removed, said)
-                assert copy.read_bytes() == Path(rest[0]).read_bytes(), args
+            if "offset" not in named:
+                return result  # Python itself refuses the call
+            removed = outcome(recorded.forbid, copy, **named)
+            assert (removed is None) == (result.returncode == 2) and removed == said.get("removed"), (args, removed, said)
+            assert copy.read_bytes() == Path(rest[0]).read_bytes(), args
         else:
             return result
         done[what] += 1
@@ -650,7 +653,7 @@ def check_learn_show_and_forbid(pl) -> None:
             test_cli_growing.test_show_and_forbid(cli_exe, Path(td))
     finally:
         test_cli_growing.run_cli = command_line
-    assert done["allow"] >= 6 and done["show"] >= 2 and done["forbid"] >= 4, done
+    assert done["allow"] >= 7 and done["show"] >= 2 and done["forbid"] >= 5, done
 
     # pathlib's paths and a name that begins like an option are files too.
     odd = Path("--learned.jsonl")
