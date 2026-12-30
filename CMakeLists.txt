@@ -181,7 +181,7 @@ endfunction()
 pl_apply_flags(peripherallink)
 
 if(PL_BUILD_CLI)
-    add_executable(pl-cli src/cli/main.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp)
+    add_executable(pl-cli src/cli/main.cpp src/cli/any_order.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp)
     target_link_libraries(pl-cli PRIVATE peripherallink)
     pl_apply_flags(pl-cli)
 endif()
@@ -309,6 +309,9 @@ if(PL_BUILD_TESTS)
                              "$<TARGET_FILE:pl-cli>")
             add_test(NAME cli_growing_fields
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_growing.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_any_order
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_any_order.py"
                              "$<TARGET_FILE:pl-cli>")
         endif()
     endif()

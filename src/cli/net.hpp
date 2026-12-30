@@ -636,19 +636,24 @@ private:
 };
 #endif
 
+/* Takes the next client of a listening socket, if one is there. */
+[[nodiscard]] inline Ready accept_now(socket_t listener, Socket& client) {
+    client = Socket{::accept(listener, nullptr, nullptr)};
+    if (!client.is_open()) {
+        const int error = socket_error();
+        return try_again(error) || other_side_gone(error) ? Ready::No : Ready::Error;
+    }
+#ifdef SO_NOSIGPIPE
+    set_option(client, SOL_SOCKET, SO_NOSIGPIPE, int{1});
+#endif
+    return set_nonblocking(client) ? Ready::Yes : Ready::Error;
+}
+
 /* Waits for the next client of a listening socket. */
 [[nodiscard]] inline Ready accept_client(socket_t listener, Clock::time_point until, Socket& client) {
     while (true) {
-        const Ready ready = wait_socket(listener, false, until);
-        if (ready != Ready::Yes) return ready;
-        client = Socket{::accept(listener, nullptr, nullptr)};
-        if (client.is_open()) {
-#ifdef SO_NOSIGPIPE
-            set_option(client, SOL_SOCKET, SO_NOSIGPIPE, int{1});
-#endif
-            return set_nonblocking(client) ? Ready::Yes : Ready::Error;
-        }
-        if (const int error = socket_error(); !try_again(error) && !other_side_gone(error)) return Ready::Error;
+        if (const Ready ready = wait_socket(listener, false, until); ready != Ready::Yes) return ready;
+        if (const Ready came = accept_now(listener, client); came != Ready::No) return came;
     }
 }
 
@@ -665,6 +670,12 @@ inline void finish_sending(socket_t s) {
 inline void reset_on_close(socket_t s) {
     const linger reset{1, 0};
     set_option(s, SOL_SOCKET, SO_LINGER, reset);
+}
+
+/* What is there from a stream socket: the number of bytes, 0 if the other side has closed, -1 if there is nothing. */
+[[nodiscard]] inline int receive_now(socket_t s, uint8_t* buf, size_t size) {
+    const auto n = ::recv(s, reinterpret_cast<char*>(buf), static_cast<int>(size), 0);
+    return n < 0 ? -1 : static_cast<int>(n);
 }
 
 /* The next bytes from a stream socket: their number, 0 if the other side has closed, -1 if nothing came. */

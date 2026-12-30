@@ -14,6 +14,7 @@ struct RecordedExchange {
         uint64_t seq{0};
         size_t offset{0}; // offset in the concatenated exchange buffer
         size_t length{0}; // byte length contributed by that entry
+        int64_t timestamp_ns{0};
     };
     std::vector<uint8_t> request; // empty if the device spoke first
     std::vector<pl::FieldRule> request_rules;

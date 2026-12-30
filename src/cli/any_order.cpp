@@ -1,0 +1,327 @@
+#include "any_order.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <limits>
+#include <map>
+#include <string_view>
+
+namespace {
+
+/* What comes this long after the piece before it is no longer the reply: the device has sent it on its own. */
+constexpr int64_t kUnaskedAfterNs = 1'000'000'000;
+
+/* The bytes from `from` to `to`, with their rules. Every rule lies on one side of both. */
+RecordedMessage part_of(const std::vector<uint8_t>& bytes, const std::vector<pl::FieldRule>& rules, size_t from, size_t to) {
+    RecordedMessage part;
+    part.bytes.assign(bytes.begin() + static_cast<ptrdiff_t>(from), bytes.begin() + static_cast<ptrdiff_t>(to));
+    for (pl::FieldRule r : rules) {
+        if (r.offset < from || r.offset >= to) continue;
+        r.offset -= from;
+        if (r.kind == pl::RuleKind::Checksum) r.cover_offset -= from;
+        part.rules.push_back(std::move(r));
+    }
+    return part;
+}
+
+bool ends_line(uint8_t b) { return b == '\r' || b == '\n'; }
+
+/* Where the requests begin that were sent before the reply: after each entry that ends a line. */
+std::vector<size_t> request_starts(const RecordedExchange& ex) {
+    // What the reply copies from the request must stay in one piece with it.
+    size_t last_start = std::numeric_limits<size_t>::max();
+    for (const auto& rules : ex.reply_rules) {
+        for (const auto& r : rules) {
+            if (r.fill == pl::FillKind::Request) last_start = std::min(last_start, r.from_offset);
+        }
+    }
+    std::vector<size_t> starts{0};
+    for (const auto& slice : ex.request_slices) {
+        const size_t end = slice.offset + slice.length;
+        if (end > starts.back() && end < ex.request.size() && end <= last_start && ends_line(ex.request[end - 1])) starts.push_back(end);
+    }
+    return starts;
+}
+
+/* The replies of an exchange, and what came after a pause. */
+void take_replies(const RecordedExchange& ex, std::vector<RecordedMessage>& replies, std::vector<RecordedMessage>& unasked) {
+    bool paused = false;
+    std::optional<int64_t> last_ns;
+    const auto is_late = [&](const RecordedExchange::SourceSlice& slice) {
+        paused = paused || (last_ns && slice.timestamp_ns - *last_ns > kUnaskedAfterNs);
+        last_ns = slice.timestamp_ns;
+        return paused;
+    };
+    for (size_t r = 0; r < ex.replies.size(); ++r) {
+        const auto& bytes = ex.replies[r];
+        const auto& slices = ex.reply_slices[r];
+        const auto late = std::ranges::find_if(slices, is_late); // over a stream the pieces are in one message
+        const size_t cut = late == slices.end() ? bytes.size() : late->offset;
+        if (cut > 0 || late == slices.end()) replies.push_back(part_of(bytes, ex.reply_rules[r], 0, cut));
+        if (late != slices.end()) unasked.push_back(part_of(bytes, ex.reply_rules[r], cut, bytes.size()));
+    }
+}
+
+/* The rules as if every field that grows were as short as it may be, so that they do not depend on what was recorded. */
+std::vector<pl::FieldRule> with_shortest_fields(std::vector<pl::FieldRule> rules) {
+    std::ranges::sort(rules, {}, &pl::FieldRule::offset);
+    const std::vector<pl::FieldRule> recorded = rules;
+    const auto moved = [&](size_t at) {
+        size_t longer = 0;
+        for (const auto& r : recorded) {
+            if (r.grows() && r.offset + r.length <= at) longer += r.length - r.min_length;
+        }
+        return at - longer;
+    };
+    for (auto& r : rules) {
+        if (r.kind == pl::RuleKind::Checksum) {
+            const size_t cover_end = moved(r.cover_offset + r.cover_length);
+            r.cover_offset = moved(r.cover_offset);
+            r.cover_length = cover_end - r.cover_offset;
+        }
+        r.offset = moved(r.offset);
+        if (r.grows()) r.length = r.min_length;
+    }
+    return rules;
+}
+
+/* The same for two messages that differ only in what their rules allow. */
+std::string identity_of(const RecordedMessage& message) {
+    std::string key;
+    std::vector<bool> in_field(message.bytes.size());
+    for (const auto& r : message.rules) std::fill_n(in_field.begin() + static_cast<ptrdiff_t>(r.offset), r.length, true);
+    for (const auto& r : with_shortest_fields(message.rules)) key += r.to_json().dump(-1);
+    key.push_back('\0');
+    for (size_t i = 0; i < message.bytes.size(); ++i) {
+        if (!in_field[i]) key.push_back(static_cast<char>(message.bytes[i]));
+    }
+    return key;
+}
+
+using Bytes = std::bitset<256>;
+
+/* A byte of a message, or one or more of a field that grows. */
+struct Place {
+    uint8_t byte{0};
+    bool in_field{false};
+    bool repeats{false};
+    Bytes takes; // if in a field
+
+    [[nodiscard]] bool meets(const Place& other) const {
+        if (!in_field && !other.in_field) return byte == other.byte;
+        if (!in_field) return other.takes.test(byte);
+        return other.in_field ? (takes & other.takes).any() : takes.test(other.byte);
+    }
+};
+
+Bytes bytes_that(auto&& accepts) {
+    Bytes out;
+    for (size_t b = 0; b < out.size(); ++b) out.set(b, accepts(static_cast<uint8_t>(b)));
+    return out;
+}
+
+/* What can stand at each byte of a field. Of a checksum only its digits are known. */
+Bytes taken_at(const pl::FieldRule& r, size_t at, uint8_t delimiter) {
+    pl::FieldRule digits;
+    digits.kind = pl::RuleKind::Hex;
+    switch (r.kind) {
+        case pl::RuleKind::Values:
+            return bytes_that([&](uint8_t b) { return std::ranges::any_of(r.values, [&](const auto& v) { return v[at] == b; }); });
+        case pl::RuleKind::Checksum:
+            if (r.checksum_encoding == pl::ChecksumEncoding::HexUpper) digits.hex_case = pl::HexCase::Upper;
+            else if (r.checksum_encoding == pl::ChecksumEncoding::HexLower) digits.hex_case = pl::HexCase::Lower;
+            else return Bytes{}.set();
+            return bytes_that([&](uint8_t b) { return pl::field_takes(digits, b, 0); });
+        case pl::RuleKind::Any:
+            if (!r.grows()) return Bytes{}.set();
+            [[fallthrough]];
+        default:
+            return bytes_that([&](uint8_t b) { return pl::field_takes(r, b, delimiter); });
+    }
+}
+
+std::vector<Place> places_of(const RecordedMessage& message) {
+    std::vector<Place> places;
+    places.reserve(message.bytes.size());
+    std::vector<pl::FieldRule> rules = message.rules;
+    std::ranges::sort(rules, {}, &pl::FieldRule::offset);
+    auto rule = rules.begin();
+    for (size_t i = 0; i < message.bytes.size();) {
+        if (rule == rules.end() || i < rule->offset) {
+            places.push_back({.byte = message.bytes[i++], .in_field = false, .repeats = false, .takes = {}});
+            continue;
+        }
+        const size_t end = rule->offset + rule->length;
+        const uint8_t delimiter = end < message.bytes.size() ? message.bytes[end] : uint8_t{0};
+        for (size_t at = 0; at < (rule->grows() ? 1u : rule->length); ++at) {
+            places.push_back({.byte = 0, .in_field = true, .repeats = rule->grows(), .takes = taken_at(*rule, at, delimiter)});
+        }
+        i = end;
+        ++rule;
+    }
+    return places;
+}
+
+enum class BothFit { Never, FirstWins, SecondWins, Undecided };
+
+/*
+ * Whether one message can fit both, and which of them it then means: the one that has no field where the other has one.
+ * Lengths of fields that grow are not compared, so two that differ only in these count as one message that fits both.
+ */
+BothFit both_fit(const std::vector<Place>& a, const std::vector<Place>& b) {
+    const auto repeats = [](const Place& p) { return p.repeats; };
+    bool a_is_exact = false; // somewhere where b has a field
+    bool b_is_exact = false;
+    const auto compare = [&](const Place& at_a, const Place& at_b) {
+        a_is_exact = a_is_exact || (!at_a.in_field && at_b.in_field);
+        b_is_exact = b_is_exact || (at_a.in_field && !at_b.in_field);
+    };
+    if (std::ranges::none_of(a, repeats) && std::ranges::none_of(b, repeats)) {
+        if (a.size() != b.size()) return BothFit::Never;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!a[i].meets(b[i])) return BothFit::Never;
+        }
+        for (size_t i = 0; i < a.size(); ++i) compare(a[i], b[i]);
+    } else {
+        // Every pair of places that the next byte of one message can have reached, and from where.
+        using At = std::pair<size_t, size_t>;
+        std::map<At, std::vector<At>> reached_from;
+        std::vector<At> open{{0, 0}};
+        reached_from[{0, 0}];
+        while (!open.empty()) {
+            const At at = open.back();
+            open.pop_back();
+            if (at.first == a.size() || at.second == b.size() || !a[at.first].meets(b[at.second])) continue;
+            const auto step = [&](size_t i, size_t j) {
+                const auto [next, is_new] = reached_from.try_emplace(At{i, j});
+                next->second.push_back(at);
+                if (is_new) open.push_back({i, j});
+            };
+            step(at.first + 1, at.second + 1);
+            if (a[at.first].repeats) step(at.first, at.second + 1);
+            if (b[at.second].repeats) step(at.first + 1, at.second);
+        }
+        if (!reached_from.contains({a.size(), b.size()})) return BothFit::Never;
+        // Only the ways that lead to the end of both count.
+        std::map<At, bool> seen{{{a.size(), b.size()}, true}};
+        open = {{a.size(), b.size()}};
+        while (!open.empty()) {
+            const At at = open.back();
+            open.pop_back();
+            for (const At& from : reached_from[at]) {
+                compare(a[from.first], b[from.second]);
+                if (seen.try_emplace(from, true).second) open.push_back(from);
+            }
+        }
+    }
+    if (a_is_exact == b_is_exact) return BothFit::Undecided;
+    return a_is_exact ? BothFit::FirstWins : BothFit::SecondWins;
+}
+
+} // namespace
+
+RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams) : datagrams_(datagrams) {
+    std::map<std::string, size_t, std::less<>> known;
+    const auto add = [&](RecordedAnswer answer) {
+        const auto [at, is_new] = known.try_emplace(identity_of(answer.request), requests_.size());
+        if (is_new) requests_.emplace_back();
+        requests_[at->second].answers.push_back(std::move(answer));
+        return at->second;
+    };
+    for (size_t i = 0; i < exchanges.size(); ++i) {
+        const RecordedExchange& ex = exchanges[i];
+        if (ex.request.empty() && !datagrams) { // the device spoke first
+            for (size_t r = 0; r < ex.replies.size(); ++r) greeting_.push_back({ex.replies[r], ex.reply_rules[r]});
+            continue;
+        }
+        const std::vector<size_t> starts = datagrams ? std::vector<size_t>{0} : request_starts(ex);
+        std::vector<size_t> before;
+        for (size_t s = 0; s < starts.size(); ++s) {
+            const bool last = s + 1u == starts.size();
+            RecordedAnswer answer;
+            answer.exchange = i + 1u;
+            answer.before = before;
+            answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
+            if (last) {
+                take_replies(ex, answer.replies, answer.unasked);
+                for (auto* messages : {&answer.replies, &answer.unasked}) {
+                    for (auto& message : *messages) {
+                        for (auto& r : message.rules) {
+                            if (r.fill == pl::FillKind::Request) r.from_offset -= starts[s];
+                        }
+                    }
+                }
+            }
+            before.push_back(add(std::move(answer)));
+        }
+    }
+}
+
+std::optional<RequestBook::Ambiguous> RequestBook::ambiguous() const {
+    std::vector<std::vector<Place>> places;
+    places.reserve(requests_.size());
+    for (const auto& request : requests_) places.push_back(places_of(request.message()));
+    for (size_t i = 0; i < requests_.size(); ++i) {
+        if (requests_[i].message().rules.empty()) continue; // two without rules are different
+        for (size_t j = 0; j < requests_.size(); ++j) {
+            if (j == i || (j < i && !requests_[j].message().rules.empty())) continue;
+            if (both_fit(places[i], places[j]) == BothFit::Undecided) {
+                return Ambiguous{&requests_[std::min(i, j)].answers.front(), &requests_[std::max(i, j)].answers.front()};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+RequestBook::Match RequestBook::find(std::span<const uint8_t> data) const {
+    Match whole;
+    Match nearest;
+    bool more_can_come = false;
+    for (size_t i = 0; i < requests_.size(); ++i) {
+        const RecordedMessage& message = requests_[i].message();
+        auto cmp = datagrams_ ? pl::compare_with_rules(message.bytes, message.rules, data) : pl::match_with_rules(message.bytes, message.rules, data);
+        if (cmp.ok && !cmp.incomplete) {
+            const size_t length = datagrams_ ? data.size() : cmp.length;
+            const bool better = whole.found == Found::Unknown || length > whole.length ||
+                                (length == whole.length && both_fit(places_of(message), places_of(requests_[whole.request].message())) == BothFit::FirstWins);
+            if (better) whole = {Found::Whole, i, length, {}};
+            continue;
+        }
+        const bool part = !datagrams_ && cmp.ok;
+        more_can_come = more_can_come || part;
+        if (whole.found == Found::Unknown && (i == 0 || (part && nearest.found == Found::Unknown) ||
+                                              (part == (nearest.found == Found::Part) && cmp.mismatch_offset > nearest.why.mismatch_offset))) {
+            nearest = {part ? Found::Part : Found::Unknown, i, 0, std::move(cmp)};
+        }
+    }
+    if (whole.found == Found::Unknown) return nearest;
+    if (more_can_come) whole.found = Found::WholeOrMore;
+    return whole;
+}
+
+ClientMemory::ClientMemory(const RequestBook& book) : book_(book), asked_(book.requests().size()) {
+    told_.reserve(book.requests().size());
+    for (const auto& request : book.requests()) told_.emplace_back(request.answers.size());
+}
+
+const RecordedAnswer& ClientMemory::ask(size_t request) {
+    const auto& answers = book_.requests()[request].answers;
+    const bool any_fits = std::ranges::any_of(answers, [&](const auto& a) { return a.before == before_; });
+    request_ = request;
+    for (size_t i = 0; i < answers.size(); ++i) {
+        if (any_fits && answers[i].before != before_) continue;
+        answer_ = i;
+        if (!told_[request][i]) break;
+    }
+    asked_[request] = true;
+    return answers[answer_];
+}
+
+bool ClientMemory::told() {
+    const bool first_time = !told_[request_][answer_];
+    told_[request_][answer_] = true;
+    if (book_.requests()[request_].answers[answer_].replies.empty()) before_.push_back(request_);
+    else before_.clear();
+    return first_time;
+}
