@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <compare>
 #include <limits>
 #include <map>
 #include <string_view>
@@ -101,11 +102,12 @@ std::string identity_of(const RecordedMessage& message) {
 
 using Bytes = std::bitset<256>;
 
-/* A byte of a message, or one or more of a field that grows. */
+/* A byte of a message, or all of a field that grows. */
 struct Place {
     uint8_t byte{0};
     bool in_field{false};
-    bool repeats{false};
+    int64_t least{1}; // so many bytes stand here
+    int64_t most{1};
     Bytes takes; // if in a field
     std::vector<size_t> next{}; // the places that can follow
 
@@ -178,7 +180,7 @@ Places places_of(const RecordedMessage& message) {
             for (size_t at = same; at < values[v].size(); ++at) {
                 (at == 0 ? starts : places.all[way.back()].next).push_back(places.all.size());
                 way.push_back(places.all.size());
-                places.all.push_back({.byte = 0, .in_field = true, .repeats = false, .takes = Bytes{}.set(values[v][at])});
+                places.all.push_back({.byte = 0, .in_field = true, .takes = Bytes{}.set(values[v][at])});
             }
             last.push_back(way.back());
         }
@@ -191,17 +193,21 @@ Places places_of(const RecordedMessage& message) {
     auto rule = rules.begin();
     for (size_t i = 0; i < message.bytes.size();) {
         if (rule == rules.end() || i < rule->offset) {
-            add({.byte = message.bytes[i++], .in_field = false, .repeats = false, .takes = {}});
+            add({.byte = message.bytes[i++], .in_field = false, .takes = {}});
             continue;
         }
         const size_t end = rule->offset + rule->length;
         const uint8_t delimiter = end < message.bytes.size() ? message.bytes[end] : uint8_t{0};
         if (rule->kind == pl::RuleKind::Values && rule->length > 1u) {
             add_values(rule->values);
+        } else if (rule->grows()) {
+            add({.byte = 0,
+                 .in_field = true,
+                 .least = static_cast<int64_t>(rule->min_length),
+                 .most = static_cast<int64_t>(rule->max_length),
+                 .takes = taken_at(*rule, 0, delimiter)});
         } else {
-            for (size_t at = 0; at < (rule->grows() ? 1u : rule->length); ++at) {
-                add({.byte = 0, .in_field = true, .repeats = rule->grows(), .takes = taken_at(*rule, at, delimiter)});
-            }
+            for (size_t at = 0; at < rule->length; ++at) add({.byte = 0, .in_field = true, .takes = taken_at(*rule, at, delimiter)});
         }
         places.grows = places.grows || rule->grows();
         i = end;
@@ -211,12 +217,48 @@ Places places_of(const RecordedMessage& message) {
     return places;
 }
 
-enum class BothFit { Never, FirstWins, SecondWins, Undecided };
+struct Span {
+    int64_t low{1};
+    int64_t high{1};
+
+    auto operator<=>(const Span&) const = default;
+
+    [[nodiscard]] Span plus_one() const { return {low + 1, high + 1}; }
+    void meet(int64_t from, int64_t to) {
+        low = std::max(low, from);
+        high = std::min(high, to);
+    }
+};
 
 /*
- * Whether one message can fit both, and which of them it then means: the one that has no field where the other has one.
- * Lengths of fields that grow are not compared, so two that differ only in these count as one message that fits both.
+ * A place in each of two messages that the same byte can have reached. It is the first, second ... byte there: `in_a` and
+ * `in_b` say which it can be, and `apart` by how much the two can differ.
  */
+struct Pair {
+    size_t a{0};
+    size_t b{0};
+    Span in_a{};
+    Span in_b{};
+    Span apart{0, 0};
+
+    auto operator<=>(const Pair&) const = default;
+
+    /* What is left when no more than these are possible. Each of the three follows from the other two. */
+    [[nodiscard]] std::optional<Pair> within(Span a_only, Span b_only) const {
+        Pair out = *this;
+        out.in_a.meet(a_only.low, a_only.high);
+        out.in_b.meet(b_only.low, b_only.high);
+        out.in_a.meet(out.in_b.low + out.apart.low, out.in_b.high + out.apart.high);
+        out.in_b.meet(out.in_a.low - out.apart.high, out.in_a.high - out.apart.low);
+        out.apart.meet(out.in_a.low - out.in_b.high, out.in_a.high - out.in_b.low);
+        if (out.in_a.low > out.in_a.high || out.in_b.low > out.in_b.high || out.apart.low > out.apart.high) return std::nullopt;
+        return out;
+    }
+};
+
+enum class BothFit { Never, FirstWins, SecondWins, Undecided };
+
+/* Whether one message can fit both, and which of them it then means: the one that has no field where the other has one. */
 BothFit both_fit(const Places& places_a, const Places& places_b) {
     const auto& a = places_a.all;
     const auto& b = places_b.all;
@@ -234,43 +276,54 @@ BothFit both_fit(const Places& places_a, const Places& places_b) {
         for (size_t i = 0; i < a.size(); ++i) compare(a[i], b[i]);
     } else {
         // Every pair of places that the next byte of one message can have reached, and from where.
-        using At = std::pair<size_t, size_t>;
-        std::map<At, std::vector<At>> reached_from;
-        std::vector<At> open;
+        std::map<Pair, std::vector<Pair>> reached_from;
+        std::vector<Pair> open;
         for (const size_t i : places_a.first) {
             for (const size_t j : places_b.first) {
-                open.push_back({i, j});
-                reached_from[{i, j}];
+                open.push_back({.a = i, .b = j});
+                reached_from[open.back()];
             }
         }
         while (!open.empty()) {
-            const At at = open.back();
+            const Pair at = open.back();
             open.pop_back();
-            if (at.first == a.size() || at.second == b.size() || !a[at.first].meets(b[at.second])) continue;
-            const auto step = [&](size_t i, size_t j) {
-                const auto [next, is_new] = reached_from.try_emplace(At{i, j});
+            if (at.a == a.size() || at.b == b.size() || !a[at.a].meets(b[at.b])) continue;
+            const Place& in_a = a[at.a];
+            const Place& in_b = b[at.b];
+            const auto step = [&](Pair to) {
+                const auto [next, is_new] = reached_from.try_emplace(to);
                 next->second.push_back(at);
-                if (is_new) open.push_back({i, j});
+                if (is_new) open.push_back(to);
             };
-            for (const size_t i : a[at.first].next) {
-                for (const size_t j : b[at.second].next) step(i, j);
+            Pair here = at;
+            if (in_a.most > 1 && in_b.most > 1) { // more bytes can follow that stand here in both
+                here.in_a.high = in_a.most;
+                here.in_b.high = in_b.most;
             }
-            if (a[at.first].repeats) {
-                for (const size_t j : b[at.second].next) step(at.first, j);
+            if (here.within({in_a.least, in_a.most}, {in_b.least, in_b.most})) {
+                for (const size_t i : in_a.next) {
+                    for (const size_t j : in_b.next) step({.a = i, .b = j});
+                }
             }
-            if (b[at.second].repeats) {
-                for (const size_t i : a[at.first].next) step(i, at.second);
+            if (const auto left = here.within({1, in_a.most - 1}, {in_b.least, in_b.most})) {
+                const Span more = left->in_a.plus_one();
+                for (const size_t j : in_b.next) step({.a = at.a, .b = j, .in_a = more, .in_b = {}, .apart = {more.low - 1, more.high - 1}});
+            }
+            if (const auto left = here.within({in_a.least, in_a.most}, {1, in_b.most - 1})) {
+                const Span more = left->in_b.plus_one();
+                for (const size_t i : in_a.next) step({.a = i, .b = at.b, .in_a = {}, .in_b = more, .apart = {1 - more.high, 1 - more.low}});
             }
         }
-        if (!reached_from.contains({a.size(), b.size()})) return BothFit::Never;
+        const Pair end{.a = a.size(), .b = b.size()};
+        if (!reached_from.contains(end)) return BothFit::Never;
         // Only the ways that lead to the end of both count.
-        std::map<At, bool> seen{{{a.size(), b.size()}, true}};
-        open = {{a.size(), b.size()}};
+        std::map<Pair, bool> seen{{end, true}};
+        open = {end};
         while (!open.empty()) {
-            const At at = open.back();
+            const Pair at = open.back();
             open.pop_back();
-            for (const At& from : reached_from[at]) {
-                compare(a[from.first], b[from.second]);
+            for (const Pair& from : reached_from[at]) {
+                compare(a[from.a], b[from.b]);
                 if (seen.try_emplace(from, true).second) open.push_back(from);
             }
         }

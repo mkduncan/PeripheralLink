@@ -251,6 +251,25 @@ def test_ambiguous(cli_exe: str, tmp: Path) -> None:
         said = parse_ndjson_lines(r.stdout)[0]
         assert (said.get("ambiguous_exchanges") == [1, 2]) == both_fit and (said.get("event") == "ready") != both_fit, (of_the_second, said)
 
+    # Of fields that grow, the lengths have to be possible in both. The numbers are offset, length, shortest and longest.
+    for first, second, both_fit in (
+        ((b"X1!\n", [(1, 1, 1, 2, "digits")]), (b"X123!\n", [(1, 3, 3, 4, "digits")]), False),
+        ((b"X1!\n", [(1, 1, 1, 3, "digits")]), (b"X123!\n", [(1, 3, 3, 4, "digits")]), True),
+        ((b"X1,22!\n", [(1, 1, 1, 2, "digits")]), (b"X1,222!\n", [(3, 3, 3, 4, "digits")]), False),
+        ((b"X1,22!\n", [(1, 1, 1, 2, "digits")]), (b"X1,222!\n", [(3, 3, 2, 4, "digits")]), True),
+        # X1a,11! is the longest of the first, and has four bytes after the 1.
+        ((b"X1,1!\n", [(1, 1, 1, 2, "any"), (3, 1, 1, 2, "digits")]), (b"X1abcde!\n", [(2, 5, 4, 6, "any")]), True),
+        ((b"X1,1!\n", [(1, 1, 1, 2, "any"), (3, 1, 1, 2, "digits")]), (b"X1abcde!\n", [(2, 5, 5, 6, "any")]), False),
+    ):
+        write_verified_pairs_recording(rec, [(first[0], b"one\n"), (second[0], b"two\n")])
+        for exchange, (_, rules) in enumerate((first, second), 1):
+            for offset, length, shortest, longest, kind in rules:
+                ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", str(exchange), "--direction", "tx", "--offset", str(offset),
+                        "--length", str(length), "--min-length", str(shortest), "--max-length", str(longest), "--kind", kind)
+        r = subprocess.run([cli_exe, "--json", "--timeout", "200", "serve", str(rec), "--tcp", "127.0.0.1:0", "--any-order"], capture_output=True, text=True, timeout=30)
+        said = parse_ndjson_lines(r.stdout)[0]
+        assert (said.get("ambiguous_exchanges") == [1, 2]) == both_fit and (said.get("event") == "ready") != both_fit, (first, second, said)
+
 
 def test_unknown_request(cli_exe: str, tmp: Path, transport: str) -> None:
     """The session ends and names the most similar exchange. The next client, and over UDP every other one, is served as before."""
