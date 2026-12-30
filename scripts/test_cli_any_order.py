@@ -437,6 +437,29 @@ def test_faults(cli_exe: str, tmp: Path, transport: str) -> None:
         assert rc == 0 and result["requests"] == 3 and len(result["fault_activations"]) == 1, (rc, result)
 
 
+def test_faults_after_a_greeting(cli_exe: str, tmp: Path) -> None:
+    """--fault leaves the greeting as it is, and a counter counts it as it does without --any-order."""
+    rec = tmp / "greeting.jsonl"
+    write_messages(rec, [("rx", b"READY\n", 0.0), ("tx", b"JOBS?\n", 1.0), ("rx", b"JOBS=10\n", 1.1)])
+    ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", "2", "--direction", "rx", "--after", "JOBS=", "--length", "2", "--kind", "digits",
+            "--count-from", "9")
+
+    def counted(client: FaultClient) -> None:
+        ask(client, b"", b"READY\n")
+        ask(client, b"JOBS?\n", b"JOBS=10\n")
+
+    for options in ([], ["--any-order"]):
+        rc, result = run_with_faults(cli_exe, rec, "tcp", options, counted, timeout_ms=3000)
+        assert rc == 0, (options, rc, result)
+
+    def silent(client: FaultClient) -> None:
+        ask(client, b"", b"READY\n")
+        assert client.ask(b"JOBS?\n", 1, wait_s=0.3) == []
+
+    rc, result = run_with_faults(cli_exe, rec, "tcp", ["--any-order", "--fault", "accept_never_reply"], silent, timeout_ms=2000)
+    assert rc == 0 and [a["rule_id"] for a in result["fault_activations"]] == ["accept_never_reply"], (rc, result)
+
+
 def test_just_before_the_end(cli_exe: str, tmp: Path, transport: str) -> None:
     """A test ends as soon as its program has sent something. That is judged, whether or not the device has read it before."""
     rec = record_device(cli_exe, tmp, transport)
@@ -501,6 +524,8 @@ def verify_any_order(cli_exe: str, tmp: Path) -> list[str]:
         test_quiet_client(cli_exe, tmp, transport)
         test_unasked(cli_exe, tmp, transport)
         test_faults(cli_exe, tmp, transport)
+        if transport == "tcp":
+            test_faults_after_a_greeting(cli_exe, tmp)
         test_just_before_the_end(cli_exe, tmp, transport)
     return transports
 
