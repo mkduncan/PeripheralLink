@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +42,9 @@ public:
 
     RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams);
 
+    /* The recording has this exchange with this number now, and those behind it count one higher. Returns its requests. */
+    std::vector<size_t> add(const RecordedExchange& ex, size_t number);
+
     [[nodiscard]] const std::vector<Request>& requests() const { return requests_; }
     /* What the device sends as soon as a client is there. */
     [[nodiscard]] const std::vector<RecordedMessage>& greeting() const { return greeting_; }
@@ -62,9 +66,12 @@ public:
     [[nodiscard]] Match find(std::span<const uint8_t> data) const;
 
 private:
+    std::vector<size_t> take(const RecordedExchange& ex, size_t number);
+
     bool datagrams_;
     std::vector<RecordedMessage> greeting_;
     std::vector<Request> requests_;
+    std::map<std::string, size_t, std::less<>> known_; // what is the same in all that fits a request
 };
 
 /* What one client has asked, and what it has been told. */
@@ -81,7 +88,7 @@ public:
      * once. */
     bool told();
 
-    [[nodiscard]] bool has_asked(size_t request) const { return asked_[request]; }
+    [[nodiscard]] bool has_asked(size_t request) const { return request < asked_.size() && asked_[request]; }
 
 private:
     const RequestBook& book_;

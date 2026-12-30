@@ -48,6 +48,8 @@ REQUIRED_MARKERS = (
     "pl-recorded:diff",
     "pl-recorded:any-order-serve",
     "pl-recorded:any-order-send",
+    "pl-recorded:ask-serve",
+    "pl-recorded:ask-send",
     "pl-example:cpp-cmake",
     "pl-example:cpp-main",
     "pl-example:cpp-build-bash",
@@ -484,6 +486,29 @@ def _run_recorded_device_blocks(
             return [f"[recorded-any-order] got {ap.returncode} out={ap.stdout!r} err={ap.stderr!r}"]
     finally:
         _stop_proc(any_proc)
+
+    # 6. A request that was not recorded: the printer answers it once, and the recording from then on.
+    sim_proc = _start_bg(with_path(sim_cmd), work_dir, rec_env)
+    ask_proc = None
+    try:
+        if not _wait_tcp_port("127.0.0.1", 9100, timeout_s=10.0):
+            return ["[recorded-ask] pl-cli simulate did not open 127.0.0.1:9100 in time"]
+        ask_proc = _start_bg(with_path(blocks["pl-recorded:ask-serve"].strip()), work_dir, rec_env)
+        k_ok, k_lines, _ = _drain_for_marker(ask_proc, "SERVE_READY", timeout_s=10.0)
+        if not k_ok:
+            return [f"[recorded-ask] pl-cli serve did not emit SERVE_READY: {''.join(k_lines)!r}"]
+        for source in ("answered by the device, added as exchange 2", "from the recording, exchange 2"):
+            kp = subprocess.run(with_path(blocks["pl-recorded:ask-send"].strip()), cwd=str(work_dir), env=rec_env, text=True, capture_output=True, timeout=20)
+            until = time.monotonic() + 15
+            while source not in "".join(k_lines) and time.monotonic() < until:
+                time.sleep(0.05)
+            if kp.returncode != 0 or "PAPER=OK" not in kp.stdout or source not in "".join(k_lines):
+                return [f"[recorded-ask] not {source!r}: rc={kp.returncode} out={kp.stdout!r} err={kp.stderr!r} serve={''.join(k_lines)!r}"]
+            _stop_proc(sim_proc)
+    finally:
+        if ask_proc is not None:
+            _stop_proc(ask_proc)
+        _stop_proc(sim_proc)
     return []
 
 

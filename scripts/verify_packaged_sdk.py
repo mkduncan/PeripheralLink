@@ -42,6 +42,7 @@ from pathlib import Path
 
 import test_cli_record_proxy
 import test_cli_any_order
+import test_cli_ask_device
 import test_cli_growing
 import test_cli_rules
 import test_cli_send
@@ -2031,6 +2032,7 @@ def _verify_packaged_recording_rules(cli_path: Path) -> tuple[list[str], list[st
             transports = test_cli_rules.verify_packaged_rules(str(cli_path), Path(td))
             test_cli_growing.verify_growing_fields(str(cli_path), Path(td))
             test_cli_any_order.verify_any_order(str(cli_path), Path(td))
+            test_cli_ask_device.verify_ask_device(str(cli_path), Path(td))
             return [], transports
     except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
         return [f"packaged recording rules/diff verification failed: {exc}"], []

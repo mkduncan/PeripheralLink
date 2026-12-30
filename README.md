@@ -217,6 +217,20 @@ pl-cli send tcp:127.0.0.1:9200 "@STAT?"
 
 If a request was recorded several times, each client gets the answers one after another, and then the last one again, so a status that changed in the recording changes here too. A request that is not in the recording ends the session, names the exchange that is most like it, and makes the exit code `3`. Those that never came are no failure; with `--json`, the result lists them as `unused_requests`. If two requests of the recording fit the same bytes and their rules do not tell which one is meant, `serve` does not start and names both. Over UDP, every sender is a client of its own, and begins again after it was quiet for `--timeout`. The [specification](docs/specs/simulation-and-faults.md) has the details.
 
+If your program asks something that was never recorded, there is no need to record again. With `--ask <device>`, such a request goes to the real device, your program gets its reply, and the recording has both from then on. Start the printer in the first terminal again (`pl-cli simulate`), and in the second one:
+
+<!-- pl-recorded:ask-serve -->
+```bash
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --any-order --ask tcp:127.0.0.1:9100
+```
+
+<!-- pl-recorded:ask-send -->
+```bash
+pl-cli send tcp:127.0.0.1:9200 "@STAT?"
+```
+
+`serve` says for each request whether the reply came from the recording or from the device. Stop the printer, and `@STAT?` is still answered. Only a complete reply is added, about a second after its last byte, and one that holds credentials only with `--keep-credentials`. The device has to be the one that was recorded; to ask another one, add `--accept-other-device`.
+
 #### Rules by Hand
 
 You can also write the rules yourself. `pl-cli recording allow <file>` takes a place (`--offset`, `--after <text>`, or `--match <text>`) and what may stand there: `--kind any`, `digits`, `hex`, one of some `values`, or a `checksum` over a range of the same entry (`xor`, `sum`, `crc8`, or `crc16`). A field keeps its length unless you give `--max-length <n>`. It then ends at the byte that follows it in the recording, so a counter that goes from `JOBS=9` to `JOBS=1024` still fits, and a checksum behind it is looked for in its new place. `serve` can fill a field of a reply: with a part of the request (`--from-request <offset>`), the current UTC time (`--fill-time <format>`), or a counter (`--count-from <n>`) that rises by one with every request, over all clients. When the counter is too long for its field, it starts again at zero. The checksum comes after that, and `--fault` last.

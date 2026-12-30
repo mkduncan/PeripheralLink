@@ -65,6 +65,7 @@
 
 #include "net.hpp"
 #include "any_order.hpp"
+#include "ask_device.hpp"
 #include "exchanges.hpp"
 #include "learn_rules.hpp"
 #include "proxy.hpp"
@@ -132,6 +133,8 @@ struct CliOptions {
     bool loop{false};
     bool until_stdin_ends{false};
     bool any_order{false};
+    std::string ask_device;
+    bool accept_other_device{false};
     bool proxy{false};
     bool keep_credentials{false};
     bool accept_edited_bytes{false};
@@ -395,6 +398,11 @@ CliOptions parse_args(int argc, char** argv) {
             opt.until_stdin_ends = true;
         } else if (a == "--any-order") {
             opt.any_order = true;
+        } else if (a == "--ask") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing device argument for --ask"; break; }
+            opt.ask_device = argv[++i];
+        } else if (a == "--accept-other-device") {
+            opt.accept_other_device = true;
         } else if (a == "--proxy") {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
@@ -622,6 +630,10 @@ void print_usage() {
               << "        [--any-order]          Answer every request of the recording whenever it comes and as often as it comes,\n"
               << "                               until the client leaves or is quiet for --timeout. Over UDP every sender is a\n"
               << "                               client of its own. A request that is not in the recording ends the session\n"
+              << "        [--ask <uri|name>]     With --any-order: send a request that is not in the recording to this device,\n"
+              << "                               pass its reply on, and add both to the recording. It has to be the device of the\n"
+              << "                               recording, unless --accept-other-device is given. Replies with credentials are\n"
+              << "                               passed on and not added, unless --keep-credentials is given\n"
               << "        [--until-stdin-ends]   With --loop: also end when the standard input does, so that a test which holds\n"
               << "                               the other end of a pipe leaves no device behind, even if it is killed\n"
               << "        [--fault <name>]...    Show the client faults in the replies: accept_never_reply, byte_corruption,\n"
@@ -3960,6 +3972,18 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: --until-stdin-ends needs --loop");
             return 2;
         }
+        if (const std::string msg = !opt.ask_device.empty() && !opt.any_order            ? "--ask needs --any-order"
+                                    : !opt.ask_device.empty() && !opt.serve_faults.empty() ? "--ask passes replies on as they are, and cannot be combined with --fault"
+                                    : opt.accept_other_device && opt.ask_device.empty()    ? "--accept-other-device needs --ask"
+                                                                                           : "";
+            !msg.empty()) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false;
+            err["command"] = "serve";
+            err["error"] = msg;
+            emit_serve_result(err, "ERROR: " + msg);
+            return 2;
+        }
         const std::string& in_path = opt.positional[1];
         const uint32_t serve_timeout_ms = opt.has_timeout ? opt.timeout_ms : 10000u;
 
@@ -4064,6 +4088,43 @@ int main(int argc, char** argv) {
             faults.injector.add_rule(std::move(rule));
         }
 
+        // The device for what the recording does not know. It is not opened before a client asks that.
+        std::optional<AskedDevice> asked_device;
+        if (!opt.ask_device.empty()) {
+            const auto refuse = [&](int exit_code, const std::string& msg, const std::string& error_code) {
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false; err["command"] = "serve"; err["file"] = in_path;
+                if (!error_code.empty()) err["error_code"] = error_code;
+                err["error"] = msg;
+                emit_serve_result(err, "ERROR: " + msg);
+                return exit_code;
+            };
+            ResolvedVirtualDevice rv;
+            std::string error;
+            std::string error_code;
+            if (const int rrc = resolve_target_or_virtual(opt.ask_device, opt, sim_hub, rv, error, error_code, false); rrc != 0) {
+                return refuse(rrc, error, error_code);
+            }
+            const auto is_this_device = [&](const std::string& recorded) { return recorded == rv.uri || (rv.is_named && recorded == rv.name); };
+            if (!opt.accept_other_device && !is_this_device(loaded->meta.target_uri) &&
+                std::ranges::none_of(loaded->entries, is_this_device, &pl::RecordedEntry::transport)) {
+                return refuse(2, "The recording was made with " + loaded->meta.target_uri + ", not with " + opt.ask_device +
+                                     "; requests go to another device only with --accept-other-device", "OTHER_DEVICE");
+            }
+            auto device = registry.create_from_uri(rv.uri);
+            if (!device) return refuse(1, device.error().message, "");
+            const bool takes_stream = (*device)->as_stream() != nullptr;
+            if (takes_stream == use_udp && (takes_stream || (*device)->as_datagram())) {
+                return refuse(2, use_udp ? "The device takes a stream of bytes; use --tcp or --pty" : "The device takes datagrams; use --udp", "");
+            }
+            if (!std::ofstream(in_path, std::ios::binary | std::ios::app)) return refuse(2, "Cannot write to " + in_path + ", to which --ask adds", "");
+            asked_device.emplace(registry, AskedDevice::Target{.id = rv.is_named ? rv.name : rv.uri,
+                                                               .uri = rv.uri,
+                                                               .datagrams = use_udp,
+                                                               .greets = !use_udp && exchanges.front().request.empty(),
+                                                               .timeout_ms = serve_timeout_ms});
+        }
+
         // One client: the time limits the whole session. With --loop it starts again with every client, every exchange,
         // and whatever part of a request arrives or of a reply the client takes, so it limits each wait for the next part.
         // With --any-order too: nobody knows how many requests will come.
@@ -4107,11 +4168,12 @@ int main(int argc, char** argv) {
                 rdy["exchanges"] = static_cast<int64_t>(exchanges.size());
                 if (opt.loop) rdy["loop"] = true;
                 if (opt.any_order) rdy["any_order"] = true;
+                if (asked_device) rdy["ask"] = opt.ask_device;
                 std::cout << rdy.dump(-1) << "\n" << std::flush;
             } else {
                 std::cout << "SERVE_READY " << transport << "=" << endpoint
                           << " exchanges=" << exchanges.size() << (opt.loop ? " loop=on" : "")
-                          << (opt.any_order ? " any_order=on" : "") << "\n" << std::flush;
+                          << (opt.any_order ? " any_order=on" : "") << (asked_device ? " ask=" + opt.ask_device : "") << "\n" << std::flush;
             }
         };
 
@@ -4179,8 +4241,6 @@ int main(int argc, char** argv) {
             err["error"] = msg;
             return emit_mismatch(err, msg);
         };
-        constexpr size_t kShownBytes = 256; // of an unexpected request
-
         bool write_timed_out = false;
         bool device_removed = false;
         bool client_here = false;
@@ -4199,7 +4259,12 @@ int main(int argc, char** argv) {
             size_t requests{0};
             size_t tx_bytes{0};
             size_t rx_bytes{0};
+            size_t from_device{0};
+            size_t added{0}; // to the recording
         };
+        size_t all_from_device = 0;
+        size_t all_added = 0;
+        std::string ask_error; // why the device could not be asked
         if (opt.any_order) {
             book.emplace(exchanges, use_udp);
             asked_by_anybody.resize(book->requests().size());
@@ -4254,12 +4319,19 @@ int main(int argc, char** argv) {
             out["payload_sha256"] = loaded->payload_sha256;
             if (timed_out) out["timed_out"] = true;
             if (ignored_datagrams) out["ignored_other_sender_datagrams"] = static_cast<int64_t>(*ignored_datagrams);
+            if (asked_device) {
+                out["from_device"] = static_cast<int64_t>(client.from_device);
+                out["added_exchanges"] = static_cast<int64_t>(client.added);
+            }
             std::string summary = "Serve PASSED (" + serve_transport + ", " + std::to_string(client.requests) + " requests, " +
                                   std::to_string(client.rx_bytes) + " reply bytes, " + std::to_string(unused.as_array().size()) + " of " +
                                   std::to_string(book->requests().size()) + " recorded requests did not come";
             if (faults.active()) {
                 out["fault_activations"] = activations;
                 summary += ", " + std::to_string(activations.as_array().size()) + " faults shown";
+            }
+            if (asked_device) {
+                summary += ", the device answered " + std::to_string(client.from_device) + ", " + std::to_string(client.added) + " exchanges added";
             }
             if (timed_out) summary += "; the client was quiet for " + std::to_string(serve_timeout_ms) + " ms";
             emit_serve_result(out, summary + ")");
@@ -4286,6 +4358,10 @@ int main(int argc, char** argv) {
                 err["expected_hex"] = bytes_to_hex_cli(like.request.bytes);
                 attach_rule_mismatch(err, msg, match.why, bytes_to_hex_cli);
             }
+            if (const std::string reason = std::exchange(ask_error, {}); !reason.empty()) {
+                err["ask_error"] = reason;
+                msg += "; " + opt.ask_device + " could not be asked: " + reason;
+            }
             if (timed_out) err["timed_out"] = true;
             if (ignored_datagrams) err["ignored_other_sender_datagrams"] = static_cast<int64_t>(*ignored_datagrams);
             if (faults.active()) err["fault_activations"] = activations;
@@ -4303,6 +4379,72 @@ int main(int argc, char** argv) {
             err["error"] = msg;
             emit_serve_result(err, "ERROR: " + msg);
             return 1;
+        };
+
+        constexpr size_t kShownBytes = 256; // of an unexpected request
+        /* With --ask: where the reply to a request comes from. */
+        const auto tell_request = [&](std::span<const uint8_t> request, pl::JsonValue j, const std::string& how) {
+            if (!asked_device) return;
+            const auto shown = request.first(std::min(request.size(), kShownBytes));
+            j["ok"] = true;
+            j["command"] = "serve";
+            j["event"] = "request";
+            j["request_hex"] = bytes_to_hex_cli({shown.begin(), shown.end()});
+            j["request_bytes"] = static_cast<int64_t>(request.size());
+            emit_serve_result(std::move(j), "Request " + shown_bytes(request) + ": " + how);
+        };
+        const auto tell_recorded = [&](std::span<const uint8_t> request, size_t exchange) {
+            pl::JsonValue j = pl::JsonValue::object();
+            j["source"] = "recording";
+            j["exchange"] = static_cast<int64_t>(exchange);
+            tell_request(request, std::move(j), "from the recording, exchange " + std::to_string(exchange));
+        };
+        /* The client has what the device said. Adds it to the recording, and says so. A result ends the session. */
+        const auto learn_answer = [&](AnyOrderClient& client, std::span<const uint8_t> request, AskedDevice::Outcome outcome,
+                                      const std::string& endpoint) -> std::optional<int> {
+            pl::JsonValue j = pl::JsonValue::object();
+            j["source"] = "device";
+            j["answered"] = outcome == AskedDevice::Outcome::Answered;
+            const auto not_added = [&](const std::string& reason) {
+                j["added"] = false;
+                j["reason"] = reason;
+                tell_request(request, j, std::string(outcome == AskedDevice::Outcome::Answered ? "answered by" : "sent to") + " the device, not added: " + reason);
+            };
+            if (outcome != AskedDevice::Outcome::Answered) {
+                not_added(asked_device->why());
+                return std::nullopt;
+            }
+            ++client.from_device;
+            ++all_from_device;
+            const auto asked_before = std::ranges::count(loaded->entries, pl::RecordDirection::Tx, &pl::RecordedEntry::direction);
+            auto entries = asked_device->entries(static_cast<size_t>(asked_before), opt.keep_credentials);
+            if (std::ranges::any_of(entries, &pl::RecordedEntry::redacted)) {
+                not_added("it holds credentials (--keep-credentials adds them)");
+                return std::nullopt;
+            }
+            std::vector<RecordedExchange> one;
+            std::string error;
+            (void)group_exchanges(entries, use_udp, one, error); // without rules nothing can be wrong
+            const auto behind = add_to_recording(in_path, *loaded, std::move(entries), use_udp, error);
+            if (!behind) {
+                not_added(error);
+                return emit_not_answered("The client has the device's reply, but it could not be added to the recording: " + error, endpoint, false);
+            }
+            const size_t number = exchanges.size() + (*behind > 0 ? 0u : 1u);
+            exchanges.insert(exchanges.begin() + static_cast<ptrdiff_t>(number - 1u), one.front());
+            const auto requests = book->add(one.front(), number);
+            asked_by_anybody.resize(book->requests().size());
+            for (const size_t r : requests) {
+                (void)client.memory.ask(r);
+                (void)client.memory.told();
+                asked_by_anybody[r] = true;
+            }
+            ++client.added;
+            ++all_added;
+            j["added"] = true;
+            j["exchange"] = static_cast<int64_t>(number);
+            tell_request(request, j, "answered by the device, added as exchange " + std::to_string(number));
+            return std::nullopt;
         };
 
         const auto finish_loop = [&](const std::string& endpoint, size_t clients, int worst) -> int {
@@ -4323,6 +4465,11 @@ int main(int argc, char** argv) {
                 out["any_order"] = true;
                 out["unused_requests"] = unused_requests([&](size_t i) { return asked_by_anybody[i]; });
                 if (ignored_datagrams) out["ignored_other_sender_datagrams"] = static_cast<int64_t>(*ignored_datagrams);
+            }
+            if (asked_device) {
+                out["from_device"] = static_cast<int64_t>(all_from_device);
+                out["added_exchanges"] = static_cast<int64_t>(all_added);
+                summary += ", the device answered " + std::to_string(all_from_device) + ", " + std::to_string(all_added) + " exchanges added";
             }
             emit_serve_result(out, summary);
             // A write into a full pipe cannot be interrupted. The rest of the output is lost, the exit code is not.
@@ -4390,6 +4537,8 @@ int main(int argc, char** argv) {
 
         // So long a client may pause within a request whose beginning is a request of the recording, too.
         constexpr std::chrono::milliseconds kWithinRequest{300};
+        // With --ask: so long what has come can still become a request of the recording.
+        constexpr std::chrono::milliseconds kInPart{1000};
         /* Any request of the recording at any time, until the client leaves, or is quiet for --timeout. */
         const auto serve_in_any_order = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& endpoint) -> int {
             AnyOrderClient client{ClientMemory{*book}};
@@ -4421,19 +4570,65 @@ int main(int argc, char** argv) {
 
             std::vector<uint8_t> pending;
             bool no_more = false; // of the request that has come
+            bool client_gone = false; // seen while the device was asked
+            /* Sends a request to the device, and its reply to the client. A result ends the session. */
+            const auto ask_device = [&](const std::vector<uint8_t>& request, const RequestBook::Match& match) -> std::optional<int> {
+                constexpr size_t kMostPending = 1024u * 1024u;
+                client.tx_bytes += request.size();
+                ++client.requests;
+                const auto who_waits = [&]() {
+                    if (pending.empty()) return client_gone ? Waits::ForServer : Waits::Nobody;
+                    return book->find(pending).found == RequestBook::Found::Unknown ? Waits::ForDevice : Waits::ForServer;
+                };
+                Waits waits = who_waits();
+                bool taken = true;
+                const Asker asker{
+                    .give = [&](std::span<const uint8_t> data) {
+                        renew_deadline();
+                        taken = write_all(data.data(), data.size());
+                        if (taken) client.rx_bytes += data.size();
+                        return taken;
+                    },
+                    .waits = [&]() {
+                        if (client_gone || pending.size() >= kMostPending) return waits;
+                        uint8_t buf[4096];
+                        const int n = read_some(buf, sizeof(buf), Clock::now() + std::chrono::milliseconds(1));
+                        client_gone = n == 0;
+                        if (n > 0) pending.insert(pending.end(), buf, buf + n);
+                        if (n >= 0) waits = who_waits();
+                        return waits;
+                    }};
+                const auto outcome = asked_device->ask(request, asker);
+                renew_deadline();
+                if (outcome == AskedDevice::Outcome::NotReached) {
+                    ask_error = asked_device->why();
+                    return emit_unknown_request(match, request, endpoint, "", false, activations_to_json(faults.injector));
+                }
+                if (const auto ended = learn_answer(client, request, outcome, endpoint)) return ended;
+                if (taken || stop_requested()) return std::nullopt;
+                return emit_not_answered(write_timed_out ? "Timed out writing the reply of the device" : "Failed to write the reply of the device", endpoint, write_timed_out);
+            };
             while (true) {
                 const auto match = pending.empty() ? RequestBook::Match{} : book->find(pending);
                 const bool can_go_on = match.found == RequestBook::Found::WholeOrMore && !no_more;
-                if (pending.empty() || match.found == RequestBook::Found::Part || can_go_on) {
+                // With --ask, a request that is not in the recording has ended with its line, or when the client pauses.
+                const bool can_ask = asked_device && !pending.empty() && !stop_requested();
+                const bool to_ask = can_ask && match.found == RequestBook::Found::Unknown;
+                const auto line = to_ask ? end_of_line(pending) : std::nullopt;
+                const bool ends_later = to_ask && !line && !no_more;
+                const bool in_part = match.found == RequestBook::Found::Part && !(can_ask && no_more);
+                if (pending.empty() || in_part || can_go_on || ends_later) {
                     uint8_t buf[4096];
-                    const int n = read_some(buf, sizeof(buf), can_go_on ? std::min(deadline_end, Clock::now() + kWithinRequest) : deadline_end);
+                    const auto pause = can_go_on || ends_later ? kWithinRequest : kInPart;
+                    const bool ends_with_pause = can_go_on || can_ask;
+                    const int n = client_gone ? 0 : read_some(buf, sizeof(buf), ends_with_pause ? std::min(deadline_end, Clock::now() + pause) : deadline_end);
                     if (n > 0) {
                         pending.insert(pending.end(), buf, buf + n);
                         renew_deadline();
                         continue;
                     }
                     no_more = true;
-                    if (can_go_on) continue;
+                    if (can_go_on || ends_later || (can_ask && n < 0 && !stop_requested())) continue;
                     if (!client_here && stop_requested()) return kNoClient;
                     const bool timed_out = n < 0 && remaining_ms() <= 0 && !stop_requested();
                     if (!client_here) return emit_not_answered("Timed out waiting for a request", endpoint, timed_out);
@@ -4444,6 +4639,13 @@ int main(int argc, char** argv) {
                                                 timed_out, activations_to_json(faults.injector));
                 }
                 no_more = false;
+                if (to_ask || (can_ask && match.found == RequestBook::Found::Part)) {
+                    const auto end = pending.begin() + static_cast<ptrdiff_t>(line.value_or(pending.size()));
+                    const std::vector<uint8_t> request(pending.begin(), end);
+                    pending.erase(pending.begin(), end);
+                    if (const auto ended = ask_device(request, match)) return *ended;
+                    continue;
+                }
                 if (match.found == RequestBook::Found::Unknown) {
                     read_rest(pending, serve_transport, read_some);
                     if (!book->requests().empty()) return emit_unknown_request(book->find(pending), pending, endpoint, "", false, activations_to_json(faults.injector));
@@ -4455,6 +4657,7 @@ int main(int argc, char** argv) {
                 ++client.requests;
                 asked_by_anybody[match.request] = true;
                 const RecordedAnswer& answer = client.memory.ask(match.request);
+                tell_recorded(received, answer.exchange);
                 for (const auto& reply : answer.replies) {
                     if (const auto ended = send(reply, answer.request, received, answer.exchange, true)) return *ended;
                 }
@@ -4752,6 +4955,37 @@ int main(int argc, char** argv) {
                         if (!send_messages(sender, book->greeting(), {}, 0, true, all_sent)) return false;
                     }
                     const auto match = book->find(dgram_span());
+                    if (match.found != RequestBook::Found::Whole && asked_device && !stop_requested()) {
+                        const std::vector<uint8_t> request(dgram_span().begin(), dgram_span().end());
+                        const auto before = Clock::now();
+                        SendResult sent = SendResult::Ok;
+                        const Asker asker{
+                            .give = [&](std::span<const uint8_t> data) {
+                                renew_deadline();
+                                sent = send_datagram(sender.at, {data.begin(), data.end()});
+                                if (sent == SendResult::Ok) sender.client.rx_bytes += data.size();
+                                return sent == SendResult::Ok;
+                            },
+                            .waits = [&]() { return poll_socket(sock, false, 0) == Ready::No ? Waits::Nobody : Waits::ForServer; }};
+                        const auto outcome = asked_device->ask(request, asker);
+                        // The others were not quiet in this time: nobody listened to them.
+                        for (auto& other : senders) other.heard += Clock::now() - before;
+                        renew_deadline();
+                        if (outcome != AskedDevice::Outcome::NotReached) {
+                            sender.client.tx_bytes += request.size();
+                            ++sender.client.requests;
+                            std::optional<int> ended;
+                            emit_as(sender, [&] {
+                                ended = learn_answer(sender.client, request, outcome, endpoint);
+                                if (!ended && sent != SendResult::Ok && !stop_requested()) {
+                                    ended = emit_not_answered("Failed to send the reply of the device", endpoint, sent == SendResult::TimedOut);
+                                }
+                                return ended.value_or(0);
+                            });
+                            return !ended;
+                        }
+                        ask_error = asked_device->why();
+                    }
                     if (match.found != RequestBook::Found::Whole) {
                         const auto shown = static_cast<ptrdiff_t>(std::min(static_cast<size_t>(dgram_len), kShownBytes));
                         emit_as(sender, [&] {
@@ -4764,6 +4998,10 @@ int main(int argc, char** argv) {
                     ++sender.client.requests;
                     asked_by_anybody[match.request] = true;
                     const RecordedAnswer& answer = sender.client.memory.ask(match.request);
+                    emit_as(sender, [&] {
+                        tell_recorded(dgram_span(), answer.exchange);
+                        return 0;
+                    });
                     bool all_sent = true;
                     if (!send_messages(sender, answer.replies, answer.request, answer.exchange, true, all_sent)) return false;
                     // A client that has missed a part of it asks again.

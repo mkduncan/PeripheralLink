@@ -335,40 +335,45 @@ BothFit both_fit(const Places& places_a, const Places& places_b) {
 } // namespace
 
 RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams) : datagrams_(datagrams) {
-    std::map<std::string, size_t, std::less<>> known;
-    const auto add = [&](RecordedAnswer answer) {
-        const auto [at, is_new] = known.try_emplace(identity_of(answer.request), requests_.size());
-        if (is_new) requests_.emplace_back();
-        requests_[at->second].answers.push_back(std::move(answer));
-        return at->second;
-    };
-    for (size_t i = 0; i < exchanges.size(); ++i) {
-        const RecordedExchange& ex = exchanges[i];
-        if (ex.request.empty() && !datagrams) { // the device spoke first
-            for (size_t r = 0; r < ex.replies.size(); ++r) greeting_.push_back({ex.replies[r], ex.reply_rules[r]});
-            continue;
-        }
-        const std::vector<size_t> starts = datagrams ? std::vector<size_t>{0} : request_starts(ex);
-        std::vector<size_t> before;
-        for (size_t s = 0; s < starts.size(); ++s) {
-            const bool last = s + 1u == starts.size();
-            RecordedAnswer answer;
-            answer.exchange = i + 1u;
-            answer.before = before;
-            answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
-            if (last) {
-                take_replies(ex, answer.replies, answer.unasked);
-                for (auto* messages : {&answer.replies, &answer.unasked}) {
-                    for (auto& message : *messages) {
-                        for (auto& r : message.rules) {
-                            if (r.fill == pl::FillKind::Request) r.from_offset -= starts[s];
-                        }
+    for (size_t i = 0; i < exchanges.size(); ++i) (void)take(exchanges[i], i + 1u);
+}
+
+std::vector<size_t> RequestBook::add(const RecordedExchange& ex, size_t number) {
+    for (auto& request : requests_) {
+        for (auto& answer : request.answers) answer.exchange += answer.exchange >= number ? 1u : 0u;
+    }
+    return take(ex, number);
+}
+
+std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number) {
+    if (ex.request.empty() && !datagrams_) { // the device spoke first
+        for (size_t r = 0; r < ex.replies.size(); ++r) greeting_.push_back({ex.replies[r], ex.reply_rules[r]});
+        return {};
+    }
+    const std::vector<size_t> starts = datagrams_ ? std::vector<size_t>{0} : request_starts(ex);
+    std::vector<size_t> requests;
+    for (size_t s = 0; s < starts.size(); ++s) {
+        const bool last = s + 1u == starts.size();
+        RecordedAnswer answer;
+        answer.exchange = number;
+        answer.before = requests;
+        answer.request = part_of(ex.request, ex.request_rules, starts[s], last ? ex.request.size() : starts[s + 1u]);
+        if (last) {
+            take_replies(ex, answer.replies, answer.unasked);
+            for (auto* messages : {&answer.replies, &answer.unasked}) {
+                for (auto& message : *messages) {
+                    for (auto& r : message.rules) {
+                        if (r.fill == pl::FillKind::Request) r.from_offset -= starts[s];
                     }
                 }
             }
-            before.push_back(add(std::move(answer)));
         }
+        const auto [at, is_new] = known_.try_emplace(identity_of(answer.request), requests_.size());
+        if (is_new) requests_.emplace_back();
+        requests_[at->second].answers.push_back(std::move(answer));
+        requests.push_back(at->second);
     }
+    return requests;
 }
 
 std::optional<RequestBook::Ambiguous> RequestBook::ambiguous() const {
@@ -413,13 +418,15 @@ RequestBook::Match RequestBook::find(std::span<const uint8_t> data) const {
     return whole;
 }
 
-ClientMemory::ClientMemory(const RequestBook& book) : book_(book), asked_(book.requests().size()) {
-    told_.reserve(book.requests().size());
-    for (const auto& request : book.requests()) told_.emplace_back(request.answers.size());
-}
+ClientMemory::ClientMemory(const RequestBook& book) : book_(book) {}
 
 const RecordedAnswer& ClientMemory::ask(size_t request) {
     const auto& answers = book_.requests()[request].answers;
+    if (asked_.size() <= request) { // the book can have grown
+        asked_.resize(request + 1u);
+        told_.resize(request + 1u);
+    }
+    told_[request].resize(answers.size());
     const bool any_fits = std::ranges::any_of(answers, [&](const auto& a) { return a.before == before_; });
     request_ = request;
     for (size_t i = 0; i < answers.size(); ++i) {
