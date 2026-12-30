@@ -1,0 +1,46 @@
+name: exp-once
+on:
+  push:
+    branches: [ 'exp/0.14.0-once' ]
+permissions:
+  contents: read
+jobs:
+  once:
+    name: The first Ctrl+C (macOS, Intel build)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+          fetch-depth: 2
+      - name: Pins
+        id: pins
+        working-directory: PeripheralLink
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c "import json; print('contract=' + [s['sha'] for s in json.load(open('siblings.lock'))['siblings'] if s['repo'].endswith('-Contract')][0])" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.pins.outputs.contract }}
+          path: PeripheralLink-Contract
+      - name: Build
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          brew install ninja
+          clang -O2 -arch x86_64 scripts/once.c -o /tmp/once-x86
+          clang -O2 -arch arm64 scripts/once.c -o /tmp/once-arm
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
+          cmake --preset macos-x86_64-legacy -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python
+          cmake --build build/macos-x86_64-legacy --parallel 4 --target pl-cli
+          cp build/macos-x86_64-legacy/pl-cli /tmp/pl-cli-new
+          git show e517381:src/cli/net.hpp > src/cli/net.hpp
+          cmake --build build/macos-x86_64-legacy --parallel 4 --target pl-cli
+          cp build/macos-x86_64-legacy/pl-cli /tmp/pl-cli-old
+      - name: Repeat
+        working-directory: PeripheralLink
+        run: /tmp/pl-venv/bin/python -u scripts/exp_once.py

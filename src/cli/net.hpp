@@ -55,9 +55,14 @@ inline void finish_on_ctrl_c() {
         },
         TRUE);
 #else
+    // SA_RESETHAND would do for the second one what the handler does. With it, macOS now and then ended an Intel build on
+    // Apple silicon at the first one.
     struct sigaction action{};
-    action.sa_handler = [](int) { g_stop_requested.store(true); };
-    action.sa_flags = SA_RESETHAND;
+    action.sa_handler = [](int which) {
+        if (!g_stop_requested.exchange(true)) return;
+        (void)::signal(which, SIG_DFL);
+        (void)::raise(which);
+    };
     (void)::sigaction(SIGINT, &action, nullptr);
     (void)::sigaction(SIGTERM, &action, nullptr);
 #endif
