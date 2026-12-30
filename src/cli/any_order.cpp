@@ -4,6 +4,7 @@
 #include <array>
 #include <bitset>
 #include <compare>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <string_view>
@@ -351,12 +352,14 @@ RequestBook::RequestBook(const std::vector<RecordedExchange>& exchanges, bool da
     for (size_t i = 0; i < exchanges.size(); ++i) (void)take(exchanges[i], i + 1u, before);
 }
 
-std::vector<size_t> RequestBook::add(const RecordedExchange& ex, size_t number) {
+std::vector<size_t> RequestBook::add(std::span<const RecordedExchange> added, size_t number) {
     for (auto& request : requests_) {
-        for (auto& answer : request.answers) answer.exchange += answer.exchange >= number ? 1u : 0u;
+        for (auto& answer : request.answers) answer.exchange += answer.exchange >= number ? added.size() : 0u;
     }
     std::vector<size_t> before;
-    return take(ex, number, before);
+    std::vector<size_t> requests;
+    for (const auto& ex : added) std::ranges::copy(take(ex, number++, before), std::back_inserter(requests));
+    return requests;
 }
 
 std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number, std::vector<size_t>& before) {

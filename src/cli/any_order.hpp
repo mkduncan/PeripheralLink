@@ -42,8 +42,8 @@ public:
 
     RequestBook(const std::vector<RecordedExchange>& exchanges, bool datagrams);
 
-    /* The recording has this exchange with this number now, and those behind it count one higher. Returns its requests. */
-    std::vector<size_t> add(const RecordedExchange& ex, size_t number);
+    /* The recording has these exchanges now, the first with this number, and those behind them count higher. Returns their requests. */
+    std::vector<size_t> add(std::span<const RecordedExchange> added, size_t number);
 
     [[nodiscard]] const std::vector<Request>& requests() const { return requests_; }
     /* What the device sends as soon as a client is there. */

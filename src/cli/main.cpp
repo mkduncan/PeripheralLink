@@ -4438,17 +4438,19 @@ int main(int argc, char** argv) {
                 not_added(error);
                 return emit_not_answered("The client has the device's reply, but it could not be added to the recording: " + error, endpoint, false);
             }
-            const size_t number = exchanges.size() + (*behind > 0 ? 0u : 1u);
-            exchanges.insert(exchanges.begin() + static_cast<ptrdiff_t>(number - 1u), one.front());
-            const auto requests = book->add(one.front(), number);
+            // Over UDP, a request without a reply before this one is an exchange of its own.
+            const size_t first = exchanges.size() + (*behind > 0 ? 0u : 1u);
+            exchanges.insert(exchanges.begin() + static_cast<ptrdiff_t>(first - 1u), one.begin(), one.end());
+            const auto requests = book->add(one, first);
+            const size_t number = first + one.size() - 1u;
             asked_by_anybody.resize(book->requests().size());
             for (const size_t r : requests) {
                 (void)client.memory.ask(r);
                 (void)client.memory.told();
                 asked_by_anybody[r] = true;
             }
-            ++client.added;
-            ++all_added;
+            client.added += one.size();
+            all_added += one.size();
             j["added"] = true;
             j["exchange"] = static_cast<int64_t>(number);
             tell_request(request, j, "answered by the device, added as exchange " + std::to_string(number));
@@ -4903,6 +4905,7 @@ int main(int argc, char** argv) {
                 };
                 std::list<Sender> senders; // the one that has been quiet for longest is the first
                 std::map<std::pair<uint32_t, uint16_t>, std::list<Sender>::iterator> known;
+                std::vector<uint8_t> next_dgram(asked_device ? dgram_buf.size() : 0u);
                 const auto address = [](const sockaddr_in& a) { return std::pair{static_cast<uint32_t>(a.sin_addr.s_addr), static_cast<uint16_t>(a.sin_port)}; };
                 const size_t most_clients = !opt.loop ? 1u : opt.has_count ? static_cast<size_t>(opt.count_opt) : std::numeric_limits<size_t>::max();
                 ignored_datagrams = 0;
@@ -4971,7 +4974,19 @@ int main(int argc, char** argv) {
                                 if (sent == SendResult::Ok) sender.client.rx_bytes += data.size();
                                 return sent == SendResult::Ok;
                             },
-                            .waits = [&]() { return poll_socket(sock, false, 0) == Ready::No ? Waits::Nobody : Waits::ForServer; }};
+                            .waits = [&]() {
+                                sockaddr_in from{};
+                                socklen_t from_len = sizeof(from);
+                                const auto n = ::recvfrom(sock, reinterpret_cast<char*>(next_dgram.data()), static_cast<int>(next_dgram.size()), MSG_PEEK,
+                                                          reinterpret_cast<sockaddr*>(&from), &from_len);
+                                if (n < 0) {
+                                    const int error = socket_error();
+                                    return try_again(error) || other_side_gone(error) ? Waits::Nobody : Waits::ForServer;
+                                }
+                                const auto next = std::span<const uint8_t>(next_dgram).first(static_cast<size_t>(n));
+                                const bool to_device = address(from) == address(sender.at) && book->find(next).found != RequestBook::Found::Whole;
+                                return to_device ? Waits::ForDevice : Waits::ForServer;
+                            }};
                         const auto outcome = asked_device->ask(request, asker);
                         // The others were not quiet in this time: nobody listened to them.
                         for (auto& other : senders) other.heard += Clock::now() - before;

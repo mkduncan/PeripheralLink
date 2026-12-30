@@ -59,7 +59,7 @@ class Device:
             return [b"W=%d g\r\n" % self.weighed]
         if request == b"SLOW?\r\n":
             return SLOW_REPLY
-        if request == b"MUTE\r\n":
+        if request in (b"MUTE\r\n", b"\x05"):
             return []
         if request == b"TALK\r\n":
             return [b"tick\r\n"] * 500
@@ -275,6 +275,33 @@ def test_silent_before_another(cli_exe: str, tmp: Path, transport: str) -> None:
         client.close()
         rc, _, _ = server.finish()
     assert rc == 0 and added(cli_exe, old, rec) == [4] and device.asked == [b"MUTE\r\n", b"D\r\n"], (rc, device.asked)
+    device.switch_off()
+
+
+def test_silent_datagram_before_another(cli_exe: str, tmp: Path) -> None:
+    """The same over UDP, where each request is an exchange. What another client sends does not follow such a request."""
+    device = Device("udp")
+    rec = record(cli_exe, tmp, "udp", device, "chain")
+    old = copy_of(rec)
+    with serve(cli_exe, rec, "udp", device) as server:
+        client, other = new_client(server), new_client(server)
+        for known in (False, True):
+            client.sock.send(b"MUTE\r\n")
+            ask(client, b"D\r\n", b"ECHO D\r\n")
+            for request, answered, exchange in ((b"MUTE\r\n", False, 4), (b"D\r\n", True, 5)):
+                if known:
+                    expect_source(server, request, "recording", exchange=exchange)
+                else:
+                    expect_source(server, request, "device", answered=answered, added=answered)
+        client.sock.send(b"\x05")
+        ask(other, b"E\r\n", b"ECHO E\r\n")
+        expect_source(server, b"\x05", "device", answered=False, added=False)
+        expect_source(server, b"E\r\n", "device", answered=True, added=True, exchange=6)
+        rc, _, summary = server.finish()
+        client.close()
+        other.close()
+    assert rc == 0 and summary["from_device"] == 2 and summary["added_exchanges"] == 3 and added(cli_exe, old, rec) == [4, 5, 6], (rc, summary)
+    assert device.asked == [b"MUTE\r\n", b"D\r\n", b"\x05", b"E\r\n"], device.asked
     device.switch_off()
 
 
@@ -522,6 +549,7 @@ def verify_ask_device(cli_exe: str, tmp: Path) -> list[str]:
     test_connection(cli_exe, tmp)
     test_request_without_reply_at_the_end(cli_exe, tmp)
     test_udp_replies(cli_exe, tmp)
+    test_silent_datagram_before_another(cli_exe, tmp)
     test_killed(cli_exe, tmp)
     for transport in transports:
         test_two_new_requests(cli_exe, tmp, transport)
