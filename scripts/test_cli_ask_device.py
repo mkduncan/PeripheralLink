@@ -503,8 +503,12 @@ def test_credentials(cli_exe: str, tmp: Path) -> None:
             said = server.next_line()
             assert said["ok"] is False and said["ask_error"] and (b"hunter2".hex() in said["actual_hex"]) == bool(options), said
             assert ("hunter2" in said["error"]) == bool(options), said
+            assert said["mismatch_exchange"] == 4 and (b"letmein".hex() in said["expected_hex"]) == bool(options), said
+            assert ("letmein" in said["error"]) == bool(options) and said.get("redacted", False) != bool(options), said
             client.close()
-            server.finish()
+            _, _, summary = server.finish()
+            unused = {u["exchange"]: u for u in summary["unused_requests"]}
+            assert (b"letmein".hex() in unused[4]["request_hex"]) == bool(options) and unused[4].get("redacted", False) != bool(options), summary
 
 
 def test_not_this_device(cli_exe: str, tmp: Path) -> None:

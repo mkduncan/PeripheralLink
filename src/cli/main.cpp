@@ -4278,11 +4278,25 @@ int main(int argc, char** argv) {
         size_t all_from_device = 0;
         size_t all_added = 0;
         std::string ask_error; // why the device could not be asked
+        /* With --ask: what is shown in place of a request that holds credentials, unless --keep-credentials was given. */
+        const auto without_credentials = [&](std::span<const uint8_t> request, bool from_device) -> std::optional<std::vector<uint8_t>> {
+            if (!asked_device || opt.keep_credentials) return std::nullopt;
+            const std::string text(request.begin(), request.end());
+            std::string shown = pl::DiagnosticsBus::redact_sensitive(text);
+            if (shown == text) {
+                if (!from_device || !asked_device->asked_with_credentials()) return std::nullopt;
+                shown = "[REDACTED]"; // a part of them
+            }
+            return std::vector<uint8_t>(shown.begin(), shown.end());
+        };
         if (opt.any_order) {
             book.emplace(exchanges, use_udp);
             asked_by_anybody.resize(book->requests().size());
             if (const auto two = book->ambiguous()) {
-                const auto shown = [](const RecordedAnswer& a) { return std::to_string(a.exchange) + " " + shown_bytes(a.request.bytes); };
+                const auto shown = [&](const RecordedAnswer& a) {
+                    const auto redacted = without_credentials(a.request.bytes, false);
+                    return std::to_string(a.exchange) + " " + shown_bytes(redacted ? *redacted : a.request.bytes) + (redacted ? " (credentials redacted)" : "");
+                };
                 const std::string msg = "The same request can fit exchange " + shown(*two->first) + " and exchange " + shown(*two->second) +
                                         ", and their rules do not tell which of them is meant";
                 pl::JsonValue err = pl::JsonValue::object();
@@ -4303,7 +4317,9 @@ int main(int argc, char** argv) {
                 const RecordedAnswer& first = book->requests()[i].answers.front();
                 pl::JsonValue j = pl::JsonValue::object();
                 j["exchange"] = static_cast<int64_t>(first.exchange);
-                j["request_hex"] = bytes_to_hex_cli(first.request.bytes);
+                const auto redacted = without_credentials(first.request.bytes, false);
+                j["request_hex"] = bytes_to_hex_cli(redacted ? *redacted : first.request.bytes);
+                if (redacted) j["redacted"] = true;
                 unused.push_back(std::move(j));
             }
             return unused;
@@ -4351,17 +4367,6 @@ int main(int argc, char** argv) {
             ++clients_complete;
             return 0;
         };
-        /* With --ask: what is shown in place of a request that holds credentials, unless --keep-credentials was given. */
-        const auto without_credentials = [&](std::span<const uint8_t> request, bool from_device) -> std::optional<std::vector<uint8_t>> {
-            if (!asked_device || opt.keep_credentials) return std::nullopt;
-            const std::string text(request.begin(), request.end());
-            std::string shown = pl::DiagnosticsBus::redact_sensitive(text);
-            if (shown == text) {
-                if (!from_device || !asked_device->asked_with_credentials()) return std::nullopt;
-                shown = "[REDACTED]"; // a part of them
-            }
-            return std::vector<uint8_t>(shown.begin(), shown.end());
-        };
         /* The recording has no such request, or only its beginning has come. `why` says so in the second case. */
         const auto emit_unknown_request = [&](const RequestBook::Match& match, const std::vector<uint8_t>& received, const std::string& endpoint,
                                               const std::string& why, bool timed_out, const pl::JsonValue& activations) -> int {
@@ -4378,12 +4383,19 @@ int main(int argc, char** argv) {
                 msg += ": the recording has none";
             } else {
                 const RecordedAnswer& like = book->requests()[match.request].answers.front();
-                msg += ": most like exchange " + std::to_string(like.exchange) + ", " + shown_bytes(like.request.bytes) + ", up to byte offset " +
-                       std::to_string(match.why.mismatch_offset);
+                const auto redacted = without_credentials(like.request.bytes, false);
+                const std::vector<uint8_t>& recorded = redacted ? *redacted : like.request.bytes;
+                msg += ": most like exchange " + std::to_string(like.exchange) + ", " + shown_bytes(recorded) +
+                       (redacted ? " (credentials redacted)" : "") + ", up to byte offset " + std::to_string(match.why.mismatch_offset);
                 err["mismatch_exchange"] = static_cast<int64_t>(like.exchange);
                 err["mismatch_byte_offset"] = static_cast<int64_t>(match.why.mismatch_offset);
-                err["expected_hex"] = bytes_to_hex_cli(like.request.bytes);
-                attach_rule_mismatch(err, msg, match.why, bytes_to_hex_cli);
+                err["expected_hex"] = bytes_to_hex_cli(recorded);
+                if (redacted) { // the values of a rule can be credentials, too
+                    err["redacted"] = true;
+                    err["incomplete"] = match.why.incomplete;
+                } else {
+                    attach_rule_mismatch(err, msg, match.why, bytes_to_hex_cli);
+                }
             }
             if (const std::string reason = std::exchange(ask_error, {}); !reason.empty()) {
                 err["ask_error"] = reason;
