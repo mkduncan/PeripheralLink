@@ -806,11 +806,12 @@ public:
         return true;
     }
 
-    /* While nobody reads, the results of clients are kept up to a limit; after that they are only counted. */
+    /* While nobody reads, the results of clients are kept up to a limit; after that they are only counted. One alone is
+     * always printed, however long it is. */
     void print(std::string line, bool may_drop) {
         {
             std::lock_guard lk(mu_);
-            if (may_drop && waiting_bytes_ + line.size() > kMaxWaitingBytes) {
+            if (may_drop && waiting_bytes_ > 0 && waiting_bytes_ + line.size() > kMaxWaitingBytes) {
                 ++dropped_;
                 return;
             }

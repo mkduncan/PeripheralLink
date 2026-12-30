@@ -10,6 +10,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **`peripherallink.testing.serve(..., any_order=True)` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** the same in a Python test. The device's `unused` lists the requests that never came.
 - **`peripherallink.testing.learn`, `show`, and `forbid` (`bindings/python/peripherallink/testing.py`, `scripts/test_python_package.py`):** the commands of the same names for a Python program: find the rules in several recordings, list the messages with their rules, and take a rule back. They write the same bytes as the commands.
 
+### Fixed
+- **`serve --loop` prints the line of a client however long it is (`src/cli/main.cpp`):** a line of more than 1 MiB, such as one that lists thousands of faults, was only counted in `results_dropped`, even when nothing else waited to be read.
+
 ### Known not to work
 - **`serve --any-order` does not know the state of the device (`src/cli/any_order.cpp`):** a status request gets its recorded answers one after another, whether or not the program has sent the command that changed the status. Only a command that has no reply of its own decides which answer comes first.
 - **`--ask` learns from a device that answers (`src/cli/ask_device.cpp`):** a request without a complete reply is not added, and `--fault` cannot be combined with it.
