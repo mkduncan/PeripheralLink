@@ -36,6 +36,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #endif
 #endif
 
@@ -365,6 +366,8 @@ private:
  * port before. On a busy machine a program can be stopped in between, so the report can come any time later. A program
  * does nothing else in the meantime, so its reports come in order, and all from one visit before those of the next.
  *
+ * What is to be reported is said once and never changed: Linux loses what happens while it takes over the change.
+ *
  * Elsewhere, and if the system refuses to watch the port, there are no visits.
  */
 class PortWatch {
@@ -373,7 +376,7 @@ public:
 #ifdef __linux__
         port_path_ = std::move(port_path);
         reports_ = Socket{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)};
-        if (reports_.is_open() && !report(IN_OPEN | IN_CLOSE | IN_MODIFY)) reports_.close();
+        if (reports_.is_open() && ::inotify_add_watch(reports_, port_path_.c_str(), IN_OPEN | IN_CLOSE | IN_MODIFY | IN_ATTRIB) < 0) reports_.close();
 #endif
     }
 
@@ -418,12 +421,13 @@ public:
     void not_a_visit([[maybe_unused]] socket_t master, auto&& act) {
 #ifdef __linux__
         look(master);
-        if (reports_.is_open()) (void)report(IN_CLOSE_WRITE | IN_MODIFY);
         act();
-        if (reports_.is_open()) (void)report(IN_OPEN | IN_CLOSE | IN_MODIFY);
-        some_not_reported_ = true;
+        // The new times are reported as well, and so mark the end of what act() has caused. Until there, the reports do not
+        // tell who has opened the port.
+        (void)::utimensat(AT_FDCWD, port_path_.c_str(), nullptr, 0);
+        some_not_reported_ = own_until_mark_ = true;
         look(master);
-        some_not_reported_ = false;
+        some_not_reported_ = own_until_mark_ = false;
 #else
         act();
 #endif
@@ -431,8 +435,6 @@ public:
 
 private:
 #ifdef __linux__
-    bool report(uint32_t what) { return ::inotify_add_watch(reports_, port_path_.c_str(), what) >= 0; }
-
     void begin() {
         ended_ = begun_++;
         last_spoke_ = false;
@@ -454,6 +456,8 @@ private:
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buf + at);
                 at += static_cast<ssize_t>(sizeof(*event) + event->len);
                 any = true;
+                if (event->mask & IN_ATTRIB) own_until_mark_ = false;
+                if (own_until_mark_ && (event->mask & (IN_OPEN | IN_CLOSE_NOWRITE))) continue;
                 if (event->mask & IN_OPEN) {
                     if (std::exchange(open_report_may_come_, false)) continue; // that of the one whom look() has found
                     if (open_++ == 0) begin();
@@ -471,6 +475,7 @@ private:
     std::string port_path_;
     int open_{0}; // how often it is open now
     bool some_not_reported_{false};
+    bool own_until_mark_{false};
     bool open_report_may_come_{false};
 #endif
 

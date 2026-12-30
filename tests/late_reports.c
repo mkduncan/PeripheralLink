@@ -3,11 +3,14 @@
  * has written to the port (IN_MODIFY) arrives LATE_US microseconds later, as when a busy machine stops that program inside
  * write(): the device already has the data then. The program does nothing else in the meantime, so a report is late only
  * as long as no other follows.
+ *
+ * With CHANGE_US, reports are lost as in Linux when a program changes what is reported to it.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -30,6 +33,18 @@ static long now_us(void) {
 int inotify_init1(int flags) {
     int (*next)(int) = (int (*)(int))dlsym(RTLD_NEXT, "inotify_init1");
     return reports = next(flags);
+}
+
+/* A program that changes what is reported misses what happens meanwhile. In Linux that takes nanoseconds, here CHANGE_US. */
+int inotify_add_watch(int fd, const char* path, uint32_t mask) {
+    static int (*next)(int, const char*, uint32_t);
+    const char* const change_us = getenv("CHANGE_US");
+    if (next && change_us) {
+        (void)next(fd, path, IN_MOVE_SELF);
+        for (const long end_us = now_us() + atol(change_us); now_us() < end_us;) {}
+    }
+    if (!next) next = (int (*)(int, const char*, uint32_t))dlsym(RTLD_NEXT, "inotify_add_watch");
+    return next(fd, path, mask);
 }
 
 ssize_t read(int fd, void* buf, size_t len) {

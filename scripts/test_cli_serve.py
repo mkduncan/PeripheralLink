@@ -1188,10 +1188,13 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
     before = [b"", b"I", b"ID?\r", b"ID?\r\n", b"WHO?\r\n", b"ID?\r\nID?\r\n", b"ID?\r\nBYE\r\n"]
     rec = tmp / "loop-right-after.jsonl"
     write_verified_pairs_recording(rec, pairs)
+    shim = {**os.environ, "LD_PRELOAD": str(build_late_reports(tmp))}
+    lossy = [{**shim, "LATE_US": "0", "CHANGE_US": str(us)} for us in (30, 100, 300)]
     wrong = []
     for said in before:
-        for wait_s in (0.0, 0.0005, 0.02):  # the device has read it, or has even answered it, before the next one comes
-            with LoopServer(cli_exe, rec, "pty") as server:
+        # The device has read it, or has even answered it, before the next one comes.
+        for wait_s, env in ((0.0, None), (0.0005, None), (0.02, None), *((0.0, env) for env in lossy)):
+            with LoopServer(cli_exe, rec, "pty", env=env) as server:
                 for n in range(20):
                     left = FaultClient(server.ready)
                     if said:
@@ -1206,11 +1209,11 @@ def test_terminal_client_right_after_another(cli_exe: str, tmp: Path) -> None:
                     right, *what = ask_right_after_another(client, pairs, said)
                     client.close()
                     if not right:
-                        wrong.append((said, wait_s, n, *what))
+                        wrong.append((said, wait_s, env and env["CHANGE_US"], n, *what))
                         break
     # The next one is there before the device has read anything, and says its first word before that, or a while later. The
     # system reports each word when it is said, or later, as on a machine that has stopped the program in the middle of it.
-    late = {**os.environ, "LD_PRELOAD": str(build_late_reports(tmp)), "LATE_US": "60000"}
+    late = {**shim, "LATE_US": "60000"}
     longest_s = 0.0
     for env, speaks_after_s in ((None, 0.0), (None, 0.08), (None, 0.3), (late, 0.0), (late, 0.08)):
         with LoopServer(cli_exe, rec, "pty", env=env) as server:
