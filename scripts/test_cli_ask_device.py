@@ -100,6 +100,8 @@ class Device:
         while True:
             try:
                 request, peer = self.sock.recvfrom(65536)
+                if peer is None:  # switched off
+                    return
                 self.say(self.reply_to(request), lambda piece: self.sock.sendto(piece, peer))
             except ConnectionResetError:
                 continue
