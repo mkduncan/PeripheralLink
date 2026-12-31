@@ -22,7 +22,7 @@ jobs:
       - name: The Tests Pass, and Fail with Each Defect
         working-directory: PeripheralLink
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           sudo sysctl -w kernel.randomize_va_space=2 >/dev/null
           cmake --preset linux-x64-modern -B build/w -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON -DPL_BUILD_TESTS=ON >/dev/null || exit 1
           bad=0
@@ -123,7 +123,7 @@ jobs:
           bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh
       - name: The Defects Again
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           (cd PeripheralLink && python3 proof/mutate.py one-lock lost-packets && cmake --build build/coverage --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4) || exit 1
           SDK_ROOT="$PWD/PeripheralLink" VIRT_ROOT="$PWD/PeripheralLink-Virtualization" BUILD_DIR="$PWD/PeripheralLink/build/coverage"           KERNEL_VERSION="${{ steps.kver.outputs.version }}" KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}"           bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh > again.log 2>&1
           rc=$?
