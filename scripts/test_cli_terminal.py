@@ -477,21 +477,28 @@ def test_a_recording_is_served(command: list[str], folder: Path, transport: str,
 def test_what_is_shown(command: list[str], console) -> None:
     time_of_day = rb"\[\d\d:\d\d:\d\d\.\d\d\d\] "
 
-    def shown(options: list[str], *pieces: bytes) -> bytes:
+    def shown(options: list[str], *pieces: tuple[bytes, bytes]) -> bytes:
+        """Each piece comes with the end of what is shown for it. The next one is sent a while after that."""
         with Device() as device:
             session = Session(command, device, *options)
-            for piece in pieces:
+            text = b""
+            for piece, end_of_it in pieces:
                 device.send(piece)
-                time.sleep(0.25)
+                while not text.endswith(end_of_it):
+                    byte = session.process.stdout.read(1)
+                    assert byte, (options, text)
+                    text += byte
+                time.sleep(0.2)
             device.close()
             code, end = session.end()
             assert code == 0 and end["ended_by"] == "device", (code, end)
-            return session.process.stdout.read()
+            return text + session.process.stdout.read()
 
-    assert shown(["--hex"], bytes(range(18)), b"\xff") == b"00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n10 11\nFF\n"
-    text = shown(["--time"], b"one\r\nt", b"wo\r\n")
+    text = shown(["--hex"], (bytes(range(18)), b"10 11"), (b"\xff", b"FF"))
+    assert text == b"00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n10 11\nFF\n", text
+    text = shown(["--time"], (b"one\r\nt", b"] t"), (b"wo\r\n", b"wo\r\n"))
     assert re.fullmatch(time_of_day + rb"one\r\n" + time_of_day + rb"two\r\n", text), text
-    text = shown(["--time", "--hex"], b"AB", b"C")
+    text = shown(["--time", "--hex"], (b"AB", b"41 42"), (b"C", b"] 43"))
     assert re.fullmatch(time_of_day + rb"41 42\n" + time_of_day + rb"43\n", text), text
     with Device() as device:
         session = Session(command, device, "--hex", "--echo", "--line-end", "cr")
