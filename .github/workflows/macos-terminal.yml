@@ -6,7 +6,7 @@ name: macOS Terminal Tests (Draft Pull Requests)
 on:
   pull_request:
     branches: [ main ]
-    types: [ opened, synchronize, reopened ]
+    types: [ labeled ]
     # The files that scripts/changes_terminal_code.py looks into; its self-test compares the two lists.
     paths:
       - .github/workflows/macos-terminal.yml

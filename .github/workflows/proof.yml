@@ -1,0 +1,132 @@
+name: Do the Tests See the Defects of 0.14.0 (Never Merged)
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  python:
+    name: Python Tests, Each Defect of Its Own (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Check Out the Pinned Contract
+        run: |
+          SHA=8bb74238532795fb55e602a442074c77f0585664
+          git clone -q https://github.com/${{ github.repository_owner }}/PeripheralLink-Contract
+          git -C PeripheralLink-Contract checkout -q "$SHA"
+      - name: Install Ninja
+        run: timeout 600 sudo apt-get update && timeout 600 sudo apt-get install -y --no-upgrade ninja-build g++-14
+      - name: The Tests Pass, and Fail with Each Defect
+        working-directory: PeripheralLink
+        run: |
+          set -uo pipefail
+          sudo sysctl -w kernel.randomize_va_space=2 >/dev/null
+          cmake --preset linux-x64-modern -B build/w -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON -DPL_BUILD_TESTS=ON >/dev/null || exit 1
+          bad=0
+          one() {
+            cmake --build build/w --parallel 4 --target peripherallink_c pl-cli test_native_udp > build.log 2>&1 || { tail -30 build.log; exit 1; }
+            rm -rf build/wheel
+            python3 scripts/build_python_wheel.py --library build/w/libperipherallink_c.so --cli build/w/pl-cli --platform linux-x64 --out-dir build/wheel >/dev/null || exit 1
+            python3 scripts/test_python_package.py --wheel build/wheel > python.log 2>&1; python=$?
+            build/w/test_native_udp > udp.log 2>&1; udp=$?
+            echo "RESULT $1: python=$python udp=$udp"
+            grep -E "_OK " python.log | cut -c1-200
+            grep -E "Error|FAIL" python.log udp.log | tail -3 | cut -c1-300
+          }
+          one none
+          [ "$python" = 0 ] && [ "$udp" = 0 ] || { tail -40 python.log udp.log; bad=1; }
+          for defect in one-lock speed one-error signals; do
+            python3 proof/mutate.py "$defect" || exit 1
+            one "$defect"
+            [ "$python" != 0 ] || { echo "NOT SEEN: $defect"; bad=1; }
+            git checkout -q -- src
+          done
+          exit "$bad"
+  linux-v4-usbfs-kvm:
+    name: "Linux V4 SDK usbfs, BT (RFCOMM/L2CAP) & Wi-Fi (nl80211) over KVM 6.12 Guest (KASAN/UBSAN/lockdep)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: 8bb74238532795fb55e602a442074c77f0585664
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "8bb74238532795fb55e602a442074c77f0585664"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          ref: cdb7b203f49b2c3bedcf4863765bec19cf95bfbe
+          path: PeripheralLink-Virtualization
+      - name: Verify Pinned Virtualization SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Virtualization rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Virtualization: $got"
+          test "$got" = "cdb7b203f49b2c3bedcf4863765bec19cf95bfbe"
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Build, Kernel, QEMU, virtme-ng & jsonschema Dependencies
+        run: |
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
+            qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema \
+            bluez bluez-test-tools hostapd wpasupplicant iw iproute2 clang-19 llvm-19 g++-14
+          if ! sudo apt-get install -y --no-upgrade virtme-ng; then
+            sudo pip3 install --break-system-packages virtme-ng
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Build PeripheralLink SDK, CLI & Linux V4 Guest Tests (Coverage-Instrumented)
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset coverage -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
+          cmake --build build/coverage --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4
+      - name: Verify Pinned Linux 6.12.123 LTS Version & SHA-256
+        id: kver
+        run: |
+          set -euo pipefail
+          KVER="6.12.123"
+          KSHA="392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
+          KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh --check-pin
+          echo "version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/pl-debug-kernel-cache
+          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config', 'PeripheralLink/scripts/sdk-kvm-extra.config') }}
+      - name: Boot Linux 6.12.123 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
+        run: |
+          SDK_ROOT="$PWD/PeripheralLink" \
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink/build/coverage" \
+          REQUIRE_PROFRAW=1 \
+          KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}" \
+          bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh
+      - name: The Defects Again
+        run: |
+          set -uo pipefail
+          (cd PeripheralLink && python3 proof/mutate.py one-lock lost-packets && cmake --build build/coverage --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4) || exit 1
+          SDK_ROOT="$PWD/PeripheralLink" VIRT_ROOT="$PWD/PeripheralLink-Virtualization" BUILD_DIR="$PWD/PeripheralLink/build/coverage"           KERNEL_VERSION="${{ steps.kver.outputs.version }}" KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}"           bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh > again.log 2>&1
+          rc=$?
+          grep -E "WHILE_READING_MS|FULL_PACKET_REPLY_MS|FAIL" again.log | head -20
+          echo "RESULT one-lock lost-packets: exit $rc"
+          [ "$rc" != 0 ] && grep -q "slowest_write_ms < 50" again.log && grep -q "full_ms < 1000" again.log
