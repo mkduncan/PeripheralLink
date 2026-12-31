@@ -81,7 +81,7 @@ def cobs(content: bytes) -> bytes:
 # The option, its value, what a device sends for a content, and whether the content is shown or all that was sent.
 KINDS = [
     ("--reply-length", "48", lambda c: c[:48].ljust(48, b"\x55"), False),
-    ("--reply-until", "0D0A", lambda c: c.replace(b"\r\n", b"\r") + b"\r\n", False),
+    ("--reply-until", "0D0A", lambda c: c.replace(b"\n", b"\r") + b"\r\n", False),
     ("--reply-frame", "slip", slip, True),
     ("--reply-frame", "cobs", cobs, True),
     ("--reply-length-at", "1:2:be", lambda c: b"\x02" + len(c).to_bytes(2, "big") + c, False),
