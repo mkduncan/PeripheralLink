@@ -392,10 +392,14 @@ def check_serial_ports(pl) -> None:
             device.dtr = device.rts = on
             assert device.dtr is on and device.rts is on
         assert isinstance(device.cts, bool) and isinstance(device.dsr, bool)
-        device.set_speed(9600, data_bits=7, parity="E", stop_bits=2)
+        for stop_bits, taken in ((1, 1), (1.0, 1), (1.5, 15), (2, 2), (2.0, 2)):
+            device.set_speed(9600, data_bits=7, parity="E", stop_bits=stop_bits)
+            settings = device._ask(device._writing, "set_line_settings")
+            assert (settings["stop_bits"], settings["data_bits"], settings["parity"]) == (taken, 7, "E"), (stop_bits, settings)
         device.send_break(0.01)
         device.flush()
-        for wrong in (lambda: device.set_speed(0), lambda: device.set_speed(9600, parity="X"), lambda: device.set_speed(9600, data_bits=9)):
+        for wrong in (lambda: device.set_speed(0), lambda: device.set_speed(9600, parity="X"), lambda: device.set_speed(9600, data_bits=9),
+                      lambda: device.set_speed(9600, stop_bits=3.0), lambda: device.set_speed(9600, stop_bits=257)):
             expect_error(pl, code.INVALID_ARG, wrong)
         for seconds in (0, 6):
             expect(ValueError, lambda: device.send_break(seconds))

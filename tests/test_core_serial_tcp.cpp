@@ -2031,6 +2031,24 @@ void test_connection_policy_session_and_profile_error_paths() {
     CHECK(!pl::SerialSettings::from_json(*pl::parse_json(R"({"data_bits":9})")).has_value());
     auto ss15 = pl::SerialSettings::from_json(*pl::parse_json(R"({"stop_bits":1.5,"rs485":true})"));
     CHECK(ss15.has_value() && ss15->stop_bits == 15 && ss15->format().find("1.5") != std::string::npos);
+    for (const auto& [json, stop_bits] : std::vector<std::pair<std::string, int>>{
+             {"1", 1}, {"1.0", 1}, {"1.5", 15}, {"15", 15}, {"2", 2}, {"2.0", 2}, {"0", 0}, {"3", 0}, {"3.0", 0}, {"257", 0}}) {
+        const auto s = pl::SerialSettings::from_json(*pl::parse_json("{\"stop_bits\":" + json + "}"));
+        CHECK(stop_bits == 0 ? !s.has_value() : s.has_value() && s->stop_bits == stop_bits);
+    }
+    {
+        pl::DiagnosticsBus diag;
+        pl::ProviderRegistry reg(diag);
+        CHECK(reg.register_provider(pl::make_serial_provider_descriptor(pl::SimulationHub::create_default(4242))).has_value());
+        for (const char* good : {"echo", "echo@9600", "echo@9600,7E2", "echo@9600,8n1.5,rtscts", "echo@9600,,none"}) {
+            CHECK(reg.create_from_uri(std::string("sim-serial:") + good).has_value());
+        }
+        for (const char* bad : {"echo@fast", "echo@9600x", "echo@9600,8N3", "echo@9600,8N", "echo@9600,8N11", "echo@9600,9N1", "echo@9600,8X1", "echo@9600,8N1,some"}) {
+            CHECK(!reg.create_from_uri(std::string("sim-serial:") + bad).has_value());
+        }
+        CHECK(!reg.create_device("serial", *pl::parse_json(R"({"port":"echo","virtual":true,"stop_bits":3})")).has_value());
+        CHECK(!reg.create_device("serial", *pl::parse_json(R"({"port":"echo","virtual":true,"flow_control":"some"})")).has_value());
+    }
 
     CHECK(!pl::DeviceProfile::from_json(pl::JsonValue(1)).has_value());
     CHECK(!pl::DeviceProfile::from_json(*pl::parse_json(R"({"profile_id":"x"})")).has_value());

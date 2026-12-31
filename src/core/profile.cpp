@@ -122,9 +122,12 @@ Result<SerialSettings> SerialSettings::from_json(const JsonValue& j) {
         if (d < 5 || d > 8) return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid data_bits", "profile", "parse_serial"));
         s.data_bits = static_cast<uint8_t>(d);
     }
-    if (auto* v = j.find("stop_bits")) {
-        if (v->is_int()) s.stop_bits = static_cast<uint8_t>(v->as_int());
-        else if (v->is_double() && v->as_double() > 1.2 && v->as_double() < 1.8) s.stop_bits = 15;
+    if (auto* v = j.find("stop_bits"); v && v->is_number()) {
+        const double n = v->as_double();
+        if (n == 1.0) s.stop_bits = 1;
+        else if (n == 2.0) s.stop_bits = 2;
+        else if (n == 15.0 || (n > 1.2 && n < 1.8)) s.stop_bits = 15;
+        else return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid stop_bits", "profile", "parse_serial"));
     }
     if (auto* v = j.find("parity"); v && v->is_string() && !v->as_string().empty()) {
         s.parity = static_cast<char>(std::toupper(static_cast<unsigned char>(v->as_string()[0])));

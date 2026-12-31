@@ -185,14 +185,17 @@ int32_t serial_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout
         int idx = 0;
         while (std::getline(iss, tok, ',')) {
             if (idx == 0 && !tok.empty()) {
-                long baud = std::strtol(tok.c_str(), nullptr, 10);
-                if (baud < 50 || baud > 12000000) return PL_ERR_INVALID_ARG;
+                char* end = nullptr;
+                long baud = std::strtol(tok.c_str(), &end, 10);
+                if (*end != '\0' || baud < 50 || baud > 12000000) return PL_ERR_INVALID_ARG;
                 cfg["baud_rate"] = static_cast<int64_t>(baud);
-            } else if (idx == 1 && tok.size() >= 3) {
+            } else if (idx == 1 && !tok.empty()) {
+                if (tok.size() < 3) return PL_ERR_INVALID_ARG;
                 int db = tok[0] - '0';
                 char par = static_cast<char>(std::toupper(static_cast<unsigned char>(tok[1])));
-                int sb = (tok.substr(2) == "1.5") ? 15 : (tok[2] - '0');
-                if (db < 5 || db > 8) return PL_ERR_INVALID_ARG;
+                const std::string stop = tok.substr(2);
+                int sb = stop == "1" ? 1 : stop == "2" ? 2 : stop == "1.5" ? 15 : 0;
+                if (db < 5 || db > 8 || sb == 0) return PL_ERR_INVALID_ARG;
                 if (par != 'N' && par != 'E' && par != 'O' && par != 'M' && par != 'S') return PL_ERR_INVALID_ARG;
                 cfg["data_bits"] = static_cast<int64_t>(db);
                 cfg["parity"] = std::string(1, par);
@@ -231,15 +234,22 @@ int32_t serial_validate_config(void*, const char* json_cfg, char* err_buf, size_
     return PL_OK;
 }
 
+bool are_line_settings(const SerialSettings& s) {
+    return s.baud_rate >= 50 && std::string_view("NEOMS").find(s.parity) != std::string_view::npos &&
+           (s.flow_control == "none" || s.flow_control == "rtscts" || s.flow_control == "dtrdsr" || s.flow_control == "xonxoff");
+}
+
 int32_t serial_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handle) {
     if (!ctx || !json_cfg || !out_handle) return PL_ERR_INVALID_ARG;
     auto j = parse_json(json_cfg);
     if (!j || !j->is_object()) return PL_ERR_SCHEMA_INVALID;
+    auto settings = SerialSettings::from_json(*j);
+    if (!settings || !are_line_settings(*settings)) return PL_ERR_INVALID_ARG;
 
     auto* inst = new SerialInstance();
     inst->pctx = static_cast<SerialProviderCtx*>(ctx);
     inst->port = j->find("port")->as_string();
-    if (auto s = SerialSettings::from_json(*j); s) inst->settings = *s;
+    inst->settings = *settings;
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     if (auto* v = j->find("sim_mode"); v && v->is_string()) {
         inst->sim_mode = v->as_string();
@@ -253,12 +263,6 @@ int32_t serial_create(void* ctx, const char* json_cfg, PlTransportHandle* out_ha
 
 void serial_destroy(void*, PlTransportHandle h) {
     delete static_cast<SerialInstance*>(h);
-}
-
-bool are_line_settings(const SerialSettings& s) {
-    return s.baud_rate >= 50 && (s.stop_bits == 1 || s.stop_bits == 2 || s.stop_bits == 15) &&
-           std::string_view("NEOMS").find(s.parity) != std::string_view::npos &&
-           (s.flow_control == "none" || s.flow_control == "rtscts" || s.flow_control == "dtrdsr" || s.flow_control == "xonxoff");
 }
 
 /* Whether a call that waits has to give up before its time is over. */
