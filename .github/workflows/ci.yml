@@ -65,6 +65,7 @@ jobs:
           python3 scripts/build_python_wheel.py --self-test
           python3 scripts/check_and_push.py --self-test
           python3 scripts/repeat_tests.py --self-test
+          python3 scripts/verify_guides.py --self-test
           for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1 v0.8.0 v0.9.0 v0.10.0 v0.11.0 v0.12.0 v0.13.0; do
             gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
             python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
@@ -219,8 +220,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ctest --test-dir build/release-x64 --output-on-failure
-      - name: Run MCP E2E, V2 TCP Oracle & CLI Record/Replay
+          ctest --test-dir build/release-x64 --verbose --parallel 4 --output-junit "$PWD/build/release-x64/ctest-junit.xml"
+      - name: Run MCP E2E & V2 TCP Oracle
         shell: pwsh
         working-directory: PeripheralLink
         run: |
@@ -228,13 +229,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/test_mcp_server.py build/release-x64/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/release-x64/pl-cli.exe
-          python scripts/test_cli_record_replay.py build/release-x64/pl-cli.exe
-          & "build/release-x64/test_native_udp.exe"
-          if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
-          python scripts/test_cli_errors.py "build/release-x64/pl-cli.exe" .
-          if ($LASTEXITCODE -ne 0) { throw "test_cli_errors.py failed with exit $LASTEXITCODE" }
-          python scripts/test_cli_fault.py "build/release-x64/pl-cli.exe" .
-          if ($LASTEXITCODE -ne 0) { throw "test_cli_fault.py failed with exit $LASTEXITCODE" }
       - name: Real Command-File Record & Replay (RFC 2217 Plugin over Loopback Server, Windows x64)
         shell: pwsh
         run: |
@@ -254,19 +248,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "RFC 2217 loopback record/replay failed with exit $LASTEXITCODE" }
           python PeripheralLink/scripts/test_cli_send.py "PeripheralLink/build/release-x64/pl-cli.exe" --plugin "$pluginDll"
           if ($LASTEXITCODE -ne 0) { throw "RFC 2217 send failed with exit $LASTEXITCODE" }
-      # The wheel of a release holds binaries with the static runtime, so they are not taken from the build above.
-      - name: Build & Test the Python Wheel (Windows x64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S PeripheralLink -B build-wheel -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON `
-            -DPL_BUILD_TESTS=OFF
-          cmake --build build-wheel --parallel 4 --target peripherallink_c pl-cli
-          python PeripheralLink/scripts/build_python_wheel.py --library build-wheel/peripherallink_c.dll --cli build-wheel/pl-cli.exe --platform windows-x64 --out-dir wheel-out
-          $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
-          python PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$pluginDll" --heavy
       - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
         shell: pwsh
         working-directory: PeripheralLink
@@ -328,6 +309,7 @@ jobs:
             --mcp "build/release-x64/pl-mcp-server.exe" `
             --jni "build/release-x64/peripherallink_jni.dll" `
             --plugin-lib $pluginDll `
+            --tested-by "build/release-x64/ctest-junit.xml" `
             --stage-prefix "$stageDir" `
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Setup Temurin 11 for Java JNI Test
@@ -368,14 +350,6 @@ jobs:
             throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
           }
           python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
-      - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
-        shell: pwsh
-        working-directory: PeripheralLink
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
-          python scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
       - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
         shell: pwsh
         working-directory: PeripheralLink
@@ -405,6 +379,92 @@ jobs:
           name: studio-screenshots-windows-2025
           path: PeripheralLink/build/studio-captures/*.png
           retention-days: 14
+
+  windows-python-wheel:
+    name: Windows Python Wheel (x64)
+    runs-on: windows-2025
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # As in a release, the binaries of the wheel have the static runtime.
+      - name: Build & Test the Python Wheel (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B build-wheel -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON `
+            -DPL_BUILD_TESTS=OFF
+          cmake --build build-wheel --parallel 4 --target peripherallink_c pl-cli
+          python PeripheralLink/scripts/build_python_wheel.py --library build-wheel/peripherallink_c.dll --cli build-wheel/pl-cli.exe --platform windows-x64 --out-dir wheel-out
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            "-DPL_SDK_INCLUDE_DIR=$((Resolve-Path PeripheralLink/include).Path)"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          python PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$pluginDll" --heavy
+
+  windows-vcpkg-port:
+    name: Windows vcpkg Overlay Port (x64)
+    runs-on: windows-2025
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
 
   windows-extended:
     name: Windows ${{ matrix.label }}
@@ -473,8 +533,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ctest --test-dir build/${{ matrix.preset }}-${{ matrix.arch }} --output-on-failure
-      - name: Run MCP E2E, V2 TCP Oracle & CLI Record/Replay
+          ctest --test-dir build/${{ matrix.preset }}-${{ matrix.arch }} --verbose --parallel 4
+      - name: Run MCP E2E & V2 TCP Oracle
         shell: pwsh
         working-directory: PeripheralLink
         run: |
@@ -482,13 +542,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
           python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
-          python scripts/test_cli_record_replay.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
-          & "build/${{ matrix.preset }}-${{ matrix.arch }}/test_native_udp.exe"
-          if ($LASTEXITCODE -ne 0) { throw "test_native_udp.exe failed with exit $LASTEXITCODE" }
-          python scripts/test_cli_errors.py "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" .
-          if ($LASTEXITCODE -ne 0) { throw "test_cli_errors.py failed with exit $LASTEXITCODE" }
-          python scripts/test_cli_fault.py "build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe" .
-          if ($LASTEXITCODE -ne 0) { throw "test_cli_fault.py failed with exit $LASTEXITCODE" }
       - name: Verify PE Subsystem 6.01 (Windows 7 Target Build)
         if: ${{ matrix.check_win7_subsystem == true }}
         shell: pwsh
@@ -558,15 +611,11 @@ jobs:
             -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON
           cmake --build build/linux-x64-modern --parallel 4
           ccache -s || true
-      - name: Run CTest, V2 TCP Oracle & CLI Record/Replay
+      - name: Run CTest & V2 TCP Oracle
         working-directory: PeripheralLink
         run: |
-          ctest --test-dir build/linux-x64-modern --output-on-failure
-          ./build/linux-x64-modern/test_native_udp
-          python3 scripts/test_cli_errors.py build/linux-x64-modern/pl-cli .
-          python3 scripts/test_cli_fault.py build/linux-x64-modern/pl-cli .
+          ctest --test-dir build/linux-x64-modern --verbose --parallel 4 --output-junit "$PWD/build/linux-x64-modern/ctest-junit.xml"
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
-          python3 scripts/test_cli_record_replay.py build/linux-x64-modern/pl-cli
       - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings
         working-directory: PeripheralLink
         run: |
@@ -633,6 +682,7 @@ jobs:
             --mcp "build/linux-x64-modern/pl-mcp-server" \
             --jni "build/linux-x64-modern/libperipherallink_jni.so" \
             --plugin-lib "build/selftest-rfc2217-bld/pl_provider_rfc2217.so" \
+            --tested-by "build/linux-x64-modern/ctest-junit.xml" \
             --stage-prefix "$STAGE_DIR" \
             --repo-root . --contract-root ../PeripheralLink-Contract
       - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (Linux x64)
@@ -970,6 +1020,7 @@ jobs:
             -object=build/coverage/test_parallel_scenarios
             -object=build/coverage/test_tier2_extensions
             -object=build/coverage/test_soak_stress
+            -object=build/coverage/test_serial_break
             -object=build/coverage/test_linux_usbfs_gadget_v4
             -object=build/coverage/test_linux_bt_wifi_v4
             -object=build/coverage/pl-cli

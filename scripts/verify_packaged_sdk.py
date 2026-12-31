@@ -37,6 +37,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -965,6 +966,63 @@ def _extract_archive(archive_path: Path, dest_dir: Path) -> list[str]:
     return errs
 
 
+# The ctest suites whose checks verify_archive and verify_tools_archive repeat on the packaged pl-cli.
+SHARED_SUITES = (
+    "cli_serve_recording", "cli_record_proxy", "cli_send", "cli_recording_rules",
+    "cli_growing_fields", "cli_any_order", "cli_ask_device",
+)
+_cli_tested_by_ctest = ""  # SHA-256 of the pl-cli that passed them in this CI job; empty without --tested-by
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _read_ctest_result(junit: Path, cli_path: Path) -> list[str]:
+    """Remember pl-cli as tested if ctest ran all shared suites on it, after it was built, and all passed."""
+    global _cli_tested_by_ctest
+    if junit.stat().st_mtime < cli_path.stat().st_mtime:
+        return [f"{junit} is older than {cli_path}"]
+    cases = {c.get("name"): c for c in ET.parse(junit).getroot().iter("testcase")}
+    errs = [f"{junit}: no such suite: {name}" for name in SHARED_SUITES if name not in cases]
+    errs += [
+        f"{junit}: {name} did not pass"
+        for name in SHARED_SUITES
+        if name in cases and (cases[name].get("status") != "run" or cases[name].find("failure") is not None)
+    ]
+    if not errs:
+        _cli_tested_by_ctest = _sha256(cli_path)
+    return errs
+
+
+def _self_test_tested_by(tmp: Path) -> bool:
+    global _cli_tested_by_ctest
+    before = _cli_tested_by_ctest
+    cli, other, junit = tmp / "cli", tmp / "other-cli", tmp / "junit.xml"
+    cli.write_bytes(b"one")
+    other.write_bytes(b"two")
+    passed = "".join(f'<testcase name="{name}" status="run"/>' for name in SHARED_SUITES)
+    failed = passed.replace('name="cli_send" status="run"/>', 'name="cli_send" status="fail"><failure message=""/></testcase>')
+    try:
+        results = []
+        for cases in (passed, failed, passed.replace("cli_ask_device", "cli_ask"), passed):
+            _cli_tested_by_ctest = ""
+            junit.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+            if len(results) == 3:
+                os.utime(junit, (1, 1))  # a result from before the program was built
+            results.append(not _read_ctest_result(junit, cli) and _suites_passed_in_ctest(cli, "self-test") and not _suites_passed_in_ctest(other, "self-test"))
+        return results == [True, False, False, False]
+    finally:
+        _cli_tested_by_ctest = before
+
+
+def _suites_passed_in_ctest(cli_path: Path, archive: str) -> bool:
+    if not _cli_tested_by_ctest or _sha256(cli_path) != _cli_tested_by_ctest:
+        return False
+    print(f"PACKAGED_SUITES_PASSED_IN_CTEST archive={archive} suites={','.join(SHARED_SUITES)} cli_sha256={_cli_tested_by_ctest}", flush=True)
+    return True
+
+
 def _run_cli_json(cli_path: Path, cwd: Path, args: list[str], timeout_s: int = 20) -> tuple[int, dict | None, str]:
     proc = subprocess.run(
         [str(cli_path)] + args,
@@ -1735,24 +1793,25 @@ def verify_archive(
         if errs:
             return False, errs
 
-        errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
-        if errs:
-            return False, errs
+        if not _suites_passed_in_ctest(cli_path, "sdk"):
+            errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
+            if errs:
+                return False, errs
 
-        errs.extend(_verify_packaged_send(cli_path, platform))
-        if errs:
-            return False, errs
+            errs.extend(_verify_packaged_send(cli_path, platform))
+            if errs:
+                return False, errs
 
-        rules_errs, rules_transports = _verify_packaged_recording_rules(cli_path)
-        errs.extend(rules_errs)
-        if not errs and emit_markers:
-            print(
-                f"PACKAGED_RECORDING_RULES_OK platform={platform} "
-                f"transports={','.join(rules_transports)} diff_200=1_changed_silent_rules",
-                flush=True,
-            )
-        if errs:
-            return False, errs
+            rules_errs, rules_transports = _verify_packaged_recording_rules(cli_path)
+            errs.extend(rules_errs)
+            if not errs and emit_markers:
+                print(
+                    f"PACKAGED_RECORDING_RULES_OK platform={platform} "
+                    f"transports={','.join(rules_transports)} diff_200=1_changed_silent_rules",
+                    flush=True,
+                )
+            if errs:
+                return False, errs
 
         # 15. Packaged plugin author's kit (new_provider.py -> build against unpacked SDK -> load -> verify -> planted violation fails)
         kit_errs, kit_passed = _verify_packaged_plugin_kit(cli_path, extract_dir, platform)
@@ -1999,13 +2058,13 @@ def verify_tools_archive(
                 return False, [f"tools archive record/replay failed: {d1} | {d2}"]
 
         errs.extend(_verify_packaged_serve_recording(cli_path, extract_dir, platform))
-        if not errs:
+        if not errs and not _suites_passed_in_ctest(cli_path, "tools"):
             errs.extend(_verify_packaged_serve_loop_and_proxy(cli_path, platform))
-        if not errs:
-            errs.extend(_verify_packaged_send(cli_path, platform))
-        if not errs:
-            r_errs, _ = _verify_packaged_recording_rules(cli_path)
-            errs.extend(r_errs)
+            if not errs:
+                errs.extend(_verify_packaged_send(cli_path, platform))
+            if not errs:
+                r_errs, _ = _verify_packaged_recording_rules(cli_path)
+                errs.extend(r_errs)
         if errs:
             return False, errs
 
@@ -2703,6 +2762,10 @@ def run_self_test(
 
         req_plugin = plugin_arc is not None
 
+        if not _self_test_tested_by(tmp):
+            print("SELF-TEST FAIL: a ctest result that proves nothing was accepted", file=sys.stderr)
+            return 1
+
         # 1. Clean archive must PASS
         clean_stage = tmp / "clean"
         _populate_stage(clean_stage, cli_path, mcp_path, jni_path, repo_root, contract_root, platform, stage_prefix)
@@ -2903,6 +2966,7 @@ def main() -> int:
     parser.add_argument("--mcp", help="Path to built pl-mcp-server binary (required with --self-test)")
     parser.add_argument("--jni", help="Path to built peripherallink_jni shared library (required with --self-test)")
     parser.add_argument("--plugin-lib", help="Optional path to built pl_provider_rfc2217 shared library for --self-test")
+    parser.add_argument("--tested-by", help="JUnit file of the ctest run on --cli: --self-test leaves out the suites that passed there")
     parser.add_argument("--stage-prefix", help="Path to cmake --install prefix (required with --self-test)")
     parser.add_argument("--repo-root", help="Path to PeripheralLink repo root (required with --self-test)")
     parser.add_argument("--contract-root", help="Path to PeripheralLink-Contract repo root (required with --self-test)")
@@ -2911,6 +2975,12 @@ def main() -> int:
     if args.self_test:
         if not args.cli or not args.mcp or not args.jni or not args.repo_root or not args.contract_root or not args.stage_prefix:
             parser.error("--self-test requires --cli, --mcp, --jni, --stage-prefix, --repo-root, and --contract-root")
+        if args.tested_by:
+            errs = _read_ctest_result(Path(args.tested_by), Path(args.cli))
+            if errs:
+                for e in errs:
+                    print(f"ERROR: {e}", file=sys.stderr)
+                return 1
         return run_self_test(
             Path(args.cli),
             Path(args.mcp),

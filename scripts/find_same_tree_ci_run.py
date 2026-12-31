@@ -37,6 +37,8 @@ def extract_recorded_trees(jobs: list[dict]) -> set[str]:
 REQUIRED_FULL_JOB_PREFIXES = (
     "Hygiene",
     "Windows Modern x64",
+    "Windows Python Wheel",
+    "Windows vcpkg Overlay Port",
     "Windows Modern x86",
     "Windows Targeted for Win7 x64",
     "Windows Targeted for Win7 x86",
@@ -245,6 +247,8 @@ def run_self_test() -> int:
     full_jobs = [
         {"name": "Hygiene, Allowlist Scan & Resolve Sibling Pins", "conclusion": "success"},
         {"name": "Windows Modern x64 (MSVC)", "conclusion": "success"},
+        {"name": "Windows Python Wheel (x64)", "conclusion": "success"},
+        {"name": "Windows vcpkg Overlay Port (x64)", "conclusion": "success"},
         {"name": "Windows Modern x86 (MSVC 32-bit)", "conclusion": "success"},
         {"name": "Windows Targeted for Win7 x64 (/MT, PE 6.01; Never Run on Win7)", "conclusion": "success"},
         {"name": "Windows Targeted for Win7 x86 (/MT, SSE2, PE 6.01; Never Run on Win7)", "conclusion": "success"},
