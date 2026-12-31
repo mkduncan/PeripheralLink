@@ -611,6 +611,18 @@ CliOptions parse_args(int argc, char** argv) {
             break;
         } else { opt.positional.emplace_back(a); }
     }
+    /* Without this, such an option would do nothing with another command, and nobody would be told. */
+    static constexpr std::pair<std::string_view, std::string_view> kOnlyWith[] = {
+        {"--hex", "send receive terminal"}, {"--reply-length", "send receive"}, {"--reply-until", "send receive"},
+        {"--reply-frame", "send receive"}, {"--reply-length-at", "send receive"}, {"--recorded-times", "serve"},
+        {"--speed", "serve"}, {"--record", "terminal"}, {"--line-end", "terminal"}, {"--echo", "terminal"}, {"--time", "terminal"}};
+    for (int i = 1; i < argc && !opt.parse_error && !opt.positional.empty() && argv[i] != std::string_view("--"); ++i) {
+        for (const auto& [option, commands] : kOnlyWith) {
+            if (argv[i] != option || (" " + std::string(commands) + " ").find(" " + opt.positional.front() + " ") != std::string::npos) continue;
+            opt.parse_error = true;
+            opt.parse_error_msg = std::string(option) + " is not an option of pl-cli " + opt.positional.front() + ", but of: " + std::string(commands);
+        }
+    }
     return opt;
 }
 
