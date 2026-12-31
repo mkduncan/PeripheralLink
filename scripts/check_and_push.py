@@ -56,6 +56,7 @@ SELF_TEST_SCRIPTS = (
     ("scripts/changes_terminal_code.py", "--self-test"),
     ("scripts/clock_limits.py", "--self-test"),
     ("scripts/repeat_tests.py", "--self-test"),
+    ("scripts/verify_guides.py", "--self-test"),
 )
 
 
