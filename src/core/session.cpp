@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -42,6 +43,7 @@ void DeviceSession::rebind_device(IDevice& new_device) {
     shared_device_.reset();
     owned_reconnected_.reset();
     device_ = &new_device;
+    after_reply_.clear();
 }
 
 bool DeviceSession::acquire_comm_lock(Deadline deadline, std::stop_token stop,
@@ -141,7 +143,8 @@ std::string DeviceSession::normalize_and_filter_lines(const std::string& raw,
 Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_cmd,
                                                           Deadline deadline,
                                                           std::stop_token stop,
-                                                          std::vector<std::string>& out_cb_lines) {
+                                                          std::vector<std::string>& out_cb_lines,
+                                                          bool raw_reply) {
     auto* stream = device_->as_stream();
     if (!stream) {
         return std::unexpected(Error::make(ErrorCode::Unsupported, "Device does not expose stream capability", "session", "collect_reply"));
@@ -164,8 +167,26 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
     bool hit_cap = false;
     bool no_reply = false;
     std::array<std::byte, 4096> buf{};
+    const bool framed = static_cast<bool>(cfg_.reply_framing);
+    ReplyFramer framer(cfg_.reply_framing);
+    framer.add(std::as_bytes(std::span(after_reply_)));
+    const auto elapsed_ms = [&] {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    };
 
     while (true) {
+        if (framed) {
+            auto reply = framer.next();
+            after_reply_ = framer.waiting();
+            if (!reply) return std::unexpected(reply.error());
+            if (*reply) {
+                CommandResult res;
+                res.reply = std::move(**reply);
+                res.termination = ReplyTermination::Complete;
+                res.elapsed_ms = elapsed_ms();
+                return res;
+            }
+        }
         if (stop.stop_requested()) {
             return std::unexpected(Error::make(ErrorCode::Cancelled, "Command cancelled while collecting reply", "session", "collect_reply"));
         }
@@ -200,6 +221,10 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         auto r = stream->read(buf, Deadline::from_ms(slice_ms), stop);
         if (r && *r > 0) {
             got_any = true;
+            if (framed) {
+                framer.add(std::span(buf).first(*r));
+                continue;
+            }
             raw.append(reinterpret_cast<const char*>(buf.data()), *r);
             if (raw.size() >= 1024u * 1024u) {
                 hit_cap = true;
@@ -209,6 +234,7 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         }
         if (!r) {
             if (r.error().code == ErrorCode::Timeout) {
+                if (framed && got_any) continue;
                 if (got_any) {
                     /* Idle gap reached: reply complete, unless the hard cap has cut the pause short. */
                     hit_cap = slice_ms < idle_gap;
@@ -223,10 +249,11 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
             if (r.error().code == ErrorCode::Cancelled) {
                 return std::unexpected(r.error());
             }
-            if (got_any) break;
+            if (got_any && !framed) break;
             return std::unexpected(r.error());
         } else {
             /* 0 bytes read */
+            if (framed && got_any) continue;
             if (got_any) break;
             if (std::chrono::steady_clock::now() >= first_byte_end) {
                 no_reply = true;
@@ -235,13 +262,29 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
         }
     }
 
+    if (framed && got_any) {
+        const std::string& waiting = framer.waiting();
+        std::string shown;
+        char hex[3];
+        for (const char c : waiting.substr(0, 64)) {
+            std::snprintf(hex, sizeof(hex), "%02X", static_cast<unsigned>(static_cast<unsigned char>(c)));
+            shown += hex;
+        }
+        return std::unexpected(Error::make(ErrorCode::Timeout,
+            "The reply is not complete after " + std::to_string(elapsed_ms()) + " ms. " + std::to_string(waiting.size()) + " bytes of it have come: " + shown +
+                (waiting.size() > 64 ? "..." : ""), "session", "collect_reply"));
+    }
+
     CommandResult res;
     res.hit_hard_cap = hit_cap;
     res.termination = !got_any ? ReplyTermination::NoReply
                     : (hit_cap ? ReplyTermination::HardCap : ReplyTermination::IdleGap);
     (void)no_reply;
-    res.elapsed_ms = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    res.elapsed_ms = elapsed_ms();
+    if (raw_reply) {
+        res.reply = std::move(raw);
+        return res;
+    }
     res.reply = normalize_and_filter_lines(raw, sent_cmd, res.echo_stripped, res.unsolicited_captured, true);
     out_cb_lines = res.unsolicited_captured;
     return res;
@@ -254,6 +297,20 @@ Result<CommandResult> DeviceSession::send_command(std::string_view command,
     if (auto v = validate_interpolated_field(command); !v) {
         return std::unexpected(v.error());
     }
+    std::string framed(command);
+    framed += line_ending_bytes(cfg_.line_ending);
+    return transact(framed, command, false, idempotent, deadline, stop);
+}
+
+Result<CommandResult> DeviceSession::exchange(std::span<const std::byte> request, bool idempotent, Deadline deadline, std::stop_token stop) {
+    if (request.size() > kMaxBinaryCommandBytes) {
+        return std::unexpected(Error::make(ErrorCode::InvalidArg, "The request exceeds the 64 MiB safety limit", "session", "exchange"));
+    }
+    return transact({reinterpret_cast<const char*>(request.data()), request.size()}, {}, true, idempotent, deadline, stop);
+}
+
+Result<CommandResult> DeviceSession::transact(std::string_view framed, std::string_view command, bool raw, bool idempotent,
+                                              Deadline deadline, std::stop_token stop) {
     std::vector<std::string> cb_lines;
     Result<CommandResult> final_res = std::unexpected(Error::make(ErrorCode::Internal, "Unset", "session", "send_command"));
     {
@@ -264,9 +321,6 @@ Result<CommandResult> DeviceSession::send_command(std::string_view command,
                 "Failed to acquire session lock before deadline/cancellation", "session", "send_command"));
         }
         uint64_t req_id = next_req_id_.fetch_add(1);
-
-        std::string framed(command);
-        framed += line_ending_bytes(cfg_.line_ending);
 
         if (auto* sink = device_->as_sink(); sink && !device_->as_stream()) {
             /* Write-only sink: loop on partial writes cleanly */
@@ -331,7 +385,7 @@ Result<CommandResult> DeviceSession::send_command(std::string_view command,
             offset += *w;
         }
 
-        final_res = collect_reply_locked(command, deadline, stop, cb_lines);
+        final_res = collect_reply_locked(command, deadline, stop, cb_lines, raw);
         if (!final_res && !idempotent &&
             (final_res.error().code == ErrorCode::Timeout ||
              final_res.error().code == ErrorCode::Disconnected ||
@@ -469,6 +523,7 @@ Result<BulkDownloadResult> DeviceSession::bulk_download(std::string_view begin_c
                 shared_device_.reset();
                 owned_reconnected_ = std::move(*reconnected);
                 device_ = owned_reconnected_.get();
+                after_reply_.clear();
                 if (diag_ && res.current_serial != res.previous_serial) {
                     diag_->emit(DiagLevel::Info, "session", "bulk_download",
                                 "Device re-enumerated on topology " + topo + " with new serial " + res.current_serial +

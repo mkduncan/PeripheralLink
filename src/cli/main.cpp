@@ -58,6 +58,7 @@
 #include "pl/recorder.hpp"
 #include "pl/reference_printer.hpp"
 #include "pl/registry.hpp"
+#include "pl/reply_framing.hpp"
 #include "pl/scenario_runner.hpp"
 #include "pl/session.hpp"
 #include "pl/simulator.hpp"
@@ -145,6 +146,7 @@ struct CliOptions {
     bool echo{false};
     std::string line_end{"crlf"};
     std::string record_path;
+    pl::ReplyFraming reply_framing;
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -419,6 +421,14 @@ CliOptions parse_args(int argc, char** argv) {
             opt.keep_credentials = true;
         } else if (a == "--hex") {
             opt.hex = true;
+        } else if (a == "--reply-length" || a == "--reply-until" || a == "--reply-frame" || a == "--reply-length-at") {
+            opt.parse_error = true;
+            if (i + 1 >= argc) { opt.parse_error_msg = "Missing argument for " + std::string(a); break; }
+            auto framing = pl::ReplyFraming::parse(a, argv[++i]);
+            if (!framing) { opt.parse_error_msg = framing.error().message; break; }
+            if (opt.reply_framing) { opt.parse_error_msg = "A reply has only one end: give only one of --reply-length, --reply-until, --reply-frame and --reply-length-at"; break; }
+            opt.reply_framing = std::move(*framing);
+            opt.parse_error = false;
         } else if (a == "--time") {
             opt.time = true;
         } else if (a == "--echo") {
@@ -609,9 +619,17 @@ void print_usage() {
               << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
               << "                               and wait for the reply. If none comes within --timeout (2000 ms), the exit code is 1.\n"
               << "                               --no-reply ends after 0.2 s: use it for a command that the device does not answer.\n"
+              << "        [--hex]                The command is a row of hexadecimal numbers, such as \"02 41 0D\", which are sent as they\n"
+              << "                               are, without a line end, and the reply is shown in the same way\n"
+              << "        [--reply-length <n> | --reply-until <hex> | --reply-frame slip|cobs | --reply-length-at <off>:<1..4>:<be|le>[:<more>]]\n"
+              << "                               Where a reply ends, for a device that does not speak in lines: after n bytes, with these\n"
+              << "                               bytes, with its frame, or after as many bytes as the field at this offset says (plus\n"
+              << "                               <more>, which is negative if the field also counts what is before). Otherwise it ends\n"
+              << "                               with a pause. A profile has the same names (reply_length ...) in its session\n"
               << "                               --idempotent: the command may be sent again if the connection breaks.\n"
               << "                               A command that begins with -- comes after a lone --\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
+              << "                               From a stream with --reply-length and so on: one reply after another, one in each line\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
               << "  terminal <uri|name>          Type to a device and see at once what it says, until Ctrl+]. Every key goes to the device\n"
               << "                               as it is, Ctrl+C included. If the input is not a console, its bytes are copied, and the\n"
@@ -719,6 +737,17 @@ std::string bytes_to_hex_cli(const std::vector<uint8_t>& b) {
         out.push_back(kHex[x >> 4]);
         out.push_back(kHex[x & 0x0Fu]);
     }
+    return out;
+}
+
+static std::string spaced_hex(std::string_view bytes) {
+    std::string out;
+    char text[4];
+    for (const char c : bytes) {
+        std::snprintf(text, sizeof(text), "%02X ", static_cast<unsigned>(static_cast<unsigned char>(c)));
+        out += text;
+    }
+    if (!out.empty()) out.pop_back();
     return out;
 }
 
@@ -1057,6 +1086,7 @@ static const char* termination_name(pl::ReplyTermination t) {
         case pl::ReplyTermination::IdleGap: return "idle_gap";
         case pl::ReplyTermination::HardCap: return "hard_cap";
         case pl::ReplyTermination::NoReply: return "no_reply";
+        case pl::ReplyTermination::Complete: return "complete";
     }
     return "unknown";
 }
@@ -1067,11 +1097,8 @@ static const char* termination_name(pl::ReplyTermination t) {
  * while the other side is still sending, is reset, and the command can be lost with it. A server for serial ports, for
  * example, is then still answering the settings of the port.
  */
-static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view command, pl::LineEnding ending, pl::Deadline deadline) {
-    if (auto valid = pl::DeviceSession::validate_interpolated_field(command); !valid) return std::unexpected(valid.error());
-    std::string framed(command);
-    framed += pl::line_ending_bytes(ending);
-    const auto bytes = std::as_bytes(std::span(framed));
+static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view wire, pl::Deadline deadline) {
+    const auto bytes = std::as_bytes(std::span(wire));
     size_t sent = 0;
     while (sent < bytes.size()) {
         auto w = stream.write(bytes.subspan(sent), deadline);
@@ -1934,6 +1961,21 @@ int main(int argc, char** argv) {
     if (cmd == "connect" || cmd == "send" || cmd == "receive" || cmd == "monitor") {
         if (opt.positional.size() < 2) { print_usage(); return 2; }
         const std::string& target = opt.positional[1];
+        std::string payload = cmd == "send" && opt.positional.size() >= 3 ? opt.positional[2] : "";
+        if (opt.hex && !payload.empty()) {
+            std::string digits = payload;
+            std::erase(digits, ' ');
+            std::vector<uint8_t> bytes;
+            if (!hex_to_bytes_cli(digits, bytes) || bytes.empty()) {
+                const std::string msg = "With --hex, the command is a row of hexadecimal numbers of two digits, such as \"02 41 0D\", not \"" + payload + "\"";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["error"] = msg;
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 2;
+            }
+            payload.assign(bytes.begin(), bytes.end());
+        }
         ResolvedVirtualDevice rv;
         std::string rerr;
         std::string rcode;
@@ -1975,6 +2017,7 @@ int main(int argc, char** argv) {
             scfg.first_byte_timeout_ms = limit_ms;
             scfg.reply_hard_cap_ms = limit_ms;
         }
+        if (opt.reply_framing) scfg.reply_framing = opt.reply_framing;
         pl::DeviceSession session(**dev, scfg, &diag);
 
         if (cmd == "connect") {
@@ -2077,7 +2120,7 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
-                const std::string& payload_str = opt.positional[2];
+                const std::string& payload_str = payload;
                 auto wall_start = std::chrono::steady_clock::now();
                 std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(payload_str.data()), payload_str.size());
                 auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
@@ -2136,7 +2179,12 @@ int main(int argc, char** argv) {
                 pl::JsonValue out = pl::JsonValue::object();
                 out["ok"] = true;
                 out["bytes_sent"] = static_cast<int64_t>(*sr);
-                out["reply"] = reply_str;
+                if (opt.hex) {
+                    out["reply_hex"] = bytes_to_hex_cli({reply_str.begin(), reply_str.end()});
+                    reply_str = spaced_hex(reply_str);
+                } else {
+                    out["reply"] = reply_str;
+                }
                 out["peer"] = rr->second;
                 out["elapsed_ms"] = static_cast<int64_t>(wall_ms);
                 print_result(out, opt.json_output, reply_str);
@@ -2152,7 +2200,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
-            const std::string& payload_str = opt.positional[2];
+            const std::string& payload_str = payload;
             if (!opt.peer.empty()) {
                 (void)(*dev)->close();
                 const std::string msg = "--peer is only supported for datagram (udp:) transports";
@@ -2180,7 +2228,9 @@ int main(int argc, char** argv) {
                 return 1;
             };
             if (auto* stream = (*dev)->as_stream(); stream && opt.no_reply) {
-                auto sent = send_without_reply(*stream, payload_str, scfg.line_ending, pl::Deadline::from_ms(opt.timeout_ms));
+                if (auto valid = pl::DeviceSession::validate_interpolated_field(payload_str); !opt.hex && !valid) return report_error(valid.error(), wall_ms_since_start());
+                const std::string wire = opt.hex ? payload_str : payload_str + std::string(pl::line_ending_bytes(scfg.line_ending));
+                auto sent = send_without_reply(*stream, wire, pl::Deadline::from_ms(opt.timeout_ms));
                 const int64_t wall_ms = wall_ms_since_start();
                 (void)(*dev)->close();
                 (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
@@ -2195,7 +2245,8 @@ int main(int argc, char** argv) {
                 print_result(out, opt.json_output, "Sent " + std::to_string(*sent) + " bytes (no-reply)");
                 return 0;
             }
-            auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
+            auto res = opt.hex ? session.exchange(std::as_bytes(std::span(payload_str)), is_idemp, pl::Deadline::from_ms(opt.timeout_ms))
+                               : session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
             const int64_t wall_ms = wall_ms_since_start();
             (void)(*dev)->close();
             (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
@@ -2221,11 +2272,12 @@ int main(int argc, char** argv) {
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
             if (rv.is_named) out["device"] = rv.name;
-            out["reply"] = res->reply;
+            if (opt.hex || scfg.reply_framing) out["reply_hex"] = bytes_to_hex_cli({res->reply.begin(), res->reply.end()});
+            else out["reply"] = res->reply;
             out["termination"] = termination_name(res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
-            print_result(out, opt.json_output, res->reply);
+            print_result(out, opt.json_output, opt.hex ? spaced_hex(res->reply) : res->reply);
             return 0;
         }
         if (cmd == "receive") {
@@ -2367,6 +2419,57 @@ int main(int argc, char** argv) {
             }
             auto* st = (*dev)->as_stream();
             if (!st) { (void)(*dev)->close(); return 4; }
+            if (scfg.reply_framing) {
+                // One line for each reply, as soon as it is complete.
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+                auto quiet_until = until;
+                pl::ReplyFramer framer(scfg.reply_framing);
+                std::vector<std::byte> buf(65536);
+                uint32_t count = 0;
+                std::string error;
+                std::string code;
+                while (count < opt.count_opt) {
+                    auto reply = framer.next();
+                    if (reply && *reply) {
+                        pl::JsonValue line = pl::JsonValue::object();
+                        line["event"] = "reply";
+                        line["index"] = static_cast<int64_t>(count);
+                        line["reply_hex"] = bytes_to_hex_cli({(*reply)->begin(), (*reply)->end()});
+                        std::cout << (opt.json_output ? line.dump(-1) : opt.hex ? spaced_hex(**reply) : **reply) << "\n" << std::flush;
+                        ++count;
+                        if (opt.has_idle_timeout_ms) quiet_until = std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.idle_timeout_ms));
+                        continue;
+                    }
+                    const auto left = std::chrono::ceil<std::chrono::milliseconds>(quiet_until - std::chrono::steady_clock::now()).count();
+                    if (reply && left <= 0) {
+                        code = "TIMEOUT";
+                        error = std::to_string(count) + " of " + std::to_string(opt.count_opt) + " replies have come in time";
+                        if (!framer.waiting().empty()) error += ", and " + std::to_string(framer.waiting().size()) + " bytes of the next one";
+                        break;
+                    }
+                    auto r = reply ? st->read(buf, pl::Deadline::from_ms(static_cast<uint32_t>(left))) : pl::Result<size_t>(std::unexpected(reply.error()));
+                    if (r) {
+                        framer.add(std::span(buf).first(*r));
+                    } else if (r.error().code != pl::ErrorCode::Timeout) {
+                        code = std::string(pl::error_code_name(r.error().code));
+                        error = r.error().message;
+                        break;
+                    }
+                }
+                (void)(*dev)->close();
+                pl::JsonValue out = pl::JsonValue::object();
+                // After a pause that was asked for, less than --count is not an error.
+                out["ok"] = error.empty() || (code == "TIMEOUT" && opt.has_idle_timeout_ms && count > 0);
+                out["event"] = "done";
+                out["count"] = static_cast<int64_t>(count);
+                if (!error.empty()) {
+                    out["error"] = error;
+                    out["error_code"] = code;
+                }
+                if (opt.json_output) std::cout << out.dump(-1) << "\n";
+                else if (!out["ok"].as_bool()) std::cerr << "ERROR: " << error << "\n";
+                return out["ok"].as_bool() ? 0 : 1;
+            }
             std::vector<std::byte> buf(4096);
             auto r = st->read(buf, pl::Deadline::from_ms(opt.timeout_ms));
             (void)(*dev)->close();

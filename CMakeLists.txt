@@ -53,6 +53,7 @@ set(PL_CORE_SOURCES
     src/core/diagnostics.cpp
     src/core/capabilities.cpp
     src/core/registry.cpp
+    src/core/reply_framing.cpp
     src/core/profile.cpp
     src/core/connection_policy.cpp
     src/core/session.cpp
@@ -233,6 +234,11 @@ if(PL_BUILD_TESTS)
     pl_apply_flags(test_protocols)
     add_test(NAME network_protocols COMMAND test_protocols)
 
+    add_executable(test_reply_framing tests/test_reply_framing.cpp)
+    target_link_libraries(test_reply_framing PRIVATE peripherallink)
+    pl_apply_flags(test_reply_framing)
+    add_test(NAME reply_framing COMMAND test_reply_framing)
+
     add_executable(test_native_udp tests/test_native_udp.cpp)
     target_link_libraries(test_native_udp PRIVATE peripherallink)
     if(WIN32)
@@ -322,6 +328,12 @@ if(PL_BUILD_TESTS)
                              "$<TARGET_FILE:pl-cli>")
             add_test(NAME cli_ask_device
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_ask_device.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_terminal
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_terminal.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_framing
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_framing.py"
                              "$<TARGET_FILE:pl-cli>")
             # The slowest ones first, so that "ctest --parallel" does not wait for one of them at the end.
             set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order PROPERTIES COST 100)

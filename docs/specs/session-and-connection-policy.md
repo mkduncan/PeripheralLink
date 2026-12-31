@@ -65,6 +65,13 @@ stateDiagram-v2
 3. If `now >= t_start + reply_hard_cap` while bytes are still arriving, collection stops cleanly with `ReplyTermination::HardCap` and `truncated = true` (or `BufferCap` if `max_reply_bytes` reached) — preventing runaway devices from blocking callers forever.
 4. If `WaitingFirstByte` expires with zero bytes received, return `ReplyTermination::NoReply` (empty payload) so callers/policy can distinguish silent/send-only devices from transport I/O faults.
 
+**Replies That Say Where They End:** A profile whose `session` has one of `reply_length`, `reply_until`, `reply_frame` (`slip`, `cobs`) or `reply_length_at` replaces the pause as the end of a reply (`pl::ReplyFraming`):
+
+5. The reply ends with its last byte, whatever pieces it comes in, with `ReplyTermination::Complete`. Of a frame, the reply is what the frame holds. A pause has no meaning, and nothing is taken out of the reply: no line end, echo or unsolicited line.
+6. What comes behind the end of a reply is kept, and is the beginning of the next one.
+7. If the reply is not complete at `min(caller_deadline, t_start + reply_hard_cap)`, the result is `Timeout`, with the number of bytes that have come and the first 64 of them. They are kept for the next reply. Zero bytes at the end of `first_byte_timeout` are `NoReply`, as above.
+8. What cannot be a reply (a broken escape or block of a frame, a length below zero) is `Protocol`, and more than 1 MiB is `ResourceLimit`. A broken frame is dropped up to its end; otherwise all that has come is dropped.
+
 ### 4. Echo Stripping Algorithm (`REQ-SES-003`)
 
 Devices with echo enabled repeat the sent command bytes (potentially fragmented across multiple reads) before transmitting their reply.

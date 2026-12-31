@@ -176,6 +176,11 @@ JsonValue DeviceProfile::to_json() const {
     sess["liveness_command"] = session.liveness_command;
     sess["download_chunk_bytes"] = static_cast<int64_t>(session.download_chunk_bytes);
     sess["download_pace_ms"] = static_cast<int64_t>(session.download_pace_ms);
+    if (std::string_view name; session.reply_framing) {
+        std::string value = session.reply_framing.format(name);
+        if (session.reply_framing.kind == ReplyFraming::Kind::Length) sess[std::string(name)] = static_cast<int64_t>(session.reply_framing.length);
+        else sess[std::string(name)] = std::move(value);
+    }
     j["session"] = std::move(sess);
 
     JsonValue links = JsonValue::object();
@@ -342,6 +347,17 @@ Result<DeviceProfile> DeviceProfile::from_json(const JsonValue& j, const JsonVal
         if (auto* v = se->find("download_pace_ms"); v && v->is_int()) p.session.download_pace_ms = static_cast<uint32_t>(v->as_int());
         if (auto* v = se->find("reboot_wait_ms"); v && v->is_int()) p.session.reboot_wait_ms = static_cast<uint32_t>(v->as_int());
         if (auto* v = se->find("unsolicited_prefix"); v && v->is_string()) p.session.unsolicited_prefix = v->as_string();
+        for (const std::string_view name : {"reply_length", "reply_until", "reply_frame", "reply_length_at"}) {
+            const auto* v = se->find(name);
+            if (!v) continue;
+            const std::string value = v->is_int() ? std::to_string(v->as_int()) : v->is_string() ? v->as_string() : std::string{};
+            auto framing = ReplyFraming::parse(name, value);
+            if (!framing || p.session.reply_framing) {
+                return std::unexpected(Error::make(ErrorCode::SchemaInvalid,
+                    framing ? "Only one of reply_length, reply_until, reply_frame and reply_length_at can be given" : framing.error().message, "profile", "load_profile"));
+            }
+            p.session.reply_framing = std::move(*framing);
+        }
     }
 
     if (auto* hm = j.find("http_mapping"); hm && hm->is_object()) {
