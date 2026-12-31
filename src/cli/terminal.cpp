@@ -36,7 +36,10 @@ void SessionLog::add(RecordDirection dir, std::span<const uint8_t> data) {
         cost_ += kTurnCost;
     }
     Turn& turn = turns_.back();
-    if (tx) tx_at_before_ = std::exchange(turn.at_ns, now_ns);
+    if (tx) {
+        tx_size_ = data.size();
+        tx_at_before_ = std::exchange(turn.at_ns, now_ns);
+    }
     turn.bytes.insert(turn.bytes.end(), data.begin(), data.end());
     cost_ += data.size();
 }
@@ -52,6 +55,7 @@ void SessionLog::take_back(size_t size) {
     auto turn = turns_.end() - 1;
     if (turn->dir != RecordDirection::Tx) --turn;
     turn->bytes.resize(turn->bytes.size() - size);
+    if (size == tx_size_) turn->at_ns = tx_at_before_;
     size_t cost = size;
     if (turn->bytes.empty()) {
         cost += kTurnCost;

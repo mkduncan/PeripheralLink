@@ -61,6 +61,7 @@ private:
     size_t cost_{0};
     size_t left_out_{0};
     bool tx_left_out_{false};  // whether the last bytes for the device were
+    size_t tx_size_{0};        // how many they were
     int64_t tx_at_before_{0};  // the time of their turn before they were added
 };
 
