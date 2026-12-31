@@ -124,6 +124,7 @@ struct CliOptions {
     std::string out_jsonl_path;
     std::string batch_hex_path;
     bool no_reply{false};
+    bool idempotent{false};
     uint32_t pace_us{0};
     uint32_t timeout_ms{2000};
     bool has_timeout{false};
@@ -251,9 +252,12 @@ static bool parse_u32_hex_or_dec(const char* s, uint32_t& out) {
 
 CliOptions parse_args(int argc, char** argv) {
     CliOptions opt;
+    bool options_end = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view a(argv[i]);
-        if (a == "--json") { opt.json_output = true; }
+        if (options_end) { opt.positional.emplace_back(a); }
+        else if (a == "--") { options_end = true; }
+        else if (a == "--json") { opt.json_output = true; }
         else if (a == "--profile") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --profile"; break; }
             opt.profile_id = argv[++i];
@@ -556,6 +560,12 @@ CliOptions parse_args(int argc, char** argv) {
             opt.output_opt = argv[++i];
         } else if (a == "--suggest") {
             opt.suggest_opt = true;
+        } else if (a == "--idempotent") {
+            opt.idempotent = true;
+        } else if (a.starts_with("--") && a != "--help") {
+            opt.parse_error = true;
+            opt.parse_error_msg = "Unknown option " + std::string(a) + " (a word that begins with -- and is not an option comes after a lone --)";
+            break;
         } else { opt.positional.emplace_back(a); }
     }
     return opt;
@@ -580,7 +590,9 @@ void print_usage() {
               << "  connect <uri|name>           Connect to target URI or named virtual device and report capabilities\n"
               << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
               << "                               and wait for the reply. If none comes within --timeout (2000 ms), the exit code is 1.\n"
-              << "                               --no-reply ends after 0.2 s: use it for a command that the device does not answer\n"
+              << "                               --no-reply ends after 0.2 s: use it for a command that the device does not answer.\n"
+              << "                               --idempotent: the command may be sent again if the connection breaks.\n"
+              << "                               A command that begins with -- comes after a lone --\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
               << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
@@ -1770,6 +1782,14 @@ int main(int argc, char** argv) {
             return 2;
         }
         opt.profile_id = *pr;
+    } else if (!profiles.get(opt.profile_id)) {
+        std::string msg = "Unknown profile " + opt.profile_id + ". A profile of your own is given with --profile-file <path>; --profile takes one of these:";
+        for (const auto& known : profiles.list()) msg += " " + known.profile_id;
+        pl::JsonValue err = pl::JsonValue::object();
+        err["ok"] = false;
+        err["error"] = msg;
+        print_result(err, opt.json_output, "ERROR: " + msg);
+        return 2;
     }
 
     const std::string& cmd = opt.positional[0];
@@ -2114,7 +2134,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             /* Default idempotent=false so non-idempotent commands are never assumed safe to retry */
-            bool is_idemp = (opt.positional.size() >= 4 && opt.positional[3] == "--idempotent");
+            bool is_idemp = opt.idempotent;
             auto wall_start = std::chrono::steady_clock::now();
             const auto wall_ms_since_start = [&]() {
                 return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wall_start).count());
