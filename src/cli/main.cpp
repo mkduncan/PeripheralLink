@@ -4517,7 +4517,11 @@ int main(int argc, char** argv) {
         };
         /* A late reply over a socket cannot reach another client, so nothing needs to be watched. */
         auto only_wait = [](int wait_ms) {
+#ifdef _WIN32
             std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+#else
+            (void)::poll(nullptr, 0, wait_ms); // to save energy, macOS lets a sleep end up to 75 ms late, but not this
+#endif
             return false;
         };
 
