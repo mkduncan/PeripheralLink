@@ -337,6 +337,8 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #98 quick checks (`380d0c4`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27 suites, Windows 26 of 26. At 1 MB/s a key took 0.8 ms at most on Windows; the console had its settings back after a kill | Win/Linux | 2026-12-31 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52929891782 |
 | **PR #98 macOS terminal (`380d0c4`)** | `feat/0.15.0-talk` (PR #98) | 11 of 11 suites. At 1 MB/s a key took 0.8 ms at most; 200 of 200 replies came within 13 ms of the recorded time over TCP, UDP and a pty | `macos-15` | 2026-12-31 | 2/0/0 | V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52929891756 |
 | **PR #98 quick checks (`a2659cf`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27 suites, Windows 26 of 26, with the tests of the stop bits | Win/Linux | 2026-12-31 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52936001753 |
+| **PR #98 quick checks (`cd0e64c`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27 suites, Windows 26 of 26, and macOS over a terminal 11 of 11 (`52939708577`) | Win/Linux/macOS | 2026-12-31 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52939708654 |
+| **Dry run of 0.15.0 (`cd0e64c`) - FAIL** | `feat/0.15.0-talk` | macOS: the README's session asked two things at once, which are one request in a recording. The README asks one now. The CI gate waits for the full set | Win/Linux/macOS | 2026-12-31 | 5/2/3 | Fixed in the next commit | https://github.com/mkduncan/PeripheralLink/actions/runs/52939718120 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -442,6 +444,10 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `proof/ctrl-c-before-a-sleep`, `proof/pip-ends-silently` | | Never merged; PR #93 closed | Deleted; `52468930338`, `52469818655`, `52486492558` |
 | `feat/0.14.0-any-order` | `6d27a1b` | PR #94 (merged `d070b07`) | Merged & deleted; full `52835965817` (`18/18`) |
 | `proof/0.14.0-experiments`, `exp/0.14.0-*` | | Never merged; PR #95 closed | Deleted; the runs are in the table above |
+| `feat/0.15.0-guides` | `5d3bf7e` | PR #96 (merged `b0dacdc`) | Merged & deleted; full `52910932529` (`20/20`) |
+| `proof/break-length` | | Never merged; PR #97 closed | Deleted; `52910371172` |
+| `proof/macos-times` | | Never merged; PR #100 closed | Deleted; `52917907692` |
+| `proof/0.15.0-defects` | | Never merged; PR #99 closed | Deleted; `52928042008` |
 
 ### Verified Release Asset Digests (`v0.12.0`)
 
