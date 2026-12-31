@@ -36,6 +36,11 @@ public:
     static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
 
     void add(RecordDirection dir, std::span<const uint8_t> data);
+    /*
+     * The device has not taken the last `size` bytes that were added for it. They are added before they are written,
+     * because its reply can come before the write returns.
+     */
+    void take_back(size_t size);
     /* Hands over one entry for each turn. That of a request has the time at which its last key was typed. */
     void write_to(TrafficRecorder& recorder, const std::string& device_id, const std::string& uri);
     /* The bytes that came or went after the log was full. */
@@ -55,6 +60,8 @@ private:
     std::vector<Turn> turns_;
     size_t cost_{0};
     size_t left_out_{0};
+    bool tx_left_out_{false};  // whether the last bytes for the device were
+    int64_t tx_at_before_{0};  // the time of their turn before they were added
 };
 
 struct TerminalEnd {

@@ -523,11 +523,12 @@ def test_what_cannot_work(command: list[str], folder: Path) -> None:
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert r.returncode == 0 and "Nothing was recorded" in json.loads(r.stderr.splitlines()[-1])["warning"] and not unused.exists(), r
 
-    # A device that takes nothing more: what did not reach it is reported.
-    typed = bytes(16_000_000)
+    # A device that takes nothing more: what did not reach it is reported, and not recorded.
+    typed = bytes(range(256)) * 62_500
+    recording = folder / "takes-nothing-more.jsonl"
     with Device(small_buffer=True) as device:
         device.reads.clear()
-        session = Session(command, device, "--timeout", "700")
+        session = Session(command, device, "--timeout", "700", "--record", str(recording))
         session.process.stdout.close()
 
         def write() -> None:
@@ -543,7 +544,9 @@ def test_what_cannot_work(command: list[str], folder: Path) -> None:
         writer.join()
         assert code == 1 and "did not reach the device: it took nothing for 700 ms" in end["error"], (code, end)
         assert 0 < end["tx_bytes"] < len(typed), end
-    print("[test_cli_terminal] TERMINAL_ERRORS_OK")
+    recorded = b"".join(bytes.fromhex(json.loads(line).get("payload_hex", "")) for line in recording.read_text(encoding="utf-8").splitlines())
+    assert recorded == typed[: end["tx_bytes"]], (len(recorded), end)
+    print(f"[test_cli_terminal] TERMINAL_ERRORS_OK taken={end['tx_bytes']} recorded={len(recorded)}")
 
 
 def test_with_a_console(command: list[str], folder: Path) -> None:

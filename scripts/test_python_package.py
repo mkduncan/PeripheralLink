@@ -329,7 +329,21 @@ def check_reads_to_an_end(pl) -> None:
         expect(ValueError, lambda: device.read_until(b""))
         expect(TypeError, lambda: device.read_until("\r\n"))
         expect(ValueError, lambda: device.read_exactly(0))
-    print(f"READ_UNTIL_OK cuts={cuts}", flush=True)
+
+    def talk_without_end(connection: socket.socket) -> None:
+        ends = time.monotonic() + 5
+        while time.monotonic() < ends:
+            connection.sendall(b".")
+
+    longest = 0.0
+    with TcpDevice(talk_without_end) as talker, pl.open(talker.uri) as device:
+        for action in (lambda: device.read_until(b"\r\n", timeout=0.3), lambda: device.read_exactly(1_000_000, timeout=0.3)):
+            began = time.perf_counter()
+            expect_error(pl, pl.ErrorCode.TIMEOUT, action)
+            longest = max(longest, time.perf_counter() - began)
+        assert len(device.read()) > 1, "a call that ends too early loses what has come"
+    assert longest < 2, f"a call with a timeout of 0.3 s took {longest:.1f} s, because the device kept talking"
+    print(f"READ_UNTIL_OK cuts={cuts} while_it_talks_s={longest:.2f}", flush=True)
 
 
 def longest_write_while_reading(device, answer) -> float:

@@ -97,7 +97,7 @@ jobs:
       - name: Serve, Proxy & Replay Tests
         working-directory: PeripheralLink
         run: >
-          ctest --test-dir build/macos-arm64-modern --output-on-failure --no-tests=error
+          ctest --test-dir build/macos-arm64-modern --verbose --no-tests=error
           -R '^cli_(any_order|ask_device|framing|growing_fields|record_proxy|record_replay|recorded_times|recording_rules|serve_recording|send|terminal)$'
       - name: Serial Port & Real Replay over a Terminal
         working-directory: PeripheralLink

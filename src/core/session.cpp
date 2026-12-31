@@ -163,11 +163,11 @@ Result<CommandResult> DeviceSession::collect_reply_locked(std::string_view sent_
     auto first_byte_end = start + std::chrono::milliseconds(first_byte_ms);
 
     std::string raw;
-    bool got_any = false;
+    const bool framed = static_cast<bool>(cfg_.reply_framing);
+    bool got_any = framed && !after_reply_.empty();
     bool hit_cap = false;
     bool no_reply = false;
     std::array<std::byte, 4096> buf{};
-    const bool framed = static_cast<bool>(cfg_.reply_framing);
     ReplyFramer framer(cfg_.reply_framing);
     framer.add(std::as_bytes(std::span(after_reply_)));
     const auto elapsed_ms = [&] {

@@ -216,6 +216,8 @@ public:
     /* Why the last call failed. hung_up() means that the device closed the connection. */
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] bool hung_up() const noexcept { return hung_up_; }
+    /* A stream takes no more than this from one call of write(). */
+    [[nodiscard]] size_t largest_write() const noexcept { return largest_write_; }
 
     ReadResult read(std::span<uint8_t> buf, uint32_t wait_ms) {
         const auto bytes = std::as_writable_bytes(buf);

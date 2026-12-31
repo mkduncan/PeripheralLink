@@ -1,10 +1,14 @@
 /* Replies that are not lines: 1,000 of each kind, in pieces of any size. */
 #include "pl/reply_framing.hpp"
+#include "pl/session.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -163,11 +167,70 @@ void test_wrong() {
     check(good && *good && **good == "good", "the frame behind a bad one");
 }
 
+/* Says the next of its pieces after each request. */
+class PiecesDevice final : public pl::IDevice, public pl::IStream {
+public:
+    explicit PiecesDevice(std::vector<std::string> pieces) : pieces_(std::move(pieces)) {}
+    const pl::DeviceIdentity& identity() const noexcept override { return identity_; }
+    pl::ConnectionState state() const noexcept override { return pl::ConnectionState::Connected; }
+    std::vector<std::string> capabilities() const override { return {std::string(pl::cap::kStream)}; }
+    pl::VoidResult open(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult close() override { return {}; }
+    pl::VoidResult reset(pl::Deadline) override { return {}; }
+    pl::ICapability* query_capability(std::string_view name) noexcept override {
+        return name == pl::cap::kStream ? static_cast<pl::IStream*>(this) : nullptr;
+    }
+
+    pl::Result<size_t> write(std::span<const std::byte> data, pl::Deadline, std::stop_token) override {
+        if (requests_ < pieces_.size()) to_say_ += pieces_[requests_];
+        ++requests_;
+        return data.size();
+    }
+    pl::Result<size_t> read(std::span<std::byte> buf, pl::Deadline deadline, std::stop_token) override {
+        if (to_say_.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(deadline.remaining_ms()));
+            return std::unexpected(pl::Error::make(pl::ErrorCode::Timeout, "Silent", "test", "read"));
+        }
+        const size_t n = std::min(buf.size(), to_say_.size());
+        std::memcpy(buf.data(), to_say_.data(), n);
+        to_say_.erase(0, n);
+        return n;
+    }
+    pl::VoidResult drain(pl::Deadline, std::stop_token) override { return {}; }
+    pl::VoidResult flush() override { return {}; }
+    pl::Result<size_t> available_bytes() const override { return to_say_.size(); }
+
+private:
+    pl::DeviceIdentity identity_;
+    std::vector<std::string> pieces_;
+    std::string to_say_;
+    size_t requests_{0};
+};
+
+/* The beginning of a reply that came together with the one before is neither lost nor taken for silence. */
+void test_a_reply_that_began_early() {
+    PiecesDevice device({"abcdef", "", "gh", ""});
+    pl::ProfileSessionConfig config{pl::LineEnding::LF, 20, 200};
+    config.reply_framing = *pl::ReplyFraming::parse("reply-length", "4");
+    pl::DeviceSession session(device, config);
+    const auto ask = [&] { return session.exchange(bytes_of("?"), true, pl::Deadline::from_ms(5000)); };
+    auto r = ask();
+    check(r && r->reply == "abcd", "the first reply");
+    r = ask();
+    check(!r && r.error().code == pl::ErrorCode::Timeout && r.error().message.find("2 bytes of it have come: 6566") != std::string::npos,
+          "a reply that only began is an error");
+    r = ask();
+    check(r && r->reply == "efgh" && r->termination == pl::ReplyTermination::Complete, "the reply that began two requests before");
+    r = ask();
+    check(r && r->reply.empty() && r->termination == pl::ReplyTermination::NoReply, "silence");
+}
+
 } // namespace
 
 int main() {
     test_pieces();
     test_wrong();
+    test_a_reply_that_began_early();
     if (g_fail > 0) return 1;
     std::cout << "REPLY_FRAMING_OK\n";
     return 0;

@@ -22,8 +22,11 @@ namespace pl::cli {
 
 void SessionLog::add(RecordDirection dir, std::span<const uint8_t> data) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const bool tx = dir == RecordDirection::Tx;
     std::lock_guard lk(mu_);
-    if (cost_ + data.size() + kTurnCost > kMaxBytes) {
+    const bool full = cost_ + data.size() + kTurnCost > kMaxBytes;
+    if (tx) tx_left_out_ = full;
+    if (full) {
         left_out_ += data.size();
         cost_ = kMaxBytes; // what comes next would leave a gap
         return;
@@ -33,9 +36,34 @@ void SessionLog::add(RecordDirection dir, std::span<const uint8_t> data) {
         cost_ += kTurnCost;
     }
     Turn& turn = turns_.back();
-    if (dir == RecordDirection::Tx) turn.at_ns = now_ns;
+    if (tx) tx_at_before_ = std::exchange(turn.at_ns, now_ns);
     turn.bytes.insert(turn.bytes.end(), data.begin(), data.end());
     cost_ += data.size();
+}
+
+void SessionLog::take_back(size_t size) {
+    std::lock_guard lk(mu_);
+    if (size == 0) return;
+    if (tx_left_out_) {
+        left_out_ -= size;
+        return;
+    }
+    // Something may have come from the device since.
+    auto turn = turns_.end() - 1;
+    if (turn->dir != RecordDirection::Tx) --turn;
+    turn->bytes.resize(turn->bytes.size() - size);
+    size_t cost = size;
+    if (turn->bytes.empty()) {
+        cost += kTurnCost;
+        turn = turns_.erase(turn);
+        if (turn != turns_.end() && turn != turns_.begin()) {
+            auto& before = (turn - 1)->bytes;
+            before.insert(before.end(), turn->bytes.begin(), turn->bytes.end());
+            cost += kTurnCost;
+            turns_.erase(turn);
+        }
+    }
+    if (left_out_ == 0) cost_ -= cost;
 }
 
 void SessionLog::write_to(TrafficRecorder& recorder, const std::string& device_id, const std::string& uri) {
@@ -499,14 +527,16 @@ void write_to_device(Session& s) {
             continue;
         }
         s.changed.notify_all(); // there is room for more
-        if (s.log) s.log->add(RecordDirection::Tx, batch);
         if (s.options.echo) {
             if (s.options.hex) s.show(batch, true);
             else s.show({reinterpret_cast<const uint8_t*>(echo.data()), echo.size()}, true);
         }
         last_taken = Clock::now();
         for (size_t at = 0; at < batch.size();) {
-            const int n = port.write(std::span(batch).subspan(at));
+            const auto piece = std::span(batch).subspan(at, std::min(batch.size() - at, port.largest_write()));
+            if (s.log) s.log->add(RecordDirection::Tx, piece);
+            const int n = port.write(piece);
+            if (s.log) s.log->take_back(piece.size() - static_cast<size_t>(std::max(n, 0)));
             if (n > 0) {
                 at += static_cast<size_t>(n);
                 s.sent += static_cast<size_t>(n);

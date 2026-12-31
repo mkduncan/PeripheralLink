@@ -195,10 +195,11 @@ class Device:
         self._need_a_stream("read_until")
         until = time.monotonic() + _milliseconds(timeout) / 1000
         with self._reading:
-            looked_at = 0
+            looked_at, again = 0, False
             while (at := self._unread.find(end, looked_at)) < 0:
                 looked_at = max(0, len(self._unread) - len(end) + 1)
-                self._unread += self._receive(65536, until, f"waiting for {end!r} from {self.uri}, after {len(self._unread)} bytes")
+                self._unread += self._receive(65536, until, f"waiting for {end!r} from {self.uri}, after {len(self._unread)} bytes", again)
+                again = True
             return self._take(at + len(end))
 
     def read_exactly(self, size: int, timeout: float = 5.0) -> bytes:
@@ -208,8 +209,10 @@ class Device:
         self._need_a_stream("read_exactly")
         until = time.monotonic() + _milliseconds(timeout) / 1000
         with self._reading:
+            again = False
             while (missing := size - len(self._unread)) > 0:
-                self._unread += self._receive(missing, until, f"reading from {self.uri}, after {size - missing} of {size} bytes")
+                self._unread += self._receive(missing, until, f"reading from {self.uri}, after {size - missing} of {size} bytes", again)
+                again = True
             return self._take(size)
 
     def flush(self, timeout: float = 5.0) -> None:
@@ -269,7 +272,10 @@ class Device:
             if handle:
                 _lib.pl_device_close(handle)
 
-    def _receive(self, most: int, until: float, doing: str) -> bytes:
+    def _receive(self, most: int, until: float, doing: str, again: bool = False) -> bytes:
+        """`again`: something has come since the call began, so that it does not look once more when its time is over."""
+        if again and time.monotonic() >= until:
+            raise Error(ErrorCode.TIMEOUT, doing)
         buffer, count = ctypes.create_string_buffer(most), ctypes.c_size_t()
         while True:
             if self._datagrams:
