@@ -963,12 +963,9 @@ int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char*
             Sleep(dur_ms);
             if (!ClearCommBreak(inst->win_handle)) return PL_ERR_IO;
 #else
-            /* Not tcsendbreak: on Linux it sends a quarter of a second, whatever it is asked for. */
-            if (::ioctl(inst->posix_fd, TIOCSBRK) != 0) {
+            if (::tcsendbreak(inst->posix_fd, 0) != 0) {
                 return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(dur_ms));
-            if (::ioctl(inst->posix_fd, TIOCCBRK) != 0) return PL_ERR_IO;
 #endif
         }
         out["break_sent"] = true;

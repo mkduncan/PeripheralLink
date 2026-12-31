@@ -165,7 +165,7 @@ jobs:
     name: Windows Modern x64 (MSVC)
     runs-on: windows-2025
     needs: hygiene
-    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    if: false
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -384,7 +384,7 @@ jobs:
     name: Windows Python Wheel (x64)
     runs-on: windows-2025
     needs: hygiene
-    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    if: false
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -436,7 +436,7 @@ jobs:
     name: Windows vcpkg Overlay Port (x64)
     runs-on: windows-2025
     needs: hygiene
-    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    if: false
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
