@@ -1241,7 +1241,54 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def read_again(cli_exe: str, rec: Path) -> str:
+    out = []
+    for args in (["replay", str(rec)], ["serve", str(rec), "--tcp", "127.0.0.1:0"]):
+        process = subprocess.Popen([cli_exe, "--json", "--timeout", "3000", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        line = process.stdout.readline().strip()
+        process.kill()
+        said = json.loads(line) if line.startswith("{") else {"raw": line[:200]}
+        out.append(f"{args[0]}: " + (said.get("error") or said.get("event") or ("read" if said.get("ok") else str(said)[:200])))
+    return " | ".join(out)
+
+
 def main() -> int:
+    cli_exe = sys.argv[1]
+    with tempfile.TemporaryDirectory(prefix="pl_large_") as td:
+        for mib in (4, 7, 8, 9, 20):
+            data = random.Random(mib).randbytes(mib * 1024 * 1024)
+            rec = Path(td) / f"up-{mib}.jsonl"
+
+            def take(channel: Channel) -> None:
+                while channel.recv(65536):
+                    pass
+
+            device = Device("tcp", take)
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+                channel = open_channel(proxy.ready)
+                channel.send(data)
+                wait_until_sent(channel.sock)
+                channel.close()
+                rc, done = proxy.finish()
+            device.close()
+            print(f"LARGE record --proxy program_sends_mib={mib} record_exit={rc} ok={done['ok']} tx_bytes={done['tx_bytes']} file_mib={rec.stat().st_size / 1048576:.1f} then {read_again(cli_exe, rec)}", flush=True)
+
+            rec = Path(td) / f"term-{mib}.jsonl"
+
+            def talk(channel: Channel) -> None:
+                channel.send(data)
+                time.sleep(1)
+
+            device = Device("tcp", talk)
+            r = subprocess.run([cli_exe, "--json", "--timeout", "2000", "terminal", device.uri, "--record", str(rec)], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            device.close()
+            size = f"{rec.stat().st_size / 1048576:.1f}" if rec.exists() else "none"
+            print(f"LARGE terminal --record device_sends_mib={mib} terminal_exit={r.returncode} shown={len(r.stdout)} file_mib={size} "
+                  + (f"then {read_again(cli_exe, rec)}" if rec.exists() else f"stderr={r.stderr[-200:]!r}"), flush=True)
+    return 1  # so that the summary keeps the output
+
+
+def main_as_it_was() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_proxy.py <path-to-pl-cli>", file=sys.stderr)
         return 2
