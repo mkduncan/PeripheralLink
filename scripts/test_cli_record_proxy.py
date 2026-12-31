@@ -1288,12 +1288,19 @@ def measure_the_end(cli_exe: str, tmp: Path, options: list[str], pause: float) -
 
 def measure_main(cli_exe: str) -> int:
     with tempfile.TemporaryDirectory(prefix="pl_proxy_") as td:
-        for timeout_ms in (2000, 10000):
-            for step in range(17):
-                pause = 0.095 + 0.0025 * step
-                r = measure_the_end(cli_exe, Path(td), ["--timeout", str(timeout_ms)], pause)
-                print(f"SWEEP timeout_ms={timeout_ms} pause_s={pause:.4f} answers={r['answers']} recorded={r['recorded']} sent={r['sent']} got={r['got']} "
-                      f"worked_s={r['device_worked_after_program_left_s']} still_sending={r['still_sending']} rc={r['rc']}", flush=True)
+        for timeout_ms in (2000, 12000):
+            seen = {"complete": 0, "the first assertion fails": 0, "only the last replies are missing": 0}
+            shown = []
+            until = time.monotonic() + (170 if timeout_ms == 2000 else 230)
+            while time.monotonic() < until:
+                for pause in (0.09, 0.1, 0.11):
+                    r = measure_the_end(cli_exe, Path(td), ["--timeout", str(timeout_ms)], pause)
+                    kind = "the first assertion fails" if r["sent"] != r["got"] else "only the last replies are missing" if r["recorded"] != r["answers"] else "complete"
+                    seen[kind] += 1
+                    if kind.startswith("only"):
+                        shown.append(f"   pause_s={pause} answers={r['answers']} recorded={r['recorded']} worked_s={r['device_worked_after_program_left_s']} "
+                                     f"last_answers_before_end_s={r['last_answers_before_end_s']} still_sending={r['still_sending']} rc={r['rc']}")
+            print(f"SLOW_UNDER_LOAD timeout_ms={timeout_ms} {seen}", *shown[:12], sep=chr(10), flush=True)
     return 1  # so that the summary keeps the output
 
 

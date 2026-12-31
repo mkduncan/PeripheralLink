@@ -104,7 +104,7 @@ jobs:
           README="${{ inputs.run_readme_verify }}"
           if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
           if [ -z "$DUR" ]; then DUR="30"; fi
-          if [ -z "$MAXR" ]; then MAXR="1"; fi
+          if [ -z "$MAXR" ]; then MAXR="2"; fi
           if [ -z "$README" ]; then README="false"; fi
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
             DUR="10"
