@@ -779,6 +779,7 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
 #else
         struct pollfd pfd{inst->sock, POLLOUT, 0};
         int pr = ::poll(&pfd, 1, slice);
+        if (pr < 0 && errno == EINTR) continue; /* a signal is no failure of the connection */
 #endif
         if (pr == 0) continue;
         if (pr < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
@@ -834,6 +835,7 @@ int32_t eth_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read
 #else
         struct pollfd pfd{inst->sock, POLLIN, 0};
         int pr = ::poll(&pfd, 1, slice);
+        if (pr < 0 && errno == EINTR) continue; /* a signal is no failure of the connection */
 #endif
         if (pr == 0) continue;
         if (pr < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }

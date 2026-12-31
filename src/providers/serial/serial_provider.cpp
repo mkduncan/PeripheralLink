@@ -467,7 +467,7 @@ int32_t wait_ready(SerialInstance* inst, short events, const IoWait& wait, PlCan
         struct pollfd pfd{inst->posix_fd, events, 0};
         const int ready = ::poll(&pfd, 1, wait.slice_ms());
         if (ready > 0) return PL_OK;
-        if (ready < 0) {
+        if (ready < 0 && errno != EINTR) {
             if (out_os_err) *out_os_err = errno;
             return PL_ERR_IO;
         }

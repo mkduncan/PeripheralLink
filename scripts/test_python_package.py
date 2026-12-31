@@ -168,6 +168,27 @@ def check_errors(pl) -> None:
     assert pl.Error(-12345, "a plugin's own").code == -12345
 
 
+def check_a_thread_gets_its_own_error(pl) -> None:
+    with echo_device() as echo, pl.open(echo.uri) as device:
+        wrong: list[str] = []
+
+        def fail(action, code, text: str) -> None:
+            for _ in range(300):
+                try:
+                    action()
+                    wrong.append(f"no {code.name}")
+                except pl.Error as error:
+                    if error.code != code or text not in str(error):
+                        wrong.append(repr(error))
+
+        other = threading.Thread(target=fail, args=(lambda: device.set_speed(9600), pl.ErrorCode.UNSUPPORTED, "does not support set_line_settings"))
+        other.start()
+        fail(lambda: device.dtr, pl.ErrorCode.UNSUPPORTED, "does not support get_modem_lines")
+        other.join(60)
+        assert not wrong, (len(wrong), wrong[0])
+    print("ERRORS_OF_THREADS_OK threads=2 failures=600", flush=True)
+
+
 def check_a_timeout_covers_the_whole_call(pl) -> None:
     """Also if every try gets something done, or if the provider reports success and has done nothing."""
     stop_slow = threading.Event()
@@ -372,8 +393,10 @@ def check_serial_ports(pl) -> None:
         try:
             with pl.open(f"serial:{os.ttyname(port)}@9600,8N1,none") as device:
                 assert termios.tcgetattr(port)[4:6] == [termios.B9600, termios.B9600]
-                device.set_speed(19200)
-                assert termios.tcgetattr(port)[4:6] == [termios.B19200, termios.B19200], "the speed has not changed"
+                for speed in (2400, 19200, 230400):  # 0.14.0 took 115200 for the first and the last one
+                    device.set_speed(speed)
+                    code_of_speed = getattr(termios, f"B{speed}")
+                    assert termios.tcgetattr(port)[4:6] == [code_of_speed, code_of_speed], (speed, "the speed is another one")
                 began = time.monotonic()
                 device.send_break(0.4)
                 assert 0.39 <= time.monotonic() - began < 5
@@ -387,6 +410,32 @@ def check_serial_ports(pl) -> None:
                 raise AssertionError(f"it returned {action()!r}")
             except pl.Error as error:
                 assert error.code == code.UNSUPPORTED and f"the ethernet transport does not support {name}" in str(error), repr(error)
+
+
+def check_signals_are_no_failure(pl) -> None:
+    """A read goes on when the program gets a signal, such as that of a timer."""
+    if os.name != "posix":
+        return
+    import pty
+    import signal
+
+    came: list[int] = []
+    before = signal.signal(signal.SIGALRM, lambda *_: came.append(1))
+    master, port = pty.openpty()
+    signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+    try:
+        with TcpDevice(lambda connection: connection.recv(1)) as silent:
+            for uri in (silent.uri, f"serial:{os.ttyname(port)}@9600,8N1,none"):
+                with pl.open(uri) as device:
+                    came.clear()
+                    expect_error(pl, pl.ErrorCode.TIMEOUT, lambda: device.read(timeout=0.5))
+                    assert came, "there was no signal"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+        os.close(port)
+        os.close(master)
+    print("SIGNALS_WHILE_READING_OK", flush=True)
 
 
 def check_datagrams(pl) -> None:
@@ -492,8 +541,8 @@ def inside(args: argparse.Namespace) -> None:
     assert Path(pl.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), f"not the installed package: {pl.__file__}"
     from importlib.metadata import version
     assert pl.sdk_version() == version("peripherallink"), (pl.sdk_version(), version("peripherallink"))
-    checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes),
-              check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_datagrams]
+    checks = [check_talks, check_errors, check_a_thread_gets_its_own_error, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes),
+              check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_signals_are_no_failure, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
     checks += [check_recorded_devices, check_learn_show_and_forbid]

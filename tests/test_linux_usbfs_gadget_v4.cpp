@@ -599,6 +599,23 @@ int main(int argc, char** argv) {
             }
             std::cout << "USB_WRITE_WHILE_READING_MS=" << slowest_write_ms << std::endl;
             CHECK(slowest_write_ms < 50);
+
+            /* A reply that ends with a full packet comes at once, although the transfer that waits has room for more. */
+            std::vector<std::byte> full(4096), back(8192);
+            for (size_t i = 0; i < full.size(); ++i) full[i] = static_cast<std::byte>(i * 7u);
+            CHECK(strm->write(full, pl::Deadline::from_ms(2000)).value_or(0) == full.size());
+            size_t came = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            while (came < full.size()) {
+                auto r = strm->read(std::span(back).subspan(came), pl::Deadline::from_ms(5000));
+                CHECK(r.has_value());
+                if (!r) break;
+                came += *r;
+            }
+            const auto full_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            back.resize(came);
+            std::cout << "USB_FULL_PACKET_REPLY_MS=" << full_ms << std::endl;
+            CHECK(back == full && full_ms < 1000);
         } else {
             all_lb_ok = false;
         }
