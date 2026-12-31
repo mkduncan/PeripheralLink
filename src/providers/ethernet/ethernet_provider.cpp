@@ -1,3 +1,4 @@
+#include "../../core/io_locks.hpp"
 #include "pl/providers.hpp"
 #include "pl/win_compat.hpp"
 
@@ -112,8 +113,8 @@ struct EthernetInstance {
     bool is_virtual{false};
     std::string sim_mode{"none"};
 
-    std::mutex mu;
-    bool opened{false};
+    IoLocks io;
+    std::atomic<bool> opened{false};
     bool holds_ref_slot{false};
     bool udp_connected{false};
     PlSocket sock{kInvalidSocket};
@@ -392,10 +393,15 @@ static bool apply_socket_binds(PlSocket s, int family, int socktype,
     return true;
 }
 
+/* Whether a call that waits has to give up before its time is over. */
+static bool must_give_up(const EthernetInstance* inst, PlCancelCheckFn cancel_fn, void* cancel_ctx) {
+    return (cancel_fn && cancel_fn(cancel_ctx)) || inst->io.interrupted();
+}
+
 int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
     if (inst->opened) return PL_ERR_ALREADY_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
@@ -604,7 +610,7 @@ int32_t eth_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn canc
 int32_t eth_close(PlTransportHandle h) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
     if (!inst->opened) return PL_OK;
     if (inst->holds_ref_slot && inst->pctx) {
         std::lock_guard slk(inst->pctx->single_conn_mu);
@@ -625,7 +631,7 @@ int32_t eth_close(PlTransportHandle h) {
 int32_t eth_reset(PlTransportHandle h, uint32_t, int64_t*) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     inst->sim_rx.clear();
     return PL_OK;
 }
@@ -633,7 +639,7 @@ int32_t eth_reset(PlTransportHandle h, uint32_t, int64_t*) {
 int32_t eth_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     JsonValue j = JsonValue::object();
     j["display_name"] = inst->host + ":" + std::to_string(inst->port);
     j["topology_key"] = (inst->is_virtual ? "virtual:" : "native:") + inst->protocol + ":" + inst->host + ":" + std::to_string(inst->port);
@@ -658,7 +664,7 @@ int32_t eth_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
 int32_t eth_get_state(PlTransportHandle h) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst) return 0;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     return inst->opened ? 1 : 0;
 }
 
@@ -669,12 +675,13 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
     if (len > 0 && !data) return PL_ERR_INVALID_ARG;
     *out_written = 0;
 
-    std::lock_guard lk(inst->mu);
-    inst->last_error.clear();
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
+        std::lock_guard state(inst->io.state);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
         /* Packet loss beneath TCP manifests as retransmit delay, NOT missing app bytes */
         if (inst->pctx && inst->pctx->hub && inst->pctx->hub->engine) {
             auto& fi = inst->pctx->hub->engine->faults();
@@ -762,7 +769,7 @@ int32_t eth_write(PlTransportHandle h, const uint8_t* data, size_t len, size_t* 
 
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms == 0 ? 2000u : deadline_ms);
     while (true) {
-        if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+        if (must_give_up(inst, cancel_fn, cancel_ctx)) return PL_ERR_CANCELLED;
         auto now = std::chrono::steady_clock::now();
         if (now >= end) return PL_ERR_TIMEOUT;
         int slice = static_cast<int>(std::min<int64_t>(50, std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count()));
@@ -789,13 +796,15 @@ int32_t eth_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read
     if (cap > 0 && !buf) return PL_ERR_INVALID_ARG;
     *out_read = 0;
 
-    std::lock_guard lk(inst->mu);
-    inst->last_error.clear();
+    std::lock_guard rx(inst->io.rx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
+        std::unique_lock state(inst->io.state);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
         if (inst->sim_rx.empty()) {
+            state.unlock();
             if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
             return PL_ERR_TIMEOUT;
         }
@@ -815,7 +824,7 @@ int32_t eth_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read
 
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms == 0 ? 500u : deadline_ms);
     while (true) {
-        if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+        if (must_give_up(inst, cancel_fn, cancel_ctx)) return PL_ERR_CANCELLED;
         auto now = std::chrono::steady_clock::now();
         if (now >= end) return PL_ERR_TIMEOUT;
         int slice = static_cast<int>(std::min<int64_t>(25, std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count()));
@@ -849,14 +858,14 @@ int32_t eth_drain(PlTransportHandle, uint32_t, PlCancelCheckFn, void*, int64_t*)
 int32_t eth_flush(PlTransportHandle h, int64_t*) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     inst->sim_rx.clear();
     return PL_OK;
 }
 int32_t eth_available(PlTransportHandle h, size_t* out_bytes) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     *out_bytes = inst->is_virtual ? inst->sim_rx.size() : 0u;
     if (inst->is_virtual || !inst->opened) return PL_OK;
 #if defined(_WIN32)
@@ -872,10 +881,14 @@ int32_t eth_available(PlTransportHandle h, size_t* out_bytes) {
 int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const char* peer, uint32_t, int64_t* out_os_err) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || (len > 0 && !data)) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
-    inst->last_error.clear();
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
+    {
+        std::lock_guard state(inst->io.state);
+        inst->last_error.clear();
+    }
     if (inst->is_virtual) {
+        std::lock_guard state(inst->io.state);
         inst->sim_rx.insert(inst->sim_rx.end(), data, data + len);
         return PL_OK;
     }
@@ -904,6 +917,7 @@ int32_t eth_send_to(PlTransportHandle h, const uint8_t* data, size_t len, const 
                 const std::string connected_peer =
                     (inst->host.find(':') != std::string::npos ? ("[" + inst->host + "]") : inst->host) +
                     ":" + std::to_string(inst->port);
+                std::lock_guard state(inst->io.state);
                 inst->last_error =
                     "Refused UDP send_to non-peer address '" + std::string(peer) +
                     "' on connected UDP socket (connected peer is '" + connected_peer +
@@ -955,10 +969,10 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
                       char* out_peer, size_t peer_cap, uint32_t deadline_ms, int64_t* out_os_err) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || !out_len || (cap > 0 && !buf)) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
-    inst->last_error.clear();
+    std::lock_guard rx(inst->io.rx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_virtual) {
+        std::lock_guard state(inst->io.state);
         if (inst->sim_rx.empty()) return PL_ERR_TIMEOUT;
         size_t n = std::min(cap, inst->sim_rx.size());
         for (size_t i = 0; i < n; ++i) { buf[i] = inst->sim_rx.front(); inst->sim_rx.pop_front(); }
@@ -966,16 +980,10 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
         if (out_peer && peer_cap) std::snprintf(out_peer, peer_cap, "%s:%u", inst->host.c_str(), inst->port);
         return PL_OK;
     }
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
     int pr = 0;
-    while (true) {
-        int slice = 0;
-        if (deadline_ms > 0) {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= end) { pr = 0; break; }
-            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
-            slice = static_cast<int>(std::min<int64_t>(100, std::max<int64_t>(1, rem)));
-        }
+    for (const IoWait wait(deadline_ms);;) {
+        if (inst->io.interrupted()) return PL_ERR_CANCELLED;
+        const int slice = wait.slice_ms();
 #if defined(_WIN32)
         pr = win_compat::poll_socket_read(inst->sock, slice);
 #else
@@ -983,7 +991,7 @@ int32_t eth_recv_from(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out
         pr = ::poll(&pfd, 1, slice);
         if (pr < 0 && errno == EINTR) continue;
 #endif
-        if (pr != 0 || deadline_ms == 0) break;
+        if (pr != 0 || wait.over()) break;
     }
     if (pr == 0) return PL_ERR_TIMEOUT;
     if (pr < 0) { if (out_os_err) *out_os_err = last_sock_err(); return PL_ERR_IO; }
@@ -1056,7 +1064,7 @@ int32_t eth_discover(void* ctx, const char*, char* out_json, size_t* inout_len) 
 int32_t eth_mgmt_query(PlTransportHandle h, const char* action_c, const char*, char* out_json, size_t* inout_len, uint32_t) {
     auto* inst = static_cast<EthernetInstance*>(h);
     if (!inst || !action_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (std::string_view(action_c) != "finish_sending" || inst->protocol == "udp" || inst->is_virtual) return PL_ERR_UNSUPPORTED;
     constexpr std::string_view kDone = "{}";

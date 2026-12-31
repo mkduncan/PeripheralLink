@@ -1,3 +1,4 @@
+#include "../../core/io_locks.hpp"
 #include "pl/providers.hpp"
 #include "pl/win_compat.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -355,8 +357,12 @@ struct UsbInstance {
     bool is_virtual{true};
     bool is_write_only_queue{false};
 
+    /* A transfer holds the one of its direction, so that a read which waits holds up no write. `mu` is taken after them and
+     * for a moment only. */
+    std::mutex in_mu;
+    std::mutex out_mu; /* also for transfers on the control endpoint */
     std::mutex mu;
-    std::mutex xfer_mu;
+    [[nodiscard]] std::mutex& direction(uint8_t endpoint) { return (endpoint & 0x80u) != 0u ? in_mu : out_mu; }
     std::atomic<bool> closing{false};
     bool opened{false};
     std::chrono::steady_clock::time_point enum_time;
@@ -394,6 +400,8 @@ struct UsbInstance {
     std::string serial_str;
     std::set<uint8_t> claimed_ifaces;
     std::set<uint8_t> detached_ifaces;
+    std::mutex urbs_mu;
+    std::map<const void*, bool> urbs; /* the transfers that the system has been given, and whether they have come back */
 #endif
 };
 
@@ -662,6 +670,8 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
         DWORD drained = 0;
         (void)api.get_ov_res(iface_h, &ov, &drained, TRUE);
         if (out_actual) *out_actual = drained;
+        /* What has come belongs to the caller, even if the transfer was to bring more. */
+        if (!is_ctrl && (pipe_id & 0x80u) != 0u && drained > 0) return PL_OK;
         return cancelled ? PL_ERR_CANCELLED : PL_ERR_TIMEOUT;
     }
     DWORD done = 0;
@@ -677,7 +687,7 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
 int32_t winusb_pipe_xfer(UsbInstance* inst, uint8_t endpoint, uint8_t* data, size_t len,
                          size_t* out_actual, uint32_t deadline_ms,
                          PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
-    std::lock_guard xlk(inst->xfer_mu);
+    std::lock_guard xlk(inst->direction(endpoint));
     WinUsbApi api{};
     HANDLE dev_h = INVALID_HANDLE_VALUE;
     PVOID iface_h = nullptr;
@@ -711,7 +721,7 @@ int32_t winusb_ctrl_xfer(UsbInstance* inst, uint8_t bm_req_type, uint8_t b_req,
                          uint8_t* data, uint16_t w_length, size_t* out_actual,
                          uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
                          int64_t* out_os_err) {
-    std::lock_guard xlk(inst->xfer_mu);
+    std::lock_guard xlk(inst->out_mu);
     WinUsbApi api{};
     HANDLE dev_h = INVALID_HANDLE_VALUE;
     PVOID iface_h = nullptr;
@@ -741,6 +751,45 @@ int32_t winusb_ctrl_xfer(UsbInstance* inst, uint8_t bm_req_type, uint8_t b_req,
                                         out_actual, out_os_err);
     CloseHandle(ov.hEvent);
     return rc;
+}
+
+/* A read or a write on the handle of a driver that has no other interface. */
+int32_t win_file_xfer(UsbInstance* inst, uint8_t* in, const uint8_t* out, size_t len, size_t* out_actual, uint32_t deadline_ms,
+                      PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    std::lock_guard xlk(in ? inst->in_mu : inst->out_mu);
+    HANDLE dev_h = INVALID_HANDLE_VALUE;
+    {
+        std::lock_guard lk(inst->mu);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
+        dev_h = inst->win_dev;
+    }
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms == 0u ? 1000u : deadline_ms);
+    DWORD moved = 0;
+    int32_t rc = PL_OK;
+    const BOOL ok = in ? ReadFile(dev_h, in, static_cast<DWORD>(len), &moved, &ov)
+                       : WriteFile(dev_h, out, static_cast<DWORD>(len), &moved, &ov);
+    if (const DWORD err = ok ? ERROR_SUCCESS : GetLastError(); err == ERROR_IO_PENDING) {
+        while (WaitForSingleObject(ov.hEvent, 20) == WAIT_TIMEOUT && rc == PL_OK) {
+            if (inst->closing.load(std::memory_order_acquire) || (cancel_fn && cancel_fn(cancel_ctx))) rc = PL_ERR_CANCELLED;
+            else if (std::chrono::steady_clock::now() >= end) rc = PL_ERR_TIMEOUT;
+        }
+        if (rc != PL_OK) (void)win_compat::cancel_io_ex(dev_h, &ov);
+        const BOOL done = GetOverlappedResult(dev_h, &ov, &moved, TRUE);
+        if (rc != PL_OK && moved > 0) rc = PL_OK;
+        if (rc == PL_OK && !done && moved == 0) {
+            if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
+            rc = PL_ERR_IO;
+        }
+    } else if (err != ERROR_SUCCESS) {
+        if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+        rc = PL_ERR_IO;
+    }
+    CloseHandle(ov.hEvent);
+    *out_actual = moved;
+    return rc == PL_OK && in && moved == 0 ? PL_ERR_TIMEOUT : rc;
 }
 
 void winusb_refresh_pipes_locked(UsbInstance* inst) {
@@ -1049,6 +1098,20 @@ int32_t usbfs_claim_locked(UsbInstance* inst, uint8_t iface_num, uint8_t alt_set
     return PL_OK;
 }
 
+/*
+ * Whether this transfer has come back. The system hands finished ones to whoever asks next, so each direction can be
+ * given the other's. Returns 0 if it has, EAGAIN if not yet, or why it never will.
+ */
+int usbfs_take_back(UsbInstance* inst, int fd, const void* mine) {
+    std::lock_guard lk(inst->urbs_mu);
+    while (!inst->urbs[mine]) {
+        void* finished = nullptr;
+        if (usbfs_ioctl_retry(fd, USBDEVFS_REAPURBNDELAY, &finished) != 0) return errno;
+        if (const auto it = inst->urbs.find(finished); it != inst->urbs.end()) it->second = true;
+    }
+    return 0;
+}
+
 int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpoint,
                               uint8_t* buffer, size_t buffer_len, size_t* out_actual,
                               uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx,
@@ -1057,7 +1120,7 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
     if (inst->closing.load(std::memory_order_acquire)) return PL_ERR_DISCONNECTED;
 
-    std::lock_guard xlk(inst->xfer_mu);
+    std::lock_guard xlk(inst->direction(endpoint));
     int fd = -1;
     {
         std::lock_guard lk(inst->mu);
@@ -1071,6 +1134,21 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
     urb.buffer = buffer;
     urb.buffer_length = static_cast<int>(buffer_len);
 
+    struct Listed {
+        UsbInstance* inst;
+        const void* urb;
+        Listed(UsbInstance* i, const void* u) : inst(i), urb(u) {
+            std::lock_guard lk(inst->urbs_mu);
+            inst->urbs[urb] = false;
+        }
+        ~Listed() {
+            std::lock_guard lk(inst->urbs_mu);
+            inst->urbs.erase(urb);
+        }
+        Listed(const Listed&) = delete;
+        Listed& operator=(const Listed&) = delete;
+    } const listed(inst, &urb);
+
     if (usbfs_ioctl_retry(fd, USBDEVFS_SUBMITURB, &urb) < 0) {
         int err = errno;
         if (out_os_err) *out_os_err = err;
@@ -1080,21 +1158,13 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
     auto effective_ms = deadline_ms == 0u ? 1000u : deadline_ms;
     auto deadline_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ms);
 
-    bool completed = false;
     int32_t abort_rc = PL_OK;
-    while (!completed) {
-        void* reaped = nullptr;
-        if (usbfs_ioctl_retry(fd, USBDEVFS_REAPURBNDELAY, &reaped) == 0) {
-            if (reaped == &urb) {
-                completed = true;
-                break;
-            }
-        } else {
-            int rerr = errno;
-            if (rerr == ENODEV) {
-                if (out_os_err) *out_os_err = ENODEV;
-                return PL_ERR_DEVICE_REMOVED;
-            }
+    while (true) {
+        const int not_back = usbfs_take_back(inst, fd, &urb);
+        if (not_back == 0) break;
+        if (not_back == ENODEV) {
+            if (out_os_err) *out_os_err = ENODEV;
+            return PL_ERR_DEVICE_REMOVED;
         }
 
         if (cancel_fn && cancel_fn(cancel_ctx)) {
@@ -1106,15 +1176,15 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
         }
 
         if (abort_rc != PL_OK) {
+            /* The system ends it before the call returns. */
             (void)usbfs_ioctl_retry(fd, USBDEVFS_DISCARDURB, &urb);
-            while (true) {
-                void* drain_ptr = nullptr;
-                int rc = usbfs_ioctl_retry(fd, USBDEVFS_REAPURB, &drain_ptr);
-                if (rc == 0) {
-                    if (drain_ptr == &urb) break;
-                    continue;
-                }
-                if (errno == ENODEV || errno == EBADF || errno == EINVAL) break;
+            int back = 0;
+            while ((back = usbfs_take_back(inst, fd, &urb)) == EAGAIN) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (back == 0 && urb.status == 0) break; /* it was over in the meantime */
+            /* What has come belongs to the caller, even if the transfer was to bring more. */
+            if (urb_type != USBDEVFS_URB_TYPE_CONTROL && (endpoint & 0x80u) != 0u && urb.actual_length > 0) {
+                if (out_actual) *out_actual = static_cast<size_t>(urb.actual_length);
+                return PL_OK;
             }
             return abort_rc;
         }
@@ -1129,8 +1199,7 @@ int32_t usbfs_submit_and_wait(UsbInstance* inst, uint8_t urb_type, uint8_t endpo
             int perr = errno;
             if (out_os_err) *out_os_err = perr;
             (void)usbfs_ioctl_retry(fd, USBDEVFS_DISCARDURB, &urb);
-            void* drain_ptr = nullptr;
-            while (usbfs_ioctl_retry(fd, USBDEVFS_REAPURB, &drain_ptr) == 0 && drain_ptr != &urb) {}
+            while (usbfs_take_back(inst, fd, &urb) == EAGAIN) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return map_linux_errno(perr);
         }
     }
@@ -1411,7 +1480,8 @@ int32_t usb_close(PlTransportHandle h) {
     auto* inst = static_cast<UsbInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     inst->closing.store(true, std::memory_order_release);
-    std::lock_guard xlk(inst->xfer_mu);
+    std::lock_guard in(inst->in_mu);
+    std::lock_guard out(inst->out_mu);
     std::lock_guard lk(inst->mu);
     if (!inst->opened) return PL_OK;
 #if defined(_WIN32)
@@ -1931,41 +2001,26 @@ int32_t usb_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, s
         return winusb_pipe_xfer(inst, ep_out, const_cast<uint8_t*>(data), len, out_written,
                                 deadline_ms, cancel_fn, cancel_ctx, out_os_err);
     }
-    /* Proper overlapped WriteFile + CancelIoEx + GetOverlappedResult drain on FILE_FLAG_OVERLAPPED handle */
-    OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return PL_ERR_IO;
-    DWORD written = 0;
-    BOOL ok = WriteFile(inst->win_dev, data, static_cast<DWORD>(len), &written, &ov);
-    if (!ok) {
-        DWORD err = GetLastError();
-        if (err == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, deadline_ms == 0 ? 1000u : deadline_ms) == WAIT_TIMEOUT) {
-                win_compat::cancel_io_ex(inst->win_dev, &ov);
-                DWORD drained = 0;
-                (void)GetOverlappedResult(inst->win_dev, &ov, &drained, TRUE);
-                CloseHandle(ov.hEvent);
-                return PL_ERR_TIMEOUT;
-            }
-            if (!GetOverlappedResult(inst->win_dev, &ov, &written, FALSE)) {
-                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
-                CloseHandle(ov.hEvent);
-                return PL_ERR_IO;
-            }
-        } else {
-            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
-            CloseHandle(ov.hEvent);
-            return PL_ERR_IO;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    *out_written = written;
-    return PL_OK;
+    lk.unlock();
+    return win_file_xfer(inst, nullptr, data, len, out_written, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
     (void)deadline_ms; (void)out_os_err;
     return PL_ERR_UNSUPPORTED;
 #endif
 #endif
+}
+
+/*
+ * A transfer from a device ends with a packet that is not full, or when its time is over. So a long wait is made of
+ * short ones: a reply whose last packet is full must not be held back until the end of the caller's time.
+ */
+template <typename Transfer>
+int32_t read_in_slices(uint32_t deadline_ms, Transfer transfer) {
+    const IoWait wait(deadline_ms == 0u ? 1000u : deadline_ms);
+    while (true) {
+        const int32_t rc = transfer(static_cast<uint32_t>(std::max(1, wait.slice_ms())));
+        if (rc != PL_ERR_TIMEOUT || wait.over()) return rc;
+    }
 }
 
 int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_read,
@@ -1978,12 +2033,13 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
 #if defined(__linux__)
     uint8_t ep_in = 0;
     {
-        std::lock_guard lk(inst->mu);
+        std::unique_lock lk(inst->mu);
         if (!inst->opened) return PL_ERR_NOT_OPEN;
         if (inst->is_write_only_queue) return PL_ERR_UNSUPPORTED;
         if (inst->ep_in_stalled) return PL_ERR_STALLED;
         if (inst->is_virtual) {
             if (inst->bulk_in_buf.empty()) {
+                lk.unlock();
                 if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
                 return PL_ERR_TIMEOUT;
             }
@@ -2000,7 +2056,9 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
             if (crc != PL_OK) return crc;
         }
     }
-    return usbfs_bulk_transfer_impl(inst, ep_in, buf, cap, out_read, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+    return read_in_slices(deadline_ms, [&](uint32_t slice_ms) {
+        return usbfs_bulk_transfer_impl(inst, ep_in, buf, cap, out_read, slice_ms, cancel_fn, cancel_ctx, out_os_err);
+    });
 #else
     std::unique_lock lk(inst->mu);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
@@ -2009,6 +2067,7 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
 
     if (inst->is_virtual) {
         if (inst->bulk_in_buf.empty()) {
+            lk.unlock();
             if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
             return PL_ERR_TIMEOUT;
         }
@@ -2022,40 +2081,12 @@ int32_t usb_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* o
         uint8_t ep_in = inst->default_bulk_in;
         lk.unlock();
         if (ep_in == 0u) return PL_ERR_UNSUPPORTED;
-        return winusb_pipe_xfer(inst, ep_in, buf, cap, out_read,
-                                deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        return read_in_slices(deadline_ms, [&](uint32_t slice_ms) {
+            return winusb_pipe_xfer(inst, ep_in, buf, cap, out_read, slice_ms, cancel_fn, cancel_ctx, out_os_err);
+        });
     }
-    /* Proper overlapped ReadFile + CancelIoEx + GetOverlappedResult drain */
-    OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return PL_ERR_IO;
-    DWORD nread = 0;
-    BOOL ok = ReadFile(inst->win_dev, buf, static_cast<DWORD>(cap), &nread, &ov);
-    if (!ok) {
-        DWORD err = GetLastError();
-        if (err == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, deadline_ms == 0 ? 1000u : deadline_ms) == WAIT_TIMEOUT) {
-                win_compat::cancel_io_ex(inst->win_dev, &ov);
-                DWORD drained = 0;
-                (void)GetOverlappedResult(inst->win_dev, &ov, &drained, TRUE);
-                CloseHandle(ov.hEvent);
-                return PL_ERR_TIMEOUT;
-            }
-            if (!GetOverlappedResult(inst->win_dev, &ov, &nread, FALSE)) {
-                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
-                CloseHandle(ov.hEvent);
-                return PL_ERR_IO;
-            }
-        } else {
-            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
-            CloseHandle(ov.hEvent);
-            return PL_ERR_IO;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    if (nread == 0) return PL_ERR_TIMEOUT;
-    *out_read = nread;
-    return PL_OK;
+    lk.unlock();
+    return win_file_xfer(inst, buf, nullptr, cap, out_read, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
     (void)out_os_err;
     return PL_ERR_TIMEOUT;
