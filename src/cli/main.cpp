@@ -2584,10 +2584,10 @@ int main(int argc, char** argv) {
         const std::string label = rv.is_named ? rv.name + " (" + rv.uri + ")" : rv.uri;
         pl::JsonValue ready = pl::JsonValue::object();
         ready["ok"] = true; ready["command"] = "terminal"; ready["event"] = "ready"; ready["uri"] = rv.uri;
-        report(ready, "Connected to " + label + ". Ctrl+] ends the session.");
 
         SessionLog log;
-        const TerminalEnd end = run_terminal(**dev, terminal, opt.record_path.empty() ? nullptr : &log);
+        const TerminalEnd end = run_terminal(**dev, terminal, opt.record_path.empty() ? nullptr : &log,
+                                             [&] { report(ready, "Connected to " + label + ". Ctrl+] ends the session."); });
         (void)(*dev)->close();
         (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
 

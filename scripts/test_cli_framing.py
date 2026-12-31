@@ -138,7 +138,7 @@ def test_replies_in_pieces(pl_cli: str, option: str, value: str, wire, gives_con
         stream, at = b"".join(wires), 0
         while at < len(stream):
             piece = stream[at: at + rng.choice((1, 2, 7, 40, 200, 900))]
-            now = time.monotonic()
+            now = time.perf_counter()
             connection.sendall(piece)
             at += len(piece)
             while len(ended_at) < len(ends) and ends[len(ended_at)] <= at:
@@ -151,7 +151,7 @@ def test_replies_in_pieces(pl_cli: str, option: str, value: str, wire, gives_con
                               stdout=subprocess.PIPE) as process:
             shown_at, shown = [], []
             for line in process.stdout:
-                shown_at.append(time.monotonic())
+                shown_at.append(time.perf_counter())
                 shown.append(json.loads(line))
         assert process.returncode == 0, (process.returncode, shown[-1:])
     end = shown.pop()

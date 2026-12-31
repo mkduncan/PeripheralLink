@@ -89,7 +89,7 @@ class Device:
                 return
             with self._came:
                 self.received += data
-                self.times += [time.monotonic()] * len(data)
+                self.times += [time.perf_counter()] * len(data)
                 self._came.notify_all()
 
     def send(self, data: bytes) -> None:
@@ -182,6 +182,12 @@ if WINDOWS:
     kernel32.ReadConsoleOutputCharacterW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
     kernel32.SetConsoleOutputCP.argtypes = [wintypes.UINT]
 
+    class ScreenInfo(ctypes.Structure):
+        _fields_ = [("columns", wintypes.SHORT), ("rows", wintypes.SHORT), ("cursor_column", wintypes.SHORT), ("cursor_row", wintypes.SHORT),
+                    ("attributes", wintypes.WORD), ("window", wintypes.SMALL_RECT), ("largest", wintypes.SHORT * 2)]
+
+    kernel32.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(ScreenInfo)]
+
     class KeyRecord(ctypes.Structure):
         _fields_ = [("kind", wintypes.WORD), ("down", wintypes.BOOL), ("repeat", wintypes.WORD), ("key", wintypes.WORD),
                     ("scan", wintypes.WORD), ("character", wintypes.WCHAR), ("state", wintypes.DWORD)]
@@ -210,15 +216,20 @@ if WINDOWS:
             records = []
             for character in data.decode("utf-8"):
                 ctrl = 0x0008 if ord(character) < 32 and character not in "\r\t\b\x1b" else 0
-                key = ord(character) + 64 if ctrl and ord(character) <= 26 else 0
+                key = 0x20 if character == "\0" else ord(character) + 64 if ctrl and ord(character) <= 26 else 0
                 records += [KeyRecord(1, down, 1, key, 0, character, ctrl) for down in (True, False)]
             done = wintypes.DWORD()
             assert kernel32.WriteConsoleInputW(self._input, (KeyRecord * len(records))(*records), len(records), ctypes.byref(done))
 
         @property
         def shown(self) -> bytes:
-            text, n = ctypes.create_unicode_buffer(120 * 200 + 1), wintypes.DWORD()
-            kernel32.ReadConsoleOutputCharacterW(self._output, text, 120 * 200, 0, ctypes.byref(n))
+            """The last 100 lines."""
+            info, n = ScreenInfo(), wintypes.DWORD()
+            assert kernel32.GetConsoleScreenBufferInfo(self._output, ctypes.byref(info)), ctypes.WinError(ctypes.get_last_error())
+            first = max(info.cursor_row - 99, 0)
+            size = info.columns * (info.cursor_row + 1 - first)
+            text = ctypes.create_unicode_buffer(size + 1)
+            kernel32.ReadConsoleOutputCharacterW(self._output, text, size, first << 16, ctypes.byref(n))
             return text.value.encode("utf-8")
 
         def wait_for(self, text: bytes, wait_s: float = ENDS_S) -> None:
@@ -294,9 +305,9 @@ def test_a_key_is_not_held_up(command: list[str], console, transport: str, bytes
         session = Session(command, device, console=console)
 
         def speak() -> None:
-            began = time.monotonic()
+            began = time.perf_counter()
             while not stop.is_set():
-                owed = int((time.monotonic() - began) * bytes_per_s) - sent[0]
+                owed = int((time.perf_counter() - began) * bytes_per_s) - sent[0]
                 if owed >= len(line):
                     piece = line * (owed // len(line))
                     try:
@@ -312,12 +323,12 @@ def test_a_key_is_not_held_up(command: list[str], console, transport: str, bytes
         time.sleep(0.5)
         rng = random.Random(1)
         typed_at = []
-        began = time.monotonic()
+        began = time.perf_counter()
         for n in range(KEYS):
             time.sleep(rng.uniform(0.005, 0.025))
-            typed_at.append(time.monotonic())
+            typed_at.append(time.perf_counter())
             console.type(bytes([ord("a") + n % 26]))
-        lasted = time.monotonic() - began
+        lasted = time.perf_counter() - began
         got = device.wait_for(KEYS)
         stop.set()
         if bytes_per_s:
@@ -340,7 +351,7 @@ def test_keys_and_line_ends(command: list[str], console) -> None:
         with Device() as device:
             session = Session(command, device, *(["--line-end", option] if option else []), console=console)
             assert console.settings() != console.before, "the console still waits for whole lines"
-            typed = b"A\x03\x1a\x11\x13\x04" + "\u00e9".encode() + b"\rB"
+            typed = b"A\x00\x03\x1a\x11\x13\x04" + "\u00e9".encode() + b"\rB"
             console.type(typed)
             wanted_bytes = typed.replace(b"\r", wanted)
             assert device.wait_for(len(wanted_bytes)) == wanted_bytes, (option, device.received)

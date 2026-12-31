@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -64,8 +65,8 @@ struct TerminalEnd {
     bool hangs{false}; // a thread waits for something that may never come: the process has to be ended with _Exit
 };
 
-/* The device has to be open and to take a stream. */
-[[nodiscard]] TerminalEnd run_terminal(IDevice& device, const TerminalOptions& options, SessionLog* log);
+/* The device has to be open and to take a stream. `ready` is called when the console has its new settings. */
+[[nodiscard]] TerminalEnd run_terminal(IDevice& device, const TerminalOptions& options, SessionLog* log, const std::function<void()>& ready);
 
 #ifdef _WIN32
 /*

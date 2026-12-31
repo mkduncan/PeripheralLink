@@ -380,7 +380,8 @@ public:
         // A character that is put together with Alt and the digits comes when Alt is let go.
         if (!key.bKeyDown && !(key.wVirtualKeyCode == VK_MENU && c != 0)) return {};
         if (ctrl && !alt && key.wVirtualKeyCode == '5') c = kLeave; // as in other terminals, for keyboards on which ] needs Alt
-        if (c == 0 && !(ctrl && (key.wVirtualKeyCode == VK_SPACE || key.wVirtualKeyCode == '2'))) return {};
+        // Ctrl and the space bar are a zero byte, which comes without a key if the console makes the bytes itself.
+        if (c == 0 && key.wVirtualKeyCode != 0 && !(ctrl && (key.wVirtualKeyCode == VK_SPACE || key.wVirtualKeyCode == '2'))) return {};
         std::wstring text;
         if (const wchar_t high = std::exchange(high_, L'\0')) text += high;
         text += c;
@@ -530,7 +531,7 @@ void write_to_device(Session& s) {
 
 } // namespace
 
-TerminalEnd run_terminal(IDevice& device, const TerminalOptions& options, SessionLog* log) {
+TerminalEnd run_terminal(IDevice& device, const TerminalOptions& options, SessionLog* log, const std::function<void()>& ready) {
     // Threads that hang must find it when they go on.
     const auto session = std::make_shared<Session>(device, options, log);
     Session& s = *session;
@@ -556,6 +557,7 @@ TerminalEnd run_terminal(IDevice& device, const TerminalOptions& options, Sessio
     std::array<std::thread, 2> threads;
     {
         const std::unique_ptr<RawConsole> raw = s.console ? std::make_unique<RawConsole>() : nullptr;
+        ready();
         s.threads = static_cast<int>(threads.size());
         const auto run = [&session](void (*work)(Session&)) {
             return std::thread([session, work] {

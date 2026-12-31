@@ -339,9 +339,9 @@ def longest_write_while_reading(device, answer) -> float:
     reader.start()
     time.sleep(0.2)
     for _ in range(20):
-        began = time.monotonic()
+        began = time.perf_counter()
         device.write(b"W")
-        took.append((time.monotonic() - began) * 1000)
+        took.append((time.perf_counter() - began) * 1000)
     assert reader.is_alive(), f"the read did not wait for its data: {read}"
     answer()
     reader.join(10)
