@@ -118,6 +118,9 @@ def test_every_byte_comes_back(pl_cli: str, folder: Path) -> None:
             profile.write_text(json.dumps({"schema_version": 1, "profile_id": "framed", "name": "Framed", "session": {option[2:].replace("-", "_"): value}}), encoding="utf-8")
             code, out, _ = run(pl_cli, "--profile-file", str(profile), "send", device.uri, sent.hex(), "--hex")
             assert code == 0 and bytes.fromhex(out["reply_hex"]) == wanted, (option, value, code, out)
+    with Device(lambda connection: (connection.sendall(b"A" + bytes([0, 255])), connection.recv(1))) as device:
+        plain = subprocess.run([pl_cli, "receive", device.uri, "--hex"], capture_output=True, text=True, timeout=60)
+        assert plain.returncode == 0 and plain.stdout == "41 00 FF" + chr(10), plain
     print("[test_cli_framing] FRAMING_ECHO_OK bytes=256 kinds=length,until,slip,cobs,length_at from=option,profile")
 
 

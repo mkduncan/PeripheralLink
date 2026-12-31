@@ -2329,7 +2329,7 @@ int main(int argc, char** argv) {
                         out["text"] = text;
                         out["payload_hex"] = bytes_to_hex_cli(raw);
                         out["peer"] = rr->second;
-                        print_result(out, opt.json_output, text);
+                        print_result(out, opt.json_output, opt.hex ? spaced_hex(text) : text);
                         return 0;
                     }
                     out["error"] = rr.error().message;
@@ -2512,7 +2512,8 @@ int main(int argc, char** argv) {
                 std::string text(reinterpret_cast<const char*>(buf.data()), *r);
                 out["bytes"] = static_cast<int64_t>(*r);
                 out["text"] = text;
-                print_result(out, opt.json_output, text);
+                out["payload_hex"] = bytes_to_hex_cli({text.begin(), text.end()});
+                print_result(out, opt.json_output, opt.hex ? spaced_hex(text) : text);
                 return 0;
             }
             out["error"] = r.error().message;
