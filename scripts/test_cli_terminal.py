@@ -366,7 +366,9 @@ def test_keys_and_line_ends(command: list[str], console) -> None:
 
 def children_of(pid: int) -> str:
     query = f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {pid}' | ForEach-Object {{ $_.CommandLine }}"
-    return subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+    # Not in the console of the test: PowerShell changes its settings.
+    return subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=120, check=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip()
 
 
 def test_the_console_is_restored(command: list[str], console) -> None:
