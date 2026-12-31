@@ -1,0 +1,51 @@
+name: How Late Is a Timer on macOS (Never Merged)
+on:
+  push:
+    branches: [ "proof/macos-times" ]
+permissions:
+  contents: read
+jobs:
+  timers:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Check Out the Pinned Contract
+        run: |
+          git clone -q https://github.com/${{ github.repository_owner }}/PeripheralLink-Contract
+          git -C PeripheralLink-Contract checkout -q 8bb74238532795fb55e602a442074c77f0585664
+      - name: Timers
+        working-directory: PeripheralLink
+        run: |
+          sysctl -n hw.ncpu machdep.cpu.brand_string kern.osproductversion
+          ps -o pid,pri,nice,command -p $$ || true
+          sudo taskinfo --threads $$ 2>/dev/null | head -60 || true
+          sysctl -a 2>/dev/null | grep -i "timer_coalesc\|coalescing" | head -20 || true
+          clang++ -std=c++20 -O2 proof/timers.cpp -o timers
+          ./timers; ./timers base; ./timers override
+          taskpolicy -l 0 -t 0 ./timers again || true
+          uptime
+      - name: Build pl-cli
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset macos-arm64-modern >/dev/null
+          cmake --build build/macos-arm64-modern --target pl-cli --parallel 4 | tail -2
+          cp build/macos-arm64-modern/pl-cli pl-cli
+          printf '#!/bin/bash\nexec taskpolicy -l 0 -t 0 %s/pl-cli "$@"\n' "$PWD" > pl-cli-exact
+          chmod +x pl-cli-exact
+      - name: The Tests as They Are, and with Exact Times
+        if: always()
+        working-directory: PeripheralLink
+        run: |
+          uptime
+          for cli in "$PWD/pl-cli" "$PWD/pl-cli-exact"; do
+            for around in "" "taskpolicy -l 0 -t 0"; do
+              echo "== $cli, test under: ${around:-nothing}"
+              $around python3 proof/keys.py "$cli"
+              $around python3 proof/times.py "$cli"
+            done
+          done
+          uptime
