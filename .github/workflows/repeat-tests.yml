@@ -102,7 +102,7 @@ jobs:
           MAXR="${{ inputs.max_rounds }}"
           README="${{ inputs.run_readme_verify }}"
           if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
-          if [ -z "$DUR" ]; then DUR="15"; fi
+          if [ -z "$DUR" ]; then DUR="30"; fi
           if [ -z "$MAXR" ]; then MAXR="0"; fi
           if [ -z "$README" ]; then README="false"; fi
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
@@ -112,7 +112,7 @@ jobs:
             RUN_ID="${BASH_REMATCH[1]}"
           fi
           WORKERS="${{ matrix.workers }}"
-          BUSY="6"
+          BUSY="auto"
           if [ "$MAXR" = "1" ]; then
             WORKERS="1"
             BUSY="0"

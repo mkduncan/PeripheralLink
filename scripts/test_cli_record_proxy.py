@@ -1287,10 +1287,10 @@ def measure_the_end(cli_exe: str, tmp: Path, options: list[str]) -> dict:
 
 
 def measure_main(cli_exe: str) -> int:
-    kinds = {"2000": [], "10000": ["--timeout", "10000"]}
+    kinds: dict[str, list[str]] = {"2000": []}
     seen: dict[str, list[dict]] = {kind: [] for kind in kinds}
     with tempfile.TemporaryDirectory(prefix="pl_proxy_") as td:
-        until = time.monotonic() + 250
+        until = time.monotonic() + 140
         while time.monotonic() < until:
             for kind, options in kinds.items():
                 seen[kind].append(measure_the_end(cli_exe, Path(td), options))
@@ -1301,7 +1301,8 @@ def measure_main(cli_exe: str) -> int:
         print(f"MEASURED timeout_ms={kind} rounds={len(rounds)} only_replies_missing={len(replies)} data_missing={len(data)} "
               f"with_the_warning={sum(r['still_sending'] for r in replies + data)} "
               f"device_worked_s median={works[len(works) // 2]} longest={works[-1]}")
-        for r in (replies + data)[:6]:
+        near = [r for r in rounds if r not in replies and r not in data and r["device_worked_after_program_left_s"] > 1.2]
+        for r in (replies + data + near)[:9]:
             print("  ", json.dumps({k: v for k, v in r.items() if k not in ("warning", "rc", "all_taken")}))
     return 1  # so that the summary keeps the output
 

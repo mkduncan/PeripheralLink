@@ -28,7 +28,7 @@ import time
 import traceback
 from pathlib import Path
 
-SERVE_PROXY_SCRIPTS = ("test_cli_record_proxy.py",)
+SERVE_PROXY_SCRIPTS = ("test_cli_serve.py", "test_cli_record_proxy.py")
 REPO_ROOT_ARG_SCRIPTS = {"test_cli_errors.py", "test_cli_fault.py"}
 
 DEFAULT_ESTIMATE_S = {
