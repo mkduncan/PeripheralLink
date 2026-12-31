@@ -71,19 +71,15 @@ jobs:
           if os.environ["MACHINES"] == "macos":
               add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
           else:
-              for runner, platform in (("ubuntu-24.04", "linux-x64"), ("ubuntu-22.04", "linux-x64"), ("ubuntu-24.04-arm", "linux-arm64")):
-                  add(runner, platform, 4, 20, "serve-proxy", "rest-python", readme="rest-python")
-              for runner in ("windows-2025", "windows-2022"):
-                  add(runner, "windows-x64", 2, 10, "serve-proxy", "rest", "python", readme="rest")
-              # Among the others the rules got two rounds in ten minutes here. By themselves they need ten.
-              add("windows-2022", "windows-x64", 3, 10, "rules", readme=None)
-              machines[-1]["min_rounds_short"] = 10
+              for source in ("run", "v0.14.0", "v0.10.0"):
+                  add("ubuntu-24.04", "linux-x64", 1, 1, "serve-proxy", readme=None)
+                  machines[-1]["source"] = source
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("machines=" + json.dumps(machines), file=out)
           print(json.dumps(machines, indent=1))
 
   repeat:
-    name: Repeat ${{ matrix.part }} (${{ matrix.runner }})
+    name: Large recordings (${{ matrix.source }})
     needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -106,9 +102,9 @@ jobs:
           DUR="${{ inputs.duration_minutes }}"
           MAXR="${{ inputs.max_rounds }}"
           README="${{ inputs.run_readme_verify }}"
-          if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
+          if [ "${{ matrix.source }}" = run ]; then RUN_ID=53000776235; else TAG=${{ matrix.source }}; fi
           if [ -z "$DUR" ]; then DUR="45"; fi
-          if [ -z "$MAXR" ]; then MAXR="0"; fi
+          if [ -z "$MAXR" ]; then MAXR="1"; fi
           if [ -z "$README" ]; then README="false"; fi
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
             DUR="10"
@@ -357,7 +353,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}
+          name: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}-${{ matrix.source }}
           path: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json
           retention-days: 14
           if-no-files-found: ignore

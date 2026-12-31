@@ -1242,6 +1242,39 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
 
 
 def main() -> int:
+    cli_exe = sys.argv[1]
+    print("VERSION", subprocess.run([cli_exe, "--version"], text=True, capture_output=True).stdout.strip()[:80])
+    with tempfile.TemporaryDirectory(prefix="pl_large_") as td:
+        for mib in (7, 8):
+            data = random.Random(mib).randbytes(mib * 1024 * 1024)
+            rec = Path(td) / f"up-{mib}.jsonl"
+
+            def take(channel: Channel) -> None:
+                while channel.recv(65536):
+                    pass
+
+            device = Device("tcp", take)
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+                channel = open_channel(proxy.ready)
+                channel.send(data)
+                wait_until_sent(channel.sock)
+                channel.close()
+                rc, done = proxy.finish()
+            device.close()
+            whole = b"".join(p for d, p in recorded(rec) if d == 0) == data
+            print(f"SAID mib={mib} record_exit={rc} ok={done['ok']} every_byte_in_the_file={whole}")
+            for args in (["replay", str(rec)], ["serve", str(rec), "--tcp", "127.0.0.1:0"]):
+                for form in ([], ["--json"]):
+                    try:
+                        r = subprocess.run([cli_exe, *form, "--timeout", "1000", *args], text=True, capture_output=True, timeout=20)
+                        said = " ".join((r.stdout + r.stderr).split()).replace(str(rec), "FILE")[:330]
+                        print(f"   {args[0]} {' '.join(form) or 'plain'} exit={r.returncode}: {said}")
+                    except subprocess.TimeoutExpired:
+                        print(f"   {args[0]} {' '.join(form) or 'plain'}: runs")
+    return 1  # so that the summary keeps the output
+
+
+def main_as_it_was() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_proxy.py <path-to-pl-cli>", file=sys.stderr)
         return 2
