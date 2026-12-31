@@ -1192,6 +1192,8 @@ int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char*
             const int32_t rc = apply_line_settings(inst->win_handle, *settings, inst->modem_lines, nullptr);
 #else
             const int32_t rc = apply_line_settings(inst->posix_fd, *settings, nullptr);
+            // The other settings were changed before the port refused the speed.
+            if (rc != PL_OK) (void)apply_line_settings(inst->posix_fd, inst->settings, nullptr);
 #endif
             if (rc != PL_OK) return rc;
         }
