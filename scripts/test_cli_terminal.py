@@ -133,7 +133,7 @@ class PosixConsole:
 
     def __init__(self) -> None:
         self._user, self.program = os.openpty()
-        self.shown = b""
+        self.shown = bytearray()  # which grows without being copied each time: macOS hands over a kilobyte at a time
         self._came = threading.Condition()
         self.before = self.settings()
         self._thread = threading.Thread(target=self._look, daemon=True)
