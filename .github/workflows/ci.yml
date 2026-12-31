@@ -1020,7 +1020,7 @@ jobs:
             -object=build/coverage/test_parallel_scenarios
             -object=build/coverage/test_tier2_extensions
             -object=build/coverage/test_soak_stress
-            -object=build/coverage/test_serial_break
+            -object=build/coverage/test_posix_serial_break
             -object=build/coverage/test_linux_usbfs_gadget_v4
             -object=build/coverage/test_linux_bt_wifi_v4
             -object=build/coverage/pl-cli

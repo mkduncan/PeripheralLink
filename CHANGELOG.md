@@ -10,7 +10,7 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **`send_break` takes 1 to 5,000 ms and refuses anything else (`src/providers/serial/serial_provider.cpp`):** until now, a duration outside of that became 250 ms.
 
 ### Fixed
-- **`send_break` on Linux and macOS holds the line for the time that it is asked for (`src/providers/serial/serial_provider.cpp`, `tests/test_serial_break.cpp`):** it sent a break of the system's own length, about a quarter to half a second, and reported the length that it was asked for.
+- **`send_break` on Linux and macOS holds the line for the time that it is asked for (`src/providers/serial/serial_provider.cpp`, `tests/test_posix_serial_break.cpp`):** it sent a break of the system's own length, about a quarter to half a second, and reported the length that it was asked for.
 - **The guides name commands that exist (`docs/guides/`, `scripts/verify_guides.py`):** the guide for profiles gave a file to `--profile`, showed a profile that the schema refuses, and called a C++ function that does not exist; the guide for testing named an option `--record`. CI now runs each block of the guides that it can run, on Windows, Linux, and macOS, and the others say why they do not run.
 
 ## [0.14.0] - 2026-12-31

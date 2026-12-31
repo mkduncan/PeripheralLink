@@ -75,7 +75,7 @@ for s in $SDK_SRCS; do
 done
 ar rcs "$OUT/libperipherallink.a" $OBJS
 
-for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_parallel_scenarios test_tier2_extensions test_soak_stress test_serial_break; do
+for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_parallel_scenarios test_tier2_extensions test_soak_stress test_posix_serial_break; do
     g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
         -DPL_SOURCE_DIR="\"$WS/PeripheralLink\"" \
         -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
