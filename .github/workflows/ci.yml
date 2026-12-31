@@ -1,0 +1,1824 @@
+name: PeripheralLink CI (Modern & Legacy Matrix, Studio Capture, Fuzz, Coverage)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, 'ci/**' ]
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  hygiene:
+    name: Hygiene, Allowlist Scan & Resolve Sibling Pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      contract_sha: ${{ steps.lock.outputs.contract_sha }}
+      virt_sha: ${{ steps.lock.outputs.virt_sha }}
+      rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
+      docs_only: ${{ steps.mode.outputs.docs_only }}
+      skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
+      same_tree_run_id: ${{ steps.mode.outputs.same_tree_run_id }}
+      same_tree_run_url: ${{ steps.mode.outputs.same_tree_run_url }}
+      checked_out_tree: ${{ steps.mode.outputs.checked_out_tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read & Print Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"virt_sha={sibs['mkduncan/PeripheralLink-Virtualization']['sha']}")
+          print(f"rfc_sha={sibs['mkduncan/PeripheralLink-Provider-Rfc2217']['sha']}")
+          PY
+      - name: Run Hygiene Scanner (Working Tree + Full Git History)
+        run: python3 scripts/hygiene_scan.py --allowed-vid 1209 .
+      - name: Self-Test Hygiene Scanner (Planted Real Vendor IDs)
+        run: python3 scripts/hygiene_scan.py --self-test
+      - name: Self-Test Release Notes & Kernel Pin Gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_release_notes.py --self-test
+          python3 scripts/generate_release_notes.py --self-test
+          python3 scripts/find_same_tree_ci_run.py --self-test
+          python3 scripts/new_provider.py --self-test
+          python3 scripts/package_vcpkg_ports.py --self-test
+          python3 scripts/test_vcpkg_port.py --self-test
+          python3 scripts/build_java_jar.py --self-test
+          python3 scripts/build_python_wheel.py --self-test
+          python3 scripts/check_and_push.py --self-test
+          python3 scripts/repeat_tests.py --self-test
+          python3 scripts/verify_guides.py --self-test
+          for tag in v0.3.0 v0.4.0 v0.5.0 v0.5.1 v0.6.0 v0.6.1 v0.7.0 v0.7.1 v0.8.0 v0.9.0 v0.10.0 v0.11.0 v0.12.0 v0.13.0 v0.14.0; do
+            gh release view "$tag" -R "${{ github.repository }}" --json body --jq '.body' > "/tmp/rel-${tag}.md"
+            python3 scripts/check_release_notes.py "/tmp/rel-${tag}.md" --online \
+              --primary-repo "${{ github.repository }}" \
+              --changelog CHANGELOG.md \
+              --release-repo "${{ github.repository }}" \
+              --repo mkduncan/PeripheralLink \
+              --repo mkduncan/PeripheralLink-Virtualization \
+              --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
+              --repo mkduncan/PeripheralLink-Contract
+          done
+          echo "PUBLISHED_NOTES_CHECK_OK tags=v0.3.0,v0.4.0,v0.5.0,v0.5.1,v0.6.0,v0.6.1,v0.7.0,v0.7.1,v0.8.0,v0.9.0,v0.10.0,v0.11.0,v0.12.0,v0.13.0,v0.14.0"
+          KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin
+          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel version to fail"; exit 1
+          fi
+          if KERNEL_VERSION=6.12.123 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash scripts/run_linux_usbfs_kvm.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
+          fi
+          echo "KERNEL_PIN_SELF_TEST_OK"
+      - name: Check README Version Freshness & Self-Test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_version_freshness.py --self-test
+          python3 scripts/check_version_freshness.py --readme README.md --repo-root . --online
+      - name: Check C API & Extension ABI Compatibility vs v0.14.0
+        run: |
+          set -euo pipefail
+          command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade clang)
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.14.0 --require-clang
+          python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.14.0 --require-clang --self-test
+      - name: Determine CI Budget Mode (Docs-Only & Same-Tree Check)
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
+            exit 1
+          fi
+          SKIP_HEAVY="false"
+          SAME_ID=""
+          SAME_URL=""
+          DOCS_ONLY="false"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --current-run-id "${{ github.run_id }}" \
+              --require-coverage-artifact \
+              --github-output /tmp/same-tree.out
+            cat /tmp/same-tree.out
+            if grep -qx 'found=true' /tmp/same-tree.out; then
+              SKIP_HEAVY="true"
+              SAME_ID="$(grep '^run_id=' /tmp/same-tree.out | cut -d= -f2-)"
+              SAME_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
+              echo "Skipping heavy jobs: tree matches green full run ${SAME_ID} (${SAME_URL})"
+            fi
+          fi
+          if [ "$SKIP_HEAVY" != "true" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            CHANGED=""
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git fetch --no-tags origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+              CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
+            elif [ "${{ github.event_name }}" = "push" ]; then
+              BEFORE="${{ github.event.before }}"
+              AFTER="${{ github.event.after }}"
+              if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && \
+                 [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && \
+                 git cat-file -e "${BEFORE}^{commit}" 2>/dev/null && \
+                 git cat-file -e "${AFTER}^{commit}" 2>/dev/null; then
+                CHANGED="$(git diff --name-only "${BEFORE}..${AFTER}" || true)"
+              fi
+            fi
+            if [ -n "$CHANGED" ]; then
+              NON_DOCS="$(echo "$CHANGED" | grep -Ev '(^|/)[^/]+\.md$|^docs/' || true)"
+              if [ -z "$NON_DOCS" ]; then
+                DOCS_ONLY="true"
+                echo "Docs-only change detected; skipping build/test jobs:"
+                echo "$CHANGED"
+              fi
+            fi
+          fi
+          {
+            echo "docs_only=${DOCS_ONLY}"
+            echo "skip_heavy=${SKIP_HEAVY}"
+            echo "same_tree_run_id=${SAME_ID}"
+            echo "same_tree_run_url=${SAME_URL}"
+            echo "checked_out_tree=${CHECKED_OUT_TREE}"
+          } >> "$GITHUB_OUTPUT"
+
+  windows-modern-x64:
+    name: Windows Modern x64 (MSVC)
+    runs-on: windows-2025
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install Python jsonschema for Draft 2020-12 Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --quiet jsonschema
+      - name: Configure via CMake Preset
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --preset release -B build/release-x64
+      - name: Build
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build/release-x64 --parallel 4
+      - name: Run CTest (Draft 2020-12 Schema, CLI Active Probe, Record/Replay, Serve & Error Paths)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build/release-x64 --verbose --parallel 4 --output-junit "$PWD/build/release-x64/ctest-junit.xml"
+      - name: Run MCP E2E & V2 TCP Oracle
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/test_mcp_server.py build/release-x64/pl-mcp-server.exe
+          python scripts/test_tcp_oracle.py build/release-x64/pl-cli.exe
+      - name: Real Command-File Record & Replay (RFC 2217 Plugin over Loopback Server, Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sdkInc = (Resolve-Path "PeripheralLink/include").Path
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            "-DPL_SDK_INCLUDE_DIR=$sdkInc"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          if (-not $pluginDll) { throw "pl_provider_rfc2217.dll not found" }
+          python PeripheralLink/scripts/test_real_record_replay.py `
+            "PeripheralLink/build/release-x64/pl-cli.exe" `
+            --rfc2217-loopback --plugin "$pluginDll"
+          if ($LASTEXITCODE -ne 0) { throw "RFC 2217 loopback record/replay failed with exit $LASTEXITCODE" }
+          python PeripheralLink/scripts/test_cli_send.py "PeripheralLink/build/release-x64/pl-cli.exe" --plugin "$pluginDll"
+          if ($LASTEXITCODE -ne 0) { throw "RFC 2217 send failed with exit $LASTEXITCODE" }
+      - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $abiDir = "build/abi-compat"
+          New-Item -ItemType Directory -Force -Path "$abiDir/inc-v012/pl" | Out-Null
+          git fetch --no-tags --depth=1 origin tag v0.1.2
+          git show v0.1.2:include/pl/extension_abi.h | Out-File -FilePath "$abiDir/inc-v012/pl/extension_abi.h" -Encoding ascii
+          cl /nologo /LD /W4 /WX /I "$abiDir/inc-v012" tests/abi_compat/stub_usb_plugin_v012.c "/Fe:$abiDir/stub_v012.dll" "/Fo:$abiDir/stub_v012.obj"
+          cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_v2.c "/Fe:$abiDir/stub_v2.dll" "/Fo:$abiDir/stub_v2.obj"
+          cl /nologo /LD /W4 /WX /I include tests/abi_compat/stub_usb_plugin_badver.c "/Fe:$abiDir/stub_badver.dll" "/Fo:$abiDir/stub_badver.obj"
+          & "build/release-x64/test_plugin_abi_compat.exe" "$abiDir/stub_v012.dll" "$abiDir/stub_v2.dll" "$abiDir/stub_badver.dll"
+          python scripts/check_winusb_planted_v4.py --exe "build/release-x64/test_windows_winusb_v4.exe" --self-test-crash-gate
+      - name: Setup Temurin 17 for Java 8 Bytecode Compile & JNI Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI on Temurin 17 (x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:JAVA_HOME\bin\javac.exe" -version
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          New-Item -ItemType Directory -Force -Path build/java-classes | Out-Null
+          & "$env:JAVA_HOME\bin\javac.exe" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          $jniDll = (Resolve-Path "build/release-x64/peripherallink_jni.dll").Path
+          $out17 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out17
+          if ($out17 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out17 -notmatch 'java\.version=17\.') {
+            throw "Temurin 17 JNI check failed or wrong JVM version: $out17"
+          }
+          python scripts/build_java_jar.py --repo-root . --out build/peripherallink-windows-x64.jar --native "windows-x64=$jniDll"
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar --repo-root . --self-test-missing-native
+      - name: Self-Test Packaged Archive Verification Gate
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stageDir = Join-Path $PWD "build/selftest-stage"
+          $stageCt = Join-Path $PWD "build/selftest-contract"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          if (Test-Path $stageCt) { Remove-Item -Recurse -Force $stageCt }
+          cmake --install "build/release-x64" --prefix "$stageDir"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$stageCt"
+          Copy-Item -Recurse -Force "$stageCt/include/*" "$stageDir/include/"
+          Copy-Item -Recurse -Force "$stageCt/lib/*" "$stageDir/lib/"
+          $pluginDll = (Get-ChildItem -Path ../PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          if (-not $pluginDll) { throw "pl_provider_rfc2217.dll not found for self-test" }
+          python scripts/verify_packaged_sdk.py --self-test `
+            --cli "build/release-x64/pl-cli.exe" `
+            --mcp "build/release-x64/pl-mcp-server.exe" `
+            --jni "build/release-x64/peripherallink_jni.dll" `
+            --plugin-lib $pluginDll `
+            --tested-by "build/release-x64/ctest-junit.xml" `
+            --stage-prefix "$stageDir" `
+            --repo-root . --contract-root ../PeripheralLink-Contract
+      - name: Setup Temurin 11 for Java JNI Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+      - name: Run JNI Test on Temurin 11 (x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          $jniDll = (Resolve-Path "build/release-x64/peripherallink_jni.dll").Path
+          $out11 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out11
+          if ($out11 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out11 -notmatch 'java\.version=11\.') {
+            throw "Temurin 11 JNI check failed or wrong JVM version: $out11"
+          }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
+      - name: Setup Temurin 8 for Java JNI Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '8'
+      - name: Run JNI Test on Temurin 8 (x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$env:JAVA_HOME\bin\java.exe" -version
+          $jniDll = (Resolve-Path "build/release-x64/peripherallink_jni.dll").Path
+          $out8 = & "$env:JAVA_HOME\bin\java.exe" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$jniDll" | Out-String
+          Write-Host $out8
+          if ($out8 -notmatch 'JAVA_JNI_8PLUS_TEST_PASSED' -or $out8 -notmatch 'java\.version=1\.8\.') {
+            throw "Temurin 8 JNI check failed or wrong JVM version: $out8"
+          }
+          python scripts/test_java_jar.py --jar build/peripherallink-windows-x64.jar
+      - name: Run PeripheralLink Studio Screenshot Capture (windows-2025)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $capDir = "build/studio-captures"
+          if (Test-Path $capDir) { Remove-Item -Recurse -Force $capDir }
+          & "build/release-x64/pl-studio.exe" --capture-screenshots $capDir
+          if ($LASTEXITCODE -ne 0) { throw "pl-studio.exe --capture-screenshots failed with exit $LASTEXITCODE" }
+          foreach ($f in @(
+            "studio-01-device-explorer.png",
+            "studio-02-schema-config.png",
+            "studio-03-traffic-console-lab.png",
+            "studio-04-verification-dashboard.png"
+          )) {
+            $p = Join-Path $capDir $f
+            if (-not (Test-Path $p)) { throw "Missing captured screenshot: $p" }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $p).Path)
+            if ($bytes.Length -lt 10000) { throw "Screenshot too small ($($bytes.Length) bytes): $p" }
+            $sig = ($bytes[0..7] | ForEach-Object { $_.ToString('X2') }) -join ''
+            if ($sig -ne '89504E470D0A1A0A') { throw "Invalid PNG signature ($sig): $p" }
+            Write-Host "Verified Studio screenshot $f ($($bytes.Length) bytes)"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-screenshots-windows-2025
+          path: PeripheralLink/build/studio-captures/*.png
+          retention-days: 14
+
+  windows-python-wheel:
+    name: Windows Python Wheel (x64)
+    runs-on: windows-2025
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # As in a release, the binaries of the wheel have the static runtime.
+      - name: Build & Test the Python Wheel (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B build-wheel -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON `
+            -DPL_BUILD_TESTS=OFF
+          cmake --build build-wheel --parallel 4 --target peripherallink_c pl-cli
+          python PeripheralLink/scripts/build_python_wheel.py --library build-wheel/peripherallink_c.dll --cli build-wheel/pl-cli.exe --platform windows-x64 --out-dir wheel-out
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            "-DPL_SDK_INCLUDE_DIR=$((Resolve-Path PeripheralLink/include).Path)"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          $pluginDll = (Get-ChildItem -Path PeripheralLink-Provider-Rfc2217/build -Recurse -Filter "pl_provider_rfc2217.dll" | Select-Object -First 1).FullName
+          python PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$pluginDll" --heavy
+
+  windows-vcpkg-port:
+    name: Windows vcpkg Overlay Port (x64)
+    runs-on: windows-2025
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Verify vcpkg Overlay Port & README C++ Example (Windows x64)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
+
+  windows-extended:
+    name: Windows ${{ matrix.label }}
+    runs-on: windows-2025
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Modern x86 (MSVC 32-bit)
+            arch: x86
+            preset: release
+            check_win7_subsystem: false
+          - label: Targeted for Win7 x64 (/MT, PE 6.01; Never Run on Win7)
+            arch: x64
+            preset: win7-x64-legacy
+            check_win7_subsystem: true
+          - label: Targeted for Win7 x86 (/MT, SSE2, PE 6.01; Never Run on Win7)
+            arch: x86
+            preset: win7-x86-legacy
+            check_win7_subsystem: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Install Python jsonschema for Draft 2020-12 Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --quiet jsonschema
+      - name: Configure via CMake Preset
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --preset ${{ matrix.preset }} -B build/${{ matrix.preset }}-${{ matrix.arch }}
+      - name: Build
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build/${{ matrix.preset }}-${{ matrix.arch }} --parallel 4
+      - name: Run CTest (Draft 2020-12 Schema, CLI Active Probe, Record/Replay, Serve & Error Paths)
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build/${{ matrix.preset }}-${{ matrix.arch }} --verbose --parallel 4
+      - name: Run MCP E2E & V2 TCP Oracle
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/test_mcp_server.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-mcp-server.exe
+          python scripts/test_tcp_oracle.py build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe
+      - name: Verify PE Subsystem 6.01 (Windows 7 Target Build)
+        if: ${{ matrix.check_win7_subsystem == true }}
+        shell: pwsh
+        working-directory: PeripheralLink
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $hdr = dumpbin /HEADERS build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe | Out-String
+          if ($hdr -notmatch '6\.01\s+subsystem version') {
+            throw "Expected 6.01 subsystem version in pl-cli.exe"
+          }
+          Write-Host "Verified 6.01 subsystem version on build/${{ matrix.preset }}-${{ matrix.arch }}/pl-cli.exe"
+
+  linux-modern-x64:
+    name: "Linux Modern x86_64 (GCC) [tree=${{ needs.hygiene.outputs.checked_out_tree }}]"
+    runs-on: ubuntu-24.04
+    needs: hygiene
+    if: needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja, ccache, GCC 14 & python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache g++-14 python3-jsonschema
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-modern-x64-${{ hashFiles('PeripheralLink/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-linux-modern-x64-${{ hashFiles('PeripheralLink/CMakeLists.txt') }}-
+            ccache-linux-modern-x64-
+      - name: Setup Temurin 17 for Packaged Archive JNI Self-Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Configure & Build via CMake Preset
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset linux-x64-modern \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON
+          cmake --build build/linux-x64-modern --parallel 4
+          ccache -s || true
+      - name: Run CTest & V2 TCP Oracle
+        working-directory: PeripheralLink
+        run: |
+          ctest --test-dir build/linux-x64-modern --verbose --parallel 4 --output-junit "$PWD/build/linux-x64-modern/ctest-junit.xml"
+          python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
+      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          for test in v0.11.0:rules v0.12.0:growing; do
+            OLD="${test%%:*}"
+            OLD_DIR="$PWD/build/old-$OLD"
+            rm -rf "$OLD_DIR"
+            mkdir -p "$OLD_DIR"
+            timeout 600 curl -fsSL --retry 3 --retry-delay 5 \
+              "https://github.com/mkduncan/PeripheralLink/releases/download/$OLD/peripherallink-$OLD-linux-x64.tar.gz" \
+              -o "$OLD_DIR/$OLD.tar.gz"
+            tar -xzf "$OLD_DIR/$OLD.tar.gz" -C "$OLD_DIR"
+            OLD_CLI="$(find "$OLD_DIR" -type f -name pl-cli | head -n1)"
+            test -x "$OLD_CLI"
+            python3 "scripts/test_cli_${test##*:}.py" build/linux-x64-modern/pl-cli --old-cli "$OLD_CLI"
+          done
+          # A file system of 256 KB, on which the test lets the disk become full while a recording is written.
+          SMALL="$(mktemp -d)"
+          sudo mount -t tmpfs -o "size=256k,uid=$(id -u),gid=$(id -g)" tmpfs "$SMALL"
+          PL_TEST_SMALL_FILE_SYSTEM="$SMALL" PL_TEST_SUDO=1 \
+            python3 scripts/test_cli_rules.py build/linux-x64-modern/pl-cli | tee build/rules.log
+          sudo umount "$SMALL"
+          grep -q FULL_FILE_SYSTEM_OK build/rules.log
+          grep -q ACCESS_LISTS_OK build/rules.log
+          grep -q RECORDING_OF_ANOTHER_USER_OR_GROUP_OK build/rules.log
+      - name: Setup Python 3.10, the Oldest that the Python Package Supports
+        id: oldest-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          update-environment: false
+      # As on Windows, the binaries of the wheel have the static runtime, and those of the build above do not.
+      - name: Build & Test the Python Wheel (Linux x64, Python 3.10)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset linux-x64-modern -B build/wheel-binaries \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPL_STATIC_RUNTIME=ON -DPL_BUILD_PYTHON=ON -DPL_BUILD_TESTS=OFF
+          cmake --build build/wheel-binaries --parallel 4 --target peripherallink_c pl-cli
+          python3 scripts/build_python_wheel.py --library build/wheel-binaries/libperipherallink_c.so --cli build/wheel-binaries/pl-cli --platform linux-x64 --out-dir build/wheel
+          PATH="$(dirname "${{ steps.oldest-python.outputs.python-path }}"):$PATH" python3 scripts/test_python_package.py --wheel build/wheel --heavy | tee /dev/stderr | grep -q 'python=3\.10\.'
+      - name: Self-Test Packaged Archive Verification Gate
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$PWD/build/selftest-stage"
+          STAGE_CT="$PWD/build/selftest-contract"
+          rm -rf "$STAGE_DIR" "$STAGE_CT"
+          cmake --install "build/linux-x64-modern" --prefix "$STAGE_DIR"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
+          cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
+          cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
+          cmake -S ../PeripheralLink-Provider-Rfc2217 -B build/selftest-rfc2217-bld -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$PWD/include"
+          cmake --build build/selftest-rfc2217-bld --parallel 4
+          python3 scripts/verify_packaged_sdk.py --self-test \
+            --cli "build/linux-x64-modern/pl-cli" \
+            --mcp "build/linux-x64-modern/pl-mcp-server" \
+            --jni "build/linux-x64-modern/libperipherallink_jni.so" \
+            --plugin-lib "build/selftest-rfc2217-bld/pl_provider_rfc2217.so" \
+            --tested-by "build/linux-x64-modern/ctest-junit.xml" \
+            --stage-prefix "$STAGE_DIR" \
+            --repo-root . --contract-root ../PeripheralLink-Contract
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (Linux x64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          "$JAVA_HOME/bin/javac" -version
+          "$JAVA_HOME/bin/java" -version
+          mkdir -p build/java-classes
+          "$JAVA_HOME/bin/javac" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          JNI_LIB="$(cd "build/linux-x64-modern" && pwd)/libperipherallink_jni.so"
+          OUT="$("$JAVA_HOME/bin/java" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$JNI_LIB")"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
+          echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-linux-x64.jar --native "linux-x64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-linux-x64.jar --repo-root . --self-test-missing-native
+      - name: Verify vcpkg Overlay Port & README C++ Example (Linux x64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
+      - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          ABI_DIR="build/linux-x64-modern/abi-compat"
+          rm -rf "$ABI_DIR"
+          mkdir -p "$ABI_DIR/inc-v012/pl"
+          git fetch --no-tags --depth=1 origin tag v0.1.2
+          git show v0.1.2:include/pl/extension_abi.h > "$ABI_DIR/inc-v012/pl/extension_abi.h"
+          gcc -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -I"$ABI_DIR/inc-v012" tests/abi_compat/stub_usb_plugin_v012.c -o "$ABI_DIR/libstub_v012.so"
+          gcc -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -Iinclude tests/abi_compat/stub_usb_plugin_v2.c -o "$ABI_DIR/libstub_v2.so"
+          gcc -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -Iinclude tests/abi_compat/stub_usb_plugin_badver.c -o "$ABI_DIR/libstub_badver.so"
+          ./build/linux-x64-modern/test_plugin_abi_compat \
+            "$ABI_DIR/libstub_v012.so" "$ABI_DIR/libstub_v2.so" "$ABI_DIR/libstub_badver.so"
+
+  linux-arm64:
+    name: Linux ARM64 (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs (ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja & jsonschema (ARM64)
+        run: |
+          set -euo pipefail
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
+      # The machine images hold Temurin for their own processor only. For any other, setup-java would download it.
+      - name: Setup Java 17 (ARM64)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'microsoft'
+          java-version: '17'
+      - name: Build, Test, Package & Verify (linux-arm64)
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/stage-arm64"
+          SERVE="$PWD/serve-arm64"
+          PSTAGE="$PWD/plugin-stage-arm64"
+          POUT="$PWD/plugin-out-arm64"
+          rm -rf "$STAGE" "$SERVE" "$PSTAGE" "$POUT"
+          mkdir -p "$STAGE" "$SERVE" "$PSTAGE" "$POUT"
+          cmake -S PeripheralLink-Contract -B build-contract-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build build-contract-arm64 --parallel 4
+          ctest --test-dir build-contract-arm64 --output-on-failure
+          cmake --install build-contract-arm64 --prefix "$STAGE"
+          cmake -S PeripheralLink -B build-sdk-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$STAGE" \
+            -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python \
+            -DPL_STATIC_RUNTIME=ON \
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
+          cmake --build build-sdk-arm64 --parallel 4
+          ctest --test-dir build-sdk-arm64 --output-on-failure
+          ./build-sdk-arm64/test_native_udp
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_errors.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_fault.py "$PWD/build-sdk-arm64/pl-cli" PeripheralLink
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_tcp_oracle.py "$PWD/build-sdk-arm64/pl-cli"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_record_replay.py "$PWD/build-sdk-arm64/pl-cli"
+          cmake --install build-sdk-arm64 --prefix "$STAGE"
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+          SDK_VER="$(python3 -c 'import re; txt=open("PeripheralLink/CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
+          ARC_NAME="peripherallink-v${SDK_VER}-linux-arm64.tar.gz"
+          tar -czf "$SERVE/$ARC_NAME" -C "$STAGE" .
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$STAGE/include" \
+            -DPL_STATIC_RUNTIME=ON
+          cmake --build build-rfc2217-arm64 --parallel 4
+          cmake --install build-rfc2217-arm64 --prefix "$PSTAGE"
+          LDD_OUT="$(ldd "$PSTAGE/lib/pl_provider_rfc2217.so")"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -E 'libstdc\+\+\.so'; then
+            echo "::error::Unexpected dynamic libstdc++ in ARM64 pl_provider_rfc2217.so"
+            exit 1
+          fi
+          READELF_OUT="$(readelf --version-info "$PSTAGE/lib/pl_provider_rfc2217.so")"
+          if echo "$READELF_OUT" | grep -E 'GLIBCXX_'; then
+            echo "::error::Unexpected GLIBCXX symbol version in ARM64 pl_provider_rfc2217.so"
+            exit 1
+          fi
+          cp PeripheralLink-Provider-Rfc2217/LICENSE PeripheralLink-Provider-Rfc2217/CHANGELOG.md PeripheralLink-Provider-Rfc2217/siblings.lock "$PSTAGE/"
+          PARC_NAME="peripherallink-provider-rfc2217-test-linux-arm64.tar.gz"
+          tar -czf "$POUT/$PARC_NAME" -C "$PSTAGE" .
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_packaged_sdk.py \
+            --archive "$SERVE/$ARC_NAME" \
+            --plugin-archive "$POUT/$PARC_NAME" \
+            --platform linux-arm64
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_readme_commands.py \
+            --readme PeripheralLink/README.md \
+            --platform linux-arm64 \
+            --serve-dir "$SERVE" \
+            --archive-name "$ARC_NAME"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/verify_readme_commands.py \
+            --readme PeripheralLink/README.md \
+            --platform linux-arm64 \
+            --serve-dir "$SERVE" \
+            --archive-name "$ARC_NAME" \
+            --self-test
+          python3 PeripheralLink/scripts/build_java_jar.py \
+            --repo-root PeripheralLink \
+            --out "peripherallink-linux-arm64.jar" \
+            --native "linux-arm64=$STAGE/lib/libperipherallink_jni.so"
+          python3 PeripheralLink/scripts/test_java_jar.py \
+            --jar "peripherallink-linux-arm64.jar" \
+            --repo-root PeripheralLink \
+            --self-test-missing-native
+          python3 PeripheralLink/scripts/build_python_wheel.py \
+            --library build-sdk-arm64/libperipherallink_c.so \
+            --cli build-sdk-arm64/pl-cli \
+            --platform linux-arm64 \
+            --out-dir wheel-arm64
+          python3 PeripheralLink/scripts/test_python_package.py \
+            --wheel wheel-arm64 \
+            --plugin "$PSTAGE/lib/pl_provider_rfc2217.so" \
+            --heavy
+
+  linux-extended:
+    name: Linux ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 30
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Legacy x86_64 (Static libgcc/libstdc++)
+            preset: linux-x64-legacy
+            run_fuzz: false
+          - label: Clang ASan + Fatal UBSan
+            preset: clang-san
+            extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
+            run_fuzz: false
+          - label: Clang libFuzzer (3x60s, ASan + Fatal UBSan)
+            preset: clang-fuzz
+            extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
+            run_fuzz: true
+          - label: Clang libFuzzer (Recording Rules, 60s, ASan + Fatal UBSan)
+            preset: clang-fuzz
+            extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
+            run_fuzz: true
+            fuzz_target: fuzz_recording_rules
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - name: Install Ninja, ccache, Clang 19, GCC 14 libstdc++ & python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache clang-19 g++-14 python3-jsonschema
+      - uses: actions/cache@v4
+        if: ${{ matrix.run_fuzz == false }}
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ matrix.preset }}-${{ hashFiles('PeripheralLink/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.preset }}-${{ hashFiles('PeripheralLink/CMakeLists.txt') }}-
+            ccache-${{ matrix.preset }}-
+      - name: Configure & Build via CMake Preset
+        working-directory: PeripheralLink
+        run: |
+          LAUNCHER_FLAGS=""
+          if [ "${{ matrix.run_fuzz }}" = "false" ]; then
+            LAUNCHER_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          fi
+          cmake --preset ${{ matrix.preset }} ${{ matrix.extra_flags }} $LAUNCHER_FLAGS
+          cmake --build build/${{ matrix.preset }} --parallel 4
+          if [ "${{ matrix.run_fuzz }}" = "false" ]; then ccache -s || true; fi
+      - name: Run CTest, V2 TCP Oracle & CLI Record/Replay
+        if: ${{ matrix.run_fuzz == false }}
+        working-directory: PeripheralLink
+        run: |
+          ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+          ./build/${{ matrix.preset }}/test_native_udp
+          python3 scripts/test_cli_errors.py build/${{ matrix.preset }}/pl-cli .
+          python3 scripts/test_cli_fault.py build/${{ matrix.preset }}/pl-cli .
+          python3 scripts/test_tcp_oracle.py build/${{ matrix.preset }}/pl-cli
+          python3 scripts/test_cli_record_replay.py build/${{ matrix.preset }}/pl-cli
+      - name: Verify Extension ABI Compatibility (v0.1.2 V1 + V2 + Bad Version Stubs)
+        if: ${{ matrix.preset == 'clang-san' }}
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          ABI_DIR="build/${{ matrix.preset }}/abi-compat"
+          rm -rf "$ABI_DIR"
+          mkdir -p "$ABI_DIR/inc-v012/pl"
+          git fetch --no-tags --depth=1 origin tag v0.1.2
+          git show v0.1.2:include/pl/extension_abi.h > "$ABI_DIR/inc-v012/pl/extension_abi.h"
+          clang-19 -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -I"$ABI_DIR/inc-v012" tests/abi_compat/stub_usb_plugin_v012.c -o "$ABI_DIR/libstub_v012.so"
+          clang-19 -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -Iinclude tests/abi_compat/stub_usb_plugin_v2.c -o "$ABI_DIR/libstub_v2.so"
+          clang-19 -std=c11 -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+            -Iinclude tests/abi_compat/stub_usb_plugin_badver.c -o "$ABI_DIR/libstub_badver.so"
+          ./build/${{ matrix.preset }}/test_plugin_abi_compat \
+            "$ABI_DIR/libstub_v012.so" "$ABI_DIR/libstub_v2.so" "$ABI_DIR/libstub_badver.so"
+      - name: Run 60s/Target libFuzzer Campaigns (ASan + Fatal UBSan)
+        if: ${{ matrix.run_fuzz == true }}
+        working-directory: PeripheralLink
+        run: |
+          set -o pipefail
+          if [ -n "${{ matrix.fuzz_target }}" ]; then
+            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
+            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
+          else
+            ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
+            ./build/${{ matrix.preset }}/fuzz_ble_prov_http_tftp -max_total_time=60 -print_final_stats=1
+          fi
+
+  linux-clang-coverage:
+    name: Linux Clang llvm-cov Merged Coverage Report (Unit + KVM Native)
+    runs-on: ubuntu-24.04
+    needs: [hygiene, linux-v4-usbfs-kvm]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - name: Install Ninja, Clang 19, LLVM 19 & python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-kvm-coverage-profraw
+          path: PeripheralLink/build/coverage/kvm-profraw
+      - name: Configure, Build & Exercise Coverage Preset
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset coverage -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
+          cmake --build build/coverage --parallel 4
+          export LLVM_PROFILE_FILE="$PWD/build/coverage/prof-%p-%m.profraw"
+          ctest --test-dir build/coverage --output-on-failure --output-junit "$PWD/build/coverage/ctest-junit.xml"
+          python3 scripts/test_tcp_oracle.py build/coverage/pl-cli
+          python3 scripts/test_cli_record_replay.py build/coverage/pl-cli
+          python3 scripts/test_mcp_server.py build/coverage/pl-mcp-server
+          UNIT_CNT=$(ls -1 build/coverage/prof-*.profraw | wc -l | tr -d ' ')
+          KVM_CNT=$(ls -1 build/coverage/kvm-profraw/kvm-*.profraw | wc -l | tr -d ' ')
+          echo "Merging profraw: unit=$UNIT_CNT kvm=$KVM_CNT"
+          test "$KVM_CNT" -ge 1 || { echo "ERROR: missing KVM .profraw files" >&2; exit 1; }
+          llvm-profdata-19 merge -sparse build/coverage/prof-*.profraw build/coverage/kvm-profraw/kvm-*.profraw -o build/coverage/default.profdata
+          BINS=(
+            build/coverage/test_core_serial_tcp
+            -object=build/coverage/test_usb
+            -object=build/coverage/test_protocols
+            -object=build/coverage/test_bluetooth_wifi
+            -object=build/coverage/test_parallel_scenarios
+            -object=build/coverage/test_tier2_extensions
+            -object=build/coverage/test_soak_stress
+            -object=build/coverage/test_posix_serial_break
+            -object=build/coverage/test_reply_framing
+            -object=build/coverage/test_linux_usbfs_gadget_v4
+            -object=build/coverage/test_linux_bt_wifi_v4
+            -object=build/coverage/pl-cli
+            -object=build/coverage/pl-mcp-server
+          )
+          {
+            echo "# PeripheralLink SDK Merged LLVM Source-Based Coverage (llvm-cov-19)"
+            echo "# Sources: unit CTest + V2 TCP oracle + MCP server ($UNIT_CNT profraw) + linux-v4-usbfs-kvm Linux 6.12.123 guest native tests ($KVM_CNT profraw: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)"
+            echo ""
+          } > build/coverage/coverage-report.txt
+          llvm-cov-19 report "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' | tee -a build/coverage/coverage-report.txt
+          llvm-cov-19 export "${BINS[@]}" -instr-profile=build/coverage/default.profdata --ignore-filename-regex='tests/|benchmarks/|build/|PeripheralLink-Contract/' --summary-only > build/coverage/coverage-summary.json
+          python3 - "$UNIT_CNT" "$KVM_CNT" <<'PY'
+          import json, sys, xml.etree.ElementTree as ET
+          unit_cnt, kvm_cnt = int(sys.argv[1]), int(sys.argv[2])
+          jroot = ET.parse("build/coverage/ctest-junit.xml").getroot()
+          ctest_total = int(jroot.attrib.get("tests", 0))
+          ctest_fail = int(jroot.attrib.get("failures", 0)) + int(jroot.attrib.get("errors", 0))
+          ctest_skip = int(jroot.attrib.get("skipped", 0))
+          ctest_passed = ctest_total - ctest_fail - ctest_skip
+          assert ctest_total > 0 and ctest_fail == 0, f"Unexpected CTest JUnit counts: total={ctest_total} fail={ctest_fail}"
+          p = "build/coverage/coverage-summary.json"
+          d = json.load(open(p, encoding="utf-8"))
+          files = {f["filename"].replace("\\", "/"): f["summary"] for f in d["data"][0].get("files", [])}
+          wanted = ["usb_provider.cpp", "bluetooth_provider.cpp", "wifi_provider.cpp", "serial_provider.cpp"]
+          native_hits = {}
+          for w in wanted:
+              matches = [k for k in files if k.endswith("/" + w)]
+              assert matches, f"Missing native provider in coverage summary: {w}"
+              cov = files[matches[0]]["lines"]["covered"]
+              pct = files[matches[0]]["lines"]["percent"]
+              assert cov > 0, f"Zero covered lines for {w}"
+              native_hits[w] = {"covered_lines": cov, "line_percent": round(pct, 2)}
+          d["sources"] = [
+              f"unit CTest + V2 TCP oracle + MCP server ({unit_cnt} profraw files)",
+              f"linux-v4-usbfs-kvm Linux 6.12.123 guest native tests ({kvm_cnt} profraw files: test_usb, test_linux_usbfs_gadget_v4, test_linux_bt_wifi_v4, pl-cli)",
+          ]
+          d["unit_profraw_count"] = unit_cnt
+          d["kvm_profraw_count"] = kvm_cnt
+          d["ctest_passed"] = ctest_passed
+          d["ctest_total"] = ctest_total
+          d["native_providers"] = native_hits
+          json.dump(d, open(p, "w", encoding="utf-8"), indent=2)
+          print("MERGED_COVERAGE_NATIVE_PROVIDERS_OK:", json.dumps(native_hits))
+          PY
+          {
+            echo "## PeripheralLink SDK Clang 19 llvm-cov Summary (Report-Only)"
+            echo '```'
+            tail -n 30 build/coverage/coverage-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-llvm-cov-report
+          path: |
+            PeripheralLink/build/coverage/coverage-report.txt
+            PeripheralLink/build/coverage/coverage-summary.json
+          retention-days: 14
+
+  macos-single:
+    name: macOS arm64 (13.3+) & Legacy Intel x86_64 (11.0+)
+    runs-on: macos-15
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling SHAs (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja & Isolated Python jsonschema venv
+        run: |
+          brew install ninja
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
+      - name: Setup Temurin 17 (arm64) for Modern Apple Silicon Build & JNI Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Configure, Build & Test (macos-arm64-modern)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset macos-arm64-modern -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
+          cmake --build build/macos-arm64-modern --parallel 4
+          # With sudo the rules test also makes a recording of another user, beside which a new one must stay private.
+          PL_TEST_SUDO=1 ctest --test-dir build/macos-arm64-modern --output-on-failure
+          ./build/macos-arm64-modern/test_native_udp
+          /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/macos-arm64-modern/pl-cli .
+          /tmp/pl-venv/bin/python scripts/test_cli_fault.py build/macos-arm64-modern/pl-cli .
+          /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/macos-arm64-modern/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/macos-arm64-modern/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/macos-arm64-modern/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_real_record_replay.py build/macos-arm64-modern/pl-cli --pty
+      - name: Real Command-File Record & Replay (RFC 2217 Plugin) & Python Wheel (macOS arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
+          cmake --build PeripheralLink-Provider-Rfc2217/build-arm64 --parallel 4
+          PLUGIN_DYLIB="$(find PeripheralLink-Provider-Rfc2217/build-arm64 -name '*pl_provider_rfc2217.dylib' | head -n1)"
+          test -f "$PLUGIN_DYLIB"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_real_record_replay.py \
+            "PeripheralLink/build/macos-arm64-modern/pl-cli" \
+            --rfc2217-loopback --plugin "$PLUGIN_DYLIB"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_cli_send.py \
+            "PeripheralLink/build/macos-arm64-modern/pl-cli" --plugin "$PLUGIN_DYLIB"
+          python3 PeripheralLink/scripts/build_python_wheel.py \
+            --library PeripheralLink/build/macos-arm64-modern/libperipherallink_c.dylib \
+            --cli PeripheralLink/build/macos-arm64-modern/pl-cli \
+            --platform macos-arm64 --out-dir wheel-out
+          python3 PeripheralLink/scripts/test_python_package.py --wheel wheel-out --plugin "$PLUGIN_DYLIB" --heavy
+      - name: Compile Java 8 Bytecode (--release 8) & Run JNI Test (macOS arm64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          "$JAVA_HOME/bin/javac" -version
+          "$JAVA_HOME/bin/java" -version
+          mkdir -p build/java-classes
+          "$JAVA_HOME/bin/javac" --release 8 -d build/java-classes bindings/java/src/io/github/mkduncan/peripherallink/*.java
+          JNI_LIB="$(cd "build/macos-arm64-modern" && pwd)/libperipherallink_jni.dylib"
+          OUT="$("$JAVA_HOME/bin/java" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$JNI_LIB")"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
+          echo "$OUT" | grep -q 'java\.version=17\.'
+          python3 scripts/build_java_jar.py --repo-root . --out build/peripherallink-macos-arm64.jar --native "macos-arm64=$JNI_LIB"
+          python3 scripts/test_java_jar.py --jar build/peripherallink-macos-arm64.jar --repo-root . --self-test-missing-native
+      - name: Verify vcpkg Overlay Port & README C++ Example (macOS arm64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          python3 scripts/package_vcpkg_ports.py --repo-root . --out build/peripherallink-vcpkg-ports.tar.gz
+          python3 scripts/test_vcpkg_port.py --ports-archive build/peripherallink-vcpkg-ports.tar.gz --readme README.md
+      - name: Self-Test Packaged Archive Verification Gate (macOS arm64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$PWD/build/selftest-stage"
+          STAGE_CT="$PWD/build/selftest-contract"
+          rm -rf "$STAGE_DIR" "$STAGE_CT"
+          cmake --install "build/macos-arm64-modern" --prefix "$STAGE_DIR"
+          cmake -S ../PeripheralLink-Contract -B build/selftest-contract-bld -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+          cmake --build build/selftest-contract-bld --parallel 4
+          cmake --install build/selftest-contract-bld --prefix "$STAGE_CT"
+          cp -r "$STAGE_CT/include/." "$STAGE_DIR/include/"
+          cp -r "$STAGE_CT/lib/." "$STAGE_DIR/lib/"
+          PLUGIN_DYLIB="$(find ../PeripheralLink-Provider-Rfc2217/build-arm64 -name '*pl_provider_rfc2217.dylib' | head -n1)"
+          test -f "$PLUGIN_DYLIB"
+          /tmp/pl-venv/bin/python scripts/verify_packaged_sdk.py --self-test \
+            --cli "build/macos-arm64-modern/pl-cli" \
+            --mcp "build/macos-arm64-modern/pl-mcp-server" \
+            --jni "build/macos-arm64-modern/libperipherallink_jni.dylib" \
+            --plugin-lib "$PLUGIN_DYLIB" \
+            --stage-prefix "$STAGE_DIR" \
+            --repo-root . --contract-root ../PeripheralLink-Contract
+      - name: Verify README Quickstart & Examples (macOS arm64, Single macOS Job)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          README_VER="$(python3 -c 'import re; txt=open("PeripheralLink/README.md", encoding="utf-8").read(); m=re.search(r"PL_VERSION:-(\d+\.\d+\.\d+)", txt); assert m, "Missing PL_VERSION in README"; print(m.group(1))')"
+          ARCHIVE_NAME="peripherallink-v${README_VER}-macos-arm64.tar.gz"
+          LIVE="false"
+          if REL_JSON="$(gh release view "v${README_VER}" -R "$REPO" --json isDraft,assets 2>/dev/null)"; then
+            LIVE="$(REL_JSON="$REL_JSON" ARC="$ARCHIVE_NAME" python3 - <<'PY'
+          import json, os
+          d = json.loads(os.environ["REL_JSON"])
+          names = {a.get("name", "") for a in d.get("assets", [])}
+          ok = (not d.get("isDraft", True)) and (os.environ["ARC"] in names) and ("SHA256SUMS.txt" in names)
+          print("true" if ok else "false")
+          PY
+          )"
+          fi
+          echo "macOS README target release v${README_VER} archive=${ARCHIVE_NAME} live_published=${LIVE}"
+          if [ "$LIVE" = "true" ]; then
+            mkdir -p live-serve-mac
+            gh release download "v${README_VER}" -R "$REPO" -p "$ARCHIVE_NAME" -p "SHA256SUMS.txt" -D live-serve-mac --clobber
+            python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --live-release
+            python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --serve-dir live-serve-mac --self-test
+            echo "README_COMMANDS_LIVE_RELEASE_OK platform=macos-arm64 release=v${README_VER}"
+          else
+            STAGE="$PWD/pre-stage-mac"
+            SERVE="$PWD/pre-serve-mac"
+            rm -rf "$STAGE" "$SERVE"
+            mkdir -p "$STAGE" "$SERVE"
+            cp -r PeripheralLink/build/selftest-stage/. "$STAGE/"
+            cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+            cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+            tar -czf "$SERVE/$ARCHIVE_NAME" -C "$STAGE" .
+            python3 - "$SERVE" "$ARCHIVE_NAME" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          serve = Path(sys.argv[1])
+          arc = sys.argv[2]
+          h = hashlib.sha256((serve / arc).read_bytes()).hexdigest()
+          (serve / "SHA256SUMS.txt").write_text(f"{h}  {arc}\n", encoding="utf-8", newline="\n")
+          PY
+            python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --serve-dir "$SERVE"
+            python3 PeripheralLink/scripts/verify_readme_commands.py --readme PeripheralLink/README.md --platform macos-arm64 --serve-dir "$SERVE" --self-test
+          fi
+      - name: Setup Java 17 (x64) for Legacy Intel x86_64 Build & JNI Test
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'microsoft'
+          java-version: '17'
+          architecture: 'x64'
+      - name: Configure, Build & Test (macos-x86_64-legacy via Rosetta 2)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          cmake --preset macos-x86_64-legacy -DPython3_EXECUTABLE=/tmp/pl-venv/bin/python -DPL_BUILD_JAVA=ON
+          cmake --build build/macos-x86_64-legacy --parallel 4
+          ctest --test-dir build/macos-x86_64-legacy --output-on-failure
+          ./build/macos-x86_64-legacy/test_native_udp
+          /tmp/pl-venv/bin/python scripts/test_cli_errors.py build/macos-x86_64-legacy/pl-cli .
+          /tmp/pl-venv/bin/python scripts/test_cli_fault.py build/macos-x86_64-legacy/pl-cli .
+          /tmp/pl-venv/bin/python scripts/test_tcp_oracle.py build/macos-x86_64-legacy/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_cli_record_replay.py build/macos-x86_64-legacy/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_pty_serial.py build/macos-x86_64-legacy/pl-cli
+          /tmp/pl-venv/bin/python scripts/test_real_record_replay.py build/macos-x86_64-legacy/pl-cli --pty
+      - name: Real Command-File Record & Replay (RFC 2217 Plugin, macOS x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build-x86_64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
+          cmake --build PeripheralLink-Provider-Rfc2217/build-x86_64 --parallel 4
+          PLUGIN_DYLIB="$(find PeripheralLink-Provider-Rfc2217/build-x86_64 -name '*pl_provider_rfc2217.dylib' | head -n1)"
+          test -f "$PLUGIN_DYLIB"
+          /tmp/pl-venv/bin/python PeripheralLink/scripts/test_real_record_replay.py \
+            "PeripheralLink/build/macos-x86_64-legacy/pl-cli" \
+            --rfc2217-loopback --plugin "$PLUGIN_DYLIB"
+      - name: Run JNI Test on Temurin 17 x64 (macOS x86_64)
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          JNI_LIB="$(cd "build/macos-x86_64-legacy" && pwd)/libperipherallink_jni.dylib"
+          OUT="$("$JAVA_HOME/bin/java" -cp build/java-classes io.github.mkduncan.peripherallink.PeripheralLinkJavaTest "$JNI_LIB")"
+          echo "$OUT"
+          echo "$OUT" | grep -q 'JAVA_JNI_8PLUS_TEST_PASSED'
+          echo "$OUT" | grep -q 'java\.version=17\.'
+
+  linux-installed-contract:
+    name: Linux Installed Contract Package Consumer Check
+    runs-on: ubuntu-24.04
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - name: Install Ninja & python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-jsonschema
+      - name: Install Contract Package & Build SDK Against Exported Target
+        run: |
+          set -euo pipefail
+          STAGE_CONTRACT="$PWD/stage-contract"
+          STAGE_SDK="$PWD/stage-sdk"
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-contract --parallel 4
+          ctest --test-dir build-contract --output-on-failure
+          cmake --install build-contract --prefix "$STAGE_CONTRACT"
+
+          # Remove source checkout so in-tree add_subdirectory fallback cannot mask find_package()
+          rm -rf PeripheralLink-Contract
+
+          cmake -S PeripheralLink -B PeripheralLink/build/installed-contract -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STAGE_CONTRACT" \
+            -DPL_CONTRACT_DIR=/nonexistent \
+            -DPL_BUILD_GUI=OFF \
+            -DPL_BUILD_MCP=ON \
+            -DPL_BUILD_JAVA=OFF
+          grep -q "PeripheralLinkContract_DIR:PATH=.*stage-contract" PeripheralLink/build/installed-contract/CMakeCache.txt
+          cmake --build PeripheralLink/build/installed-contract --parallel 4
+          ctest --test-dir PeripheralLink/build/installed-contract --output-on-failure
+          cmake --install PeripheralLink/build/installed-contract --prefix "$STAGE_SDK"
+
+          # Verify installed PeripheralLinkConfig.cmake finds separately-installed PeripheralLinkContract
+          CONSUMER_DIR="/tmp/pl-separate-prefix-consumer"
+          rm -rf "$CONSUMER_DIR"
+          mkdir -p "$CONSUMER_DIR"
+          cat > "$CONSUMER_DIR/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(pl_sep_consumer LANGUAGES CXX)
+          find_package(PeripheralLink CONFIG REQUIRED)
+          add_executable(pl_sep_consumer main.cpp)
+          target_link_libraries(pl_sep_consumer PRIVATE PeripheralLink::SDK)
+          EOF
+          cat > "$CONSUMER_DIR/main.cpp" <<'EOF'
+          #include <iostream>
+          #include "pl/diagnostics.hpp"
+          #include "pl/providers.hpp"
+          #include "pl/registry.hpp"
+          #include "pl/session.hpp"
+          int main() {
+              pl::DiagnosticsBus diag(64);
+              auto hub = pl::SimulationHub::create_default();
+              pl::ProviderRegistry reg(diag);
+              if (!reg.register_provider(pl::make_ethernet_provider_descriptor(hub))) return 1;
+              auto dev = reg.create_from_uri("sim-tcp:192.0.2.10:9100");
+              if (!dev || !(*dev)->open(pl::Deadline::from_ms(2000))) return 2;
+              pl::DeviceSession s(**dev, pl::ProfileSessionConfig{}, &diag);
+              auto r = s.send_command("@ID?", true, pl::Deadline::from_ms(2000));
+              (void)(*dev)->close();
+              if (!r) return 3;
+              std::cout << r->reply << "\n";
+              return r->reply == "PL-REF-LP1 FW=1.0.0 SN=PLREF-000001 PROTO=PLDL-1" ? 0 : 4;
+          }
+          EOF
+          cmake -S "$CONSUMER_DIR" -B "$CONSUMER_DIR/build" -DCMAKE_PREFIX_PATH="$STAGE_SDK;$STAGE_CONTRACT"
+          cmake --build "$CONSUMER_DIR/build" --parallel 4
+          OUT="$("$CONSUMER_DIR/build/pl_sep_consumer")"
+          echo "SEPARATE_PREFIX_OUT=$OUT"
+          test "$OUT" = "PL-REF-LP1 FW=1.0.0 SN=PLREF-000001 PROTO=PLDL-1"
+          echo "SEPARATE_PREFIX_CMAKE_CONSUMER_OK"
+
+  linux-v3-pty-netns:
+    name: Linux V3 SDK (pl-cli Over PTY & Two-Namespace veth)
+    runs-on: ubuntu-24.04
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          ref: ${{ needs.hygiene.outputs.virt_sha }}
+          path: PeripheralLink-Virtualization
+      - name: Verify Pinned Virtualization SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Virtualization rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Virtualization: $got"
+          test "$got" = "${{ needs.hygiene.outputs.virt_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.hygiene.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned RFC 2217 Plugin SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $got"
+          test "$got" = "${{ needs.hygiene.outputs.rfc_sha }}"
+      - name: Install Ninja, iproute2, ser2net, socat & python3-jsonschema
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build iproute2 ser2net socat python3-jsonschema
+      - name: Build SDK & Linux PTY Bridge
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink -B PeripheralLink/build/linux-x64-modern -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF
+          cmake --build PeripheralLink/build/linux-x64-modern --parallel 4
+          g++ -std=c++23 -O2 -Wall -Wextra \
+            PeripheralLink-Virtualization/linux/serial/pl_pty_bridge.cpp -o /tmp/pl_pty_bridge
+      - name: Exercise pl-cli Against Linux PTY Bridge (V3 Serial)
+        run: |
+          set -euo pipefail
+          rm -f /tmp/pl_pty.out
+          /tmp/pl_pty_bridge 15000 > /tmp/pl_pty.out &
+          BRIDGE_PID=$!
+          trap 'kill "$BRIDGE_PID" 2>/dev/null || true; wait "$BRIDGE_PID" 2>/dev/null || true' EXIT
+          SLAVE=""
+          for _ in $(seq 1 50); do
+            SLAVE=$(grep '^PTY_SLAVE=' /tmp/pl_pty.out 2>/dev/null | head -n1 | cut -d= -f2 || true)
+            if [ -n "$SLAVE" ] && [ -c "$SLAVE" ]; then break; fi
+            sleep 0.1
+          done
+          test -n "$SLAVE"
+          test -c "$SLAVE"
+          stty -F "$SLAVE" -a | head -n 2
+          python3 - "$SLAVE" <<'PY'
+          import os, sys, termios, select
+          dev = sys.argv[1]
+          fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+          try:
+              attrs = termios.tcgetattr(fd)
+              attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+              termios.tcsetattr(fd, termios.TCSANOW, attrs)
+              os.write(fd, b"@SET media.darkness=29\r\n")
+              r, _, _ = select.select([fd], [], [], 1.5)
+              assert r, "Timeout reading from PTY"
+              reply = os.read(fd, 256).decode("utf-8", errors="replace")
+              assert "OK media.darkness=29" in reply, f"Bad PTY reply: {reply!r}"
+              print("PTY_PYTHON_ORACLE_OK:", reply.strip())
+          finally:
+              os.close(fd)
+          PY
+          SDK_OUT=$(./PeripheralLink/build/linux-x64-modern/pl-cli --json send "serial:${SLAVE}@115200,8N1,none" "@GET media.darkness")
+          echo "PL_CLI_PTY_OUT: $SDK_OUT"
+          echo "$SDK_OUT" | grep -q "media.darkness=29"
+      - name: Exercise pl-cli Across Two Isolated Network Namespaces (V3 veth)
+        run: |
+          set -euo pipefail
+          PL_CLI="$PWD/PeripheralLink/build/linux-x64-modern/pl-cli"
+          sudo unshare -n sh -c '
+            set -eu
+            PL_CLI="$1"
+            ip link set lo up
+            ip link add pl-veth0 type veth peer name pl-veth1
+            ip addr add 198.51.100.1/24 dev pl-veth0
+            ip link set pl-veth0 up
+
+            unshare -n sh -c '\''
+              set -eu
+              PL_CLI="$1"
+              ip link set lo up
+              i=0
+              while ! ip link show pl-veth1 >/dev/null 2>&1; do
+                i=$((i + 1))
+                [ "$i" -lt 100 ] || { echo "Timed out waiting for pl-veth1" >&2; exit 1; }
+                sleep 0.05
+              done
+              ip addr add 198.51.100.2/24 dev pl-veth1
+              ip link set pl-veth1 up
+              python3 - <<'\''PY'\''
+          import socket, time
+          deadline = time.monotonic() + 3.0
+          while True:
+              try:
+                  s = socket.create_connection(("198.51.100.1", 19100), 1.0)
+                  break
+              except OSError:
+                  if time.monotonic() > deadline:
+                      raise
+                  time.sleep(0.05)
+          s.sendall(b"@ID?\r\n")
+          r = s.recv(256).decode("utf-8", errors="replace")
+          assert "PL-REF-LP1" in r, f"Unexpected veth oracle reply: {r!r}"
+          print("VETH_PYTHON_ORACLE_OK:", r.strip())
+          s.close()
+          PY
+              CLI_RES=$("$PL_CLI" --json send tcp:198.51.100.1:19100 "@STAT?")
+              echo "VETH_PL_CLI_OUT: $CLI_RES"
+              echo "$CLI_RES" | grep -q "STATE=READY"
+              VETH_STATS=$(ip -s -o link show dev pl-veth1)
+              echo "VETH_STATS: $VETH_STATS"
+              python3 - "$VETH_STATS" <<'\''PY2'\''
+          import re, sys
+          s = sys.argv[1]
+          nums = re.findall(r"(?:RX|TX):[^0-9]+(\d+)\s+(\d+)", s)
+          assert len(nums) >= 2, f"Could not parse RX/TX counters from: {s!r}"
+          rx_pkts, tx_pkts = int(nums[0][1]), int(nums[1][1])
+          assert rx_pkts > 0 and tx_pkts > 0, f"Expected non-zero veth counters: {nums}"
+          print(f"VETH_COUNTERS_OK rx_pkts={rx_pkts} tx_pkts={tx_pkts}")
+          PY2
+            '\'' _ "$PL_CLI" &
+            CLIENT_PID=$!
+
+            sleep 0.15
+            ip link set pl-veth1 netns "$CLIENT_PID"
+
+            "$PL_CLI" simulate 19100 15000 198.51.100.1 >/dev/null &
+            SPID=$!
+
+            wait "$CLIENT_PID"
+            kill "$SPID" 2>/dev/null || true
+            wait "$SPID" 2>/dev/null || true
+          ' _ "$PL_CLI"
+      - name: Real Command-File Record & Replay (PTY & RFC 2217 Plugin over ser2net)
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Provider-Rfc2217 -B PeripheralLink-Provider-Rfc2217/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPL_SDK_INCLUDE_DIR="$PWD/PeripheralLink/include"
+          cmake --build PeripheralLink-Provider-Rfc2217/build --parallel 4
+          PLUGIN_SO="$(find PeripheralLink-Provider-Rfc2217/build -name '*pl_provider_rfc2217.so' | head -n1)"
+          test -f "$PLUGIN_SO"
+          python3 PeripheralLink/scripts/test_pty_serial.py PeripheralLink/build/linux-x64-modern/pl-cli
+          python3 PeripheralLink/scripts/test_real_record_replay.py PeripheralLink/build/linux-x64-modern/pl-cli --pty --rfc2217-ser2net --plugin "$PLUGIN_SO"
+          python3 PeripheralLink/scripts/test_cli_send.py PeripheralLink/build/linux-x64-modern/pl-cli --plugin "$PLUGIN_SO"
+
+  linux-v4-usbfs-kvm:
+    name: "Linux V4 SDK usbfs, BT (RFCOMM/L2CAP) & Wi-Fi (nl80211) over KVM 6.12 Guest (KASAN/UBSAN/lockdep)"
+    runs-on: ubuntu-24.04
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          ref: ${{ needs.hygiene.outputs.virt_sha }}
+          path: PeripheralLink-Virtualization
+      - name: Verify Pinned Virtualization SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Virtualization rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Virtualization: $got"
+          test "$got" = "${{ needs.hygiene.outputs.virt_sha }}"
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Build, Kernel, QEMU, virtme-ng & jsonschema Dependencies
+        run: |
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
+            qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema \
+            bluez bluez-test-tools hostapd wpasupplicant iw iproute2 clang-19 llvm-19 g++-14
+          if ! sudo apt-get install -y --no-upgrade virtme-ng; then
+            sudo pip3 install --break-system-packages virtme-ng
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Build PeripheralLink SDK, CLI & Linux V4 Guest Tests (Coverage-Instrumented)
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset coverage -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=ON -DPL_BUILD_CLI=ON
+          cmake --build build/coverage --target pl-cli test_usb test_linux_usbfs_gadget_v4 test_linux_bt_wifi_v4 --parallel 4
+      - name: Verify Pinned Linux 6.12.123 LTS Version & SHA-256
+        id: kver
+        run: |
+          set -euo pipefail
+          KVER="6.12.123"
+          KSHA="392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
+          KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh --check-pin
+          echo "version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/pl-debug-kernel-cache
+          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config', 'PeripheralLink/scripts/sdk-kvm-extra.config') }}
+      - name: Boot Linux 6.12.123 KASAN+UBSAN+lockdep Guest Under KVM & Run SDK V4 Suites
+        run: |
+          SDK_ROOT="$PWD/PeripheralLink" \
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink/build/coverage" \
+          REQUIRE_PROFRAW=1 \
+          KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}" \
+          bash PeripheralLink/scripts/run_linux_usbfs_kvm.sh
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: sdk-kvm-coverage-profraw
+          path: /tmp/pl-usbfs-kvm-out/kvm-*.profraw
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-linux-v4-usbfs-kvm
+          path: |
+            /tmp/pl-usbfs-kvm-out
+            !/tmp/pl-usbfs-kvm-out/kvm-*.profraw
+          retention-days: 14
+
+  verify-readme-commands:
+    name: Verify README Quickstart & Examples (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    needs: hygiene
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.hygiene.outputs.skip_heavy != 'true' && needs.hygiene.outputs.docs_only != 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.hygiene.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
+      - name: Setup Temurin 17 for README Java Example
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Check Whether README Target Release Is Published
+        id: relcheck
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAT: ${{ matrix.platform }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          README_VER="$(python3 -c 'import re; txt=open("PeripheralLink/README.md", encoding="utf-8").read(); m=re.search(r"PL_VERSION:-(\d+\.\d+\.\d+)", txt); assert m, "Missing PL_VERSION in README"; print(m.group(1))')"
+          EXT="tar.gz"
+          if [ "$PLAT" = "windows-x64" ]; then EXT="zip"; fi
+          ARCHIVE_NAME="peripherallink-v${README_VER}-${PLAT}.${EXT}"
+          LIVE="false"
+          if REL_JSON="$(gh release view "v${README_VER}" -R "$REPO" --json isDraft,assets 2>/dev/null)"; then
+            LIVE="$(REL_JSON="$REL_JSON" ARC="$ARCHIVE_NAME" python3 - <<'PY'
+          import json, os
+          d = json.loads(os.environ["REL_JSON"])
+          names = {a.get("name", "") for a in d.get("assets", [])}
+          ok = (not d.get("isDraft", True)) and (os.environ["ARC"] in names) and ("SHA256SUMS.txt" in names)
+          print("true" if ok else "false")
+          PY
+          )"
+          fi
+          echo "readme_ver=$README_VER" >> "$GITHUB_OUTPUT"
+          echo "archive_name=$ARCHIVE_NAME" >> "$GITHUB_OUTPUT"
+          echo "live_published=$LIVE" >> "$GITHUB_OUTPUT"
+          echo "README target release v${README_VER} archive=${ARCHIVE_NAME} live_published=${LIVE}"
+      - name: Verify Verbatim README Commands Against Live Release (Unix)
+        if: runner.os != 'Windows' && steps.relcheck.outputs.live_published == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p live-serve
+          gh release download "v${{ steps.relcheck.outputs.readme_ver }}" -R "${{ github.repository }}"             -p "${{ steps.relcheck.outputs.archive_name }}" -p "SHA256SUMS.txt" -D live-serve --clobber
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --live-release
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir live-serve --self-test
+          echo "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
+      - name: Verify Verbatim README Commands Against Live Release (Windows)
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path live-serve | Out-Null
+          gh release download "v${{ steps.relcheck.outputs.readme_ver }}" -R "${{ github.repository }}" `
+            -p "${{ steps.relcheck.outputs.archive_name }}" -p "SHA256SUMS.txt" -D live-serve --clobber
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --live-release
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir live-serve --self-test
+          Write-Host "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
+      - name: Install Ninja (Linux Pre-Release Build)
+        if: runner.os == 'Linux' && steps.relcheck.outputs.live_published != 'true'
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build
+      - name: Install Ninja (macOS Pre-Release Build)
+        if: runner.os == 'macOS' && steps.relcheck.outputs.live_published != 'true'
+        run: brew install ninja
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        with:
+          arch: x64
+      - name: Build Pre-Release Archive & Verify README Commands (Unix)
+        if: runner.os != 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/pre-stage"
+          SERVE="$PWD/pre-serve"
+          rm -rf "$STAGE" "$SERVE" build-ct build-sdk
+          mkdir -p "$STAGE" "$SERVE"
+          CMAKE_EXTRA=()
+          if [ "$(uname -s)" = "Darwin" ]; then
+            CMAKE_EXTRA=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3)
+          fi
+          cmake -S PeripheralLink-Contract -B build-ct -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DCMAKE_POSITION_INDEPENDENT_CODE=ON             -DCMAKE_INSTALL_LIBDIR=lib             -DPL_CONTRACT_BUILD_TESTS=OFF             ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
+          cmake --build build-ct --parallel 4
+          cmake --install build-ct --prefix "$STAGE"
+          cmake -S PeripheralLink -B build-sdk -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DCMAKE_POSITION_INDEPENDENT_CODE=ON             -DCMAKE_INSTALL_LIBDIR=lib             -DCMAKE_PREFIX_PATH="$STAGE"             -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON             ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
+          cmake --build build-sdk --parallel 4
+          cmake --install build-sdk --prefix "$STAGE"
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+          ARC_NAME="${{ steps.relcheck.outputs.archive_name }}"
+          tar -czf "$SERVE/$ARC_NAME" -C "$STAGE" .
+          python3 - "$SERVE" "$ARC_NAME" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          serve = Path(sys.argv[1])
+          arc = sys.argv[2]
+          h = hashlib.sha256((serve / arc).read_bytes()).hexdigest()
+          (serve / "SHA256SUMS.txt").write_text(f"{h}  {arc}\n", encoding="utf-8", newline="\n")
+          PY
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir "$SERVE"
+          python3 PeripheralLink/scripts/verify_readme_commands.py             --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir "$SERVE" --self-test
+      - name: Build Pre-Release Archive & Verify README Commands (Windows)
+        if: runner.os == 'Windows' && steps.relcheck.outputs.live_published != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = Join-Path $PWD "pre-stage"
+          $serve = Join-Path $PWD "pre-serve"
+          foreach ($d in @($stage, $serve, "build-ct", "build-sdk")) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+          }
+          New-Item -ItemType Directory -Force -Path $stage, $serve | Out-Null
+          cmake -S PeripheralLink-Contract -B build-ct -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF
+          cmake --build build-ct --parallel 4
+          cmake --install build-ct --prefix "$stage"
+          cmake -S PeripheralLink -B build-sdk -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stage" `
+            -DPL_STATIC_RUNTIME=OFF `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON
+          cmake --build build-sdk --parallel 4
+          cmake --install build-sdk --prefix "$stage"
+          Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
+          Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
+          $arcName = "${{ steps.relcheck.outputs.archive_name }}"
+          $arcPath = Join-Path $serve $arcName
+          Compress-Archive -Path "$stage\*" -DestinationPath $arcPath
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $arcPath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $serve "SHA256SUMS.txt"), "$hash  $arcName`n", (New-Object System.Text.UTF8Encoding($false)))
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir $serve
+          python PeripheralLink/scripts/verify_readme_commands.py `
+            --readme PeripheralLink/README.md --platform "${{ matrix.platform }}" --serve-dir $serve --self-test

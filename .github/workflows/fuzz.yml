@@ -1,0 +1,80 @@
+name: PeripheralLink Scheduled Fuzz (4x10m Fatal ASan + UBSan)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  weekly-fuzz-sdk:
+    name: Scheduled libFuzzer (${{ matrix.target }}, 10m, Fatal ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_json_profile
+          - fuzz_snmp_ber
+          - fuzz_ble_prov_http_tftp
+          - fuzz_recording_rules
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Read Pinned Contract SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
+        timeout-minutes: 10
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build clang-19 g++-14
+      - name: Configure & Build Fuzz Target
+        working-directory: PeripheralLink
+        run: |
+          cmake --preset clang-fuzz -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
+          cmake --build build/clang-fuzz --target ${{ matrix.target }} --parallel 4
+      - name: Run 10-Minute Fuzz Campaign
+        working-directory: PeripheralLink
+        run: |
+          set -euo pipefail
+          mkdir -p fuzz-artifacts
+          echo "=== Running 600s fuzz campaign: ${{ matrix.target }} ==="
+          ./build/clang-fuzz/${{ matrix.target }} -artifact_prefix=fuzz-artifacts/${{ matrix.target }}- -max_total_time=600 -print_final_stats=1 2>&1 | tee build/fuzz.log
+          if [ "${{ matrix.target }}" = fuzz_recording_rules ]; then
+            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
+          fi
+      - name: Upload Crash Artifacts on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-fuzz-crashes-${{ matrix.target }}
+          path: PeripheralLink/fuzz-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

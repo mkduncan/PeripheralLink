@@ -1,0 +1,1055 @@
+name: PeripheralLink Release Packaging (Binaries, SBOM, Checksums, Attestations)
+
+on:
+  workflow_dispatch:
+    inputs:
+      plant_fault_disable:
+        description: "Dry-run gate test: disable FaultInjector::check_and_fire in built SDK to confirm verify-package fails and publishes nothing"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  resolve-siblings:
+    name: Resolve Pinned Siblings & 4-Repo Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      contract_tag: ${{ steps.lock.outputs.contract_tag }}
+      contract_sha: ${{ steps.lock.outputs.contract_sha }}
+      virt_tag: ${{ steps.lock.outputs.virt_tag }}
+      virt_sha: ${{ steps.lock.outputs.virt_sha }}
+      rfc_tag: ${{ steps.lock.outputs.rfc_tag }}
+      rfc_sha: ${{ steps.lock.outputs.rfc_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+          fetch-depth: 0
+      - name: Read siblings.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          ct = sibs["mkduncan/PeripheralLink-Contract"]
+          vt = sibs["mkduncan/PeripheralLink-Virtualization"]
+          rf = sibs["mkduncan/PeripheralLink-Provider-Rfc2217"]
+          print(f"contract_tag={ct['tag']}")
+          print(f"contract_sha={ct['sha']}")
+          print(f"virt_tag={vt['tag']}")
+          print(f"virt_sha={vt['sha']}")
+          print(f"rfc_tag={rf['tag']}")
+          print(f"rfc_sha={rf['sha']}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Virtualization
+          ref: ${{ steps.lock.outputs.virt_sha }}
+          path: PeripheralLink-Virtualization
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ steps.lock.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+          fetch-depth: 0
+      - name: Verify Exact Pinned SHAs & 4-Repo Hygiene
+        run: |
+          set -euo pipefail
+          for pair in \
+            "PeripheralLink-Contract:${{ steps.lock.outputs.contract_sha }}" \
+            "PeripheralLink-Virtualization:${{ steps.lock.outputs.virt_sha }}" \
+            "PeripheralLink-Provider-Rfc2217:${{ steps.lock.outputs.rfc_sha }}"; do
+            dir="${pair%%:*}"; exp="${pair#*:}"
+            got="$(git -C "$dir" rev-parse HEAD)"
+            echo "Pinned ${dir}: ${got}"
+            test "$got" = "$exp"
+          done
+          python3 PeripheralLink/scripts/hygiene_scan.py --allowed-vid 1209 \
+            PeripheralLink PeripheralLink-Contract PeripheralLink-Virtualization PeripheralLink-Provider-Rfc2217
+
+  ci-gate:
+    name: Exact-Commit or Same-Tree Green CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ci_url: ${{ steps.gate.outputs.ci_url }}
+      ci_commit: ${{ steps.gate.outputs.ci_commit }}
+      ci_event: ${{ steps.gate.outputs.ci_event }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify Exact-Commit or Same-Tree Green Full CI Gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/find_same_tree_ci_run.py \
+            --repo "${{ github.repository }}" \
+            --commit "${{ github.sha }}" \
+            --require-coverage-artifact \
+            --github-output /tmp/same-tree.out
+          cat /tmp/same-tree.out
+          FOUND="$(grep '^found=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_COMMIT="$(grep '^head_sha=' /tmp/same-tree.out | cut -d= -f2-)"
+          CI_EVENT="$(grep '^event=' /tmp/same-tree.out | cut -d= -f2-)"
+          if [ "$FOUND" != "true" ] || [ -z "$CI_URL" ] || [ -z "$CI_COMMIT" ]; then
+            echo "::error::Release gate blocked: no successful full ci.yml run with live coverage artifact matches tree of ${{ github.sha }}"
+            exit 1
+          fi
+          echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
+          echo "ci_commit=${CI_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "ci_event=${CI_EVENT}" >> "$GITHUB_OUTPUT"
+          echo "Verified green full CI run: ${CI_URL} (commit ${CI_COMMIT}, event ${CI_EVENT})"
+
+  build-package:
+    name: Build & Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    needs: resolve-siblings
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+          - platform: linux-x64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.resolve-siblings.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Provider-Rfc2217
+          ref: ${{ needs.resolve-siblings.outputs.rfc_sha }}
+          path: PeripheralLink-Provider-Rfc2217
+      - name: Verify Pinned Sibling Checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ needs.resolve-siblings.outputs.contract_sha }}"
+          rfc_got="$(git -C PeripheralLink-Provider-Rfc2217 rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
+          test "$rfc_got" = "${{ needs.resolve-siblings.outputs.rfc_sha }}"
+      - name: Install Ninja & jsonschema (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          if command -v g++-13 >/dev/null 2>&1; then
+            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv
+          else
+            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv g++-12 gcc-12
+          fi
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
+      - name: Install Ninja & jsonschema (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja
+          python3 -m venv /tmp/pl-venv
+          /tmp/pl-venv/bin/pip install --quiet jsonschema
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Install jsonschema (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --quiet jsonschema
+      # The machine images hold Temurin for their own processor only. For any other, setup-java would download it.
+      - name: Setup Java 17 for JNI Build
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ matrix.platform == 'linux-arm64' && 'microsoft' || 'temurin' }}
+          java-version: '17'
+      - name: Build, Test, Install & Archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG" = "true" ] && [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            echo "::error::plant_fault_disable must never be enabled on a tag release"
+            exit 1
+          fi
+          if [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            python3 - <<'PY'
+          p = "PeripheralLink/src/sim/simulator.cpp"
+          txt = open(p, "r", encoding="utf-8").read()
+          target = (
+              "bool FaultInjector::check_and_fire(FaultKind kind,\n"
+              "                                   std::string_view device_id,\n"
+              "                                   std::string_view transport,\n"
+              "                                   int64_t sim_time_ns,\n"
+              "                                   FaultRule* out_matched,\n"
+              "                                   std::string_view detail) {\n"
+              "    std::lock_guard lk(mu_);\n"
+          )
+          assert txt.count(target) == 1, f"Expected exact target once in {p}, got {txt.count(target)}"
+          repl = target + "    (void)kind; (void)device_id; (void)transport; (void)sim_time_ns; (void)out_matched; (void)detail; return false;\n"
+          open(p, "w", encoding="utf-8", newline="\n").write(txt.replace(target, repl, 1))
+          print("PLANTED_FAULT_DISABLE: FaultInjector::check_and_fire disabled before SDK build")
+          PY
+          fi
+          STAGE="$PWD/stage"
+          PYBIN="python3"
+          if [ -x /tmp/pl-venv/bin/python ]; then PYBIN="/tmp/pl-venv/bin/python"; fi
+
+          CMAKE_EXTRA=()
+          if [ "$(uname -s)" = "Linux" ]; then
+            if command -v g++-13 >/dev/null 2>&1; then
+              CC_BIN=gcc-13; CXX_BIN=g++-13
+            else
+              CC_BIN=gcc-12; CXX_BIN=g++-12
+            fi
+            "$CXX_BIN" --version
+            CMAKE_EXTRA=(-DCMAKE_C_COMPILER="$CC_BIN" -DCMAKE_CXX_COMPILER="$CXX_BIN")
+            SDK_EXTRA=(-DPL_STATIC_RUNTIME=ON)
+          else
+            CMAKE_EXTRA=(-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3)
+            SDK_EXTRA=()
+          fi
+
+          cmake -S PeripheralLink-Contract -B build-contract -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"}
+          cmake --build build-contract --parallel 4
+          ctest --test-dir build-contract --output-on-failure
+          cmake --install build-contract --prefix "$STAGE"
+
+          cmake -S PeripheralLink -B build-sdk -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$STAGE" \
+            -DPython3_EXECUTABLE="$PYBIN" \
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
+            ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"} \
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
+          cmake --build build-sdk --parallel 4
+          if [ "$PLANT_FAULT_DISABLE" != "true" ]; then
+            ctest --test-dir build-sdk --output-on-failure
+          else
+            echo "PLANTED_FAULT_DISABLE: skipping build-sdk ctest so verify-package catches disabled fault engine"
+          fi
+          cmake --install build-sdk --prefix "$STAGE"
+
+          cp -r PeripheralLink/profiles PeripheralLink/schemas PeripheralLink/models "$STAGE/"
+          cp PeripheralLink/LICENSE PeripheralLink/CHANGELOG.md PeripheralLink/siblings.lock "$STAGE/"
+
+          JNI_REL="lib/libperipherallink_jni.so"
+          if [ "$(uname -s)" = "Darwin" ]; then JNI_REL="lib/libperipherallink_jni.dylib"; fi
+          test -x "$STAGE/bin/pl-cli"
+          test -x "$STAGE/bin/pl-mcp-server"
+          test -f "$STAGE/$JNI_REL"
+          test -f "$STAGE/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java"
+          test -f "$STAGE/include/pl/c_api.h"
+          test -f "$STAGE/include/pl/extension_abi.h"
+          test -f "$STAGE/scripts/new_provider.py"
+          test -f "$STAGE/include/pl_contract/pl_contract_wire.h"
+          test -f "$STAGE/include/pl_contract/pl_contract_defs.h"
+
+          mkdir -p out meta
+          JNI_REL="$JNI_REL" python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          plat = os.environ["PLAT"]
+          jni_rel = os.environ["JNI_REL"]
+          targets = [
+              ("pl-cli", "bin/pl-cli", "application"),
+              ("pl-mcp-server", "bin/pl-mcp-server", "application"),
+              ("peripherallink_jni", jni_rel, "library"),
+          ]
+          deps = set()
+          shipped = []
+          tool = "ldd" if sys.platform.startswith("linux") else "otool -L"
+          for name, rel, ctype in targets:
+              p = os.path.join("stage", rel)
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              shipped.append({
+                  "name": name,
+                  "archive_path": rel,
+                  "type": ctype,
+                  "sha256": h,
+                  "bytes": os.path.getsize(p),
+              })
+              if sys.platform.startswith("linux"):
+                  out = subprocess.check_output(["ldd", p], text=True)
+                  for line in out.splitlines():
+                      if " => " in line or ".so" in line:
+                          dname = line.strip().split(" => ")[0].split(" (")[0].strip()
+                          if dname:
+                              deps.add(dname)
+              else:
+                  out = subprocess.check_output(["otool", "-L", p], text=True)
+                  lines = out.splitlines()[1:]
+                  if ctype == "library" and lines:
+                      lines = lines[1:]
+                  for line in lines:
+                      dname = line.strip().split(" (")[0].strip()
+                      if dname:
+                          deps.add(dname)
+          with open(f"meta/deps-{plat}.json", "w", encoding="utf-8") as f:
+              json.dump({"platform": plat, "tool": tool, "dependencies": sorted(deps), "shipped_binaries": shipped}, f, indent=2)
+          PY
+          SAFE_TAG="${TAG//\//-}"
+          tar -czf "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" -C "$STAGE" .
+          C_LIB="build-sdk/libperipherallink_c.so"
+          if [ "$(uname -s)" = "Darwin" ]; then C_LIB="build-sdk/libperipherallink_c.dylib"; fi
+          python3 PeripheralLink/scripts/build_python_wheel.py --library "$C_LIB" --cli build-sdk/pl-cli --platform "$PLAT" --out-dir out
+
+          # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
+          PLUGIN_STAGE="$PWD/plugin-stage"
+          rm -rf "$PLUGIN_STAGE" plugin-out
+          mkdir -p "$PLUGIN_STAGE" plugin-out
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DPL_RFC2217_BUILD_TESTS=OFF \
+            -DPL_SDK_INCLUDE_DIR="$STAGE/include" \
+            ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
+            ${SDK_EXTRA[@]+"${SDK_EXTRA[@]}"}
+          cmake --build build-rfc2217 --parallel 4
+          cmake --install build-rfc2217 --prefix "$PLUGIN_STAGE"
+          if [ "$(uname -s)" = "Linux" ]; then
+            LDD_OUT="$(ldd "$PLUGIN_STAGE/lib/pl_provider_rfc2217.so")"
+            echo "$LDD_OUT"
+            if echo "$LDD_OUT" | grep -E 'libstdc\+\+\.so'; then
+              echo "::error::Unexpected dynamic libstdc++ dependency in static-libstdc++ pl_provider_rfc2217.so"
+              exit 1
+            fi
+            READELF_OUT="$(readelf --version-info "$PLUGIN_STAGE/lib/pl_provider_rfc2217.so")"
+            if echo "$READELF_OUT" | grep -E 'GLIBCXX_'; then
+              echo "::error::Unexpected GLIBCXX symbol version requirement in static-libstdc++ pl_provider_rfc2217.so"
+              echo "$READELF_OUT" | grep -E 'GLIBCXX_' >&2
+              exit 1
+            fi
+            echo "LINUX_STATIC_RFC2217_TEST_PLUGIN_OK"
+          else
+            test -f "$PLUGIN_STAGE/lib/pl_provider_rfc2217.dylib"
+          fi
+          cp PeripheralLink-Provider-Rfc2217/LICENSE PeripheralLink-Provider-Rfc2217/CHANGELOG.md PeripheralLink-Provider-Rfc2217/siblings.lock "$PLUGIN_STAGE/"
+          tar -czf "plugin-out/peripherallink-provider-rfc2217-test-${PLAT}.tar.gz" -C "$PLUGIN_STAGE" .
+          if [ "$(uname -s)" = "Darwin" ]; then
+            echo "=== Verifying packaged macos-arm64 archive & README inside the single macOS job ==="
+            python3 PeripheralLink/scripts/verify_packaged_sdk.py \
+              --archive "out/peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" \
+              --plugin-archive "plugin-out/peripherallink-provider-rfc2217-test-${PLAT}.tar.gz" \
+              --platform "${PLAT}"
+            python3 PeripheralLink/scripts/verify_readme_commands.py \
+              --readme PeripheralLink/README.md \
+              --platform "${PLAT}" \
+              --serve-dir out \
+              --archive-name "peripherallink-${SAFE_TAG}-${PLAT}.tar.gz"
+            python3 PeripheralLink/scripts/verify_readme_commands.py \
+              --readme PeripheralLink/README.md \
+              --platform "${PLAT}" \
+              --serve-dir out \
+              --archive-name "peripherallink-${SAFE_TAG}-${PLAT}.tar.gz" \
+              --self-test
+            python3 PeripheralLink/scripts/package_vcpkg_ports.py \
+              --repo-root PeripheralLink \
+              --out "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz"
+            python3 PeripheralLink/scripts/test_vcpkg_port.py \
+              --ports-archive "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz" \
+              --readme PeripheralLink/README.md
+            rm -f "out/peripherallink-${SAFE_TAG}-vcpkg-ports-check.tar.gz"
+            python3 PeripheralLink/scripts/build_java_jar.py \
+              --repo-root PeripheralLink \
+              --out "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar" \
+              --native "macos-arm64=${STAGE}/lib/libperipherallink_jni.dylib"
+            python3 PeripheralLink/scripts/test_java_jar.py \
+              --jar "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar" \
+              --repo-root PeripheralLink \
+              --self-test-missing-native
+            rm -f "out/peripherallink-${SAFE_TAG}-macos-arm64-check.jar"
+            python3 PeripheralLink/scripts/test_python_package.py --wheel out --plugin "$PLUGIN_STAGE/lib/pl_provider_rfc2217.dylib" --heavy
+          fi
+      - name: Build, Test, Install & Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:IS_TAG -eq 'true' -and $env:PLANT_FAULT_DISABLE -eq 'true') {
+            throw "plant_fault_disable must never be enabled on a tag release"
+          }
+          if ($env:PLANT_FAULT_DISABLE -eq 'true') {
+            $simPath = "PeripheralLink/src/sim/simulator.cpp"
+            $simTxt = [System.IO.File]::ReadAllText((Resolve-Path $simPath).Path)
+            $simTxt = $simTxt -replace "`r`n", "`n"
+            $target = "bool FaultInjector::check_and_fire(FaultKind kind,`n                                   std::string_view device_id,`n                                   std::string_view transport,`n                                   int64_t sim_time_ns,`n                                   FaultRule* out_matched,`n                                   std::string_view detail) {`n    std::lock_guard lk(mu_);`n"
+            $firstIdx = $simTxt.IndexOf($target)
+            if ($firstIdx -lt 0 -or $simTxt.IndexOf($target, $firstIdx + 1) -ge 0) {
+              throw "Expected exact FaultInjector::check_and_fire target once in $simPath"
+            }
+            $repl = $target + "    (void)kind; (void)device_id; (void)transport; (void)sim_time_ns; (void)out_matched; (void)detail; return false;`n"
+            $patched = $simTxt.Substring(0, $firstIdx) + $repl + $simTxt.Substring($firstIdx + $target.Length)
+            [System.IO.File]::WriteAllText((Resolve-Path $simPath).Path, $patched, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "PLANTED_FAULT_DISABLE: FaultInjector::check_and_fire disabled before SDK build"
+          }
+          $stage = Join-Path $PWD "stage"
+
+          # 1. Build & test /MT variant (ships CLI/MCP/JNI executables and lib/mt/*.lib)
+          # Disable Contract v0.1.1 tests on windows-2022: immutable tests/test_contract.c:185-190 hits
+          # VS 2022 MSVC 14.44 C4127 under /W4 /WX (157402202700), while peripherallink_contract.lib
+          # builds cleanly with /W4 /WX /permissive- and Contract CI + build-sdk-mt CTest verify it.
+          cmake -S PeripheralLink-Contract -B build-contract-mt -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+          cmake --build build-contract-mt --parallel 4
+          cmake --install build-contract-mt --prefix "$stage"
+
+          cmake -S PeripheralLink -B build-sdk-mt -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stage" `
+            -DPL_STATIC_RUNTIME=ON `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON -DPL_BUILD_MCP=ON -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=ON -DPL_BUILD_PYTHON=ON
+          cmake --build build-sdk-mt --parallel 4
+          if ($env:PLANT_FAULT_DISABLE -ne 'true') {
+            ctest --test-dir build-sdk-mt --output-on-failure
+          } else {
+            Write-Host "PLANTED_FAULT_DISABLE: skipping build-sdk-mt ctest so verify-package catches disabled fault engine"
+          }
+          cmake --install build-sdk-mt --prefix "$stage"
+
+          New-Item -ItemType Directory -Force -Path "$stage/lib/mt" | Out-Null
+          Copy-Item "$stage/lib/peripherallink_contract.lib" "$stage/lib/mt/peripherallink_contract.lib" -Force
+          Copy-Item "$stage/lib/peripherallink.lib" "$stage/lib/mt/peripherallink.lib" -Force
+
+          # 2. Build default /MD static libraries (installed to lib/*.lib alongside lib/cmake/*)
+          $stageContractMd = Join-Path $PWD "stage-contract-md"
+          cmake -S PeripheralLink-Contract -B build-contract-md -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF
+          cmake --build build-contract-md --parallel 4
+          cmake --install build-contract-md --prefix "$stageContractMd"
+          cmake --install build-contract-md --prefix "$stage"
+
+          cmake -S PeripheralLink -B build-sdk-md -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMd" `
+            -DPL_STATIC_RUNTIME=OFF `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-md --parallel 4
+          cmake --install build-sdk-md --prefix "$stage"
+
+          # 3. Build Windows Debug /MDd (lib/debug/) and /MTd (lib/mt-debug/) static libs (no /Zi PDB bloat)
+          $stageContractMdd = Join-Path $PWD "stage-contract-mdd"
+          cmake -S PeripheralLink-Contract -B build-contract-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mdd --parallel 4
+          cmake --install build-contract-mdd --prefix "$stageContractMdd"
+
+          cmake -S PeripheralLink -B build-sdk-mdd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMdd" `
+            -DPL_STATIC_RUNTIME=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MDd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mdd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/debug" | Out-Null
+          Copy-Item "$stageContractMdd/lib/peripherallink_contract.lib" "$stage/lib/debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mdd/peripherallink.lib" "$stage/lib/debug/peripherallink.lib" -Force
+
+          $stageContractMtd = Join-Path $PWD "stage-contract-mtd"
+          cmake -S PeripheralLink-Contract -B build-contract-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_CONTRACT_BUILD_TESTS=OFF `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1"
+          cmake --build build-contract-mtd --parallel 4
+          cmake --install build-contract-mtd --prefix "$stageContractMtd"
+
+          cmake -S PeripheralLink -B build-sdk-mtd -G Ninja `
+            -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            "-DCMAKE_PREFIX_PATH=$stageContractMtd" `
+            -DPL_STATIC_RUNTIME=ON `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug" `
+            "-DCMAKE_C_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            "-DCMAKE_CXX_FLAGS_DEBUG=/MTd /Od /Ob0 /RTC1" `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_GUI=OFF -DPL_BUILD_JAVA=OFF
+          cmake --build build-sdk-mtd --target peripherallink --parallel 4
+          New-Item -ItemType Directory -Force -Path "$stage/lib/mt-debug" | Out-Null
+          Copy-Item "$stageContractMtd/lib/peripherallink_contract.lib" "$stage/lib/mt-debug/peripherallink_contract.lib" -Force
+          Copy-Item "build-sdk-mtd/peripherallink.lib" "$stage/lib/mt-debug/peripherallink.lib" -Force
+
+          # Verify CRT directives on all 4 static library sets (/MD, /MT, /MDd, /MTd)
+          foreach ($libPath in @("$stage/lib/peripherallink.lib", "$stage/lib/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMT"?\b') {
+              throw "Expected /MD (MSVCRT, no LIBCMT) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/mt/peripherallink.lib", "$stage/lib/mt/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?LIBCMT"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?MSVCRT"?\b') {
+              throw "Expected /MT (LIBCMT, no MSVCRT) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/debug/peripherallink.lib", "$stage/lib/debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?MSVCRTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?LIBCMTD"?\b') {
+              throw "Expected /MDd (MSVCRTD, no LIBCMTD) directives in $libPath"
+            }
+          }
+          foreach ($libPath in @("$stage/lib/mt-debug/peripherallink.lib", "$stage/lib/mt-debug/peripherallink_contract.lib")) {
+            $dirOut = dumpbin /DIRECTIVES $libPath | Out-String
+            if ($dirOut -notmatch '(?i)/DEFAULTLIB:"?LIBCMTD"?\b' -or $dirOut -match '(?i)/DEFAULTLIB:"?MSVCRTD"?\b') {
+              throw "Expected /MTd (LIBCMTD, no MSVCRTD) directives in $libPath"
+            }
+          }
+          Write-Host "WINDOWS_QUAD_CRT_LIBS_OK (/MD in lib/, /MT in lib/mt/, /MDd in lib/debug/, /MTd in lib/mt-debug/)"
+
+          Copy-Item -Recurse PeripheralLink/profiles, PeripheralLink/schemas, PeripheralLink/models "$stage/"
+          Copy-Item PeripheralLink/LICENSE, PeripheralLink/CHANGELOG.md, PeripheralLink/siblings.lock "$stage/"
+
+          if (-not (Test-Path "$stage/bin/pl-cli.exe")) { throw "Missing pl-cli.exe in staged install" }
+          if (-not (Test-Path "$stage/bin/pl-mcp-server.exe")) { throw "Missing pl-mcp-server.exe in staged install" }
+          if (-not (Test-Path "$stage/bin/peripherallink_jni.dll")) { throw "Missing peripherallink_jni.dll in staged install" }
+          if (-not (Test-Path "$stage/bindings/java/src/io/github/mkduncan/peripherallink/PeripheralLinkJavaTest.java")) { throw "Missing Java sources in staged install" }
+          if (-not (Test-Path "$stage/include/pl/c_api.h")) { throw "Missing public SDK header pl/c_api.h" }
+          if (-not (Test-Path "$stage/include/pl/extension_abi.h")) { throw "Missing public SDK header pl/extension_abi.h" }
+          if (-not (Test-Path "$stage/scripts/new_provider.py")) { throw "Missing plugin scaffold scripts/new_provider.py" }
+          if (-not (Test-Path "$stage/include/pl_contract/pl_contract_wire.h")) { throw "Missing public contract header" }
+
+          New-Item -ItemType Directory -Force -Path out, meta | Out-Null
+          $allDlls = New-Object System.Collections.Generic.HashSet[string]
+          $shipped = @()
+          foreach ($item in @(
+            @{ name="pl-cli"; rel="bin/pl-cli.exe"; type="application" },
+            @{ name="pl-mcp-server"; rel="bin/pl-mcp-server.exe"; type="application" },
+            @{ name="peripherallink_jni"; rel="bin/peripherallink_jni.dll"; type="library" }
+          )) {
+            $full = Join-Path $stage $item.rel
+            $depOut = dumpbin /DEPENDENTS $full | Out-String
+            foreach ($line in ($depOut -split "`r?`n")) {
+              $t = $line.Trim()
+              if ($t -match '^[A-Za-z0-9_.\-]+\.dll$') {
+                if ($t -match '^(?i)(MSVCP140|VCRUNTIME140)') {
+                  throw "Unexpected dynamic MSVC runtime dependency $t in /MT binary $($item.rel)"
+                }
+                [void]$allDlls.Add($t)
+              }
+            }
+            $fi = Get-Item $full
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shipped += @{
+              name = $item.name
+              archive_path = $item.rel
+              type = $item.type
+              sha256 = $hash
+              bytes = $fi.Length
+            }
+          }
+          $dlls = @($allDlls | Sort-Object)
+          @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls; shipped_binaries = $shipped } | ConvertTo-Json -Depth 5 | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
+          $safeTag = $env:TAG -replace '/', '-'
+          $fullZip = "out/peripherallink-$safeTag-$($env:PLAT).zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $fullZip
+          python PeripheralLink/scripts/build_python_wheel.py --library build-sdk-mt/peripherallink_c.dll --cli build-sdk-mt/pl-cli.exe --platform $env:PLAT --out-dir out
+
+          # Create small Windows tools-only zip (CLI, MCP server, JNI DLL + Java sources, profiles/schemas/models, metadata; no libs/headers/scripts)
+          $toolsStage = Join-Path $PWD "stage-tools"
+          if (Test-Path $toolsStage) { Remove-Item -Recurse -Force $toolsStage }
+          New-Item -ItemType Directory -Force -Path "$toolsStage/bin", "$toolsStage/bindings/java" | Out-Null
+          Copy-Item "$stage/bin/pl-cli.exe", "$stage/bin/pl-mcp-server.exe", "$stage/bin/peripherallink_jni.dll" "$toolsStage/bin/" -Force
+          Copy-Item -Recurse "$stage/bindings/java/src" "$toolsStage/bindings/java/"
+          Copy-Item -Recurse "$stage/profiles", "$stage/schemas", "$stage/models" "$toolsStage/"
+          Copy-Item "$stage/LICENSE", "$stage/CHANGELOG.md", "$stage/siblings.lock" "$toolsStage/"
+          $toolsZip = "out/peripherallink-$safeTag-$($env:PLAT)-tools.zip"
+          Compress-Archive -CompressionLevel Optimal -Path "$toolsStage\*" -DestinationPath $toolsZip
+          $fullBytes = (Get-Item $fullZip).Length
+          $toolsBytes = (Get-Item $toolsZip).Length
+          $maxToolsBytes = 5866666
+          $ratioPct = [math]::Round(($toolsBytes / $fullBytes) * 100.0, 2)
+          Write-Host "WINDOWS_TOOLS_ZIP_SIZE bytes=$toolsBytes full_bytes=$fullBytes pct_of_full=${ratioPct}% max_bytes=$maxToolsBytes"
+          if ($toolsBytes -ge $maxToolsBytes) {
+            throw "Windows tools-only archive $toolsZip ($toolsBytes B) must be strictly under $maxToolsBytes B (< 1/3 of 17.6 MB)"
+          }
+
+          # Build pinned RFC 2217 plugin into a separate test-only archive (never bundled into SDK release)
+          $pluginStage = Join-Path $PWD "plugin-stage"
+          if (Test-Path $pluginStage) { Remove-Item -Recurse -Force $pluginStage }
+          if (Test-Path "plugin-out") { Remove-Item -Recurse -Force "plugin-out" }
+          New-Item -ItemType Directory -Force -Path $pluginStage, "plugin-out" | Out-Null
+          cmake -S PeripheralLink-Provider-Rfc2217 -B build-rfc2217 -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DPL_RFC2217_BUILD_TESTS=OFF `
+            -DPL_STATIC_RUNTIME=ON `
+            "-DPL_SDK_INCLUDE_DIR=$stage/include"
+          cmake --build build-rfc2217 --parallel 4
+          cmake --install build-rfc2217 --prefix "$pluginStage"
+          if (-not (Test-Path "$pluginStage/bin/pl_provider_rfc2217.dll")) { throw "Missing pl_provider_rfc2217.dll in plugin-stage" }
+          $pDepOut = dumpbin /DEPENDENTS "$pluginStage/bin/pl_provider_rfc2217.dll" | Out-String
+          foreach ($line in ($pDepOut -split "`r?`n")) {
+            $t = $line.Trim()
+            if ($t -match '^[A-Za-z0-9_.\-]+\.dll$' -and $t -match '^(?i)(MSVCP140|VCRUNTIME140|CONCRT140)') {
+              throw "Unexpected dynamic MSVC runtime dependency $t in static /MT pl_provider_rfc2217.dll"
+            }
+          }
+          Write-Host "WINDOWS_STATIC_RFC2217_TEST_PLUGIN_OK"
+          Copy-Item PeripheralLink-Provider-Rfc2217/LICENSE, PeripheralLink-Provider-Rfc2217/CHANGELOG.md, PeripheralLink-Provider-Rfc2217/siblings.lock "$pluginStage/"
+          Compress-Archive -Path "$pluginStage\*" -DestinationPath "plugin-out/peripherallink-provider-rfc2217-test-$($env:PLAT).zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-pkg-${{ matrix.platform }}
+          path: |
+            out/
+            meta/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rfc2217-test-pkg-${{ matrix.platform }}
+          path: plugin-out/
+          retention-days: 14
+
+  package-vcpkg-ports:
+    name: Package vcpkg Overlay Ports Archive
+    runs-on: ubuntu-24.04
+    needs: resolve-siblings
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - name: Build Deterministic vcpkg Overlay Ports Tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="${TAG//[^A-Za-z0-9._-]/_}"
+          if [[ ! "$SAFE_TAG" =~ ^v[0-9] ]]; then
+            SAFE_TAG="dryrun-${GITHUB_SHA::7}"
+          fi
+          mkdir -p vcpkg-out
+          python3 PeripheralLink/scripts/package_vcpkg_ports.py --self-test
+          python3 PeripheralLink/scripts/test_vcpkg_port.py --self-test
+          python3 PeripheralLink/scripts/package_vcpkg_ports.py \
+            --repo-root PeripheralLink \
+            --out "vcpkg-out/peripherallink-${SAFE_TAG}-vcpkg-ports.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: vcpkg-out/
+          retention-days: 14
+
+  assemble-java-jar:
+    name: Assemble Standalone Multi-Platform Java JAR
+    runs-on: ubuntu-24.04
+    needs: [resolve-siblings, build-package]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-pkg-*
+          path: pkg-all
+          merge-multiple: true
+      - name: Extract Platform JNI Libraries & Build Multi-Platform JAR
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="${TAG//[^A-Za-z0-9._-]/_}"
+          if [[ ! "$SAFE_TAG" =~ ^v[0-9] ]]; then
+            SAFE_TAG="dryrun-${GITHUB_SHA::7}"
+          fi
+          rm -rf native-stage jar-out
+          mkdir -p native-stage/windows-x64 native-stage/linux-x64 native-stage/linux-arm64 native-stage/macos-arm64 jar-out
+          WIN_ZIP="$(find pkg-all -name 'peripherallink-*-windows-x64.zip' | head -n1)"
+          LIN_TGZ="$(find pkg-all -name 'peripherallink-*-linux-x64.tar.gz' | head -n1)"
+          LIN_ARM_TGZ="$(find pkg-all -name 'peripherallink-*-linux-arm64.tar.gz' | head -n1)"
+          MAC_TGZ="$(find pkg-all -name 'peripherallink-*-macos-arm64.tar.gz' | head -n1)"
+          test -f "$WIN_ZIP" && test -f "$LIN_TGZ" && test -f "$LIN_ARM_TGZ" && test -f "$MAC_TGZ"
+          python3 - "$WIN_ZIP" "$LIN_TGZ" "$LIN_ARM_TGZ" "$MAC_TGZ" <<'PY'
+          import sys, tarfile, zipfile
+          from pathlib import Path
+          win_zip, lin_tgz, lin_arm_tgz, mac_tgz = sys.argv[1:5]
+          with zipfile.ZipFile(win_zip, "r") as zf:
+              matches = [n for n in zf.namelist() if n.endswith("peripherallink_jni.dll")]
+              assert len(matches) == 1, matches
+              Path("native-stage/windows-x64/peripherallink_jni.dll").write_bytes(zf.read(matches[0]))
+          for tgz, out_path, suffix in (
+              (lin_tgz, "native-stage/linux-x64/libperipherallink_jni.so", "libperipherallink_jni.so"),
+              (lin_arm_tgz, "native-stage/linux-arm64/libperipherallink_jni.so", "libperipherallink_jni.so"),
+              (mac_tgz, "native-stage/macos-arm64/libperipherallink_jni.dylib", "libperipherallink_jni.dylib"),
+          ):
+              with tarfile.open(tgz, "r:gz") as tf:
+                  matches = [m for m in tf.getmembers() if m.isfile() and m.name.endswith(suffix)]
+                  assert len(matches) == 1, [m.name for m in matches]
+                  Path(out_path).write_bytes(tf.extractfile(matches[0]).read())
+          print("EXTRACTED_JNI_LIBS_OK platforms=windows-x64,linux-x64,linux-arm64,macos-arm64")
+          PY
+          python3 PeripheralLink/scripts/build_java_jar.py \
+            --repo-root PeripheralLink \
+            --out "jar-out/peripherallink-${SAFE_TAG}.jar" \
+            --native "windows-x64=native-stage/windows-x64/peripherallink_jni.dll" \
+            --native "linux-x64=native-stage/linux-x64/libperipherallink_jni.so" \
+            --native "linux-arm64=native-stage/linux-arm64/libperipherallink_jni.so" \
+            --native "macos-arm64=native-stage/macos-arm64/libperipherallink_jni.dylib"
+          python3 - "jar-out/peripherallink-${SAFE_TAG}.jar" <<'PY'
+          import sys, zipfile
+          jar_path = sys.argv[1]
+          checks = {
+              "META-INF/native/windows-x64/peripherallink_jni.dll": (b"MZ",),
+              "META-INF/native/linux-x64/libperipherallink_jni.so": (b"\x7fELF",),
+              "META-INF/native/linux-arm64/libperipherallink_jni.so": (b"\x7fELF",),
+              "META-INF/native/macos-arm64/libperipherallink_jni.dylib": (
+                  b"\xcf\xfa\xed\xfe",
+                  b"\xfe\xed\xfa\xcf",
+                  b"\xca\xfe\xba\xbe",
+              ),
+          }
+          with zipfile.ZipFile(jar_path, "r") as zf:
+              for name, magics in checks.items():
+                  data = zf.read(name)
+                  assert len(data) > 0, f"Empty native entry: {name}"
+                  assert any(data.startswith(m) for m in magics), (
+                      f"Invalid binary magic for {name}: {data[:4]!r}"
+                  )
+          print(f"ASSEMBLED_JAVA_JAR_4PLAT_OK jar={jar_path}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-java-jar
+          path: jar-out/
+          retention-days: 14
+
+  verify-package:
+    name: Verify Packaged Archive ${{ matrix.platform }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    needs: [resolve-siblings, build-package, package-vcpkg-ports, assemble-java-jar]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: windows-x64
+            runner: windows-2022
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-x64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-pkg-${{ matrix.platform }}
+          path: pkg-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: rfc2217-test-pkg-${{ matrix.platform }}
+          path: plugin-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: vcpkg-dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-java-jar
+          path: jar-dl
+      - name: Setup Java 17 for Packaged JNI Verification
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ matrix.platform == 'linux-arm64' && 'microsoft' || 'temurin' }}
+          java-version: '17'
+      - name: Verify Unpacked Release Archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ARCHIVES=(pkg-dl/out/*.tar.gz)
+          test "${#ARCHIVES[@]}" -eq 1
+          P_ARCHIVES=(plugin-dl/*.tar.gz)
+          test "${#P_ARCHIVES[@]}" -eq 1
+          python3 repo-scripts/scripts/verify_packaged_sdk.py --archive "${ARCHIVES[0]}" --plugin-archive "${P_ARCHIVES[0]}" --platform "${{ matrix.platform }}"
+          ARC_BASE="$(basename "${ARCHIVES[0]}")"
+          python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE"
+          python3 repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir pkg-dl/out --archive-name "$ARC_BASE" --self-test
+          if [ "${{ matrix.runner }}" = "ubuntu-24.04" ]; then
+            VCPKG_ARCS=(vcpkg-dl/*.tar.gz)
+            test "${#VCPKG_ARCS[@]}" -eq 1
+            python3 repo-scripts/scripts/test_vcpkg_port.py --ports-archive "${VCPKG_ARCS[0]}" --readme repo-scripts/README.md
+          fi
+          JARS=(jar-dl/*.jar)
+          test "${#JARS[@]}" -eq 1
+          python3 repo-scripts/scripts/test_java_jar.py --jar "${JARS[0]}" --repo-root repo-scripts --self-test-missing-native
+          mkdir plugin
+          tar -xzf "${P_ARCHIVES[0]}" -C plugin
+          python3 repo-scripts/scripts/test_python_package.py --wheel pkg-dl/out --plugin plugin/lib/pl_provider_rfc2217.so --heavy
+      - name: Verify Unpacked Release Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "peripherallink-*-windows-x64.zip")
+          if ($archives.Count -ne 1) { throw "Expected exactly 1 full .zip archive in pkg-dl/out, got $($archives.Count)" }
+          $toolsArchives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "peripherallink-*-windows-x64-tools.zip")
+          if ($toolsArchives.Count -ne 1) { throw "Expected exactly 1 tools .zip archive in pkg-dl/out, got $($toolsArchives.Count)" }
+          $pArchives = @(Get-ChildItem -Path "plugin-dl" -Filter "*.zip")
+          if ($pArchives.Count -ne 1) { throw "Expected exactly 1 plugin .zip archive in plugin-dl, got $($pArchives.Count)" }
+          python repo-scripts/scripts/verify_packaged_sdk.py --archive $archives[0].FullName --plugin-archive $pArchives[0].FullName --platform "${{ matrix.platform }}"
+          python repo-scripts/scripts/verify_packaged_sdk.py --tools-archive $toolsArchives[0].FullName --platform "${{ matrix.platform }}" --max-bytes 5866666
+          $arcBase = $archives[0].Name
+          python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase
+          python repo-scripts/scripts/verify_readme_commands.py --readme repo-scripts/README.md --platform "${{ matrix.platform }}" --serve-dir "pkg-dl/out" --archive-name $arcBase --self-test
+          if ("${{ matrix.runner }}" -eq "windows-2025") {
+            $vcpkgArcs = @(Get-ChildItem -Path "vcpkg-dl" -Filter "*.tar.gz")
+            if ($vcpkgArcs.Count -ne 1) { throw "Expected exactly 1 vcpkg ports tarball in vcpkg-dl, got $($vcpkgArcs.Count)" }
+            python repo-scripts/scripts/test_vcpkg_port.py --ports-archive $vcpkgArcs[0].FullName --readme repo-scripts/README.md
+          }
+          $jars = @(Get-ChildItem -Path "jar-dl" -Filter "*.jar")
+          if ($jars.Count -ne 1) { throw "Expected exactly 1 .jar in jar-dl, got $($jars.Count)" }
+          python repo-scripts/scripts/test_java_jar.py --jar $jars[0].FullName --repo-root repo-scripts --self-test-missing-native
+          Expand-Archive -Path (Get-ChildItem -Path "plugin-dl" -Filter "*.zip").FullName -DestinationPath plugin
+          python repo-scripts/scripts/test_python_package.py --wheel pkg-dl/out --plugin plugin/bin/pl_provider_rfc2217.dll --heavy
+
+  publish-release:
+    name: Generate Build-Derived SBOM, Attest & Publish Pre-Release
+    runs-on: ubuntu-24.04
+    needs: [resolve-siblings, ci-gate, build-package, package-vcpkg-ports, assemble-java-jar, verify-package]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-pkg-*
+          path: staged-dl
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-vcpkg-ports
+          path: staged-vcpkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-java-jar
+          path: staged-jar
+      - name: Generate Build-Derived SBOM, NOTICE.txt & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist meta
+          find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.whl' \) -exec mv {} dist/ \;
+          find staged-vcpkg -maxdepth 1 -type f -name '*.tar.gz' -exec mv {} dist/ \;
+          find staged-jar -maxdepth 1 -type f -name '*.jar' -exec mv {} dist/ \;
+          find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
+          python3 scripts/generate_release_sbom.py \
+            --repo-root . \
+            --dist-dir dist \
+            --deps-dir meta \
+            --tag "${{ github.ref_name }}" \
+            --commit "${{ github.sha }}" \
+            --ci-run-url "${{ needs.ci-gate.outputs.ci_url }}"
+          python3 - <<'PY'
+          import json, re
+          sbom = json.load(open("dist/sbom-peripherallink.cdx.json", encoding="utf-8"))
+          bad = [c["name"] for c in sbom.get("components", []) if "(0x" in c.get("name", "")]
+          assert not bad, f"SBOM component names contain load address: {bad}"
+          print("SBOM_NAMES_CLEAN_OK")
+          for plat in ("windows-x64", "linux-x64", "linux-arm64", "macos-arm64"):
+              for bin_name in ("pl-cli", "pl-mcp-server", "peripherallink_jni"):
+                  matches = [
+                      c for c in sbom.get("components", [])
+                      if c.get("name") == bin_name
+                      and any(p.get("name") == "peripherallink:platform" and p.get("value") == plat for p in c.get("properties", []))
+                  ]
+                  assert len(matches) == 1, f"Expected 1 SBOM entry for {bin_name} on {plat}, got {len(matches)}"
+                  sha_hits = [h.get("content", "") for h in matches[0].get("hashes", []) if h.get("alg") == "SHA-256"]
+                  assert len(sha_hits) == 1 and re.fullmatch(r"[0-9a-f]{64}", sha_hits[0]), f"Bad SHA-256 for {bin_name} on {plat}: {sha_hits}"
+          print("SBOM_COMPONENTS_COMPLETE_OK")
+          PY
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          for ending in win_amd64 x86_64 aarch64 arm64; do
+            test "$(grep -c "  peripherallink-.*[-_]${ending}\.whl$" dist/SHA256SUMS.txt)" -eq 1
+          done
+          echo "PYTHON_WHEELS_COMPLETE_OK"
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release-bundle
+          path: dist/
+          retention-days: 14
+      - name: Generate & Validate Release Notes (Dry-Run + Tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_URL: ${{ needs.ci-gate.outputs.ci_url }}
+          CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
+          CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
+          VT_TAG: ${{ needs.resolve-siblings.outputs.virt_tag }}
+          VT_SHA: ${{ needs.resolve-siblings.outputs.virt_sha }}
+          RF_TAG: ${{ needs.resolve-siblings.outputs.rfc_tag }}
+          RF_SHA: ${{ needs.resolve-siblings.outputs.rfc_sha }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT_DISABLE: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_fault_disable && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$PLANT_FAULT_DISABLE" = "true" ]; then
+            echo "::error::Refusing to publish release when plant_fault_disable=true"
+            exit 1
+          fi
+          if [ "$IS_TAG" = "true" ]; then
+            TARGET_VER="${GITHUB_REF_NAME#v}"
+            ENFORCE_PUBLISH_DATE="true"
+            git fetch --tags --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+            TAG_DATE_UTC="$(python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import datetime, subprocess, sys
+          tag = sys.argv[1]
+          out = subprocess.check_output(["git", "for-each-ref", "--format=%(objecttype) %(taggerdate:unix)", f"refs/tags/{tag}"], text=True).strip()
+          parts = out.split()
+          assert len(parts) >= 2 and parts[0] == "tag" and parts[1].isdigit(), (
+              f"Release tag {tag} must be an annotated tag with a tagger date (got {out!r})"
+          )
+          print(datetime.datetime.fromtimestamp(int(parts[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%d"))
+          PY
+          )"
+          else
+            TAG_DATE_UTC="$(date -u +%Y-%m-%d)"
+            TARGET_VER="$(python3 -c 'import re; txt=open("CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
+            if gh api "repos/${{ github.repository }}/releases/tags/v${TARGET_VER}" --jq '.draft' 2>/dev/null | grep -qx 'false'; then
+              ENFORCE_PUBLISH_DATE="false"
+            else
+              ENFORCE_PUBLISH_DATE="true"
+            fi
+          fi
+          export TAG_DATE_UTC TARGET_VER ENFORCE_PUBLISH_DATE
+          CI_RUN_ID="$(python3 -c 'import os, re; u=os.environ["CI_URL"]; m=re.search(r"/actions/runs/(\d+)", u); assert m, f"Bad CI_URL: {u}"; print(m.group(1))')"
+          rm -rf /tmp/sdk-release-cov
+          gh run download "$CI_RUN_ID" -R "${{ github.repository }}" -n sdk-llvm-cov-report -D /tmp/sdk-release-cov
+          GEN_EXTRA=()
+          if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
+            GEN_EXTRA=(--enforce-publish-date)
+          fi
+          python3 scripts/generate_release_notes.py \
+            --repo-root . \
+            --dist-dir dist \
+            --coverage-json /tmp/sdk-release-cov/coverage-summary.json \
+            --tag "${GITHUB_REF_NAME}" \
+            --commit "${GITHUB_SHA}" \
+            --ci-commit "${{ needs.ci-gate.outputs.ci_commit }}" \
+            --ci-event "${{ needs.ci-gate.outputs.ci_event }}" \
+            --ci-url "${CI_URL}" \
+            --out /tmp/release-notes.md \
+            --sdk-repo "${{ github.repository }}" \
+            --tag-date-utc "${TAG_DATE_UTC}" \
+            ${GEN_EXTRA[@]+"${GEN_EXTRA[@]}"}
+          EXTRA_DATE_ARGS=()
+          if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
+            EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TAG_DATE_UTC}")
+          fi
+          python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
+            --primary-repo "${{ github.repository }}" \
+            --changelog CHANGELOG.md \
+            --release-repo "${{ github.repository }}" \
+            ${EXTRA_DATE_ARGS[@]+"${EXTRA_DATE_ARGS[@]}"} \
+            --repo mkduncan/PeripheralLink \
+            --repo mkduncan/PeripheralLink-Virtualization \
+            --repo mkduncan/PeripheralLink-Provider-Rfc2217 \
+            --repo mkduncan/PeripheralLink-Contract
+          python3 scripts/check_version_freshness.py --readme README.md --notes /tmp/release-notes.md --repo-root . --online --release-gate
+          cp /tmp/release-notes.md dist/release-notes-preview.md
+      - name: Publish GitHub Pre-Release (on Version Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/*.jar dist/*.whl dist/sbom-*.json dist/NOTICE.txt dist/SHA256SUMS.txt \
+            -R "${{ github.repository }}" \
+            --prerelease \
+            --verify-tag \
+            --title "PeripheralLink ${GITHUB_REF_NAME} (Pre-1.0 Preview)" \
+            --notes-file /tmp/release-notes.md
