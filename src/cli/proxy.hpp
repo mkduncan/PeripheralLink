@@ -195,13 +195,19 @@ private:
 /* The device, opened through its provider. */
 class DevicePort {
 public:
-    DevicePort(IDevice& device, uint32_t timeout_ms)
+    /* patient: a write to a serial port returns after a moment too, for a caller that goes on trying as long as the user likes. */
+    DevicePort(IDevice& device, uint32_t timeout_ms, bool patient = false)
         : stream_(device.as_stream()), datagram_(stream_ ? nullptr : device.as_datagram()), management_(device.as_management()),
           timeout_ms_(timeout_ms) {
         const std::string& kind = device.identity().transport_kind;
         // Only the TCP provider promises that a write that timed out has written nothing, so that it can be repeated.
         // Other writes get the whole time, and on a slow line that is not much data.
         can_repeat_write_ = kind == "ethernet";
+#ifndef _WIN32
+        if (patient && kind == "serial") can_repeat_write_ = true; // on Windows it depends on the driver of the port
+#else
+        (void)patient;
+#endif
         largest_write_ = kind == "serial" ? 256u : 4096u;
     }
 
@@ -210,6 +216,8 @@ public:
     /* Why the last call failed. hung_up() means that the device closed the connection. */
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
     [[nodiscard]] bool hung_up() const noexcept { return hung_up_; }
+    /* A stream takes no more than this from one call of write(). */
+    [[nodiscard]] size_t largest_write() const noexcept { return largest_write_; }
 
     ReadResult read(std::span<uint8_t> buf, uint32_t wait_ms) {
         const auto bytes = std::as_writable_bytes(buf);
@@ -270,16 +278,18 @@ public:
     ProxyLog(TrafficRecorder& recorder, std::string device_id, std::string uri, bool keep_datagrams)
         : recorder_(recorder), device_id_(std::move(device_id)), uri_(std::move(uri)), keep_datagrams_(keep_datagrams) {}
 
+    /* A reply has the time of its first byte, and a request that of its last one: between them is what the device took. */
     void add(RecordDirection dir, std::span<const uint8_t> data) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (!open_ || keep_datagrams_ || dir != dir_) {
             finish_turn();
             open_ = true;
             dir_ = dir;
-            began_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
+            at_ns_ = now_ns;
             if (dir == RecordDirection::Tx) ++requests_;
             cost_ += kEntryCost;
         }
+        if (dir == RecordDirection::Tx) at_ns_ = now_ns;
         turn_.insert(turn_.end(), data.begin(), data.end());
         cost_ += data.size();
         (dir == RecordDirection::Tx ? tx_bytes_ : rx_bytes_) += data.size();
@@ -288,7 +298,7 @@ public:
     void finish_turn() {
         if (!std::exchange(open_, false)) return;
         recorder_.record("cli-rec-" + std::to_string(requests_), device_id_, uri_, dir_,
-                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, began_ns_);
+                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_);
         turn_.clear();
     }
 
@@ -304,7 +314,7 @@ private:
     bool keep_datagrams_;
     bool open_{false};
     RecordDirection dir_{RecordDirection::Tx};
-    int64_t began_ns_{0};
+    int64_t at_ns_{0};
     std::vector<uint8_t> turn_;
     size_t cost_{0};
     size_t requests_{0};

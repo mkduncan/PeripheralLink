@@ -16,14 +16,18 @@ on:
       - scripts/test_cli_growing.py
       - scripts/test_cli_record_proxy.py
       - scripts/test_cli_record_replay.py
+      - scripts/test_cli_recorded_times.py
       - scripts/test_cli_rules.py
       - scripts/test_cli_send.py
       - scripts/test_cli_serve.py
+      - scripts/test_cli_terminal.py
       - scripts/test_pty_serial.py
       - scripts/test_real_record_replay.py
       - src/cli/main.cpp
       - src/cli/net.hpp
       - src/cli/proxy.hpp
+      - src/cli/terminal.cpp
+      - src/cli/terminal.hpp
       - src/providers/serial/serial_provider.cpp
 
 concurrency:
@@ -93,8 +97,8 @@ jobs:
       - name: Serve, Proxy & Replay Tests
         working-directory: PeripheralLink
         run: >
-          ctest --test-dir build/macos-arm64-modern --output-on-failure --no-tests=error
-          -R '^cli_(any_order|ask_device|growing_fields|record_proxy|record_replay|recording_rules|serve_recording|send)$'
+          ctest --test-dir build/macos-arm64-modern --verbose --no-tests=error
+          -R '^cli_(any_order|ask_device|framing|growing_fields|record_proxy|record_replay|recorded_times|recording_rules|serve_recording|send|terminal)$'
       - name: Serial Port & Real Replay over a Terminal
         working-directory: PeripheralLink
         run: |

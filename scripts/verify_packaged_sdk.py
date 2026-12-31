@@ -43,6 +43,9 @@ from pathlib import Path
 
 import test_cli_record_proxy
 import test_cli_any_order
+import test_cli_framing
+import test_cli_recorded_times
+import test_cli_terminal
 import test_cli_ask_device
 import test_cli_growing
 import test_cli_rules
@@ -527,7 +530,7 @@ def _rfc2217_handle_cmd(raw_line: str, state: dict[str, str]) -> str:
         state["darkness"] = "10"
         return "OK RESET\r\n"
     if raw_line == "@ID?":
-        return "PL-REF-LP1,PKG-RFC2217,0.14.0\r\n"
+        return "PL-REF-LP1,PKG-RFC2217,0.15.0\r\n"
     if raw_line.startswith("@SET media.darkness="):
         val = raw_line.split("=", 1)[1].strip()
         state["darkness"] = val
@@ -969,7 +972,8 @@ def _extract_archive(archive_path: Path, dest_dir: Path) -> list[str]:
 # The ctest suites whose checks verify_archive and verify_tools_archive repeat on the packaged pl-cli.
 SHARED_SUITES = (
     "cli_serve_recording", "cli_record_proxy", "cli_send", "cli_recording_rules",
-    "cli_growing_fields", "cli_any_order", "cli_ask_device",
+    "cli_growing_fields", "cli_any_order", "cli_ask_device", "cli_terminal", "cli_framing",
+    "cli_recorded_times",
 )
 _cli_tested_by_ctest = ""  # SHA-256 of the pl-cli that passed them in this CI job; empty without --tested-by
 
@@ -2092,6 +2096,9 @@ def _verify_packaged_recording_rules(cli_path: Path) -> tuple[list[str], list[st
             test_cli_growing.verify_growing_fields(str(cli_path), Path(td))
             test_cli_any_order.verify_any_order(str(cli_path), Path(td))
             test_cli_ask_device.verify_ask_device(str(cli_path), Path(td))
+            test_cli_terminal.run([str(cli_path)])
+            test_cli_framing.verify_framing(str(cli_path))
+            test_cli_recorded_times.verify_recorded_times(str(cli_path))
             return [], transports
     except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
         return [f"packaged recording rules/diff verification failed: {exc}"], []
@@ -2124,7 +2131,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "tcp:127.0.0.1:9100",
             "profile_id": "custom-bulk-test",
             "sim_seed": 0,
-            "sdk_version": "0.14.0",
+            "sdk_version": "0.15.0",
         }
         e_tx = {
             "seq": 1,
@@ -2498,7 +2505,7 @@ def _verify_packaged_serve_recording(cli_path: Path, cwd: Path, platform: str) -
             "target_uri": "udp:127.0.0.1:9100",
             "profile_id": "pkg-udp-test",
             "sim_seed": 0,
-            "sdk_version": "0.14.0",
+            "sdk_version": "0.15.0",
         }
         u_lines = [json.dumps(u_hdr, separators=(",", ":"))]
         u_ph = hashlib.sha256()

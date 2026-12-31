@@ -1,14 +1,17 @@
+#include "../../core/io_locks.hpp"
 #include "pl/providers.hpp"
 #include "pl/win_compat.hpp"
 #include "pl_contract/pl_contract_defs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -27,6 +30,9 @@
   #include <termios.h>
   #include <unistd.h>
   #include <sys/ioctl.h>
+#endif
+#if defined(__APPLE__)
+  #include <IOKit/serial/ioss.h>
 #endif
 
 namespace pl {
@@ -127,8 +133,8 @@ struct SerialInstance {
     std::string sim_mode{"none"};
     uint8_t rs485_address{0};
 
-    std::mutex mu;
-    bool opened{false};
+    IoLocks io;
+    std::atomic<bool> opened{false};
     bool faulted{false};
     std::deque<uint8_t> sim_rx_buf;
     uint32_t modem_lines{PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_CTS | PL_MODEM_DSR};
@@ -179,14 +185,17 @@ int32_t serial_parse_uri(void*, const char* uri_c, char* out_json, size_t* inout
         int idx = 0;
         while (std::getline(iss, tok, ',')) {
             if (idx == 0 && !tok.empty()) {
-                long baud = std::strtol(tok.c_str(), nullptr, 10);
-                if (baud < 50 || baud > 12000000) return PL_ERR_INVALID_ARG;
+                char* end = nullptr;
+                long baud = std::strtol(tok.c_str(), &end, 10);
+                if (*end != '\0' || baud < 50 || baud > 12000000) return PL_ERR_INVALID_ARG;
                 cfg["baud_rate"] = static_cast<int64_t>(baud);
-            } else if (idx == 1 && tok.size() >= 3) {
+            } else if (idx == 1 && !tok.empty()) {
+                if (tok.size() < 3) return PL_ERR_INVALID_ARG;
                 int db = tok[0] - '0';
                 char par = static_cast<char>(std::toupper(static_cast<unsigned char>(tok[1])));
-                int sb = (tok.substr(2) == "1.5") ? 15 : (tok[2] - '0');
-                if (db < 5 || db > 8) return PL_ERR_INVALID_ARG;
+                const std::string stop = tok.substr(2);
+                int sb = stop == "1" ? 1 : stop == "2" ? 2 : stop == "1.5" ? 15 : 0;
+                if (db < 5 || db > 8 || sb == 0) return PL_ERR_INVALID_ARG;
                 if (par != 'N' && par != 'E' && par != 'O' && par != 'M' && par != 'S') return PL_ERR_INVALID_ARG;
                 cfg["data_bits"] = static_cast<int64_t>(db);
                 cfg["parity"] = std::string(1, par);
@@ -225,15 +234,22 @@ int32_t serial_validate_config(void*, const char* json_cfg, char* err_buf, size_
     return PL_OK;
 }
 
+bool are_line_settings(const SerialSettings& s) {
+    return s.baud_rate >= 50 && std::string_view("NEOMS").find(s.parity) != std::string_view::npos &&
+           (s.flow_control == "none" || s.flow_control == "rtscts" || s.flow_control == "dtrdsr" || s.flow_control == "xonxoff");
+}
+
 int32_t serial_create(void* ctx, const char* json_cfg, PlTransportHandle* out_handle) {
     if (!ctx || !json_cfg || !out_handle) return PL_ERR_INVALID_ARG;
     auto j = parse_json(json_cfg);
     if (!j || !j->is_object()) return PL_ERR_SCHEMA_INVALID;
+    auto settings = SerialSettings::from_json(*j);
+    if (!settings || !are_line_settings(*settings)) return PL_ERR_INVALID_ARG;
 
     auto* inst = new SerialInstance();
     inst->pctx = static_cast<SerialProviderCtx*>(ctx);
     inst->port = j->find("port")->as_string();
-    if (auto s = SerialSettings::from_json(*j); s) inst->settings = *s;
+    inst->settings = *settings;
     if (auto* v = j->find("virtual"); v && v->is_bool()) inst->is_virtual = v->as_bool();
     if (auto* v = j->find("sim_mode"); v && v->is_string()) {
         inst->sim_mode = v->as_string();
@@ -249,10 +265,233 @@ void serial_destroy(void*, PlTransportHandle h) {
     delete static_cast<SerialInstance*>(h);
 }
 
+/* Whether a call that waits has to give up before its time is over. */
+bool must_give_up(const SerialInstance* inst, PlCancelCheckFn cancel_fn, void* cancel_ctx) {
+    return (cancel_fn && cancel_fn(cancel_ctx)) || inst->io.interrupted();
+}
+
+#if defined(_WIN32)
+/* `lines` are the outputs that are to be on. What is no serial port has no settings, and is left as it is. */
+int32_t apply_line_settings(HANDLE port, const SerialSettings& settings, uint32_t lines, int64_t* out_os_err) {
+    DCB dcb{};
+    dcb.DCBlength = sizeof(DCB);
+    if (!GetCommState(port, &dcb)) return PL_ERR_UNSUPPORTED;
+    dcb.BaudRate = settings.baud_rate;
+    dcb.ByteSize = settings.data_bits;
+    dcb.StopBits = (settings.stop_bits == 2) ? TWOSTOPBITS
+                 : (settings.stop_bits == 15 ? ONE5STOPBITS : ONESTOPBIT);
+    dcb.Parity = (settings.parity == 'E') ? EVENPARITY
+               : (settings.parity == 'O') ? ODDPARITY
+               : (settings.parity == 'M') ? MARKPARITY
+               : (settings.parity == 'S') ? SPACEPARITY : NOPARITY;
+    dcb.fOutxCtsFlow = (settings.flow_control == "rtscts") ? TRUE : FALSE;
+    dcb.fRtsControl  = (settings.flow_control == "rtscts") ? RTS_CONTROL_HANDSHAKE
+                     : (lines & PL_MODEM_RTS) != 0u ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
+    dcb.fOutxDsrFlow = (settings.flow_control == "dtrdsr") ? TRUE : FALSE;
+    dcb.fDtrControl  = (settings.flow_control == "dtrdsr") ? DTR_CONTROL_HANDSHAKE
+                     : (lines & PL_MODEM_DTR) != 0u ? DTR_CONTROL_ENABLE : DTR_CONTROL_DISABLE;
+    dcb.fOutX = dcb.fInX = (settings.flow_control == "xonxoff") ? TRUE : FALSE;
+    /* A program that had the port before may have left it so that bytes are dropped or replaced. */
+    dcb.fNull = FALSE;
+    dcb.fErrorChar = FALSE;
+    dcb.fAbortOnError = FALSE;
+    dcb.fDsrSensitivity = FALSE;
+    if (!SetCommState(port, &dcb)) {
+        const DWORD err = GetLastError();
+        if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+        return err == ERROR_INVALID_PARAMETER ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
+    }
+    return PL_OK;
+}
+
+/*
+ * Waits for a read or a write that has begun. A call that is given up can still have moved some bytes, which then count:
+ * a read must not lose what has come.
+ */
+int32_t finish_overlapped(SerialInstance* inst, OVERLAPPED& ov, DWORD& moved, const IoWait& wait,
+                          PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    while (WaitForSingleObject(ov.hEvent, static_cast<DWORD>(wait.slice_ms())) == WAIT_TIMEOUT) {
+        const bool give_up = must_give_up(inst, cancel_fn, cancel_ctx);
+        if (!give_up && !wait.over()) continue;
+        win_compat::cancel_io_ex(inst->win_handle, &ov);
+        moved = 0;
+        (void)GetOverlappedResult(inst->win_handle, &ov, &moved, TRUE);
+        if (moved > 0) return PL_OK;
+        return give_up ? PL_ERR_CANCELLED : PL_ERR_TIMEOUT;
+    }
+    if (!GetOverlappedResult(inst->win_handle, &ov, &moved, FALSE)) {
+        if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
+        return PL_ERR_IO;
+    }
+    return PL_OK;
+}
+
+/* A read or a write that ends without a byte because of the port's own time limits is begun again. */
+int32_t transfer(SerialInstance* inst, uint8_t* in, const uint8_t* out, size_t len, size_t* moved, uint32_t deadline_ms,
+                 PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return PL_ERR_IO;
+    const IoWait wait(deadline_ms);
+    int32_t rc = PL_OK;
+    DWORD done = 0;
+    do {
+        done = 0;
+        (void)ResetEvent(ov.hEvent);
+        const BOOL ok = in ? ReadFile(inst->win_handle, in, static_cast<DWORD>(len), &done, &ov)
+                           : WriteFile(inst->win_handle, out, static_cast<DWORD>(len), &done, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                rc = finish_overlapped(inst, ov, done, wait, cancel_fn, cancel_ctx, out_os_err);
+            } else {
+                if (out_os_err) *out_os_err = static_cast<int64_t>(err);
+                rc = PL_ERR_IO;
+            }
+        }
+        if (rc == PL_OK && done == 0 && len > 0) {
+            if (must_give_up(inst, cancel_fn, cancel_ctx)) rc = PL_ERR_CANCELLED;
+            else if (wait.over()) rc = PL_ERR_TIMEOUT;
+        }
+    } while (rc == PL_OK && done == 0 && len > 0);
+    CloseHandle(ov.hEvent);
+    *moved = done;
+    return rc;
+}
+#else
+/* The system's name for a speed, or nothing if it has none. */
+std::optional<speed_t> speed_code(uint32_t baud) {
+    switch (baud) {
+        case 50: return B50;
+        case 75: return B75;
+        case 110: return B110;
+        case 134: return B134;
+        case 150: return B150;
+        case 200: return B200;
+        case 300: return B300;
+        case 600: return B600;
+        case 1200: return B1200;
+        case 1800: return B1800;
+        case 2400: return B2400;
+        case 4800: return B4800;
+        case 9600: return B9600;
+        case 19200: return B19200;
+        case 38400: return B38400;
+        case 57600: return B57600;
+        case 115200: return B115200;
+        case 230400: return B230400;
+#if defined(__linux__)
+        case 460800: return B460800;
+        case 500000: return B500000;
+        case 576000: return B576000;
+        case 921600: return B921600;
+        case 1000000: return B1000000;
+        case 1152000: return B1152000;
+        case 1500000: return B1500000;
+        case 2000000: return B2000000;
+        case 2500000: return B2500000;
+        case 3000000: return B3000000;
+        case 3500000: return B3500000;
+        case 4000000: return B4000000;
+#endif
+        default: return std::nullopt;
+    }
+}
+
+/* Any other speed. The C library has no call for it. */
+bool set_other_speed(int fd, uint32_t baud) {
+#if defined(__APPLE__)
+    speed_t speed = baud;
+    if (::ioctl(fd, IOSSIOSPEED, &speed) == 0) return true;
+    struct termios tio{};
+    return errno == ENOTTY && ::tcgetattr(fd, &tio) == 0 && ::cfsetspeed(&tio, speed) == 0 && ::tcsetattr(fd, TCSANOW, &tio) == 0;
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv))
+    /* From the kernel's <asm/termbits.h>, which cannot be included beside <termios.h>. */
+    struct KernelTermios2 {
+        tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
+        cc_t c_line;
+        cc_t c_cc[19];
+        speed_t c_ispeed, c_ospeed;
+    } tio{};
+    constexpr tcflag_t kSpeedMask = 0010017;
+    constexpr tcflag_t kOtherSpeed = 0010000;
+    if (::ioctl(fd, _IOR('T', 0x2A, KernelTermios2), &tio) != 0) return false;
+    tio.c_cflag = (tio.c_cflag & ~(kSpeedMask | (kSpeedMask << 16))) | kOtherSpeed;
+    tio.c_ispeed = tio.c_ospeed = baud;
+    return ::ioctl(fd, _IOW('T', 0x2B, KernelTermios2), &tio) == 0;
+#else
+    (void)fd;
+    (void)baud;
+    return false;
+#endif
+}
+
+/* What is no terminal has no settings, and is left as it is. */
+int32_t apply_line_settings(int fd, const SerialSettings& settings, int64_t* out_os_err) {
+    struct termios tio{};
+    if (tcgetattr(fd, &tio) != 0) return PL_ERR_UNSUPPORTED;
+    /* CSTOPB means one and a half stop bits with five data bits, and two with more. */
+    if (settings.stop_bits != 1 && (settings.stop_bits == 15) != (settings.data_bits == 5)) return PL_ERR_UNSUPPORTED;
+    cfmakeraw(&tio);
+    const auto speed = speed_code(settings.baud_rate);
+    cfsetispeed(&tio, speed.value_or(B9600));
+    cfsetospeed(&tio, speed.value_or(B9600));
+    tio.c_cflag &= ~static_cast<tcflag_t>(CSIZE);
+    tio.c_cflag |= (settings.data_bits == 5) ? CS5 : (settings.data_bits == 6) ? CS6 : (settings.data_bits == 7) ? CS7 : CS8;
+    if (settings.stop_bits == 1) tio.c_cflag &= ~static_cast<tcflag_t>(CSTOPB); else tio.c_cflag |= CSTOPB;
+    tio.c_cflag &= ~static_cast<tcflag_t>(PARENB | PARODD);
+#ifdef CMSPAR
+    tio.c_cflag &= ~static_cast<tcflag_t>(CMSPAR);
+    if (settings.parity == 'M') tio.c_cflag |= (PARENB | PARODD | CMSPAR);
+    if (settings.parity == 'S') tio.c_cflag |= (PARENB | CMSPAR);
+#else
+    if (settings.parity == 'M' || settings.parity == 'S') return PL_ERR_UNSUPPORTED;
+#endif
+    if (settings.parity == 'E') tio.c_cflag |= PARENB;
+    if (settings.parity == 'O') tio.c_cflag |= (PARENB | PARODD);
+    if (settings.flow_control == "rtscts") tio.c_cflag |= CRTSCTS; else tio.c_cflag &= ~static_cast<tcflag_t>(CRTSCTS);
+#if defined(CDTR_IFLOW) && defined(CDSR_OFLOW)
+    tio.c_cflag &= ~static_cast<tcflag_t>(CDTR_IFLOW | CDSR_OFLOW);
+    if (settings.flow_control == "dtrdsr") tio.c_cflag |= (CDTR_IFLOW | CDSR_OFLOW);
+#else
+    if (settings.flow_control == "dtrdsr") return PL_ERR_UNSUPPORTED;
+#endif
+    if (settings.flow_control == "xonxoff") tio.c_iflag |= (IXON | IXOFF); else tio.c_iflag &= ~static_cast<tcflag_t>(IXON | IXOFF);
+    tio.c_cflag |= (CLOCAL | CREAD);
+    if (tcsetattr(fd, TCSANOW, &tio) != 0 || (!speed && !set_other_speed(fd, settings.baud_rate))) {
+        if (out_os_err) *out_os_err = errno;
+        return errno == EIO ? PL_ERR_IO : PL_ERR_UNSUPPORTED;
+    }
+    return PL_OK;
+}
+
+/* Waits until the port can be read or written. */
+int32_t wait_ready(SerialInstance* inst, short events, const IoWait& wait, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+    while (true) {
+        if (must_give_up(inst, cancel_fn, cancel_ctx)) return PL_ERR_CANCELLED;
+        struct pollfd pfd{inst->posix_fd, events, 0};
+        const int ready = ::poll(&pfd, 1, wait.slice_ms());
+        if (ready > 0) return PL_OK;
+        if (ready < 0 && errno != EINTR) {
+            if (out_os_err) *out_os_err = errno;
+            return PL_ERR_IO;
+        }
+        if (wait.over()) return PL_ERR_TIMEOUT;
+    }
+}
+
+/* A terminal can look ready for a moment and then have nothing, or take nothing. */
+bool was_not_ready() {
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+}
+#endif
+
 int32_t serial_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
     if (inst->opened) return PL_ERR_ALREADY_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
@@ -302,27 +541,20 @@ int32_t serial_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn c
         if (err == ERROR_FILE_NOT_FOUND) return PL_ERR_NOT_FOUND;
         return PL_ERR_IO;
     }
-    DCB dcb{};
-    dcb.DCBlength = sizeof(DCB);
-    if (GetCommState(fh, &dcb)) {
-        dcb.BaudRate = inst->settings.baud_rate;
-        dcb.ByteSize = inst->settings.data_bits;
-        dcb.StopBits = (inst->settings.stop_bits == 2) ? TWOSTOPBITS
-                     : (inst->settings.stop_bits == 15 ? ONE5STOPBITS : ONESTOPBIT);
-        dcb.Parity = (inst->settings.parity == 'E') ? EVENPARITY
-                   : (inst->settings.parity == 'O') ? ODDPARITY
-                   : (inst->settings.parity == 'M') ? MARKPARITY
-                   : (inst->settings.parity == 'S') ? SPACEPARITY : NOPARITY;
-        dcb.fOutxCtsFlow = (inst->settings.flow_control == "rtscts") ? TRUE : FALSE;
-        dcb.fRtsControl  = (inst->settings.flow_control == "rtscts") ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
-        dcb.fOutxDsrFlow = (inst->settings.flow_control == "dtrdsr") ? TRUE : FALSE;
-        dcb.fDtrControl  = (inst->settings.flow_control == "dtrdsr") ? DTR_CONTROL_HANDSHAKE : DTR_CONTROL_ENABLE;
-        dcb.fOutX = dcb.fInX = (inst->settings.flow_control == "xonxoff") ? TRUE : FALSE;
-        SetCommState(fh, &dcb);
+    inst->modem_lines |= PL_MODEM_DTR | PL_MODEM_RTS;
+    DCB found{};
+    found.DCBlength = sizeof(DCB);
+    if (GetCommState(fh, &found)) {
+        if (const int32_t rc = apply_line_settings(fh, inst->settings, inst->modem_lines, out_os_err); rc != PL_OK) {
+            CloseHandle(fh);
+            return rc;
+        }
     }
+    /* A read ends as soon as anything has come. */
     COMMTIMEOUTS to{};
-    to.ReadIntervalTimeout = 10;
-    to.ReadTotalTimeoutConstant = std::min(deadline_ms, 500u);
+    to.ReadIntervalTimeout = MAXDWORD;
+    to.ReadTotalTimeoutMultiplier = MAXDWORD;
+    to.ReadTotalTimeoutConstant = std::clamp(deadline_ms, 1u, 500u);
     to.WriteTotalTimeoutConstant = std::min(deadline_ms, 2000u);
     SetCommTimeouts(fh, &to);
     inst->win_handle = fh;
@@ -337,29 +569,11 @@ int32_t serial_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn c
         if (errno == ENOENT) return PL_ERR_NOT_FOUND;
         return PL_ERR_IO;
     }
-    struct termios tio{};
-    if (tcgetattr(fd, &tio) == 0) {
-        cfmakeraw(&tio);
-        speed_t spd = B115200;
-        switch (inst->settings.baud_rate) {
-            case 9600: spd = B9600; break;
-            case 19200: spd = B19200; break;
-            case 38400: spd = B38400; break;
-            case 57600: spd = B57600; break;
-            default: spd = B115200; break;
+    if (struct termios tio{}; tcgetattr(fd, &tio) == 0) {
+        if (const int32_t rc = apply_line_settings(fd, inst->settings, out_os_err); rc != PL_OK) {
+            ::close(fd);
+            return rc;
         }
-        cfsetispeed(&tio, spd);
-        cfsetospeed(&tio, spd);
-        tio.c_cflag &= ~CSIZE;
-        tio.c_cflag |= (inst->settings.data_bits == 7) ? CS7 : CS8;
-        if (inst->settings.stop_bits == 2) tio.c_cflag |= CSTOPB; else tio.c_cflag &= ~CSTOPB;
-        if (inst->settings.parity == 'E') { tio.c_cflag |= PARENB; tio.c_cflag &= ~PARODD; }
-        else if (inst->settings.parity == 'O') { tio.c_cflag |= (PARENB | PARODD); }
-        else { tio.c_cflag &= ~PARENB; }
-        if (inst->settings.flow_control == "rtscts") tio.c_cflag |= CRTSCTS; else tio.c_cflag &= ~CRTSCTS;
-        if (inst->settings.flow_control == "xonxoff") tio.c_iflag |= (IXON | IXOFF); else tio.c_iflag &= ~(IXON | IXOFF);
-        tio.c_cflag |= (CLOCAL | CREAD);
-        tcsetattr(fd, TCSANOW, &tio);
     }
     inst->posix_fd = fd;
     inst->opened = true;
@@ -370,7 +584,7 @@ int32_t serial_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn c
 int32_t serial_close(PlTransportHandle h) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
     if (!inst->opened) return PL_OK;
     if (!inst->is_virtual) {
 #if defined(_WIN32)
@@ -393,7 +607,7 @@ int32_t serial_close(PlTransportHandle h) {
 int32_t serial_reset(PlTransportHandle h, uint32_t, int64_t*) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     inst->sim_rx_buf.clear();
     inst->line_errors = 0;
     return PL_OK;
@@ -402,7 +616,7 @@ int32_t serial_reset(PlTransportHandle h, uint32_t, int64_t*) {
 int32_t serial_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     JsonValue j = JsonValue::object();
     j["display_name"] = inst->port;
     j["topology_key"] = (inst->is_virtual ? "virtual:serial:" : "native:serial:") + inst->port;
@@ -451,7 +665,7 @@ int32_t serial_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) 
 int32_t serial_get_state(PlTransportHandle h) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return 0;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (inst->faulted) return 3;
     return inst->opened ? 1 : 0;
 }
@@ -463,11 +677,13 @@ int32_t serial_write(PlTransportHandle h, const uint8_t* data, size_t len, size_
     if (len > 0 && !data) return PL_ERR_INVALID_ARG;
     *out_written = 0;
 
-    std::lock_guard lk(inst->mu);
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
+        std::lock_guard state(inst->io.state);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
         /* Section 3.2 trait: Floating CTS with RTS/CTS flow control -> bounded deadlock diagnosis */
         bool cts_deadlock = false;
         if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
@@ -577,45 +793,22 @@ int32_t serial_write(PlTransportHandle h, const uint8_t* data, size_t len, size_
     }
 
 #if defined(_WIN32)
-    OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return PL_ERR_IO;
-    DWORD written = 0;
-    BOOL ok = WriteFile(inst->win_handle, data, static_cast<DWORD>(len), &written, &ov);
-    if (!ok) {
-        DWORD err = GetLastError();
-        if (err == ERROR_IO_PENDING) {
-            DWORD w = WaitForSingleObject(ov.hEvent, deadline_ms);
-            if (w == WAIT_TIMEOUT) {
-                win_compat::cancel_io_ex(inst->win_handle, &ov);
-                DWORD drained = 0;
-                (void)GetOverlappedResult(inst->win_handle, &ov, &drained, TRUE);
-                CloseHandle(ov.hEvent);
-                return PL_ERR_TIMEOUT;
-            }
-            if (!GetOverlappedResult(inst->win_handle, &ov, &written, FALSE)) {
-                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
-                CloseHandle(ov.hEvent);
-                return PL_ERR_IO;
-            }
-        } else {
-            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
-            CloseHandle(ov.hEvent);
-            return PL_ERR_IO;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    *out_written = written;
-    return PL_OK;
+    return transfer(inst, nullptr, data, len, out_written, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
-    struct pollfd pfd{inst->posix_fd, POLLOUT, 0};
-    int prc = ::poll(&pfd, 1, static_cast<int>(deadline_ms));
-    if (prc == 0) return PL_ERR_TIMEOUT;
-    if (prc < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
-    ssize_t w = ::write(inst->posix_fd, data, len);
-    if (w < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
-    *out_written = static_cast<size_t>(w);
-    return PL_OK;
+    for (const IoWait wait(deadline_ms);;) {
+        if (const int32_t rc = wait_ready(inst, POLLOUT, wait, cancel_fn, cancel_ctx, out_os_err); rc != PL_OK) return rc;
+        const ssize_t w = ::write(inst->posix_fd, data, len);
+        if (w >= 0) {
+            *out_written = static_cast<size_t>(w);
+            return PL_OK;
+        }
+        if (was_not_ready()) {
+            if (wait.over()) return PL_ERR_TIMEOUT;
+            continue;
+        }
+        if (out_os_err) *out_os_err = errno;
+        return PL_ERR_IO;
+    }
 #endif
 }
 
@@ -626,11 +819,13 @@ int32_t serial_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_r
     if (cap > 0 && !buf) return PL_ERR_INVALID_ARG;
     *out_read = 0;
 
-    std::lock_guard lk(inst->mu);
+    std::lock_guard rx(inst->io.rx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
     if (inst->is_virtual) {
+        std::unique_lock state(inst->io.state);
+        if (!inst->opened) return PL_ERR_NOT_OPEN;
         if (inst->sim_rx_buf.empty()) {
             /* Pull unsolicited events from reference printer if enabled */
             if (inst->sim_mode == "reference_printer" && inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
@@ -646,6 +841,7 @@ int32_t serial_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_r
             }
         }
         if (inst->sim_rx_buf.empty()) {
+            state.unlock();
             if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
             return PL_ERR_TIMEOUT;
         }
@@ -667,66 +863,63 @@ int32_t serial_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* out_r
     }
 
 #if defined(_WIN32)
-    OVERLAPPED ov{};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return PL_ERR_IO;
-    DWORD nread = 0;
-    BOOL ok = ReadFile(inst->win_handle, buf, static_cast<DWORD>(cap), &nread, &ov);
-    if (!ok) {
-        DWORD err = GetLastError();
-        if (err == ERROR_IO_PENDING) {
-            DWORD w = WaitForSingleObject(ov.hEvent, deadline_ms);
-            if (w == WAIT_TIMEOUT) {
-                win_compat::cancel_io_ex(inst->win_handle, &ov);
-                DWORD drained = 0;
-                (void)GetOverlappedResult(inst->win_handle, &ov, &drained, TRUE);
-                CloseHandle(ov.hEvent);
-                return PL_ERR_TIMEOUT;
-            }
-            if (!GetOverlappedResult(inst->win_handle, &ov, &nread, FALSE)) {
-                if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
-                CloseHandle(ov.hEvent);
-                return PL_ERR_IO;
-            }
-        } else {
-            if (out_os_err) *out_os_err = static_cast<int64_t>(err);
-            CloseHandle(ov.hEvent);
-            return PL_ERR_IO;
-        }
-    }
-    CloseHandle(ov.hEvent);
-    if (nread == 0) return PL_ERR_TIMEOUT;
-    *out_read = nread;
-    return PL_OK;
+    return transfer(inst, buf, nullptr, cap, out_read, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
 #else
-    struct pollfd pfd{inst->posix_fd, POLLIN, 0};
-    int prc = ::poll(&pfd, 1, static_cast<int>(deadline_ms));
-    if (prc == 0) return PL_ERR_TIMEOUT;
-    if (prc < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
-    ssize_t r = ::read(inst->posix_fd, buf, cap);
-    if (r < 0) { if (out_os_err) *out_os_err = errno; return PL_ERR_IO; }
-    if (r == 0) return PL_ERR_DISCONNECTED;
-    *out_read = static_cast<size_t>(r);
-    return PL_OK;
+    for (const IoWait wait(deadline_ms);;) {
+        if (const int32_t rc = wait_ready(inst, POLLIN, wait, cancel_fn, cancel_ctx, out_os_err); rc != PL_OK) return rc;
+        const ssize_t r = ::read(inst->posix_fd, buf, cap);
+        if (r > 0) {
+            *out_read = static_cast<size_t>(r);
+            return PL_OK;
+        }
+        if (r == 0) return PL_ERR_DISCONNECTED;
+        if (was_not_ready()) {
+            if (wait.over()) return PL_ERR_TIMEOUT;
+            continue;
+        }
+        if (out_os_err) *out_os_err = errno;
+        return PL_ERR_IO;
+    }
 #endif
 }
 
-int32_t serial_drain(PlTransportHandle h, uint32_t, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t*) {
+int32_t serial_drain(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->is_virtual) {
+        std::lock_guard state(inst->io.state);
         if ((inst->modem_lines & PL_MODEM_CTS) == 0 && inst->settings.flow_control == "rtscts") {
             return PL_ERR_FLOW_DEADLOCK;
         }
         return PL_OK;
     }
+    /* The system's own call has no time limit. So it comes last, for what the port itself still holds. */
+    for (const IoWait wait(deadline_ms);;) {
 #if defined(_WIN32)
-    FlushFileBuffers(inst->win_handle);
+        COMSTAT status{};
+        DWORD errors = 0;
+        if (!ClearCommError(inst->win_handle, &errors, &status) || status.cbOutQue == 0) break;
 #else
-    tcdrain(inst->posix_fd);
+        int waiting = 0;
+        if (::ioctl(inst->posix_fd, TIOCOUTQ, &waiting) != 0 || waiting == 0) break;
+#endif
+        if (must_give_up(inst, cancel_fn, cancel_ctx)) return PL_ERR_CANCELLED;
+        if (wait.over()) return PL_ERR_TIMEOUT;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+#if defined(_WIN32)
+    if (!FlushFileBuffers(inst->win_handle)) {
+        if (out_os_err) *out_os_err = static_cast<int64_t>(GetLastError());
+        return PL_ERR_IO;
+    }
+#else
+    if (tcdrain(inst->posix_fd) != 0) {
+        if (out_os_err) *out_os_err = errno;
+        return PL_ERR_IO;
+    }
 #endif
     return PL_OK;
 }
@@ -734,7 +927,7 @@ int32_t serial_drain(PlTransportHandle h, uint32_t, PlCancelCheckFn cancel_fn, v
 int32_t serial_flush(PlTransportHandle h, int64_t*) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (inst->is_virtual) { inst->sim_rx_buf.clear(); return PL_OK; }
 #if defined(_WIN32)
     if (inst->win_handle != INVALID_HANDLE_VALUE) PurgeComm(inst->win_handle, PURGE_RXCLEAR | PURGE_TXCLEAR);
@@ -747,7 +940,7 @@ int32_t serial_flush(PlTransportHandle h, int64_t*) {
 int32_t serial_available(PlTransportHandle h, size_t* out_bytes) {
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (inst->is_virtual) { *out_bytes = inst->sim_rx_buf.size(); return PL_OK; }
 #if !defined(_WIN32)
     if (inst->posix_fd >= 0) {
@@ -856,7 +1049,9 @@ int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char*
     auto* inst = static_cast<SerialInstance*>(h);
     if (!inst || !action_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
     std::string_view act(action_c);
-    std::lock_guard lk(inst->mu);
+    std::unique_lock tx(inst->io.tx, std::defer_lock);
+    if (act == "send_break" || act == "set_line_settings") tx.lock();
+    std::unique_lock state(inst->io.state);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
 
     auto read_lines = [&](uint32_t& out_mask) -> int32_t {
@@ -958,21 +1153,53 @@ int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char*
             }
         }
         if (!inst->is_virtual) {
+            state.unlock(); /* only a write has to wait for the end of the break */
 #if defined(_WIN32)
             if (!SetCommBreak(inst->win_handle)) return PL_ERR_IO;
-            Sleep(dur_ms);
-            if (!ClearCommBreak(inst->win_handle)) return PL_ERR_IO;
 #else
             /* Not tcsendbreak: on Linux it sends a quarter of a second, whatever it is asked for. */
             if (::ioctl(inst->posix_fd, TIOCSBRK) != 0) {
                 return (errno == ENOTTY || errno == EINVAL || errno == ENOTSUP) ? PL_ERR_UNSUPPORTED : PL_ERR_IO;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(dur_ms));
+#endif
+            const IoWait wait(dur_ms);
+            while (!wait.over() && !inst->io.interrupted()) wait.sleep();
+            const bool held = wait.over();
+#if defined(_WIN32)
+            if (!ClearCommBreak(inst->win_handle)) return PL_ERR_IO;
+#else
             if (::ioctl(inst->posix_fd, TIOCCBRK) != 0) return PL_ERR_IO;
 #endif
+            if (!held) return PL_ERR_CANCELLED;
         }
         out["break_sent"] = true;
         out["duration_ms"] = static_cast<int64_t>(dur_ms);
+    } else if (act == "set_line_settings") {
+        auto changes = parse_json(args_c ? args_c : "{}");
+        if (!changes || !changes->is_object()) return PL_ERR_INVALID_ARG;
+        JsonValue wanted = inst->settings.to_json();
+        for (const auto& [key, value] : changes->as_object()) {
+            const bool right_kind = key == "baud_rate" || key == "data_bits" ? value.is_int()
+                                  : key == "stop_bits"                       ? value.is_int() || value.is_double()
+                                  : key == "parity" || key == "flow_control" ? value.is_string()
+                                                                             : false;
+            if (!right_kind) return PL_ERR_INVALID_ARG;
+            wanted[key] = value;
+        }
+        auto settings = SerialSettings::from_json(wanted);
+        if (!settings || !are_line_settings(*settings)) return PL_ERR_INVALID_ARG;
+        if (!inst->is_virtual) {
+#if defined(_WIN32)
+            const int32_t rc = apply_line_settings(inst->win_handle, *settings, inst->modem_lines, nullptr);
+#else
+            const int32_t rc = apply_line_settings(inst->posix_fd, *settings, nullptr);
+            // The other settings were changed before the port refused the speed.
+            if (rc != PL_OK) (void)apply_line_settings(inst->posix_fd, inst->settings, nullptr);
+#endif
+            if (rc != PL_OK) return rc;
+        }
+        inst->settings = *settings;
+        out = settings->to_json();
     } else {
         return PL_ERR_UNSUPPORTED;
     }
@@ -1006,7 +1233,7 @@ PlProviderDescriptorV1 make_serial_provider_descriptor(std::shared_ptr<Simulatio
     d.provider_id = "io.github.mkduncan.peripherallink.serial";
     d.transport_kind = "serial";
     d.display_name = "Serial (RS-232/422/485, Virtual COM, PTY, Sim)";
-    d.version = "0.14.0";
+    d.version = "0.15.0";
     d.uri_schemes = kSerialSchemes;
     d.capabilities = kSerialCaps;
     d.config_schema_json = kSerialConfigSchema;

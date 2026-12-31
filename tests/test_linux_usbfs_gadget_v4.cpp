@@ -582,6 +582,40 @@ int main(int argc, char** argv) {
             auto sr = strm->read(srx, pl::Deadline::from_ms(2000));
             CHECK(sw.has_value() && *sw == 256 && sr.has_value() && *sr == 256 && srx == stx);
             if (!sw || *sw != 256 || !sr || *sr != 256 || srx != stx) all_lb_ok = false;
+
+            /* A write does not wait for the read of another thread. */
+            double slowest_write_ms = 0;
+            for (int round = 0; round < 5; ++round) {
+                std::fill(srx.begin(), srx.end(), std::byte{0});
+                pl::Result<size_t> waited = size_t{0};
+                std::thread reader([&]() { waited = strm->read(srx, pl::Deadline::from_ms(5000)); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                auto t0 = std::chrono::steady_clock::now();
+                auto w = strm->write(stx, pl::Deadline::from_ms(5000));
+                slowest_write_ms = std::max(slowest_write_ms,
+                                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                reader.join();
+                CHECK(w.has_value() && *w == 256 && waited.has_value() && *waited == 256 && srx == stx);
+            }
+            std::cout << "USB_WRITE_WHILE_READING_MS=" << slowest_write_ms << std::endl;
+            CHECK(slowest_write_ms < 50);
+
+            /* A reply that ends with a full packet comes at once, although the transfer that waits has room for more. */
+            std::vector<std::byte> full(4096), back(8192);
+            for (size_t i = 0; i < full.size(); ++i) full[i] = static_cast<std::byte>(i * 7u);
+            CHECK(strm->write(full, pl::Deadline::from_ms(2000)).value_or(0) == full.size());
+            size_t came = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            while (came < full.size()) {
+                auto r = strm->read(std::span(back).subspan(came), pl::Deadline::from_ms(5000));
+                CHECK(r.has_value());
+                if (!r) break;
+                came += *r;
+            }
+            const auto full_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            back.resize(came);
+            std::cout << "USB_FULL_PACKET_REPLY_MS=" << full_ms << std::endl;
+            CHECK(back == full && full_ms < 1000);
         } else {
             all_lb_ok = false;
         }

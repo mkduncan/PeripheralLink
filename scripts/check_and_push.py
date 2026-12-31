@@ -6,7 +6,7 @@ every check passes. Builds nothing.
 Checks run in order (stopping at the first failure):
   1. Full-history hygiene scan with external private denylist (fails if 0 rules loaded)
   2. README version freshness check (--self-test and --online)
-  3. C API & Extension ABI compatibility check against v0.13.0 (--require-clang + --self-test)
+  3. C API & Extension ABI compatibility check against v0.14.0 (--require-clang + --self-test)
   4. Short CI job script self-tests
   5. Syntax-only check of each changed C++ source file (WSL g++ -std=c++23 -fsyntax-only,
      native g++ on Linux, or clang-cl /std:c++latest /Zs fallback on Windows)
@@ -32,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ABI_BASELINE = "v0.13.0"
+ABI_BASELINE = "v0.14.0"
 DENYLIST_RULE_COUNT_RE = re.compile(r"(\d+)\s+external denylist rule\(s\)")
 MOJIBAKE_TOKENS = ("â€”", "â€“", "â€˜", "â€™", "â€œ", "â€", "Ã—", "\ufffd")
 PROVIDER_DEFS = (
@@ -271,6 +271,8 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 cmd.append(f"-D{d}")
             cmd.append(windows_to_wsl_path(abs_path))
         elif compiler == "clang-cl":
+            # CMakeLists.txt defines it only for the library.
+            is_library = abs_path.is_relative_to(ROOT / "src") and abs_path.relative_to(ROOT / "src").parts[0] not in ("cli", "mcp", "studio")
             exe = str(Path(r"C:\Program Files\LLVM\bin\clang-cl.exe")) if Path(r"C:\Program Files\LLVM\bin\clang-cl.exe").is_file() else "clang-cl"
             cmd = [
                 exe,
@@ -280,7 +282,7 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 "/utf-8",
                 "/W4",
                 "/D_CRT_SECURE_NO_WARNINGS",
-                "/DNOMINMAX",
+                *(["/DNOMINMAX"] if is_library else []),
                 f'/DPL_SOURCE_DIR="{ROOT.resolve().as_posix()}"',
                 f"/I{ROOT / 'include'}",
                 f"/I{ROOT / 'src'}",
@@ -443,7 +445,7 @@ def main() -> int:
         env=env,
     )
 
-    # 3. ABI compatibility against v0.13.0
+    # 3. ABI compatibility against v0.14.0
     check_no_competing_build_tools()
     clang_exe = find_clang_exe()
     abi_base = [

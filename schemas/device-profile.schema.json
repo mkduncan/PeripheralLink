@@ -586,6 +586,30 @@
           "default": 5000,
           "description": "Absolute upper-bound deadline in milliseconds for reply collection regardless of continuous traffic."
         },
+        "reply_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "description": "A reply has this many bytes. Give at most one of reply_length, reply_until, reply_frame and reply_length_at; without them, a reply ends with a pause of idle_gap_ms."
+        },
+        "reply_until": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 192,
+          "pattern": "^([0-9A-Fa-f][0-9A-Fa-f] ?)+$",
+          "description": "A reply ends with these bytes, which belong to it, as hexadecimal numbers (e.g. '0D0A')."
+        },
+        "reply_frame": {
+          "type": "string",
+          "enum": ["slip", "cobs"],
+          "description": "A reply is a frame of RFC 1055 (slip), or one with consistent overhead byte stuffing and a zero at its end (cobs). The reply is what the frame holds."
+        },
+        "reply_length_at": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[0-9]+:[1-4]:(be|le)(:-?[0-9]+)?$",
+          "description": "<offset>:<bytes>:<be|le>[:<more>]: a field at this offset says how many bytes follow it; <more> is added to that, and is negative if the field also counts itself or what is before it (e.g. '1:2:be')."
+        },
         "max_reply_bytes": {
           "type": "integer",
           "minimum": 64,

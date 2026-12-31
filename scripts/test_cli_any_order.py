@@ -82,7 +82,7 @@ def record_device(cli_exe: str, tmp: Path, transport: str) -> Path:
 def write_messages(path: Path, messages: list[tuple[str, bytes, float]]) -> None:
     """A recording of (`tx` or `rx`, bytes, time in seconds)."""
     lines = [{"record_type": "pl_session_header", "format_version": 1, "target_uri": "tcp:127.0.0.1:9100", "profile_id": "any-order-test",
-              "sim_seed": 0, "sdk_version": "0.14.0"}]
+              "sim_seed": 0, "sdk_version": "0.15.0"}]
     payloads = hashlib.sha256()
     for seq, (side, payload, at_s) in enumerate(messages, start=1):
         lines.append({"seq": seq, "timestamp_ns": int(at_s * 1e9), "correlation_id": "any", "device_id": "any", "transport": "tcp:127.0.0.1:9100",

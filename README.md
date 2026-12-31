@@ -1,8 +1,8 @@
-# PeripheralLink (`v0.14.0`)
+# PeripheralLink (`v0.15.0`)
 
 **Pre-1.0 vendor-neutral C++23 hardware connectivity SDK, deterministic multi-interface simulator, CLI, Studio viewer, Java 8 bytecode JNI binding, Python package, and policy-gated MCP virtual-lab server** spanning Serial, Ethernet/IP, USB, Parallel (IEEE 1284), Bluetooth (Classic & LE GATT), and Wi-Fi — with **zero vendor-specific knowledge** and **zero third-party runtime dependencies**.
 
-> **Status:** Pre-1.0 engineering preview (`v0.14.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
+> **Status:** Pre-1.0 engineering preview (`v0.15.0`). **License:** [MIT License](LICENSE) (`SPDX: MIT`, Copyright (c) 2026 Michael Duncan).
 > **USB Test Identifiers:** Virtual USB profiles and models use [pid.codes](https://pid.codes/1209/0001/) private test IDs (`VID 0x1209`, `PID 0x0001`-`0x000F`). These are **for private testing only, are not unique, and must not be redistributed on physical hardware**.
 
 ---
@@ -15,7 +15,7 @@ Download a prebuilt release archive, verify its SHA-256 checksum, unpack it, and
 
 <!-- pl-quickstart:bash -->
 ```bash
-PL_VERSION="${PL_VERSION:-0.14.0}"
+PL_VERSION="${PL_VERSION:-0.15.0}"
 if [ "$(uname -s)" = "Darwin" ]; then
   PL_PLATFORM="macos-arm64"
 elif [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
@@ -45,7 +45,7 @@ tar -xzf "${PL_ARCHIVE}" -C pl-sdk
 
 <!-- pl-quickstart:powershell -->
 ```powershell
-$ver = "0.14.0"
+$ver = "0.15.0"
 $baseUrl = if ($env:PL_RELEASE_URL) { $env:PL_RELEASE_URL } else { "https://github.com/mkduncan/PeripheralLink/releases/download/v$ver" }
 $archive = if ($env:PL_ARCHIVE_NAME) { $env:PL_ARCHIVE_NAME } else { "peripherallink-v$ver-windows-x64.zip" }
 
@@ -73,14 +73,14 @@ $cli = (Get-ChildItem -Path pl-sdk -Recurse -Filter "pl-cli.exe" | Select-Object
 - **vcpkg** (C++ and C, built from source with your own compiler and settings):
 
   ```bash
-  curl -fsSLO https://github.com/mkduncan/PeripheralLink/releases/download/v0.14.0/peripherallink-v0.14.0-vcpkg-ports.tar.gz
+  curl -fsSLO https://github.com/mkduncan/PeripheralLink/releases/download/v0.15.0/peripherallink-v0.15.0-vcpkg-ports.tar.gz
   mkdir overlay-ports
-  tar -xzf peripherallink-v0.14.0-vcpkg-ports.tar.gz -C overlay-ports
+  tar -xzf peripherallink-v0.15.0-vcpkg-ports.tar.gz -C overlay-ports
   vcpkg install peripherallink --overlay-ports=overlay-ports
   ```
 
   The C++ example below then builds without any other setting.
-- **Java**: one file, `peripherallink-v0.14.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
+- **Java**: one file, `peripherallink-v0.15.0.jar`, with the native libraries for Windows x64, Linux x64, Linux ARM64 and Apple silicon inside. See the [Java example](#java-example-jni).
 - **Python**: one wheel for each system, which needs no other package. See the [Python example](#python-example).
 
 ### A Recorded Device in Place of the Real One
@@ -231,6 +231,17 @@ pl-cli send tcp:127.0.0.1:9200 "@STAT?"
 
 `serve` says for each request whether the reply came from the recording or from the device. Stop the printer, and `@STAT?` is still answered. Only a complete reply is added, about a second after its last byte, and one that holds credentials only with `--keep-credentials`. The device has to be the one that was recorded; to ask another one, add `--accept-other-device`.
 
+#### A Device That Takes Its Time
+
+`serve` answers at once, and a real device does not. With `--recorded-times`, each reply comes as long after its request as it did in the recording, so you see whether your program waits long enough:
+
+<!-- pl-recorded:times-serve -->
+```bash
+pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --recorded-times
+```
+
+`--speed 10` makes everything ten times faster, and `--speed 0.5` takes twice as long. It works with `--any-order` and with `--fault`, whose delay comes on top. A recording has the time at which a reply began, and not the pauses within it.
+
 #### Rules by Hand
 
 You can also write the rules yourself. `pl-cli recording allow <file>` takes a place (`--offset`, `--after <text>`, or `--match <text>`) and what may stand there: `--kind any`, `digits`, `hex`, one of some `values`, or a `checksum` over a range of the same entry (`xor`, `sum`, `crc8`, or `crc16`). A field keeps its length unless you give `--max-length <n>`. It then ends at the byte that follows it in the recording, so a counter that goes from `JOBS=9` to `JOBS=1024` still fits, and a checksum behind it is looked for in its new place. `serve` can fill a field of a reply: with a part of the request (`--from-request <offset>`), the current UTC time (`--fill-time <format>`), or a counter (`--count-from <n>`) that rises by one with every request, over all clients. When the counter is too long for its field, it starts again at zero. The checksum comes after that, and `--fault` last.
@@ -241,9 +252,54 @@ A recording without rules has format 1, and one with rules format 2. One with `-
 
 Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop` on Linux, a client that opens the port at the very moment when another one leaves gets its own replies at the first try, whenever it speaks, if it begins with the first request of the recording. A reply to the one before it can only reach it if that one leaves while the device is writing, so empty the input after opening the port, as serial libraries do. On a very busy machine, the rest of such a reply can come even after that. On macOS, nothing tells the device that the port was closed in between, so such a client can be taken for the one that broke off, and has to ask again. If a program there has opened the port with `O_NONBLOCK` and closes it right after a request, macOS can drop the request before the device reads it, and the device then does not report it.
 
+### Talk to a Device Yourself
+
+`pl-cli terminal` connects your keyboard to a serial port, a network port, a USB or a Bluetooth device. What the device says is shown as soon as it comes, also while you type. Give the address of your device, such as `serial:/dev/ttyUSB0@9600,8N1,none` on Linux:
+
+```bash
+pl-cli terminal serial:COM3@9600,8N1,none
+```
+
+Every key goes to the device at once and as it is, `Ctrl+C` included. `Ctrl+]` ends the session. The Enter key sends CR LF, or what `--line-end cr|lf|none` says. Many devices send back what you type; if yours does not, `--echo` shows it. `--hex` shows every byte as a number, `--time` puts the time before each line, and `--record session.jsonl` writes a recording that `pl-cli serve` can answer from later.
+
+The input need not be a keyboard: the bytes of a file or of another program go to the device as they are, and the session ends when the device has then been silent for `--timeout` (2 seconds by default). With the printer of the section above in one terminal (`pl-cli simulate`), this asks it for its name:
+
+Linux / macOS:
+<!-- pl-recorded:terminal-bash -->
+```bash
+printf '@ID?\r\n' | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
+```
+
+Windows (PowerShell):
+<!-- pl-recorded:terminal-powershell -->
+```powershell
+"@ID?" | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
+```
+
+And without the printer, the recording answers the same:
+
+<!-- pl-recorded:terminal-serve -->
+```bash
+pl-cli serve typed.jsonl --tcp 127.0.0.1:9200 --loop --any-order
+```
+
+What you send before the device has said anything counts as one request. So the lines of a file that are sent all at once are one request in the recording, and `serve` answers them only together.
+
+The terminal has its old settings again when `pl-cli` ends, also after an error, or when something else ends it. Only `kill -9` leaves Linux and macOS no time for that: type `stty sane` and press Enter, even if you do not see it. On Windows, a second `pl-cli` waits for this and puts them back; if both were killed, close the window.
+
+### Devices That Do Not Speak in Lines
+
+`pl-cli send` waits for a pause to know that the reply is complete. Many devices say themselves where it ends, and `send` and `receive` then wait for exactly that: `--reply-length <n>` for a number of bytes, `--reply-until <hex>` for the bytes at its end, `--reply-frame slip|cobs` for a frame, and `--reply-length-at <offset>:<bytes>:<be|le>` for a field that says how many bytes follow it. With `--hex`, the command and the reply are hexadecimal numbers, so every byte from `00` to `FF` can be sent and is shown:
+
+```bash
+pl-cli send tcp:192.0.2.20:4001 "02 00 03 41 0D FF" --hex --reply-length-at 1:2:be
+```
+
+A [device profile](docs/guides/writing-device-profile.md#3-devices-that-do-not-speak-in-lines) can say the same, and then no option is needed.
+
 ### C++ Example (`find_package(PeripheralLink CONFIG REQUIRED)`)
 
-On Windows, the full archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting; a smaller tools-only archive (`peripherallink-v0.14.0-windows-x64-tools.zip`, `< 5.87 MB`) ships only `pl-cli.exe`, `pl-mcp-server.exe`, and the Java JNI library (`peripherallink_jni.dll` + Java sources). On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring). If you use `vcpkg`, download `peripherallink-v0.14.0-vcpkg-ports.tar.gz`, unpack it, run `vcpkg install peripherallink --overlay-ports=<dir>`, and configure the C++ project below with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake`.
+On Windows, the full archive ships Release `/MD` (`lib/*.lib`), Release `/MT` (`lib/mt/*.lib`), Debug `/MDd` (`lib/debug/*.lib`), and Debug `/MTd` (`lib/mt-debug/*.lib`) static libraries, selected automatically by your build configuration and `CMAKE_MSVC_RUNTIME_LIBRARY` setting; a smaller tools-only archive (`peripherallink-v0.15.0-windows-x64-tools.zip`, `< 5.87 MB`) ships only `pl-cli.exe`, `pl-mcp-server.exe`, and the Java JNI library (`peripherallink_jni.dll` + Java sources). On Ubuntu 22.04, C++23 support requires GCC 12 (`sudo apt-get install g++-12`, then pass `CC=gcc-12 CXX=g++-12` when configuring). If you use `vcpkg`, download `peripherallink-v0.15.0-vcpkg-ports.tar.gz`, unpack it, run `vcpkg install peripherallink --overlay-ports=<dir>`, and configure the C++ project below with `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake`.
 
 `CMakeLists.txt`:
 <!-- pl-example:cpp-cmake -->
@@ -356,7 +412,7 @@ if (Test-Path .\build\Release\pl_c_consumer.exe) { .\build\Release\pl_c_consumer
 
 ### Java Example (JNI)
 
-For zero-config usage without extracting platform libraries manually, download the standalone multi-platform jar `peripherallink-v0.14.0.jar` (embeds `windows-x64`, `linux-x64`, `linux-arm64`, and `macos-arm64` native libraries under `META-INF/native/<os>-<arch>/`), omit `PeripheralLink.loadNativeLibrary(...)`, and run with only `-cp peripherallink-v0.14.0.jar`. The example below uses the native library unpacked from a platform archive:
+For zero-config usage without extracting platform libraries manually, download the standalone multi-platform jar `peripherallink-v0.15.0.jar` (embeds `windows-x64`, `linux-x64`, `linux-arm64`, and `macos-arm64` native libraries under `META-INF/native/<os>-<arch>/`), omit `PeripheralLink.loadNativeLibrary(...)`, and run with only `-cp peripherallink-v0.15.0.jar`. The example below uses the native library unpacked from a platform archive:
 
 `QuickstartJava.java`:
 <!-- pl-example:java-src -->
@@ -420,7 +476,7 @@ address = sys.argv[1] if len(sys.argv) > 1 else "sim-tcp:192.0.2.10:9100"
 try:
     with peripherallink.open(address) as device:
         device.write(b"@ID?\r\n")
-        print(device.read().decode().strip())
+        print(device.read_until(b"\r\n").decode().strip())
 except peripherallink.Error as error:
     sys.exit(f"{address}: {error}")
 ```
@@ -441,7 +497,11 @@ python -m venv pl-venv
 .\pl-venv\Scripts\python example.py
 ```
 
-The package talks to devices that send and take a stream of bytes, so not to `udp:` addresses, where `write` and `read` raise `UNSUPPORTED`. `write` takes `bytes` and returns when all of them are written. `read` returns the `bytes` that have come, as soon as there are any, so a long reply takes several calls. Both, and `open`, take a `timeout` in seconds (5 by default, 300 at most). `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
+`write` takes `bytes` and returns when all of them are written. `read_until(b"\r\n")` returns the reply up to this end, `read_exactly(n)` returns `n` bytes, and `read` whatever has come, as soon as there is something. Each of them, and `open`, takes a `timeout` in seconds (5 by default, 300 at most), and if it is over, what has come is kept for the next read. One thread can write while another one reads. With a `udp:` address, `write` sends one datagram and `read` returns one.
+
+A serial port also has `dtr` and `rts`, which can be set, `cts` and `dsr`, `send_break(seconds)`, `set_speed(baud_rate, ...)`, and `flush`, which returns when all has been sent. What a device cannot do raises `UNSUPPORTED`. The guide [Coming from a Package for Serial Ports](docs/guides/coming-from-a-serial-package.md) shows the same program with such a package and with this one.
+
+`peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
 
 #### Testing Your Program Without the Device
 
@@ -459,10 +519,7 @@ import peripherallink
 
 def _ask(printer: peripherallink.Device, command: bytes) -> str:
     printer.write(command)
-    reply = b""
-    while not reply.endswith(b"\r\n"):
-        reply += printer.read()
-    return reply.decode().strip()
+    return printer.read_until(b"\r\n").decode().strip()
 
 
 def run_job(address: str, copies: int = 1) -> tuple[str, str]:
@@ -531,7 +588,7 @@ Windows (PowerShell):
 .\pl-venv\Scripts\python -m pytest
 ```
 
-`python -m peripherallink` is the `pl-cli` of the package, so it also records what your own program and its device say to each other (`record --proxy`, see [above](#a-recorded-device-in-place-of-the-real-one)). The device in a test has its `address`, such as `127.0.0.1:49152`, and its `uri` with the transport in front. It takes one connection. With `serve(..., any_order=True)`, it takes several, and the program may send the recorded requests in any order and as often as it likes; after the block, `printer.unused` lists those that never came. `serve(..., transport="udp")` is for a program that sends datagrams, and on Linux and macOS `transport="terminal"` takes the place of a serial port. `fault="accept_never_reply"`, or another name from `python -m peripherallink fault list`, shows how the program copes with it; what it sends after the fault is not judged. The device ends with the test, even if the test is interrupted or killed.
+`python -m peripherallink` is the `pl-cli` of the package, so it also records what your own program and its device say to each other (`record --proxy`, see [above](#a-recorded-device-in-place-of-the-real-one)). The device in a test has its `address`, such as `127.0.0.1:49152`, and its `uri` with the transport in front. It takes one connection. With `serve(..., recorded_times=True)`, it takes as long for each reply as the real one did, or with `speed=10` a tenth of that. With `serve(..., any_order=True)`, it takes several, and the program may send the recorded requests in any order and as often as it likes; after the block, `printer.unused` lists those that never came. `serve(..., transport="udp")` is for a program that sends datagrams, and on Linux and macOS `transport="terminal"` takes the place of a serial port. `fault="accept_never_reply"`, or another name from `python -m peripherallink fault list`, shows how the program copes with it; what it sends after the fault is not judged. The device ends with the test, even if the test is interrupted or killed.
 
 ---
 
@@ -559,7 +616,7 @@ Device connectivity stacks often hardcode vendor IDs, force incompatible buses (
 | **Bluetooth** (`bt:`, `ble:`) | Native Linux Classic RFCOMM/L2CAP over `AF_BLUETOOTH` (`HCIGETDEVINFO`, non-blocking timeouts, `std::stop_token` cancellation); simulated Classic SPP and BLE `IGattAttribute` + BLE Wi-Fi Provisioning Service (`7eda1f2a-8e2a-41aa-bf19-c8bfb27a75e3`) | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V3 (Linux RFCOMM/L2CAP over `hci_vhci` in KVM CI)** / **V1 (Win/macOS & BLE simulated)** | Native Classic RFCOMM and L2CAP sockets pass in KVM against `hci_vhci` + `btvirt` (reported as `V3`, `unverified` otherwise). Native BLE GATT, SDP, and Windows/macOS Bluetooth remain simulated (`V1`). |
 | **Wi-Fi** (`wifi:`) | Native Linux `nl80211` over `AF_NETLINK` (discovery, status, scan; association refused by default; opt-in `allow_explicit_associate` via ephemeral `wpa_supplicant`); SDK UDP `bind_interface` (`SO_BINDTODEVICE` on Linux); native Windows `wlanapi.dll` enumeration only | Win, Linux (**`6.12.123` KVM guest**), macOS 15 | **V4 (Linux `nl80211` + SDK UDP over `mac80211_hwsim` in KVM CI)** / **V1 (Win/macOS simulated)** | Passes in KVM against `mac80211_hwsim` (`V4`, `unverified` otherwise). Native Windows `wlanapi` lists adapters only (`unverified`); macOS CoreWLAN remains unimplemented. |
 | **Out-of-Tree RFC 2217** (`rfc2217:`, `sim-rfc2217:`) | Sibling DLL/SO/DYLIB ([`PeripheralLink-Provider-Rfc2217`](https://github.com/mkduncan/PeripheralLink-Provider-Rfc2217)) loaded via `pl_provider_v1_init` | Win, Linux, macOS 15 | **V3 (Linux `ser2net 4.6.0` PTY interop in CI)** / **V2 (loopback TCP)** | Verified `27/27` against `ser2net 4.6.0` in `PeripheralLink-Provider-Rfc2217` `v0.2.5` (`80ece39`, `51921405920`), plus real `pl-cli record`/`replay` over RFC 2217 on Windows, Linux, and macOS in SDK CI and release `verify-package`, with the plugin that `siblings.lock` pins. |
-| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location, SHA-256 verification & rules for fields that change or grow, `recording allow`/`show`/`forbid`/`seal`/`diff`, `recording allow --learn`, `record --proxy` for another program's traffic with its device, `serve <recording>` over loopback/RFC 5737 TCP, UDP, and POSIX PTY, with `--loop` for one client after another, `--any-order` for requests in any order and `--ask <device>` for those that are not in the recording, reply echo/UTC clock/counter/checksum synthesis, and `--fault <name>` for a device that stays silent, answers late or wrongly, or disappears, `--plugin <lib> verify`, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`), plugin author's kit (`scripts/new_provider.py`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS) plus standalone multi-platform `peripherallink-<tag>.jar` (zero-config `-cp`), Python package (`ctypes`, Python 3.10 or later) with a recorded device, recording diff, and rules for tests (`peripherallink.testing.serve`, `diff`, `learn`, `show`, `forbid`), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`/`arm64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives (plus `peripherallink-v0.14.0-windows-x64-tools.zip` under `5.87 MB` for Windows tools only, `peripherallink-v0.14.0-linux-arm64.tar.gz`, `peripherallink-v0.14.0-vcpkg-ports.tar.gz` for `vcpkg install peripherallink --overlay-ports=...`, `peripherallink-v0.14.0.jar`, and the Python wheels for Windows `x64`, Linux `x86_64`/`arm64`, and macOS `arm64`) and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`. |
+| **Tools & Java Binding** | `pl-cli` (`--json`, bounded `discover --probe`, live `record`/`replay` with readable mismatch location, SHA-256 verification & rules for fields that change or grow, `recording allow`/`show`/`forbid`/`seal`/`diff`, `recording allow --learn`, `record --proxy` for another program's traffic with its device, `serve <recording>` over loopback/RFC 5737 TCP, UDP, and POSIX PTY, with `--loop` for one client after another, `--any-order` for requests in any order and `--ask <device>` for those that are not in the recording, `--recorded-times` for replies that take as long as they did, reply echo/UTC clock/counter/checksum synthesis, and `--fault <name>` for a device that stays silent, answers late or wrongly, or disappears, `--plugin <lib> verify`, named persistent `virtual` `list`/`create`/`remove`, `fault` `list`/`schema`/`inject`/`clear` across all 23 scenarios, honest UDP timeout, UDP batch `send`/`receive`, `terminal` for typing to a device, `--reply-length`/`--reply-until`/`--reply-frame`/`--reply-length-at` for replies that are not lines), plugin author's kit (`scripts/new_provider.py`), Win32+GDI+ `pl-studio`, Java 8 bytecode JNI (`--release 8`, tested on Temurin `17`, `11`, `8` x64 Windows & Temurin `17` Linux/macOS) plus standalone multi-platform `peripherallink-<tag>.jar` (zero-config `-cp`), Python package (`ctypes`, Python 3.10 or later) with a recorded device, recording diff, and rules for tests (`peripherallink.testing.serve`, `diff`, `learn`, `show`, `forbid`), `pl-mcp-server` (`pl_inject_fault` `kind` max `602`) | Win `x64`/`x86`, Linux `x86_64`/`arm64`, macOS 15 `arm64`/`x86_64` | **V1 / V2 / V3 (PTY & RFC 2217 record/replay)** | `pl-cli`, `pl-mcp-server`, `peripherallink_jni`, `bindings/java/src/`, `scripts/new_provider.py`, `PeripheralLinkConfig.cmake`, and Windows `/MD`, `/MT`, `/MDd`, and `/MTd` libraries all ship in release archives (plus `peripherallink-v0.15.0-windows-x64-tools.zip` under `5.87 MB` for Windows tools only, `peripherallink-v0.15.0-linux-arm64.tar.gz`, `peripherallink-v0.15.0-vcpkg-ports.tar.gz` for `vcpkg install peripherallink --overlay-ports=...`, `peripherallink-v0.15.0.jar`, and the Python wheels for Windows `x64`, Linux `x86_64`/`arm64`, and macOS `arm64`) and are verified unpacked on `windows-2025`, `windows-2022`, `ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-24.04-arm`, and `macos-15`. |
 
 See [`inventory/interface-inventory.csv`](inventory/interface-inventory.csv), [`inventory/interface-inventory.json`](inventory/interface-inventory.json), [`verification/traceability-matrix.md`](verification/traceability-matrix.md), and [`docs/VERIFICATION.md`](docs/VERIFICATION.md) for the complete item-by-item breakdown.
 
@@ -601,6 +658,6 @@ sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
 
 - **Verification Ledger:** [`docs/VERIFICATION.md`](docs/VERIFICATION.md) and [`verification/internal-review.md`](verification/internal-review.md)
 - **Normative Specifications:** [`docs/specs/`](docs/specs/)
-- **Guides:** [`writing-device-profile.md`](docs/guides/writing-device-profile.md), [`adding-transport-provider.md`](docs/guides/adding-transport-provider.md), [`testing-and-troubleshooting.md`](docs/guides/testing-and-troubleshooting.md), [`compatibility-and-legacy-builds.md`](docs/guides/compatibility-and-legacy-builds.md)
+- **Guides:** [`coming-from-a-serial-package.md`](docs/guides/coming-from-a-serial-package.md), [`writing-device-profile.md`](docs/guides/writing-device-profile.md), [`adding-transport-provider.md`](docs/guides/adding-transport-provider.md), [`testing-and-troubleshooting.md`](docs/guides/testing-and-troubleshooting.md), [`compatibility-and-legacy-builds.md`](docs/guides/compatibility-and-legacy-builds.md)
 - **Engineering Case Study:** [`docs/portfolio/case-study.md`](docs/portfolio/case-study.md)
 - **Authorship Disclosure:** Designed and directed by Michael Duncan (`mkduncan`) with substantial AI engineering assistance for specification drafting, C/C++/Java/Python implementation, internal code review, and test tooling. All verification results are restricted strictly to reproducible local and GitHub Actions CI runs recorded in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

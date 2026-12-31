@@ -43,6 +43,7 @@ src/core/json.cpp
 src/core/diagnostics.cpp
 src/core/capabilities.cpp
 src/core/registry.cpp
+src/core/reply_framing.cpp
 src/core/profile.cpp
 src/core/connection_policy.cpp
 src/core/session.cpp
@@ -75,7 +76,7 @@ for s in $SDK_SRCS; do
 done
 ar rcs "$OUT/libperipherallink.a" $OBJS
 
-for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_parallel_scenarios test_tier2_extensions test_soak_stress test_posix_serial_break; do
+for t in test_core_serial_tcp test_usb test_protocols test_bluetooth_wifi test_parallel_scenarios test_tier2_extensions test_soak_stress test_posix_serial_break test_reply_framing; do
     g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
         -DPL_SOURCE_DIR="\"$WS/PeripheralLink\"" \
         -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
@@ -87,7 +88,7 @@ done
 
 g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic $PL_DEFS \
     -I"$WS/PeripheralLink/include" -I"$WS/PeripheralLink-Contract/include" \
-    "$WS/PeripheralLink/src/cli/main.cpp" "$OUT/libperipherallink.a" \
+    "$WS"/PeripheralLink/src/cli/*.cpp "$OUT/libperipherallink.a" \
     -lpthread -ldl -o "$OUT/pl-cli"
 "$OUT/pl-cli" --plugin "$OUT/libpl_provider_rfc2217.so" --json send "sim-rfc2217:192.0.2.10:2217@115200,8N1,none" "@ID?"
 

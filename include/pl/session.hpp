@@ -34,7 +34,8 @@ namespace pl {
 enum class ReplyTermination : uint8_t {
     IdleGap,
     HardCap,
-    NoReply
+    NoReply,
+    Complete /* config.reply_framing has found its end */
 };
 
 struct CommandResult {
@@ -79,6 +80,14 @@ public:
                                        Deadline deadline,
                                        std::stop_token stop = {});
 
+    /* Sends these bytes as they are and returns those of the reply as they are, with no line end, echo or event taken out.
+     * With config.reply_framing, a reply ends where that says; what comes after it is for the next one. A reply that is not
+     * complete in time is an error, and what has come of it is kept. send_command() ends its replies in the same way. */
+    Result<CommandResult> exchange(std::span<const std::byte> request,
+                                   bool idempotent,
+                                   Deadline deadline,
+                                   std::stop_token stop = {});
+
     /* Send raw 8-bit command + binary payload (e.g., PLDL @PUT <name> <len>\r\n<raw bytes>) */
     Result<CommandResult> send_command_with_binary(std::string_view command_header,
                                                    std::span<const std::byte> binary_payload,
@@ -110,8 +119,10 @@ public:
     void rebind_device(IDevice& new_device);
 
 private:
+    Result<CommandResult> transact(std::string_view wire, std::string_view command, bool raw, bool idempotent,
+                                   Deadline deadline, std::stop_token stop);
     Result<CommandResult> collect_reply_locked(std::string_view sent_cmd, Deadline deadline, std::stop_token stop,
-                                               std::vector<std::string>& out_cb_lines);
+                                               std::vector<std::string>& out_cb_lines, bool raw_reply = false);
     std::string normalize_and_filter_lines(const std::string& raw, std::string_view sent_cmd,
                                            bool& out_echo_stripped, std::vector<std::string>& out_unsol,
                                            bool enqueue_to_monitor = true);
@@ -125,6 +136,7 @@ private:
     ProfileSessionConfig cfg_;
     DiagnosticsBus* diag_;
     mutable std::timed_mutex comm_mu_;
+    std::string after_reply_; /* what has come behind the end of the last reply, with config.reply_framing */
     std::deque<std::string> unsolicited_queue_;
     std::function<void(std::string_view)> unsolicited_cb_;
     std::atomic<uint64_t> next_req_id_{1};

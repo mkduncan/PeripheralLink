@@ -78,9 +78,13 @@ def main() -> int:
         assert r.returncode == 2, f"expected 2 for {args}, got {r.returncode}: {r.stdout}"
 
     # An option that does not exist, wherever it stands, and a profile that is not built in
-    for args in (["--record", "x.jsonl", "list"], ["send", "sim-tcp:192.0.2.10:9100", "@ID?", "--line-ending", "lf"], ["doctor", "--jsn"]):
+    for args in (["--record-to", "x.jsonl", "list"], ["send", "sim-tcp:192.0.2.10:9100", "@ID?", "--line-ending", "lf"], ["doctor", "--jsn"]):
         r = run_cli(cli_exe, args)
         assert r.returncode == 2 and "Unknown option --" in r.stdout, f"expected 2 for {args}, got {r.returncode}: {r.stdout}"
+    # One that exists for another command only
+    for args in (["--record", "x.jsonl", "list"], ["send", "sim-tcp:192.0.2.10:9100", "@ID?", "--record", "x.jsonl"], ["record", "x.jsonl", "--hex"], ["simulate", "--speed", "2"]):
+        r = run_cli(cli_exe, args)
+        assert r.returncode == 2 and "is not an option of pl-cli" in r.stdout, f"expected 2 for {args}, got {r.returncode}: {r.stdout}"
     ref_file = str(repo_root / "profiles" / "reference-label-printer.json")
     r = run_cli(cli_exe, ["--profile", ref_file, "send", "sim-tcp:192.0.2.10:9100", "@ID?"])
     assert r.returncode == 2 and "--profile-file" in r.stdout and "pl-ref-lp1" in r.stdout, f"expected 2 for --profile with a file, got {r.returncode}: {r.stdout}"
@@ -447,7 +451,7 @@ def main() -> int:
             "target_uri": "sim-tcp:192.0.2.10:9100",
             "profile_id": "pl-ref-lp1",
             "sim_seed": 42,
-            "sdk_version": "0.14.0",
+            "sdk_version": "0.15.0",
         }
         odd = tmp / "odd.jsonl"
         write_signed_jsonl(odd, hdr, [{

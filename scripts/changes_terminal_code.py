@@ -28,9 +28,11 @@ TESTS = (
     "scripts/test_cli_growing.py",
     "scripts/test_cli_record_proxy.py",
     "scripts/test_cli_record_replay.py",
+    "scripts/test_cli_recorded_times.py",
     "scripts/test_cli_rules.py",
     "scripts/test_cli_send.py",
     "scripts/test_cli_serve.py",
+    "scripts/test_cli_terminal.py",
     "scripts/test_pty_serial.py",
     "scripts/test_real_record_replay.py",
 )
@@ -39,11 +41,13 @@ SOURCES = (
     "src/cli/main.cpp",
     "src/cli/net.hpp",
     "src/cli/proxy.hpp",
+    "src/cli/terminal.cpp",
+    "src/cli/terminal.hpp",
     "src/providers/serial/serial_provider.cpp",
 )
 TERMINAL = re.compile(
     r"\b(?:termios|tc[gs]etattr|tcflush|tcdrain|tcsendbreak|TIOC\w+|posix_openpt|posix_fd|open_pty|make_raw|drop_unread"
-    r"|RawPort|raw_port|PortWatch|port_watch|VisitorInput|PtyProgramPort|serve_pty|use_pty)\b"
+    r"|RawConsole|RawPort|raw_port|PortWatch|port_watch|VisitorInput|PtyProgramPort|serve_pty|use_pty)\b"
 )
 DIRECTIVE = re.compile(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")

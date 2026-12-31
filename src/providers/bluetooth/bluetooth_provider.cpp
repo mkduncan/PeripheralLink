@@ -1,3 +1,4 @@
+#include "../../core/io_locks.hpp"
 #include "pl/providers.hpp"
 #include "pl/ble_provisioning.hpp"
 
@@ -243,10 +244,10 @@ int32_t map_bt_errno(int err) noexcept {
 }
 
 int32_t poll_bt_fd(int fd, short events, uint32_t deadline_ms,
-                   PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
+                   PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err, const IoLocks* io = nullptr) {
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
     for (;;) {
-        if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
+        if ((cancel_fn && cancel_fn(cancel_ctx)) || (io && io->interrupted())) return PL_ERR_CANCELLED;
         auto now = std::chrono::steady_clock::now();
         int rem_ms = 0;
         if (now < end) {
@@ -301,8 +302,8 @@ struct BtInstance {
     bool use_native{false};
     bool is_vhci{false};
 
-    std::mutex mu;
-    bool opened{false};
+    IoLocks io;
+    std::atomic<bool> opened{false};
     bool encrypted{false};
     bool authenticated{false}; /* JustWorks = encrypted=true, authenticated=false (Level 2!) */
     bool stale_bond_pending{false};
@@ -438,7 +439,7 @@ void bt_destroy(void*, PlTransportHandle h) {
 int32_t bt_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cancel_fn, void* cancel_ctx, int64_t* out_os_err) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
     if (inst->opened) return PL_ERR_ALREADY_OPEN;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
 
@@ -571,7 +572,7 @@ int32_t bt_open(PlTransportHandle h, uint32_t deadline_ms, PlCancelCheckFn cance
 int32_t bt_close(PlTransportHandle h) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    const IoLocks::All all(inst->io);
 #if defined(__linux__)
     if (inst->native_fd >= 0) {
         ::close(inst->native_fd);
@@ -585,7 +586,7 @@ int32_t bt_close(PlTransportHandle h) {
 int32_t bt_reset(PlTransportHandle h, uint32_t, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     inst->spp_rx_buf.clear();
     inst->gatt_notifs.clear();
     return PL_OK;
@@ -594,7 +595,7 @@ int32_t bt_reset(PlTransportHandle h, uint32_t, int64_t*) {
 int32_t bt_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     JsonValue j = JsonValue::object();
     j["display_name"] = "PL-REF-LP1 (" + inst->mode + " " + inst->address + ")";
     j["topology_key"] = "virtual:ref-lp1";
@@ -633,7 +634,7 @@ int32_t bt_get_info(PlTransportHandle h, char* out_json, size_t* inout_len) {
 int32_t bt_get_state(PlTransportHandle h) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return 0;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     return inst->opened ? 1 : 0;
 }
 
@@ -644,7 +645,7 @@ int32_t bt_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, si
     if (!inst || !out_written) return PL_ERR_INVALID_ARG;
     if (len > 0 && !data) return PL_ERR_INVALID_ARG;
     *out_written = 0;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard tx(inst->io.tx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->mode == "le_gatt") return PL_ERR_UNSUPPORTED; /* Use IGattAttribute for BLE GATT! */
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
@@ -652,7 +653,7 @@ int32_t bt_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, si
     if (inst->use_native) {
 #if defined(__linux__)
         if (inst->native_fd < 0) return PL_ERR_NOT_OPEN;
-        int32_t prc = poll_bt_fd(inst->native_fd, POLLOUT, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        int32_t prc = poll_bt_fd(inst->native_fd, POLLOUT, deadline_ms, cancel_fn, cancel_ctx, out_os_err, &inst->io);
         if (prc != PL_OK) return prc;
         ssize_t n = ::send(inst->native_fd, data, len, MSG_NOSIGNAL);
         if (n < 0) {
@@ -671,6 +672,7 @@ int32_t bt_stream_write(PlTransportHandle h, const uint8_t* data, size_t len, si
     (void)deadline_ms;
     (void)out_os_err;
 
+    std::lock_guard state(inst->io.state);
     if (inst->pctx && inst->pctx->hub && inst->pctx->hub->reference_printer) {
         auto resp = inst->pctx->hub->reference_printer->feed_bytes("bt", std::span<const uint8_t>(data, len));
         inst->spp_rx_buf.insert(inst->spp_rx_buf.end(), resp.bytes.begin(), resp.bytes.end());
@@ -685,7 +687,7 @@ int32_t bt_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* ou
     if (!inst || !out_read) return PL_ERR_INVALID_ARG;
     if (cap > 0 && !buf) return PL_ERR_INVALID_ARG;
     *out_read = 0;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard rx(inst->io.rx);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (inst->mode == "le_gatt") return PL_ERR_UNSUPPORTED;
     if (cancel_fn && cancel_fn(cancel_ctx)) return PL_ERR_CANCELLED;
@@ -693,7 +695,7 @@ int32_t bt_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* ou
     if (inst->use_native) {
 #if defined(__linux__)
         if (inst->native_fd < 0) return PL_ERR_NOT_OPEN;
-        int32_t prc = poll_bt_fd(inst->native_fd, POLLIN, deadline_ms, cancel_fn, cancel_ctx, out_os_err);
+        int32_t prc = poll_bt_fd(inst->native_fd, POLLIN, deadline_ms, cancel_fn, cancel_ctx, out_os_err, &inst->io);
         if (prc != PL_OK) return prc;
         ssize_t n = ::recv(inst->native_fd, buf, cap, 0);
         if (n < 0) {
@@ -711,7 +713,9 @@ int32_t bt_stream_read(PlTransportHandle h, uint8_t* buf, size_t cap, size_t* ou
     }
     (void)out_os_err;
 
+    std::unique_lock state(inst->io.state);
     if (inst->spp_rx_buf.empty()) {
+        state.unlock();
         if (deadline_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::min(deadline_ms, 5u)));
         return PL_ERR_TIMEOUT;
     }
@@ -725,7 +729,7 @@ int32_t bt_stream_drain(PlTransportHandle, uint32_t, PlCancelCheckFn, void*, int
 int32_t bt_stream_flush(PlTransportHandle h, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
 #if defined(__linux__)
     if (inst->use_native && inst->native_fd >= 0) {
         uint8_t sink[256];
@@ -741,7 +745,7 @@ int32_t bt_stream_flush(PlTransportHandle h, int64_t*) {
 int32_t bt_stream_avail(PlTransportHandle h, size_t* out_bytes) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_bytes) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
 #if defined(__linux__)
     if (inst->use_native && inst->native_fd >= 0) {
         int n = 0;
@@ -761,7 +765,7 @@ int32_t bt_stream_avail(PlTransportHandle h, size_t* out_bytes) {
 int32_t bt_gatt_discover(PlTransportHandle h, char* out_json, size_t* inout_len, uint32_t) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
 
     JsonValue svcs = JsonValue::array();
@@ -806,7 +810,7 @@ int32_t bt_gatt_read(PlTransportHandle h, const char* svc_uuid, const char* char
                      uint8_t* out_buf, size_t* inout_len, uint32_t, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !svc_uuid || !char_uuid || !out_buf || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (int32_t sec = bt_gatt_ensure_encrypted_locked(inst); sec != PL_OK) return sec;
 
@@ -824,7 +828,7 @@ int32_t bt_gatt_write(PlTransportHandle h, const char* svc_uuid, const char* cha
                       const uint8_t* data, size_t len, bool, uint32_t, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !svc_uuid || !char_uuid || (!data && len > 0)) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (int32_t sec = bt_gatt_ensure_encrypted_locked(inst); sec != PL_OK) return sec;
 
@@ -853,7 +857,7 @@ int32_t bt_gatt_poll_notif(PlTransportHandle h, char* out_uuid, size_t uuid_cap,
                            uint8_t* out_buf, size_t* inout_len, uint32_t) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !out_uuid || !out_buf || !inout_len) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (inst->gatt_notifs.empty()) return PL_ERR_TIMEOUT;
     auto front = std::move(inst->gatt_notifs.front());
     inst->gatt_notifs.pop_front();
@@ -867,7 +871,7 @@ int32_t bt_gatt_poll_notif(PlTransportHandle h, char* out_uuid, size_t uuid_cap,
 int32_t bt_gatt_get_sec(PlTransportHandle h, uint32_t* out_level, bool* out_enc, bool* out_auth) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (out_level) *out_level = inst->security_level;
     if (out_enc)   *out_enc = inst->encrypted;
     if (out_auth)  *out_auth = inst->authenticated;
@@ -877,7 +881,7 @@ int32_t bt_gatt_get_sec(PlTransportHandle h, uint32_t* out_level, bool* out_enc,
 int32_t bt_gatt_replace_bond(PlTransportHandle h, uint32_t, int64_t*) {
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst) return PL_ERR_INVALID_ARG;
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     /* Clears stale bond and re-pairs cleanly (Section 3.5) */
     inst->stale_bond_pending = false;
     inst->encrypted = true;
@@ -892,7 +896,7 @@ int32_t bt_mgmt_query(PlTransportHandle h, const char* action_c, const char* arg
     auto* inst = static_cast<BtInstance*>(h);
     if (!inst || !action_c || !out_json || !inout_len) return PL_ERR_INVALID_ARG;
     std::string_view act(action_c);
-    std::lock_guard lk(inst->mu);
+    std::lock_guard lk(inst->io.state);
     if (!inst->opened) return PL_ERR_NOT_OPEN;
     if (!inst->pctx || !inst->pctx->hub || !inst->pctx->hub->reference_printer) return PL_ERR_UNSUPPORTED;
 
@@ -1048,7 +1052,7 @@ PlProviderDescriptorV1 make_bluetooth_provider_descriptor(std::shared_ptr<Simula
     d.provider_id = "io.github.mkduncan.peripherallink.bluetooth";
     d.transport_kind = "bluetooth";
     d.display_name = "Bluetooth (Classic RFCOMM/SPP, L2CAP, BLE GATT & Wi-Fi Provisioning)";
-    d.version = "0.14.0";
+    d.version = "0.15.0";
     d.uri_schemes = kBtSchemes;
     d.capabilities = kBtCaps;
     d.config_schema_json = kBluetoothConfigSchema;

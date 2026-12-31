@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -532,12 +533,46 @@ int main() {
     auto lp_rr = (*rx_dev)->as_datagram()->recv_from(
         std::span<std::byte>(reinterpret_cast<std::byte*>(lp_buf.data()), lp_buf.size()),
         pl::Deadline::from_ms(2000));
-    (void)(*tx_dev)->close();
-    (void)(*rx_dev)->close();
     if (!lp_sr || !lp_rr || lp_rr->first != lp_len || std::memcmp(lp_buf.data(), lp_msg, lp_len) != 0) {
         std::cerr << "FAIL: local_port UDP delivery failed on rx_port=" << rx_port << "\n";
         return 1;
     }
+
+    /* While one thread waits for a datagram, another one sends, and closing the device ends the wait. */
+    {
+        auto* asks = (*tx_dev)->as_datagram();
+        auto* answers = (*rx_dev)->as_datagram();
+        const std::span<const std::byte> question(reinterpret_cast<const std::byte*>(lp_msg), lp_len);
+        std::vector<std::byte> waits_for(128), heard(128);
+        const auto ms_since = [](std::chrono::steady_clock::time_point t0) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        decltype(lp_rr) answer = std::unexpected(pl::Error::make(pl::ErrorCode::Internal, "not received", "test", "test"));
+        std::thread receiver([&]() { answer = asks->recv_from(waits_for, pl::Deadline::from_ms(5000)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto t0 = std::chrono::steady_clock::now();
+        const auto sent = asks->send_to(question, "", pl::Deadline::from_ms(5000));
+        const double send_ms = ms_since(t0);
+        const auto got = answers->recv_from(heard, pl::Deadline::from_ms(5000));
+        if (got) (void)answers->send_to(std::span<const std::byte>(heard).first(got->first), got->second, pl::Deadline::from_ms(5000));
+        receiver.join();
+        if (!sent || !got || !answer || answer->first != lp_len || std::memcmp(waits_for.data(), lp_msg, lp_len) != 0 || send_ms >= 1000) {
+            std::cerr << "FAIL: sending while another thread receives: send_ms=" << send_ms << "\n";
+            return 1;
+        }
+        std::thread waits([&]() { answer = asks->recv_from(waits_for, pl::Deadline::from_ms(5000)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        t0 = std::chrono::steady_clock::now();
+        (void)(*tx_dev)->close();
+        const double close_ms = ms_since(t0);
+        waits.join();
+        if (answer || answer.error().code != pl::ErrorCode::Cancelled || close_ms >= 1000) {
+            std::cerr << "FAIL: closing a device in which a thread waits: close_ms=" << close_ms << "\n";
+            return 1;
+        }
+        std::cout << "NATIVE_UDP_TWO_THREADS_OK os=" << kOsName << " send_ms=" << send_ms << " close_ms=" << close_ms << "\n";
+    }
+    (void)(*rx_dev)->close();
     if (reg.create_from_uri("udp:127.0.0.1:9100?local_port=0") ||
         reg.create_from_uri("udp:127.0.0.1:9100?local_port=70000")) {
         std::cerr << "FAIL: expected out-of-range local_port to be rejected\n";

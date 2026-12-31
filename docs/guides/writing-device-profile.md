@@ -54,7 +54,31 @@ Save this as `my-device.profile.json`. The first six names are required, and so 
 3. **No control characters** in commands and names: the schema refuses them.
 4. **Check the file against the schema yourself.** `pl-cli` needs `profile_id` and `name`, and ignores a name that it does not know, so a misspelled one goes unnoticed. The program below loads the schema first, and then a wrong name is an error.
 
-## 3. Loading It
+## 3. Devices That Do Not Speak in Lines
+
+A reply ends with a pause of `idle_gap_ms`. That is wrong for a device whose replies pause in the middle, and slow for any other. If the device says where its reply ends, give `session` one of these:
+
+| Name | A reply ends | Example |
+| --- | --- | --- |
+| `reply_length` | after so many bytes | `8` |
+| `reply_until` | with these bytes, which belong to it | `"0D0A"`, `"03"` |
+| `reply_frame` | with its frame, SLIP (RFC 1055) or COBS with a zero at its end. The reply is what the frame holds. | `"slip"`, `"cobs"` |
+| `reply_length_at` | after as many bytes as a field in it says: `<offset>:<bytes>:<be\|le>`, and with `:<more>` as many more | `"1:2:be"`, `"0:1:le:-1"` |
+
+`"1:2:be"` is a field of two bytes behind the first one, with its high byte first, that counts what follows it. If the field also counts itself or what is before it, `<more>` is negative: `"0:1:le:-1"` is a first byte that counts the whole reply.
+
+A pause then means nothing, and a reply that is not complete after `reply_hard_cap_ms` is an error that shows what has come. What comes behind the end of a reply belongs to the next one.
+
+`pl-cli send` and `pl-cli receive` have the same names as options, and with `--hex` the command and the reply are hexadecimal numbers. The simulated printer ends its replies with `0D 0A`:
+
+<!-- pl-guide:shell expect="50 4C 2D 52 45 46 2D 4C 50 31" -->
+```bash
+pl-cli send sim-tcp:192.0.2.10:9100 "40 49 44 3F 0D 0A" --hex --reply-until 0D0A
+```
+
+`DeviceSession::exchange()` does this in C++.
+
+## 4. Loading It
 
 ### With `pl-cli`
 

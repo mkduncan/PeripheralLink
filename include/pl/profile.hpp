@@ -9,6 +9,7 @@
 #include "pl/capabilities.hpp"
 #include "pl/error.hpp"
 #include "pl/json.hpp"
+#include "pl/reply_framing.hpp"
 
 namespace pl {
 
@@ -66,6 +67,7 @@ struct ProfileSessionConfig {
     uint32_t download_pace_ms{0};
     uint32_t reboot_wait_ms{500};
     std::string unsolicited_prefix{"!EVENT "};
+    ReplyFraming reply_framing{}; /* where a reply ends if not with a pause */
     uint32_t first_byte_timeout_ms{0}; /* 0 = auto: min(reply_hard_cap_ms, max(idle_gap_ms * 4, 200)) */
 };
 

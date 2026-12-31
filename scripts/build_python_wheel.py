@@ -80,7 +80,7 @@ def build_wheel(repo_root: Path, library_path: Path, cli_path: Path, platform: s
         "\n" + DESCRIPTION
     )
     files = {f"peripherallink/{p.name}": p.read_bytes().replace(b"\r\n", b"\n")
-             for p in sorted((repo_root / "bindings" / "python" / "peripherallink").glob("*.py"))}
+             for p in sorted((repo_root / "bindings" / "python" / "peripherallink").iterdir()) if p.suffix in (".py", ".typed")}
     files |= {f"peripherallink/{name}": binary for name, binary in binaries.items()}
     files[f"{info}/LICENSE"] = (repo_root / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
     files[f"{info}/METADATA"] = metadata.encode()
@@ -116,7 +116,7 @@ def self_test(repo_root: Path) -> None:
         assert first.read_bytes() == second.read_bytes(), "the same input gives another file"
         with zipfile.ZipFile(first) as wheel:
             names = wheel.namelist()
-            assert {"peripherallink/__init__.py", "peripherallink/libperipherallink_c.so", "peripherallink/pl-cli"} <= set(names), names
+            assert {"peripherallink/__init__.py", "peripherallink/py.typed", "peripherallink/libperipherallink_c.so", "peripherallink/pl-cli"} <= set(names), names
             assert [n for n in names if wheel.getinfo(n).external_attr >> 16 & 0o111] == ["peripherallink/pl-cli"], "what can be run"
             assert len(wheel.read(names[-1]).splitlines()) == len(names), "RECORD does not name every file"
         for data, platform, why in (

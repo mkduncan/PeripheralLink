@@ -2,16 +2,36 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.15.0] - 2026-12-31
+
+### Added
+- **`pl-cli terminal <address>` connects a keyboard to a device (`src/cli/terminal.cpp`, `src/cli/main.cpp`, `scripts/test_cli_terminal.py`):** over a serial port, TCP, USB or Bluetooth. What the device says is shown as soon as it comes, also while the user types, and every key goes to the device at once. `--line-end`, `--echo`, `--hex` and `--time` say what is sent and shown; `--record <file>` writes a recording for `serve`; `Ctrl+]` ends it. Without a keyboard, it copies the bytes of a file or of another program. The console has its old settings again however `pl-cli` ends; after `kill -9` on Linux and macOS, `stty sane` brings them back.
+- **Python: a program for a serial port needs no other package (`bindings/python/peripherallink/__init__.py`, `scripts/test_python_package.py`, `docs/guides/coming-from-a-serial-package.md`):** a device has `read_until(end)`, `read_exactly(size)`, `flush()`, `dtr`, `rts`, `cts`, `dsr`, `send_break(seconds)` and `set_speed(...)`. A read that ends too early keeps what has come for the next one. `udp:` addresses work, with one datagram for each `write` and `read`. What a transport cannot do is an `UNSUPPORTED` that names it. The package has type hints that a type checker reads (`py.typed`).
+- **Replies that are not lines (`include/pl/reply_framing.hpp`, `src/core/session.cpp`, `src/cli/main.cpp`, `scripts/test_cli_framing.py`):** `--reply-length`, `--reply-until`, `--reply-frame slip|cobs` and `--reply-length-at`, for `pl-cli send` and `receive` and in a profile, say where a reply ends, so that nobody has to wait for a pause or takes one for the end. `send --hex` sends and shows any bytes. `DeviceSession::exchange()` does the same in C++.
+- **`pl-cli serve --recorded-times [--speed <n>]` (`src/cli/main.cpp`, `scripts/test_cli_recorded_times.py`):** each reply comes as long after its request as it did in the recording. It works with `--any-order` and `--fault`, and in a Python test with `serve(..., recorded_times=True, speed=10)`.
+- **C interface (`include/pl/c_api.h`, `src/core/c_api.cpp`):** `pl_stream_drain`, `pl_datagram_send`, `pl_datagram_receive` and `pl_device_query_json`, which reads and sets the lines and the settings of a serial port.
 
 ### Changed behaviour
+- **A write no longer waits for a read (`src/core/io_locks.hpp`, `src/providers/`):** over a serial port, TCP, UDP, USB, and Bluetooth on Linux, a thread that waited for data held up every write of another one until its time was over. Now they do not wait for each other, and closing a device ends a call that waits, with `CANCELLED`. The RFC 2217 plugin still lets only one of them in.
+- **A read returns what has come (`src/providers/serial/serial_provider.cpp`, `src/providers/usb/usb_provider.cpp`):** on Windows, a read of a serial port waited until the buffer was full or the line was quiet; over USB, a read that was given up lost the packets that had come before, and a reply whose last packet was full was held back until the time was over. Now a serial port returns at once, and USB about 25 ms later.
+- **The settings of a serial port are what the address says, or an error (`src/providers/serial/serial_provider.cpp`):** on Linux and macOS, any speed but 9600, 19200, 38400, 57600 and 115200 silently became 115200, five and six data bits became eight, and mark and space parity and `dtrdsr` were ignored. Now every speed that the port can do is set, and what it cannot do is `UNSUPPORTED`. On every system, an address such as `@9600,8N3` or `@9600,8N` is an error; it silently got other stop bits, or `8N1`. `set_line_settings` refuses a name or a value that it does not know, where it ignored them, and changes nothing then.
+- **`pl_last_error_json` gives a thread its own last error (`src/core/c_api.cpp`):** two threads that use a device at the same time no longer read each other's.
 - **`pl-cli` refuses an option that it does not know (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, a mistyped option was ignored without a word, and the command did something else than asked. Now the exit code is `2` and the option is named. A command for the device that begins with `--` comes after a lone `--`.
 - **`pl-cli --profile` with a name that is not built in is an error (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, the default settings were used without a word, also when a file was named, for which `--profile-file` is right. Now the exit code is `2`, and the names that exist are printed.
 - **`send_break` takes 1 to 5,000 ms and refuses anything else (`src/providers/serial/serial_provider.cpp`):** until now, a duration outside of that became 250 ms.
 
 ### Fixed
+- **A signal no longer ends a read or a write on Linux and macOS (`src/providers/ethernet/ethernet_provider.cpp`, `src/providers/serial/serial_provider.cpp`, `scripts/test_python_package.py`):** over TCP and a serial port, a program that got one while it waited, such as that of a timer, got an `IO` error.
 - **`send_break` on Linux and macOS holds the line for the time that it is asked for (`src/providers/serial/serial_provider.cpp`, `tests/test_posix_serial_break.cpp`):** it sent a break of the system's own length, about a quarter to half a second, and reported the length that it was asked for.
 - **The guides name commands that exist (`docs/guides/`, `scripts/verify_guides.py`):** the guide for profiles gave a file to `--profile`, showed a profile that the schema refuses, and called a C++ function that does not exist; the guide for testing named an option `--record`. CI now runs each block of the guides that it can run, on Windows, Linux, and macOS, and the others say why they do not run.
+
+### Known not to work
+- **`pl-cli terminal` has not been tried with a real serial port (`src/cli/terminal.cpp`):** the tests use TCP and the terminals of Linux and macOS. A COM port of Windows, and a USB device under Windows that is read and written at the same time, have only been compiled.
+- **`serve --recorded-times` does not know the pauses within a reply (`src/cli/proxy.hpp`):** `record --proxy` and `terminal --record` write what comes between two requests as one message with one time.
+- **The RFC 2217 plugin still makes a write wait for a read:** its locks are its own, and this release does not change it.
+
+### Changed
+- **Version bump and `v0.14.0` baselines:** version `0.14.0 -> 0.15.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.14.0`.
 
 ## [0.14.0] - 2026-12-31
 

@@ -273,7 +273,8 @@ def run_repeat_suite(
                 base_env["TMPDIR"] = str(worker_tmp)
                 base_env["TEMP"] = str(worker_tmp)
                 base_env["TMP"] = str(worker_tmp)
-                base_env["PL_TEST_UNDER_LOAD"] = "1"
+                if busy_loops > 0:
+                    base_env["PL_TEST_UNDER_LOAD"] = "1"
                 base_env.pop("PL_VIRTUAL_STATE", None)
 
                 while True:

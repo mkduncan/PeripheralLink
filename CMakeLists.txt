@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PeripheralLink VERSION 0.14.0 LANGUAGES C CXX)
+project(PeripheralLink VERSION 0.15.0 LANGUAGES C CXX)
 
 option(PL_BUILD_CLI           "Build pl-cli command-line tool" ON)
 option(PL_BUILD_TESTS         "Build unit, integration, and conformance tests" ON)
@@ -53,6 +53,7 @@ set(PL_CORE_SOURCES
     src/core/diagnostics.cpp
     src/core/capabilities.cpp
     src/core/registry.cpp
+    src/core/reply_framing.cpp
     src/core/profile.cpp
     src/core/connection_policy.cpp
     src/core/session.cpp
@@ -181,7 +182,7 @@ endfunction()
 pl_apply_flags(peripherallink)
 
 if(PL_BUILD_CLI)
-    add_executable(pl-cli src/cli/main.cpp src/cli/any_order.cpp src/cli/ask_device.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp)
+    add_executable(pl-cli src/cli/main.cpp src/cli/any_order.cpp src/cli/ask_device.cpp src/cli/exchanges.cpp src/cli/learn_rules.cpp src/cli/terminal.cpp)
     target_link_libraries(pl-cli PRIVATE peripherallink)
     pl_apply_flags(pl-cli)
 endif()
@@ -232,6 +233,11 @@ if(PL_BUILD_TESTS)
     target_link_libraries(test_protocols PRIVATE peripherallink)
     pl_apply_flags(test_protocols)
     add_test(NAME network_protocols COMMAND test_protocols)
+
+    add_executable(test_reply_framing tests/test_reply_framing.cpp)
+    target_link_libraries(test_reply_framing PRIVATE peripherallink)
+    pl_apply_flags(test_reply_framing)
+    add_test(NAME reply_framing COMMAND test_reply_framing)
 
     add_executable(test_native_udp tests/test_native_udp.cpp)
     target_link_libraries(test_native_udp PRIVATE peripherallink)
@@ -323,6 +329,17 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_ask_device
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_ask_device.py"
                              "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_terminal
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_terminal.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_framing
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_framing.py"
+                             "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_recorded_times
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_recorded_times.py"
+                             "$<TARGET_FILE:pl-cli>")
+            # Its times are those of a machine that has something else to do now and then, not of one that is always busy.
+            set_tests_properties(cli_recorded_times PROPERTIES RUN_SERIAL TRUE)
             # The slowest ones first, so that "ctest --parallel" does not wait for one of them at the end.
             set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order PROPERTIES COST 100)
         endif()

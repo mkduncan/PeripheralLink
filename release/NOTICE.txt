@@ -1,4 +1,4 @@
-PeripheralLink Suite (v0.14.0) - License & Certification Notice
+PeripheralLink Suite (v0.15.0) - License & Certification Notice
 ==============================================================
 
 1. LICENSE

@@ -58,6 +58,7 @@
 #include "pl/recorder.hpp"
 #include "pl/reference_printer.hpp"
 #include "pl/registry.hpp"
+#include "pl/reply_framing.hpp"
 #include "pl/scenario_runner.hpp"
 #include "pl/session.hpp"
 #include "pl/simulator.hpp"
@@ -69,6 +70,7 @@
 #include "exchanges.hpp"
 #include "learn_rules.hpp"
 #include "proxy.hpp"
+#include "terminal.hpp"
 
 /*
  * PeripheralLink CLI (`pl-cli`).
@@ -134,11 +136,20 @@ struct CliOptions {
     bool loop{false};
     bool until_stdin_ends{false};
     bool any_order{false};
+    bool recorded_times{false};
+    double speed{1.0};
+    bool has_speed{false};
     std::string ask_device;
     bool accept_other_device{false};
     bool proxy{false};
     bool keep_credentials{false};
     bool accept_edited_bytes{false};
+    bool hex{false};
+    bool time{false};
+    bool echo{false};
+    std::string line_end{"crlf"};
+    std::string record_path;
+    pl::ReplyFraming reply_framing;
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -402,6 +413,18 @@ CliOptions parse_args(int argc, char** argv) {
             opt.until_stdin_ends = true;
         } else if (a == "--any-order") {
             opt.any_order = true;
+        } else if (a == "--recorded-times") {
+            opt.recorded_times = true;
+        } else if (a == "--speed") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            char* end = nullptr;
+            opt.speed = std::strtod(value.c_str(), &end);
+            opt.has_speed = true;
+            if (value.empty() || *end != '\0' || !(opt.speed >= 0.01 && opt.speed <= 1000.0)) {
+                opt.parse_error = true;
+                opt.parse_error_msg = "--speed takes a number from 0.01 to 1000, not \"" + value + "\"";
+                break;
+            }
         } else if (a == "--ask") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing device argument for --ask"; break; }
             opt.ask_device = argv[++i];
@@ -411,6 +434,26 @@ CliOptions parse_args(int argc, char** argv) {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
             opt.keep_credentials = true;
+        } else if (a == "--hex") {
+            opt.hex = true;
+        } else if (a == "--reply-length" || a == "--reply-until" || a == "--reply-frame" || a == "--reply-length-at") {
+            opt.parse_error = true;
+            if (i + 1 >= argc) { opt.parse_error_msg = "Missing argument for " + std::string(a); break; }
+            auto framing = pl::ReplyFraming::parse(a, argv[++i]);
+            if (!framing) { opt.parse_error_msg = framing.error().message; break; }
+            if (opt.reply_framing) { opt.parse_error_msg = "A reply has only one end: give only one of --reply-length, --reply-until, --reply-frame and --reply-length-at"; break; }
+            opt.reply_framing = std::move(*framing);
+            opt.parse_error = false;
+        } else if (a == "--time") {
+            opt.time = true;
+        } else if (a == "--echo") {
+            opt.echo = true;
+        } else if (a == "--line-end") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --line-end"; break; }
+            opt.line_end = argv[++i];
+        } else if (a == "--record") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --record"; break; }
+            opt.record_path = argv[++i];
         } else if (a == "--accept-edited-bytes") {
             opt.accept_edited_bytes = true;
         } else if (a == "--probe") {
@@ -568,6 +611,18 @@ CliOptions parse_args(int argc, char** argv) {
             break;
         } else { opt.positional.emplace_back(a); }
     }
+    /* Without this, such an option would do nothing with another command, and nobody would be told. */
+    static constexpr std::pair<std::string_view, std::string_view> kOnlyWith[] = {
+        {"--hex", "send receive terminal"}, {"--reply-length", "send receive"}, {"--reply-until", "send receive"},
+        {"--reply-frame", "send receive"}, {"--reply-length-at", "send receive"}, {"--recorded-times", "serve"},
+        {"--speed", "serve"}, {"--record", "terminal"}, {"--line-end", "terminal"}, {"--echo", "terminal"}, {"--time", "terminal"}};
+    for (int i = 1; i < argc && !opt.parse_error && !opt.positional.empty() && argv[i] != std::string_view("--"); ++i) {
+        for (const auto& [option, commands] : kOnlyWith) {
+            if (argv[i] != option || (" " + std::string(commands) + " ").find(" " + opt.positional.front() + " ") != std::string::npos) continue;
+            opt.parse_error = true;
+            opt.parse_error_msg = std::string(option) + " is not an option of pl-cli " + opt.positional.front() + ", but of: " + std::string(commands);
+        }
+    }
     return opt;
 }
 
@@ -591,10 +646,26 @@ void print_usage() {
               << "  send <uri|name> <command>    Send a PLDL/line command or UDP datagram ([--peer <host:port>] [--no-reply] [--batch-hex <file> --pace-us <us>])\n"
               << "                               and wait for the reply. If none comes within --timeout (2000 ms), the exit code is 1.\n"
               << "                               --no-reply ends after 0.2 s: use it for a command that the device does not answer.\n"
+              << "        [--hex]                The command is a row of hexadecimal numbers, such as \"02 41 0D\", which are sent as they\n"
+              << "                               are, without a line end, and the reply is shown in the same way\n"
+              << "        [--reply-length <n> | --reply-until <hex> | --reply-frame slip|cobs | --reply-length-at <off>:<1..4>:<be|le>[:<more>]]\n"
+              << "                               Where a reply ends, for a device that does not speak in lines: after n bytes, with these\n"
+              << "                               bytes, with its frame, or after as many bytes as the field at this offset says (plus\n"
+              << "                               <more>, which is negative if the field also counts what is before). Otherwise it ends\n"
+              << "                               with a pause. A profile has the same names (reply_length ...) in its session\n"
               << "                               --idempotent: the command may be sent again if the connection breaks.\n"
               << "                               A command that begins with -- comes after a lone --\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
+              << "                               From a stream with --reply-length and so on: one reply after another, one in each line\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
+              << "  terminal <uri|name>          Type to a device and see at once what it says, until Ctrl+]. Every key goes to the device\n"
+              << "                               as it is, Ctrl+C included. If the input is not a console, its bytes are copied, and the\n"
+              << "                               session ends when they are sent and the device has been silent for --timeout (2000 ms)\n"
+              << "        [--line-end cr|lf|crlf|none]  What the Enter key sends (crlf)\n"
+              << "        [--echo]               Show what is typed too, for a device that does not send it back\n"
+              << "        [--hex] [--time]       Show bytes as hexadecimal numbers; put the time before each line\n"
+              << "        [--record <file>]      Write the session down as record --proxy does, for serve; credentials are redacted\n"
+              << "                               unless [--keep-credentials]\n"
               << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
               << "  provision <uri|name> <act>   BLE/Wi-Fi provisioning (status|scan|set|forget|associate <ssid>|disassociate|wifi-status)\n"
               << "  simulate [port] [ms] [ip]    Run Reference Label Printer loopback/test-subnet TCP server\n"
@@ -642,6 +713,9 @@ void print_usage() {
               << "        [--any-order]          Answer every request of the recording whenever it comes and as often as it comes,\n"
               << "                               until the client leaves or is quiet for --timeout. Over UDP every sender is a\n"
               << "                               client of its own. A request that is not in the recording ends the session\n"
+              << "        [--recorded-times [--speed <n>]]\n"
+              << "                               Let as much time pass before each reply as the device took in the recording, or n times\n"
+              << "                               less. --fault comes on top of it\n"
               << "        [--ask <uri|name>]     With --any-order: send a request that is not in the recording to this device,\n"
               << "                               pass its reply on, and add both to the recording. It has to be the device of the\n"
               << "                               recording, unless --accept-other-device is given. Replies with credentials are\n"
@@ -696,6 +770,17 @@ std::string bytes_to_hex_cli(const std::vector<uint8_t>& b) {
     return out;
 }
 
+static std::string spaced_hex(std::string_view bytes) {
+    std::string out;
+    char text[4];
+    for (const char c : bytes) {
+        std::snprintf(text, sizeof(text), "%02X ", static_cast<unsigned>(static_cast<unsigned char>(c)));
+        out += text;
+    }
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
 static bool hex_to_bytes_cli(std::string_view hex, std::vector<uint8_t>& out) {
     out.clear();
     if ((hex.size() % 2u) != 0u) return false;
@@ -737,7 +822,7 @@ static bool more_has_come(const pl::IStream* stream) {
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
                                       std::vector<uint8_t>* beyond = nullptr,
                                       const std::vector<pl::FieldRule>* known_rules = nullptr,
-                                      uint32_t idle_gap_ms = 50) {
+                                      uint32_t idle_gap_ms = 50, int64_t* began_ns = nullptr) {
     std::vector<uint8_t> out;
     if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
@@ -782,6 +867,9 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             break;
         }
         if (*rr == 0) continue;
+        if (began_ns && out.empty()) {
+            *began_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        }
         out.insert(out.end(), chunk, chunk + *rr);
         if (as_known && known_is_complete()) break;
         if (as_known) {
@@ -1031,6 +1119,7 @@ static const char* termination_name(pl::ReplyTermination t) {
         case pl::ReplyTermination::IdleGap: return "idle_gap";
         case pl::ReplyTermination::HardCap: return "hard_cap";
         case pl::ReplyTermination::NoReply: return "no_reply";
+        case pl::ReplyTermination::Complete: return "complete";
     }
     return "unknown";
 }
@@ -1041,11 +1130,8 @@ static const char* termination_name(pl::ReplyTermination t) {
  * while the other side is still sending, is reset, and the command can be lost with it. A server for serial ports, for
  * example, is then still answering the settings of the port.
  */
-static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view command, pl::LineEnding ending, pl::Deadline deadline) {
-    if (auto valid = pl::DeviceSession::validate_interpolated_field(command); !valid) return std::unexpected(valid.error());
-    std::string framed(command);
-    framed += pl::line_ending_bytes(ending);
-    const auto bytes = std::as_bytes(std::span(framed));
+static pl::Result<size_t> send_without_reply(pl::IStream& stream, std::string_view wire, pl::Deadline deadline) {
+    const auto bytes = std::as_bytes(std::span(wire));
     size_t sent = 0;
     while (sent < bytes.size()) {
         auto w = stream.write(bytes.subspan(sent), deadline);
@@ -1731,6 +1817,9 @@ static bool parse_fault_rule_from_json_obj(const pl::JsonValue& obj,
 
 int main(int argc, char** argv) {
     using namespace pl::cli;
+#ifdef _WIN32
+    if (const int rc = run_console_keeper(argc, argv); rc >= 0) return rc;
+#endif
     CliOptions opt = parse_args(argc, argv);
     if (opt.parse_error) {
         pl::JsonValue err = pl::JsonValue::object();
@@ -1905,6 +1994,21 @@ int main(int argc, char** argv) {
     if (cmd == "connect" || cmd == "send" || cmd == "receive" || cmd == "monitor") {
         if (opt.positional.size() < 2) { print_usage(); return 2; }
         const std::string& target = opt.positional[1];
+        std::string payload = cmd == "send" && opt.positional.size() >= 3 ? opt.positional[2] : "";
+        if (opt.hex && !payload.empty()) {
+            std::string digits = payload;
+            std::erase(digits, ' ');
+            std::vector<uint8_t> bytes;
+            if (!hex_to_bytes_cli(digits, bytes) || bytes.empty()) {
+                const std::string msg = "With --hex, the command is a row of hexadecimal numbers of two digits, such as \"02 41 0D\", not \"" + payload + "\"";
+                pl::JsonValue err = pl::JsonValue::object();
+                err["ok"] = false;
+                err["error"] = msg;
+                print_result(err, opt.json_output, "ERROR: " + msg);
+                return 2;
+            }
+            payload.assign(bytes.begin(), bytes.end());
+        }
         ResolvedVirtualDevice rv;
         std::string rerr;
         std::string rcode;
@@ -1946,6 +2050,7 @@ int main(int argc, char** argv) {
             scfg.first_byte_timeout_ms = limit_ms;
             scfg.reply_hard_cap_ms = limit_ms;
         }
+        if (opt.reply_framing) scfg.reply_framing = opt.reply_framing;
         pl::DeviceSession session(**dev, scfg, &diag);
 
         if (cmd == "connect") {
@@ -2048,7 +2153,7 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
-                const std::string& payload_str = opt.positional[2];
+                const std::string& payload_str = payload;
                 auto wall_start = std::chrono::steady_clock::now();
                 std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(payload_str.data()), payload_str.size());
                 auto sr = dg->send_to(tx, opt.peer, pl::Deadline::from_ms(opt.timeout_ms));
@@ -2107,7 +2212,12 @@ int main(int argc, char** argv) {
                 pl::JsonValue out = pl::JsonValue::object();
                 out["ok"] = true;
                 out["bytes_sent"] = static_cast<int64_t>(*sr);
-                out["reply"] = reply_str;
+                if (opt.hex) {
+                    out["reply_hex"] = bytes_to_hex_cli({reply_str.begin(), reply_str.end()});
+                    reply_str = spaced_hex(reply_str);
+                } else {
+                    out["reply"] = reply_str;
+                }
                 out["peer"] = rr->second;
                 out["elapsed_ms"] = static_cast<int64_t>(wall_ms);
                 print_result(out, opt.json_output, reply_str);
@@ -2123,7 +2233,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (opt.positional.size() < 3) { (void)(*dev)->close(); print_usage(); return 2; }
-            const std::string& payload_str = opt.positional[2];
+            const std::string& payload_str = payload;
             if (!opt.peer.empty()) {
                 (void)(*dev)->close();
                 const std::string msg = "--peer is only supported for datagram (udp:) transports";
@@ -2151,7 +2261,9 @@ int main(int argc, char** argv) {
                 return 1;
             };
             if (auto* stream = (*dev)->as_stream(); stream && opt.no_reply) {
-                auto sent = send_without_reply(*stream, payload_str, scfg.line_ending, pl::Deadline::from_ms(opt.timeout_ms));
+                if (auto valid = pl::DeviceSession::validate_interpolated_field(payload_str); !opt.hex && !valid) return report_error(valid.error(), wall_ms_since_start());
+                const std::string wire = opt.hex ? payload_str : payload_str + std::string(pl::line_ending_bytes(scfg.line_ending));
+                auto sent = send_without_reply(*stream, wire, pl::Deadline::from_ms(opt.timeout_ms));
                 const int64_t wall_ms = wall_ms_since_start();
                 (void)(*dev)->close();
                 (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
@@ -2166,7 +2278,8 @@ int main(int argc, char** argv) {
                 print_result(out, opt.json_output, "Sent " + std::to_string(*sent) + " bytes (no-reply)");
                 return 0;
             }
-            auto res = session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
+            auto res = opt.hex ? session.exchange(std::as_bytes(std::span(payload_str)), is_idemp, pl::Deadline::from_ms(opt.timeout_ms))
+                               : session.send_command(payload_str, is_idemp, pl::Deadline::from_ms(opt.timeout_ms));
             const int64_t wall_ms = wall_ms_since_start();
             (void)(*dev)->close();
             (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
@@ -2192,11 +2305,12 @@ int main(int argc, char** argv) {
             pl::JsonValue out = pl::JsonValue::object();
             out["ok"] = true;
             if (rv.is_named) out["device"] = rv.name;
-            out["reply"] = res->reply;
+            if (opt.hex || scfg.reply_framing) out["reply_hex"] = bytes_to_hex_cli({res->reply.begin(), res->reply.end()});
+            else out["reply"] = res->reply;
             out["termination"] = termination_name(res->termination);
             out["elapsed_ms"] = static_cast<int64_t>(std::max<int64_t>(res->elapsed_ms, wall_ms));
             out["fault_activations"] = activations_to_json(sim_hub->engine->faults());
-            print_result(out, opt.json_output, res->reply);
+            print_result(out, opt.json_output, opt.hex ? spaced_hex(res->reply) : res->reply);
             return 0;
         }
         if (cmd == "receive") {
@@ -2215,7 +2329,7 @@ int main(int argc, char** argv) {
                         out["text"] = text;
                         out["payload_hex"] = bytes_to_hex_cli(raw);
                         out["peer"] = rr->second;
-                        print_result(out, opt.json_output, text);
+                        print_result(out, opt.json_output, opt.hex ? spaced_hex(text) : text);
                         return 0;
                     }
                     out["error"] = rr.error().message;
@@ -2338,6 +2452,57 @@ int main(int argc, char** argv) {
             }
             auto* st = (*dev)->as_stream();
             if (!st) { (void)(*dev)->close(); return 4; }
+            if (scfg.reply_framing) {
+                // One line for each reply, as soon as it is complete.
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+                auto quiet_until = until;
+                pl::ReplyFramer framer(scfg.reply_framing);
+                std::vector<std::byte> buf(65536);
+                uint32_t count = 0;
+                std::string error;
+                std::string code;
+                while (count < opt.count_opt) {
+                    auto reply = framer.next();
+                    if (reply && *reply) {
+                        pl::JsonValue line = pl::JsonValue::object();
+                        line["event"] = "reply";
+                        line["index"] = static_cast<int64_t>(count);
+                        line["reply_hex"] = bytes_to_hex_cli({(*reply)->begin(), (*reply)->end()});
+                        std::cout << (opt.json_output ? line.dump(-1) : opt.hex ? spaced_hex(**reply) : **reply) << "\n" << std::flush;
+                        ++count;
+                        if (opt.has_idle_timeout_ms) quiet_until = std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.idle_timeout_ms));
+                        continue;
+                    }
+                    const auto left = std::chrono::ceil<std::chrono::milliseconds>(quiet_until - std::chrono::steady_clock::now()).count();
+                    if (reply && left <= 0) {
+                        code = "TIMEOUT";
+                        error = std::to_string(count) + " of " + std::to_string(opt.count_opt) + " replies have come in time";
+                        if (!framer.waiting().empty()) error += ", and " + std::to_string(framer.waiting().size()) + " bytes of the next one";
+                        break;
+                    }
+                    auto r = reply ? st->read(buf, pl::Deadline::from_ms(static_cast<uint32_t>(left))) : pl::Result<size_t>(std::unexpected(reply.error()));
+                    if (r) {
+                        framer.add(std::span(buf).first(*r));
+                    } else if (r.error().code != pl::ErrorCode::Timeout) {
+                        code = std::string(pl::error_code_name(r.error().code));
+                        error = r.error().message;
+                        break;
+                    }
+                }
+                (void)(*dev)->close();
+                pl::JsonValue out = pl::JsonValue::object();
+                // After a pause that was asked for, less than --count is not an error.
+                out["ok"] = error.empty() || (code == "TIMEOUT" && opt.has_idle_timeout_ms && count > 0);
+                out["event"] = "done";
+                out["count"] = static_cast<int64_t>(count);
+                if (!error.empty()) {
+                    out["error"] = error;
+                    out["error_code"] = code;
+                }
+                if (opt.json_output) std::cout << out.dump(-1) << "\n";
+                else if (!out["ok"].as_bool()) std::cerr << "ERROR: " << error << "\n";
+                return out["ok"].as_bool() ? 0 : 1;
+            }
             std::vector<std::byte> buf(4096);
             auto r = st->read(buf, pl::Deadline::from_ms(opt.timeout_ms));
             (void)(*dev)->close();
@@ -2347,7 +2512,8 @@ int main(int argc, char** argv) {
                 std::string text(reinterpret_cast<const char*>(buf.data()), *r);
                 out["bytes"] = static_cast<int64_t>(*r);
                 out["text"] = text;
-                print_result(out, opt.json_output, text);
+                out["payload_hex"] = bytes_to_hex_cli({text.begin(), text.end()});
+                print_result(out, opt.json_output, opt.hex ? spaced_hex(text) : text);
                 return 0;
             }
             out["error"] = r.error().message;
@@ -2369,6 +2535,122 @@ int main(int argc, char** argv) {
             print_result(out, opt.json_output, human.str());
             return 0;
         }
+    }
+
+    if (cmd == "terminal") {
+        // The standard output belongs to the device.
+        const auto report = [&](const pl::JsonValue& j, const std::string& text) {
+            std::cerr << (opt.json_output ? j.dump(-1) : text) << std::endl;
+        };
+        const auto fail = [&](int exit_code, const std::string& message) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "terminal"; err["error"] = message;
+            report(err, "ERROR: " + message);
+            return exit_code;
+        };
+        if (opt.positional.size() != 2) {
+            return fail(2, "Usage: pl-cli terminal <uri|name> [--line-end cr|lf|crlf|none] [--echo] [--hex] [--time] [--record <file>]");
+        }
+        TerminalOptions terminal;
+        terminal.hex = opt.hex;
+        terminal.time = opt.time;
+        terminal.echo = opt.echo;
+        terminal.timeout_ms = pl::Deadline::from_ms(opt.timeout_ms).duration_ms;
+        if (opt.line_end == "cr") terminal.enter = "\r";
+        else if (opt.line_end == "lf") terminal.enter = "\n";
+        else if (opt.line_end == "crlf") terminal.enter = "\r\n";
+        else if (opt.line_end == "none") terminal.enter.clear();
+        else return fail(2, "--line-end takes cr, lf, crlf or none, not " + opt.line_end);
+
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        if (const int rrc = resolve_target_or_virtual(opt.positional[1], opt, sim_hub, rv, rerr, rcode); rrc != 0) return fail(rrc, rerr);
+        auto dev = registry.create_from_uri(rv.uri);
+        if (!dev) return fail(1, dev.error().message);
+        if (const auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms)); !op) return fail(1, op.error().message);
+        if (!(*dev)->as_stream()) {
+            (void)(*dev)->close();
+            return fail(4, rv.uri + " takes datagrams or commands of its own, not a stream of bytes. For a udp: device, use send and receive");
+        }
+
+        // An hour of typing must not be lost to a wrong path.
+        std::error_code ignored;
+        const bool existed = std::filesystem::exists(opt.record_path, ignored);
+        if (!opt.record_path.empty() && !std::ofstream(opt.record_path, std::ios::binary | std::ios::app)) {
+            (void)(*dev)->close();
+            return fail(2, "Cannot write to " + opt.record_path);
+        }
+        finish_on_ctrl_c();
+        const std::string label = rv.is_named ? rv.name + " (" + rv.uri + ")" : rv.uri;
+        pl::JsonValue ready = pl::JsonValue::object();
+        ready["ok"] = true; ready["command"] = "terminal"; ready["event"] = "ready"; ready["uri"] = rv.uri;
+
+        SessionLog log;
+        const TerminalEnd end = run_terminal(**dev, terminal, opt.record_path.empty() ? nullptr : &log,
+                                             [&] { report(ready, "Connected to " + label + ". Ctrl+] ends the session."); });
+        (void)(*dev)->close();
+        (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
+
+        pl::JsonValue out = pl::JsonValue::object();
+        out["command"] = "terminal";
+        out["event"] = "done";
+        if (rv.is_named) out["device"] = rv.name;
+        out["uri"] = rv.uri;
+        out["ended_by"] = std::string(end.by);
+        out["tx_bytes"] = static_cast<int64_t>(end.sent);
+        out["rx_bytes"] = static_cast<int64_t>(end.received);
+        std::string summary = "The session has ended (" + std::string(end.by) + "): " + std::to_string(end.sent) + " bytes to the device, " +
+                              std::to_string(end.received) + " back";
+        std::string error = end.error;
+        std::string warning;
+        if (!opt.record_path.empty()) {
+            pl::TrafficRecorder recorder(SIZE_MAX);
+            recorder.set_redact_credentials(!opt.keep_credentials);
+            log.write_to(recorder, rv.is_named ? rv.name : rv.uri, rv.uri);
+            if (recorder.size() == 0) {
+                if (!existed) std::filesystem::remove(opt.record_path, ignored);
+                warning = "Nothing was recorded: no traffic came";
+            } else {
+                pl::SessionMetadata meta;
+                meta.format_version = 1;
+                meta.target_uri = rv.is_named ? rv.name : rv.uri;
+                meta.profile_id = opt.profile_id;
+                meta.sdk_version = pl_sdk_version();
+                if (const auto saved = recorder.export_verified_jsonl(opt.record_path, meta, nullptr, nullptr); !saved) {
+                    if (!error.empty()) error += ". ";
+                    error += saved.error().message;
+                } else {
+                    out["file"] = opt.record_path;
+                    out["entries"] = static_cast<int64_t>(recorder.size());
+                    summary += ". Recorded in " + opt.record_path;
+                }
+                const auto entries = recorder.filter();
+                const auto redacted = std::ranges::count_if(entries, [](const pl::RecordedEntry& e) { return e.redacted; });
+                out["redacted_entries"] = static_cast<int64_t>(redacted);
+                if (redacted > 0) {
+                    warning = std::to_string(redacted) + " entries held credentials and were redacted: `serve` will not recognise "
+                              "or repeat them. Record with --keep-credentials to keep them in the file.";
+                }
+            }
+            if (log.left_out() > 0) {
+                if (!warning.empty()) warning += " ";
+                warning += "The recording is full: the last " + std::to_string(log.left_out()) + " bytes are not in it.";
+            }
+        }
+        out["ok"] = error.empty();
+        if (!warning.empty()) {
+            out["warning"] = warning;
+            summary += "\nWARNING: " + warning;
+        }
+        if (!error.empty()) {
+            out["error"] = error;
+            summary = "ERROR: " + error + "\n" + summary;
+        }
+        report(out, summary);
+        const int exit_code = error.empty() ? 0 : 1;
+        if (end.hangs) std::_Exit(exit_code);
+        return exit_code;
     }
 
     if (cmd == "download") {
@@ -2836,6 +3118,7 @@ int main(int argc, char** argv) {
             std::string corr = "cli-rec-" + std::to_string(i + 1);
             std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(c.data()), c.size());
             std::vector<uint8_t> rx;
+            int64_t rx_began_ns = 0; // if not known: now
             if (stream) {
                 auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {
@@ -2852,7 +3135,7 @@ int main(int argc, char** argv) {
 
                 auto rec_prof = profiles.get(opt.profile_id);
                 const uint32_t rec_idle_gap = (rec_prof && rec_prof->session.idle_gap_ms > 0) ? rec_prof->session.idle_gap_ms : 50u;
-                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap);
+                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap, &rx_began_ns);
             } else {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {
@@ -2889,7 +3172,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             rx_bytes += rx.size();
-            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Rx, "rx", rx);
+            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Rx, "rx", rx, rx_began_ns);
         }
         (void)(*dev)->close();
 
@@ -3998,7 +4281,8 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: --until-stdin-ends needs --loop");
             return 2;
         }
-        if (const std::string msg = !opt.ask_device.empty() && !opt.any_order            ? "--ask needs --any-order"
+        if (const std::string msg = opt.has_speed && !opt.recorded_times                   ? "--speed needs --recorded-times"
+                                    : !opt.ask_device.empty() && !opt.any_order            ? "--ask needs --any-order"
                                     : !opt.ask_device.empty() && !opt.serve_faults.empty() ? "--ask passes replies on as they are, and cannot be combined with --fault"
                                     : opt.accept_other_device && opt.ask_device.empty()    ? "--accept-other-device needs --ask"
                                                                                            : "";
@@ -4194,19 +4478,37 @@ int main(int argc, char** argv) {
                 rdy["exchanges"] = static_cast<int64_t>(exchanges.size());
                 if (opt.loop) rdy["loop"] = true;
                 if (opt.any_order) rdy["any_order"] = true;
+                if (opt.recorded_times) {
+                    rdy["recorded_times"] = true;
+                    rdy["speed"] = opt.speed;
+                }
                 if (asked_device) rdy["ask"] = opt.ask_device;
                 std::cout << rdy.dump(-1) << "\n" << std::flush;
             } else {
                 std::cout << "SERVE_READY " << transport << "=" << endpoint
                           << " exchanges=" << exchanges.size() << (opt.loop ? " loop=on" : "")
-                          << (opt.any_order ? " any_order=on" : "") << (asked_device ? " ask=" + opt.ask_device : "") << "\n" << std::flush;
+                          << (opt.any_order ? " any_order=on" : "") << (opt.recorded_times ? " recorded_times=on" : "") << (asked_device ? " ask=" + opt.ask_device : "") << "\n" << std::flush;
             }
         };
 
+        /* With --recorded-times: when the pieces of a reply of this size follow each other, and the first one the request. */
+        const auto recorded_times = [&](const std::vector<RecordedPiece>& pieces, size_t recorded_size, size_t size) {
+            struct Piece { size_t at; Clock::duration after; };
+            std::vector<Piece> times;
+            if (!opt.recorded_times) return times;
+            for (const auto& piece : pieces) {
+                // Where a field has grown, nobody knows which bytes came later.
+                if (!times.empty() && size != recorded_size) break;
+                times.push_back({piece.at, std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::nano>(piece.after) / opt.speed)});
+            }
+            return times;
+        };
         /* Holds a reply back. client_left(ms) waits that long, or less if the client leaves. False if it has left. */
-        auto wait_before_reply = [&](uint32_t delay_ms, auto&& client_left) {
-            // The device takes this time, not the client: where each wait has its limit it does not count.
-            const auto late = Clock::now() + std::chrono::milliseconds(delay_ms);
+        auto wait_before_reply = [&](Clock::duration delay, auto&& client_left, bool as_recorded = false) {
+            // The device takes this time, not the client: where each wait has its limit it does not count, and never if
+            // it is in the recording.
+            const auto late = Clock::now() + delay;
+            if (as_recorded && !limits_each_wait) deadline_end += std::max(delay, Clock::duration::zero());
             const auto until = limits_each_wait ? late : std::min(deadline_end, late);
             while (!stop_requested() && Clock::now() < until) {
                 if (client_left(wait_slice_ms(until))) return false;
@@ -4216,7 +4518,11 @@ int main(int argc, char** argv) {
         };
         /* A late reply over a socket cannot reach another client, so nothing needs to be watched. */
         auto only_wait = [](int wait_ms) {
+#ifdef _WIN32
             std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+#else
+            (void)::poll(nullptr, 0, wait_ms); // to save energy, macOS lets a sleep end up to 75 ms late, but not this
+#endif
             return false;
         };
 
@@ -4569,7 +4875,17 @@ int main(int argc, char** argv) {
 
         enum class Delivered { Yes, SessionOver, NotTaken };
         /* Sends a reply over a stream, as --fault wants it. */
-        const auto deliver = [&](std::vector<uint8_t> reply, const std::string& transport, auto&& read_some, auto&& write_all, auto&& client_left, size_t& rx_bytes) {
+        const auto deliver = [&](std::vector<uint8_t> reply, const auto& times, const std::string& transport, auto&& read_some, auto&& write_all, auto&& client_left, size_t& rx_bytes) {
+            auto due = Clock::now();
+            size_t next = 0;
+            /* Waits for the time of the piece that begins here. */
+            const auto wait_as_recorded = [&](size_t off) {
+                for (; next < times.size() && times[next].at <= off; ++next) {
+                    due += times[next].after;
+                    if (!wait_before_reply(due - Clock::now(), client_left, true)) return false;
+                }
+                return true;
+            };
             ServeFaults::Delivery delivery;
             const auto action = faults.answer(transport, reply, delivery);
             if (action == ServeFaults::Answer::Disconnect) {
@@ -4582,11 +4898,14 @@ int main(int argc, char** argv) {
                 while (read_some(ignored, sizeof(ignored), deadline_end) > 0) {}
                 return Delivered::SessionOver;
             }
-            if (!wait_before_reply(delivery.delay_ms, client_left)) return Delivered::SessionOver;
-            const size_t piece = delivery.piece_bytes > 0 ? delivery.piece_bytes : reply.size();
-            for (size_t off = 0; off < reply.size(); off += piece) {
-                if (off > 0 && !wait_before_reply(5, client_left)) return Delivered::SessionOver;
-                if (!write_all(reply.data() + off, std::min(piece, reply.size() - off))) return Delivered::NotTaken;
+            if (!wait_as_recorded(0) || !wait_before_reply(std::chrono::milliseconds(delivery.delay_ms), client_left)) return Delivered::SessionOver;
+            due += std::chrono::milliseconds(delivery.delay_ms);
+            for (size_t off = 0, end = 0; off < reply.size(); off = end) {
+                if (off > 0 && delivery.piece_bytes > 0 && !wait_before_reply(std::chrono::milliseconds(5), client_left)) return Delivered::SessionOver;
+                if (!wait_as_recorded(off)) return Delivered::SessionOver;
+                end = delivery.piece_bytes > 0 ? std::min(off + delivery.piece_bytes, reply.size()) : reply.size();
+                if (next < times.size()) end = std::min(end, times[next].at);
+                if (!write_all(reply.data() + off, end - off)) return Delivered::NotTaken;
             }
             rx_bytes += reply.size();
             return Delivered::Yes;
@@ -4613,6 +4932,21 @@ int main(int argc, char** argv) {
         const auto serve_in_any_order = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& endpoint) -> int {
             AnyOrderClient client{ClientMemory{*book}};
             const auto done = [&](bool timed_out) { return emit_any_order_done(client, endpoint, activations_to_json(faults.injector), faults.fired, timed_out); };
+            std::vector<uint8_t> pending;
+            bool client_gone = false; // seen while the device was asked, or while it paused
+            /* What nobody has asked for comes at its time, or before the answer to what the client asks next. False if it has left. */
+            const auto wait_unless_asked = [&](Clock::duration delay) {
+                const auto until = Clock::now() + delay;
+                while (pending.empty() && !stop_requested() && Clock::now() < until) {
+                    uint8_t buf[4096];
+                    const int n = read_some(buf, sizeof(buf), until);
+                    if (n > 0) pending.assign(buf, buf + n);
+                    client_gone = n == 0;
+                    if (client_gone || (n < 0 && Clock::now() < until)) return false;
+                }
+                renew_deadline();
+                return true;
+            };
             /* Sends one message of the recording. A result ends the session. */
             const auto send = [&](const RecordedMessage& message, const RecordedMessage& recorded, std::span<const uint8_t> received,
                                   size_t exchange, bool asked) -> std::optional<int> {
@@ -4622,12 +4956,17 @@ int main(int argc, char** argv) {
                 if (asked) ++requests_answered;
                 Delivered sent = Delivered::Yes;
                 if (stop_requested()) return std::nullopt; // nobody waits for it any more
+                const auto times = recorded_times(message.pieces, message.bytes.size(), prepared->size());
                 if (asked) {
-                    sent = deliver(std::move(*prepared), serve_transport, read_some, write_all, client_left, client.rx_bytes);
-                } else if (write_all(prepared->data(), prepared->size())) {
-                    client.rx_bytes += prepared->size();
+                    sent = deliver(std::move(*prepared), times, serve_transport, read_some, write_all, client_left, client.rx_bytes);
                 } else {
-                    sent = Delivered::NotTaken;
+                    for (size_t i = 0, off = 0; off < prepared->size() && sent == Delivered::Yes; ++i) {
+                        if (i < times.size() && !wait_unless_asked(times[i].after)) return std::nullopt;
+                        const size_t end = i + 1 < times.size() ? times[i + 1].at : prepared->size();
+                        if (write_all(prepared->data() + off, end - off)) client.rx_bytes += end - off;
+                        else sent = Delivered::NotTaken;
+                        off = end;
+                    }
                 }
                 if (sent == Delivered::Yes) return std::nullopt;
                 const bool timed_out = !stop_requested() && (write_timed_out || remaining_ms() <= 0);
@@ -4640,9 +4979,7 @@ int main(int argc, char** argv) {
             }
 
             constexpr size_t kMostPending = 1024u * 1024u;
-            std::vector<uint8_t> pending;
             bool no_more = false; // of the request that has come
-            bool client_gone = false; // seen while the device was asked
             /* Sends a request to the device, and its reply to the client. A result ends the session. */
             const auto ask_device = [&](const std::vector<uint8_t>& request, const RequestBook::Match& match) -> std::optional<int> {
                 client.tx_bytes += request.size();
@@ -4855,7 +5192,8 @@ int main(int argc, char** argv) {
                     emit_serve_result(err, "ERROR: " + msg);
                     return 1;
                 }
-                const Delivered sent = deliver(std::move(*synth), transport, read_some, write_all, client_left, rx_bytes);
+                const auto times = recorded_times(reply_pieces(exchanges[idx]).front(), exchanges[idx].replies.front().size(), synth->size());
+                const Delivered sent = deliver(std::move(*synth), times, transport, read_some, write_all, client_left, rx_bytes);
                 if (sent == Delivered::SessionOver) return finish(idx);
                 if (sent == Delivered::NotTaken) {
                     const bool timed_out = !stop_requested() && (write_timed_out || remaining_ms() <= 0);
@@ -4999,16 +5337,23 @@ int main(int argc, char** argv) {
                         prepared.push_back(std::move(*reply));
                     }
                     if (asked && !prepared.empty()) ++requests_answered;
-                    for (auto& reply : prepared) {
+                    auto due = Clock::now();
+                    for (size_t r = 0; r < prepared.size(); ++r) {
+                        auto& reply = prepared[r];
                         if (stop_requested()) return true; // nobody waits for it any more
+                        const auto times = recorded_times(messages[r].pieces, messages[r].bytes.size(), reply.size());
                         ServeFaults::Delivery delivery;
-                        if (asked && faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
+                        const bool held_back = asked && faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send;
+                        due += (times.empty() ? Clock::duration::zero() : times.front().after) + std::chrono::milliseconds(delivery.delay_ms);
+                        if (held_back) {
                             all_sent = false;
                             continue;
                         }
-                        if (delivery.delay_ms > 0) {
-                            const auto before = Clock::now();
-                            (void)wait_before_reply(delivery.delay_ms, only_wait);
+                        if (const auto before = Clock::now(); due > before) {
+                            // What nobody has asked for comes at its time, or before the answer to what is asked next.
+                            if (asked) (void)wait_before_reply(due - before, only_wait);
+                            else if (wait_socket(sock, false, due) == Ready::Yes) due = Clock::now();
+                            renew_deadline();
                             // The others were not quiet in this time: nobody listened to them.
                             for (auto& other : senders) other.heard += Clock::now() - before;
                         }
@@ -5177,13 +5522,21 @@ int main(int argc, char** argv) {
                 auto send_prepared_replies = [&](size_t idx, const std::vector<std::vector<uint8_t>>& prepared) -> SendResult {
                     bool all_sent = true;
                     size_t bytes = 0;
-                    for (std::vector<uint8_t> reply : prepared) {
+                    const auto pieces = reply_pieces(exchanges[idx]);
+                    auto due = Clock::now();
+                    for (size_t r = 0; r < prepared.size(); ++r) {
+                        std::vector<uint8_t> reply = prepared[r];
+                        if (const auto times = recorded_times(pieces[r], 0, 0); !times.empty()) {
+                            due += times.front().after;
+                            (void)wait_before_reply(due - Clock::now(), only_wait, true);
+                        }
                         ServeFaults::Delivery delivery;
                         if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
                             all_sent = false;
                             continue;
                         }
-                        (void)wait_before_reply(delivery.delay_ms, only_wait);
+                        (void)wait_before_reply(std::chrono::milliseconds(delivery.delay_ms), only_wait);
+                        due += std::chrono::milliseconds(delivery.delay_ms);
                         if (const SendResult sent = send_datagram(locked_peer, reply); sent != SendResult::Ok) return sent;
                         renew_deadline();
                         bytes += reply.size();

@@ -57,6 +57,27 @@ PL_C_API int32_t pl_stream_write(pl_device_t dev, const uint8_t* data, size_t le
 PL_C_API int32_t pl_stream_read(pl_device_t dev, uint8_t* buf, size_t cap, size_t* out_read, uint32_t deadline_ms);
 PL_C_API int32_t pl_sink_write(pl_device_t dev, const uint8_t* data, size_t len, size_t* out_written, uint32_t deadline_ms);
 
+/*
+ * Since 0.15.0. One thread can write while another one waits in a read. Two reads, or two writes, go one after another.
+ * A device that cannot do what is asked for returns PL_ERR_UNSUPPORTED, and pl_last_error_json names its transport.
+ */
+
+/* Waits until all that was written has left this computer, as far as the system knows. */
+PL_C_API int32_t pl_stream_drain(pl_device_t dev, uint32_t deadline_ms);
+/* One datagram. peer is "host:port", or null for the device that was connected to. */
+PL_C_API int32_t pl_datagram_send(pl_device_t dev, const uint8_t* data, size_t len, const char* peer, uint32_t deadline_ms);
+/* out_peer can be null. If the datagram is longer than cap, the rest of it is lost. */
+PL_C_API int32_t pl_datagram_receive(pl_device_t dev, uint8_t* buf, size_t cap, size_t* out_len,
+                                     char* out_peer, size_t peer_cap, uint32_t deadline_ms);
+/*
+ * What a device can do besides passing bytes on. A serial port knows get_modem_lines, set_modem_lines ({"dtr": true,
+ * "rts": false}), send_break ({"duration_ms": 250}, at most 5000) and set_line_settings ({"baud_rate": 9600}, also
+ * data_bits, parity, stop_bits and flow_control). args_json can be null. The action has been carried out even if its
+ * answer does not fit; out_json and inout_len can both be null for one whose answer does not matter.
+ */
+PL_C_API int32_t pl_device_query_json(pl_device_t dev, const char* action, const char* args_json,
+                                      char* out_json, size_t* inout_len, uint32_t deadline_ms);
+
 /* Device session (Section 3.6) */
 PL_C_API int32_t pl_session_create(pl_context_t ctx, pl_device_t dev, const char* profile_id, pl_session_t* out_session);
 PL_C_API void    pl_session_destroy(pl_session_t session);
@@ -76,6 +97,7 @@ PL_C_API int32_t pl_ble_prov_forget_config(pl_device_t dev, uint32_t deadline_ms
 
 /* Diagnostics ring buffer polling */
 PL_C_API int32_t pl_diag_poll_json(pl_context_t ctx, size_t max_events, char* out_json, size_t* inout_len);
+/* What failed last in the calling thread, or in any thread if nothing has failed in this one. */
 PL_C_API void    pl_last_error_json(pl_context_t ctx, char* out_json, size_t* inout_len);
 
 #ifdef __cplusplus

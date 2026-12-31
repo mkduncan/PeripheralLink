@@ -1,9 +1,11 @@
-/* How long send_break holds the line. A pseudo-terminal has no line to hold, so this program puts its own
- * ioctl in front of the system's and writes down when the break was switched on and off. */
+/* How long send_break holds the line, and what a port that refuses a speed is left with. A pseudo-terminal has no line
+ * to hold and takes every speed, so this program puts its own ioctl in front of the system's: it writes down when the
+ * break was switched on and off, and refuses a speed that the system has no name for. */
 #include "pl/diagnostics.hpp"
 #include "pl/providers.hpp"
 #include "pl/registry.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
@@ -16,6 +18,9 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+  #include <IOKit/serial/ioss.h>
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -26,6 +31,7 @@ struct BreakCall {
     Clock::time_point at;
 };
 std::vector<BreakCall> g_calls;
+bool g_refuse_next_speed = false;
 int g_fail = 0;
 
 void check(bool ok, const std::string& what) {
@@ -37,14 +43,21 @@ void check(bool ok, const std::string& what) {
 
 #if defined(__linux__)
   #define PL_NOTHROW noexcept
+constexpr unsigned long kSetSpeed = 0x402C542B; // TCSETS2
 #else
   #define PL_NOTHROW
+constexpr unsigned long kSetSpeed = IOSSIOSPEED;
 #endif
 
 extern "C" int ioctl(int fd, unsigned long request, ...) PL_NOTHROW {
     if (request == TIOCSBRK || request == TIOCCBRK) {
         g_calls.push_back({request == TIOCSBRK, fd, Clock::now()});
         return 0;
+    }
+    if (request == kSetSpeed && g_refuse_next_speed) {
+        g_refuse_next_speed = false;
+        errno = EINVAL;
+        return -1;
     }
     using Ioctl = int (*)(int, unsigned long, ...);
     static const auto system_ioctl = reinterpret_cast<Ioctl>(dlsym(RTLD_NEXT, "ioctl"));
@@ -92,6 +105,24 @@ int main() {
         const auto answer = send_break(wrong);
         check(!answer && answer.error().code == pl::ErrorCode::InvalidArg && g_calls.empty(), std::to_string(wrong) + " ms is refused");
     }
+
+    const auto set = [&](const char* json) { return management->query("set_line_settings", *pl::parse_json(json), pl::Deadline::from_ms(2000)); };
+    check(set(R"({"baud_rate":115200})").has_value(), "115200 is set");
+    g_refuse_next_speed = true;
+    const auto refused = set(R"({"baud_rate":12345,"stop_bits":2,"flow_control":"xonxoff"})");
+    check(!g_refuse_next_speed && !refused && refused.error().code == pl::ErrorCode::Unsupported, "the port refuses 12345");
+    struct termios now{};
+    check(::tcgetattr(device_end, &now) == 0 && ::cfgetospeed(&now) == B115200 && (now.c_cflag & CSTOPB) == 0 && (now.c_iflag & IXON) == 0,
+          "a port that refuses a speed keeps its settings");
+    const auto kept = set("{}");
+    check(kept && kept->find("baud_rate")->as_int() == 115200 && kept->find("stop_bits")->as_int() == 1, "and says so");
+    check(set(R"({"baud_rate":12345,"stop_bits":2})").has_value(), "12345 is set");
+    for (const char* no_such : {R"({"stop_bits":1.5})", R"({"data_bits":7,"stop_bits":1.5})", R"({"data_bits":5,"stop_bits":2})"}) {
+        const auto answer = set(no_such);
+        check(!answer && answer.error().code == pl::ErrorCode::Unsupported, std::string(no_such) + " is refused");
+    }
+    check(set(R"({"data_bits":5,"stop_bits":1.5})").has_value(), "five data bits and one and a half stop bits are set");
+
     (void)(*device)->close();
     ::close(device_end);
     if (g_fail > 0) return 1;

@@ -174,7 +174,7 @@ def diff(old: str | os.PathLike[str], new: str | os.PathLike[str]) -> list[Diffe
 
 @contextlib.contextmanager
 def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: str | None = None,
-          any_order: bool = False) -> Iterator[RecordedDevice]:
+          any_order: bool = False, recorded_times: bool = False, speed: float = 1.0) -> Iterator[RecordedDevice]:
     """The recorded device, for one connection of the program, on a free port of this computer.
 
     Honours the recording's rules (with request echo, UTC clock, counter, and checksums). At the end it raises an
@@ -186,12 +186,18 @@ def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: s
     With `any_order`, the program may send the requests of the recording in any order and as often as it likes, also over
     several connections. A request gets its recorded answers one after another, and then the last one again. Only a
     request that is not in the recording fails the test; `unused` lists those that never came.
+
+    With `recorded_times`, as much time passes before each reply as the device took in the recording, or `speed` times
+    less. Without it, a reply comes at once.
     """
     if transport not in ("tcp", "udp", "terminal"):
         raise ValueError(f"transport is {transport!r}, not tcp, udp, or terminal")
+    if speed != 1 and not recorded_times:
+        raise ValueError("speed needs recorded_times=True")
     where = ["--pty"] if transport == "terminal" else [f"--{transport}", "127.0.0.1:0"]
     command = [str(_PL_CLI), "--json", "--timeout", str(_TIMEOUT_MS), "serve", os.fspath(recording), *where,
                "--loop", "--until-stdin-ends", *(["--any-order"] if any_order else ["--count", "1"]),
+               *(["--recorded-times", "--speed", str(speed)] if recorded_times else []),
                *(["--fault", fault] if fault is not None else [])]
     # When this process ends, however it does, so does its end of the pipe, and with it the device.
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
