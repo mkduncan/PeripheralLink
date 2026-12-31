@@ -565,10 +565,18 @@ int main(int argc, char** argv) {
                                 if (op) {
                                     auto* st = (*cdev)->as_stream();
                                     std::string reply;
-                                    if (st && write_all(st, "PL-RFCOMM-PING-2026", 5000) &&
-                                        read_exact_or_line(st, 19, 5000, reply) &&
-                                        reply == "PL-RFCOMM-PONG-2026") {
-                                        cyc_rfcomm = true;
+                                    if (st) {
+                                        /* The read waits first, and the write of another thread does not wait for it. */
+                                        bool got_reply = false;
+                                        std::thread reader([&]() { got_reply = read_exact_or_line(st, 19, 5000, reply); });
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                                        auto t0 = std::chrono::steady_clock::now();
+                                        bool wrote = write_all(st, "PL-RFCOMM-PING-2026", 5000);
+                                        double write_ms =
+                                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                                        reader.join();
+                                        std::cout << "RFCOMM_WRITE_WHILE_READING_MS=" << write_ms << std::endl;
+                                        cyc_rfcomm = wrote && write_ms < 50 && got_reply && reply == "PL-RFCOMM-PONG-2026";
                                     }
                                     if (st && cyc_rfcomm) {
                                         std::byte tmp[16]{};
