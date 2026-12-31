@@ -69,6 +69,7 @@
 #include "exchanges.hpp"
 #include "learn_rules.hpp"
 #include "proxy.hpp"
+#include "terminal.hpp"
 
 /*
  * PeripheralLink CLI (`pl-cli`).
@@ -139,6 +140,11 @@ struct CliOptions {
     bool proxy{false};
     bool keep_credentials{false};
     bool accept_edited_bytes{false};
+    bool hex{false};
+    bool time{false};
+    bool echo{false};
+    std::string line_end{"crlf"};
+    std::string record_path;
     bool has_probe{false};
     std::string probe_cidr;
     uint16_t probe_port{9100};
@@ -411,6 +417,18 @@ CliOptions parse_args(int argc, char** argv) {
             opt.proxy = true;
         } else if (a == "--keep-credentials") {
             opt.keep_credentials = true;
+        } else if (a == "--hex") {
+            opt.hex = true;
+        } else if (a == "--time") {
+            opt.time = true;
+        } else if (a == "--echo") {
+            opt.echo = true;
+        } else if (a == "--line-end") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --line-end"; break; }
+            opt.line_end = argv[++i];
+        } else if (a == "--record") {
+            if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing argument for --record"; break; }
+            opt.record_path = argv[++i];
         } else if (a == "--accept-edited-bytes") {
             opt.accept_edited_bytes = true;
         } else if (a == "--probe") {
@@ -595,6 +613,14 @@ void print_usage() {
               << "                               A command that begins with -- comes after a lone --\n"
               << "  receive <uri|name>           Read pending bytes from target stream or datagrams ([--count <n>] [--idle-timeout-ms <ms>] [--out-jsonl <file>])\n"
               << "  monitor <uri|name> [ms]      Monitor unsolicited status lines\n"
+              << "  terminal <uri|name>          Type to a device and see at once what it says, until Ctrl+]. Every key goes to the device\n"
+              << "                               as it is, Ctrl+C included. If the input is not a console, its bytes are copied, and the\n"
+              << "                               session ends when they are sent and the device has been silent for --timeout (2000 ms)\n"
+              << "        [--line-end cr|lf|crlf|none]  What the Enter key sends (crlf)\n"
+              << "        [--echo]               Show what is typed too, for a device that does not send it back\n"
+              << "        [--hex] [--time]       Show bytes as hexadecimal numbers; put the time before each line\n"
+              << "        [--record <file>]      Write the session down as record --proxy does, for serve; credentials are redacted\n"
+              << "                               unless [--keep-credentials]\n"
               << "  download <uri|name> <file>   Paced 1 KB chunked binary download\n"
               << "  provision <uri|name> <act>   BLE/Wi-Fi provisioning (status|scan|set|forget|associate <ssid>|disassociate|wifi-status)\n"
               << "  simulate [port] [ms] [ip]    Run Reference Label Printer loopback/test-subnet TCP server\n"
@@ -1731,6 +1757,9 @@ static bool parse_fault_rule_from_json_obj(const pl::JsonValue& obj,
 
 int main(int argc, char** argv) {
     using namespace pl::cli;
+#ifdef _WIN32
+    if (const int rc = run_console_keeper(argc, argv); rc >= 0) return rc;
+#endif
     CliOptions opt = parse_args(argc, argv);
     if (opt.parse_error) {
         pl::JsonValue err = pl::JsonValue::object();
@@ -2369,6 +2398,122 @@ int main(int argc, char** argv) {
             print_result(out, opt.json_output, human.str());
             return 0;
         }
+    }
+
+    if (cmd == "terminal") {
+        // The standard output belongs to the device.
+        const auto report = [&](const pl::JsonValue& j, const std::string& text) {
+            std::cerr << (opt.json_output ? j.dump(-1) : text) << std::endl;
+        };
+        const auto fail = [&](int exit_code, const std::string& message) {
+            pl::JsonValue err = pl::JsonValue::object();
+            err["ok"] = false; err["command"] = "terminal"; err["error"] = message;
+            report(err, "ERROR: " + message);
+            return exit_code;
+        };
+        if (opt.positional.size() != 2) {
+            return fail(2, "Usage: pl-cli terminal <uri|name> [--line-end cr|lf|crlf|none] [--echo] [--hex] [--time] [--record <file>]");
+        }
+        TerminalOptions terminal;
+        terminal.hex = opt.hex;
+        terminal.time = opt.time;
+        terminal.echo = opt.echo;
+        terminal.timeout_ms = pl::Deadline::from_ms(opt.timeout_ms).duration_ms;
+        if (opt.line_end == "cr") terminal.enter = "\r";
+        else if (opt.line_end == "lf") terminal.enter = "\n";
+        else if (opt.line_end == "crlf") terminal.enter = "\r\n";
+        else if (opt.line_end == "none") terminal.enter.clear();
+        else return fail(2, "--line-end takes cr, lf, crlf or none, not " + opt.line_end);
+
+        ResolvedVirtualDevice rv;
+        std::string rerr;
+        std::string rcode;
+        if (const int rrc = resolve_target_or_virtual(opt.positional[1], opt, sim_hub, rv, rerr, rcode); rrc != 0) return fail(rrc, rerr);
+        auto dev = registry.create_from_uri(rv.uri);
+        if (!dev) return fail(1, dev.error().message);
+        if (const auto op = (*dev)->open(pl::Deadline::from_ms(opt.timeout_ms)); !op) return fail(1, op.error().message);
+        if (!(*dev)->as_stream()) {
+            (void)(*dev)->close();
+            return fail(4, rv.uri + " takes datagrams or commands of its own, not a stream of bytes. For a udp: device, use send and receive");
+        }
+
+        // An hour of typing must not be lost to a wrong path.
+        std::error_code ignored;
+        const bool existed = std::filesystem::exists(opt.record_path, ignored);
+        if (!opt.record_path.empty() && !std::ofstream(opt.record_path, std::ios::binary | std::ios::app)) {
+            (void)(*dev)->close();
+            return fail(2, "Cannot write to " + opt.record_path);
+        }
+        finish_on_ctrl_c();
+        const std::string label = rv.is_named ? rv.name + " (" + rv.uri + ")" : rv.uri;
+        pl::JsonValue ready = pl::JsonValue::object();
+        ready["ok"] = true; ready["command"] = "terminal"; ready["event"] = "ready"; ready["uri"] = rv.uri;
+        report(ready, "Connected to " + label + ". Ctrl+] ends the session.");
+
+        SessionLog log;
+        const TerminalEnd end = run_terminal(**dev, terminal, opt.record_path.empty() ? nullptr : &log);
+        (void)(*dev)->close();
+        (void)split_and_save_fault_states(rv, opt, sim_hub, true, true);
+
+        pl::JsonValue out = pl::JsonValue::object();
+        out["command"] = "terminal";
+        out["event"] = "done";
+        if (rv.is_named) out["device"] = rv.name;
+        out["uri"] = rv.uri;
+        out["ended_by"] = std::string(end.by);
+        out["tx_bytes"] = static_cast<int64_t>(end.sent);
+        out["rx_bytes"] = static_cast<int64_t>(end.received);
+        std::string summary = "The session has ended (" + std::string(end.by) + "): " + std::to_string(end.sent) + " bytes to the device, " +
+                              std::to_string(end.received) + " back";
+        std::string error = end.error;
+        std::string warning;
+        if (!opt.record_path.empty()) {
+            pl::TrafficRecorder recorder(SIZE_MAX);
+            recorder.set_redact_credentials(!opt.keep_credentials);
+            log.write_to(recorder, rv.is_named ? rv.name : rv.uri, rv.uri);
+            if (recorder.size() == 0) {
+                if (!existed) std::filesystem::remove(opt.record_path, ignored);
+                warning = "Nothing was recorded: no traffic came";
+            } else {
+                pl::SessionMetadata meta;
+                meta.format_version = 1;
+                meta.target_uri = rv.is_named ? rv.name : rv.uri;
+                meta.profile_id = opt.profile_id;
+                meta.sdk_version = pl_sdk_version();
+                if (const auto saved = recorder.export_verified_jsonl(opt.record_path, meta, nullptr, nullptr); !saved) {
+                    if (!error.empty()) error += ". ";
+                    error += saved.error().message;
+                } else {
+                    out["file"] = opt.record_path;
+                    out["entries"] = static_cast<int64_t>(recorder.size());
+                    summary += ". Recorded in " + opt.record_path;
+                }
+                const auto entries = recorder.filter();
+                const auto redacted = std::ranges::count_if(entries, [](const pl::RecordedEntry& e) { return e.redacted; });
+                out["redacted_entries"] = static_cast<int64_t>(redacted);
+                if (redacted > 0) {
+                    warning = std::to_string(redacted) + " entries held credentials and were redacted: `serve` will not recognise "
+                              "or repeat them. Record with --keep-credentials to keep them in the file.";
+                }
+            }
+            if (log.left_out() > 0) {
+                if (!warning.empty()) warning += " ";
+                warning += "The recording is full: the last " + std::to_string(log.left_out()) + " bytes are not in it.";
+            }
+        }
+        out["ok"] = error.empty();
+        if (!warning.empty()) {
+            out["warning"] = warning;
+            summary += "\nWARNING: " + warning;
+        }
+        if (!error.empty()) {
+            out["error"] = error;
+            summary = "ERROR: " + error + "\n" + summary;
+        }
+        report(out, summary);
+        const int exit_code = error.empty() ? 0 : 1;
+        if (end.hangs) std::_Exit(exit_code);
+        return exit_code;
     }
 
     if (cmd == "download") {

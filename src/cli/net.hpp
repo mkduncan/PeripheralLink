@@ -47,26 +47,40 @@ using Clock = std::chrono::steady_clock;
 inline std::atomic<bool> g_stop_requested{false};
 [[nodiscard]] inline bool stop_requested() noexcept { return g_stop_requested.load(); }
 
+/* Set by a command that has changed the settings of the console: puts them back. It may be called in a signal handler. */
+inline std::atomic<void (*)() noexcept> g_restore_console{nullptr};
+
+inline void restore_console_now() noexcept {
+    if (const auto restore = g_restore_console.load()) restore();
+}
+
+#ifndef _WIN32
+// SA_RESETHAND would do for the second signal what this does. With it, macOS now and then ended an Intel build on Apple
+// silicon at the first one.
+inline void stop_on_signal(int which) {
+    static std::array<std::atomic<bool>, 2> had_one{};
+    g_stop_requested.store(true);
+    if (!had_one[which == SIGTERM ? 1 : 0].exchange(true)) return;
+    restore_console_now();
+    (void)::signal(which, SIG_DFL);
+    (void)::raise(which);
+}
+#endif
+
 /* From now on the first Ctrl+C asks the command to finish. A second one ends the process as usual. */
 inline void finish_on_ctrl_c() {
 #ifdef _WIN32
     ::SetConsoleCtrlHandler(
         [](DWORD event) -> BOOL {
             if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
-            return g_stop_requested.exchange(true) ? FALSE : TRUE;
+            if (!g_stop_requested.exchange(true)) return TRUE;
+            restore_console_now();
+            return FALSE;
         },
         TRUE);
 #else
-    // SA_RESETHAND would do for the second one what the handler does. With it, macOS now and then ended an Intel build on
-    // Apple silicon at the first one.
     struct sigaction action{};
-    action.sa_handler = [](int which) {
-        static std::array<std::atomic<bool>, 2> had_one{};
-        g_stop_requested.store(true);
-        if (!had_one[which == SIGTERM ? 1 : 0].exchange(true)) return;
-        (void)::signal(which, SIG_DFL);
-        (void)::raise(which);
-    };
+    action.sa_handler = stop_on_signal;
     (void)::sigaction(SIGINT, &action, nullptr);
     (void)::sigaction(SIGTERM, &action, nullptr);
 #endif

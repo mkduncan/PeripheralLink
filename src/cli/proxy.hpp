@@ -195,13 +195,19 @@ private:
 /* The device, opened through its provider. */
 class DevicePort {
 public:
-    DevicePort(IDevice& device, uint32_t timeout_ms)
+    /* patient: a write to a serial port returns after a moment too, for a caller that goes on trying as long as the user likes. */
+    DevicePort(IDevice& device, uint32_t timeout_ms, bool patient = false)
         : stream_(device.as_stream()), datagram_(stream_ ? nullptr : device.as_datagram()), management_(device.as_management()),
           timeout_ms_(timeout_ms) {
         const std::string& kind = device.identity().transport_kind;
         // Only the TCP provider promises that a write that timed out has written nothing, so that it can be repeated.
         // Other writes get the whole time, and on a slow line that is not much data.
         can_repeat_write_ = kind == "ethernet";
+#ifndef _WIN32
+        if (patient && kind == "serial") can_repeat_write_ = true; // on Windows it depends on the driver of the port
+#else
+        (void)patient;
+#endif
         largest_write_ = kind == "serial" ? 256u : 4096u;
     }
 
