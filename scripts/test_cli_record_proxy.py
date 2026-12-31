@@ -1242,14 +1242,13 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
 
 
 def read_again(cli_exe: str, rec: Path) -> str:
-    out = []
-    for args in (["replay", str(rec)], ["serve", str(rec), "--tcp", "127.0.0.1:0"]):
-        process = subprocess.Popen([cli_exe, "--json", "--timeout", "3000", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        line = process.stdout.readline().strip()
-        process.kill()
-        said = json.loads(line) if line.startswith("{") else {"raw": line[:200]}
-        out.append(f"{args[0]}: " + (said.get("error") or said.get("event") or ("read" if said.get("ok") else str(said)[:200])))
-    return " | ".join(out)
+    r = subprocess.run([cli_exe, "--json", "replay", str(rec)], text=True, capture_output=True, timeout=120)
+    said = json.loads(r.stdout)
+    out = [f"replay: exit {r.returncode} " + (said.get("error") or "read")]
+    process = subprocess.Popen([cli_exe, "--json", "serve", str(rec), "--tcp", "127.0.0.1:0"], text=True, stdout=subprocess.PIPE)
+    said = json.loads(process.stdout.readline())
+    process.kill()
+    return " | ".join([*out, "serve: " + (said.get("error") or str(said.get("event")))])
 
 
 def main() -> int:
