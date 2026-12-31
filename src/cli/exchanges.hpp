@@ -1,6 +1,7 @@
 #pragma once
 #include "pl/recorder.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -25,6 +26,14 @@ struct RecordedExchange {
     uint64_t last_seq{0}; // of its last entry
     bool several_requests{false}; // over a stream: the request has several entries, or several lines
 };
+
+/* A piece of a message: where it begins, and how long after what was recorded before it it came. */
+struct RecordedPiece {
+    size_t at{0};
+    std::chrono::nanoseconds after{0};
+};
+/* The pieces of each reply. The first one counts from the end of the request, if there is one. */
+std::vector<std::vector<RecordedPiece>> reply_pieces(const RecordedExchange& ex);
 
 bool is_udp_target_uri(std::string_view uri);
 

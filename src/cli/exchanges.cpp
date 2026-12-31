@@ -4,6 +4,24 @@
 #include <cstdint>
 #include <optional>
 
+std::vector<std::vector<RecordedPiece>> reply_pieces(const RecordedExchange& ex) {
+    // A file can hold any time. Nobody waits for longer than this.
+    constexpr uint64_t kLongestPauseNs = 24u * 3600u * uint64_t{1'000'000'000};
+    std::optional<int64_t> before;
+    if (!ex.request_slices.empty()) before = ex.request_slices.back().timestamp_ns;
+    std::vector<std::vector<RecordedPiece>> out;
+    for (const auto& slices : ex.reply_slices) {
+        auto& pieces = out.emplace_back();
+        for (const auto& slice : slices) {
+            const int64_t at_ns = slice.timestamp_ns;
+            const uint64_t after = before && at_ns > *before ? static_cast<uint64_t>(at_ns) - static_cast<uint64_t>(*before) : 0u;
+            pieces.push_back({slice.offset, std::chrono::nanoseconds(std::min(after, kLongestPauseNs))});
+            before = at_ns;
+        }
+    }
+    return out;
+}
+
 bool is_udp_target_uri(std::string_view uri) {
     return uri.starts_with("udp:") || uri.starts_with("sim-udp:");
 }

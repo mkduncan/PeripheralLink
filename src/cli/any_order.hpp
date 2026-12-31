@@ -19,6 +19,7 @@
 struct RecordedMessage {
     std::vector<uint8_t> bytes;
     std::vector<pl::FieldRule> rules;
+    std::vector<RecordedPiece> pieces{}; // of a reply
 };
 
 /* One exchange of the recording. */

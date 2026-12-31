@@ -258,6 +258,16 @@ Without the option, a program must send the requests of the recording in their o
 - **Rules and Faults:** fields are filled, counted, and followed by their checksums as above. `--fault` changes replies, and not what nobody asked for. The result counts all faults of a client and lists the first 16,384 (`fault_activations`). For a counter, what was sent before the first request counts as one, as it does without the option.
 - **Limit of Terminals:** nothing tells the device exactly when one program closes the port and the next one opens it. If the second one follows at once, its first request can be counted for the first one, and get the answer that follows there.
 
+#### Times as Recorded (`serve --recorded-times [--speed <n>]`)
+
+Without the option, `serve` answers at once. With it, the reply comes as long after the request as it did in the recording, so that a program shows whether it waits long enough.
+
+- **What Counts:** the time of an entry. `record`, `record --proxy` and `terminal --record` give a request the time of its last byte, and a reply that of its first one. If a reply has several entries, each comes at its own time; if a field that grows has changed the length of the reply, all of it comes at the time of the first one. An entry without a time, or with one before the entry ahead of it, comes at once. No pause is longer than a day.
+- **Speed:** `--speed <n>` divides every time by `n`, from 0.01 to 1000.
+- **Limits:** this time does not count for `--timeout`. `--fault` adds its delay to it.
+- **With `--any-order`:** an answer has the time that it had in the recording, each time it is given. What nobody asked for comes at its time, or, if the program asks something before that, ahead of the answer. With `--ask`, a reply of the device has the device's time, and from then on that one.
+- **What It Is Not:** pauses within a reply are not in a recording of `record --proxy`, because everything up to the next request is one entry.
+
 #### Asking the Real Device (`serve --any-order --ask <uri|name>`)
 
 With `--ask`, a request that is not in the recording goes to the device. The program gets the device's reply, and both are added to the recording, which answers that request from then on, for the same program too. Requests of the recording never reach the device.

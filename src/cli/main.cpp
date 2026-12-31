@@ -136,6 +136,9 @@ struct CliOptions {
     bool loop{false};
     bool until_stdin_ends{false};
     bool any_order{false};
+    bool recorded_times{false};
+    double speed{1.0};
+    bool has_speed{false};
     std::string ask_device;
     bool accept_other_device{false};
     bool proxy{false};
@@ -410,6 +413,18 @@ CliOptions parse_args(int argc, char** argv) {
             opt.until_stdin_ends = true;
         } else if (a == "--any-order") {
             opt.any_order = true;
+        } else if (a == "--recorded-times") {
+            opt.recorded_times = true;
+        } else if (a == "--speed") {
+            const std::string value = i + 1 < argc ? argv[++i] : "";
+            char* end = nullptr;
+            opt.speed = std::strtod(value.c_str(), &end);
+            opt.has_speed = true;
+            if (value.empty() || *end != '\0' || !(opt.speed >= 0.01 && opt.speed <= 1000.0)) {
+                opt.parse_error = true;
+                opt.parse_error_msg = "--speed takes a number from 0.01 to 1000, not \"" + value + "\"";
+                break;
+            }
         } else if (a == "--ask") {
             if (i + 1 >= argc) { opt.parse_error = true; opt.parse_error_msg = "Missing device argument for --ask"; break; }
             opt.ask_device = argv[++i];
@@ -686,6 +701,9 @@ void print_usage() {
               << "        [--any-order]          Answer every request of the recording whenever it comes and as often as it comes,\n"
               << "                               until the client leaves or is quiet for --timeout. Over UDP every sender is a\n"
               << "                               client of its own. A request that is not in the recording ends the session\n"
+              << "        [--recorded-times [--speed <n>]]\n"
+              << "                               Let as much time pass before each reply as the device took in the recording, or n times\n"
+              << "                               less. --fault comes on top of it\n"
               << "        [--ask <uri|name>]     With --any-order: send a request that is not in the recording to this device,\n"
               << "                               pass its reply on, and add both to the recording. It has to be the device of the\n"
               << "                               recording, unless --accept-other-device is given. Replies with credentials are\n"
@@ -792,7 +810,7 @@ static bool more_has_come(const pl::IStream* stream) {
 std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, const std::vector<uint8_t>* known = nullptr,
                                       std::vector<uint8_t>* beyond = nullptr,
                                       const std::vector<pl::FieldRule>* known_rules = nullptr,
-                                      uint32_t idle_gap_ms = 50) {
+                                      uint32_t idle_gap_ms = 50, int64_t* began_ns = nullptr) {
     std::vector<uint8_t> out;
     if (beyond) out.swap(*beyond);
     const auto limit = std::chrono::milliseconds(timeout_ms == 0 ? 1000u : timeout_ms);
@@ -837,6 +855,9 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
             break;
         }
         if (*rr == 0) continue;
+        if (began_ns && out.empty()) {
+            *began_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        }
         out.insert(out.end(), chunk, chunk + *rr);
         if (as_known && known_is_complete()) break;
         if (as_known) {
@@ -3084,6 +3105,7 @@ int main(int argc, char** argv) {
             std::string corr = "cli-rec-" + std::to_string(i + 1);
             std::span<const std::byte> tx(reinterpret_cast<const std::byte*>(c.data()), c.size());
             std::vector<uint8_t> rx;
+            int64_t rx_began_ns = 0; // if not known: now
             if (stream) {
                 auto wr = stream->write(tx, pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {
@@ -3100,7 +3122,7 @@ int main(int argc, char** argv) {
 
                 auto rec_prof = profiles.get(opt.profile_id);
                 const uint32_t rec_idle_gap = (rec_prof && rec_prof->session.idle_gap_ms > 0) ? rec_prof->session.idle_gap_ms : 50u;
-                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap);
+                rx = read_reply_bytes(stream, opt.timeout_ms, nullptr, nullptr, nullptr, rec_idle_gap, &rx_began_ns);
             } else {
                 auto wr = dgram->send_to(tx, "", pl::Deadline::from_ms(opt.timeout_ms));
                 if (!wr || *wr != c.size()) {
@@ -3137,7 +3159,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             rx_bytes += rx.size();
-            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Rx, "rx", rx);
+            recorder.record(corr, "pl-ref-lp1", uri, pl::RecordDirection::Rx, "rx", rx, rx_began_ns);
         }
         (void)(*dev)->close();
 
@@ -4246,7 +4268,8 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: --until-stdin-ends needs --loop");
             return 2;
         }
-        if (const std::string msg = !opt.ask_device.empty() && !opt.any_order            ? "--ask needs --any-order"
+        if (const std::string msg = opt.has_speed && !opt.recorded_times                   ? "--speed needs --recorded-times"
+                                    : !opt.ask_device.empty() && !opt.any_order            ? "--ask needs --any-order"
                                     : !opt.ask_device.empty() && !opt.serve_faults.empty() ? "--ask passes replies on as they are, and cannot be combined with --fault"
                                     : opt.accept_other_device && opt.ask_device.empty()    ? "--accept-other-device needs --ask"
                                                                                            : "";
@@ -4442,19 +4465,37 @@ int main(int argc, char** argv) {
                 rdy["exchanges"] = static_cast<int64_t>(exchanges.size());
                 if (opt.loop) rdy["loop"] = true;
                 if (opt.any_order) rdy["any_order"] = true;
+                if (opt.recorded_times) {
+                    rdy["recorded_times"] = true;
+                    rdy["speed"] = opt.speed;
+                }
                 if (asked_device) rdy["ask"] = opt.ask_device;
                 std::cout << rdy.dump(-1) << "\n" << std::flush;
             } else {
                 std::cout << "SERVE_READY " << transport << "=" << endpoint
                           << " exchanges=" << exchanges.size() << (opt.loop ? " loop=on" : "")
-                          << (opt.any_order ? " any_order=on" : "") << (asked_device ? " ask=" + opt.ask_device : "") << "\n" << std::flush;
+                          << (opt.any_order ? " any_order=on" : "") << (opt.recorded_times ? " recorded_times=on" : "") << (asked_device ? " ask=" + opt.ask_device : "") << "\n" << std::flush;
             }
         };
 
+        /* With --recorded-times: when the pieces of a reply of this size follow each other, and the first one the request. */
+        const auto recorded_times = [&](const std::vector<RecordedPiece>& pieces, size_t recorded_size, size_t size) {
+            struct Piece { size_t at; Clock::duration after; };
+            std::vector<Piece> times;
+            if (!opt.recorded_times) return times;
+            for (const auto& piece : pieces) {
+                // Where a field has grown, nobody knows which bytes came later.
+                if (!times.empty() && size != recorded_size) break;
+                times.push_back({piece.at, std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::nano>(piece.after) / opt.speed)});
+            }
+            return times;
+        };
         /* Holds a reply back. client_left(ms) waits that long, or less if the client leaves. False if it has left. */
-        auto wait_before_reply = [&](uint32_t delay_ms, auto&& client_left) {
-            // The device takes this time, not the client: where each wait has its limit it does not count.
-            const auto late = Clock::now() + std::chrono::milliseconds(delay_ms);
+        auto wait_before_reply = [&](Clock::duration delay, auto&& client_left, bool as_recorded = false) {
+            // The device takes this time, not the client: where each wait has its limit it does not count, and never if
+            // it is in the recording.
+            const auto late = Clock::now() + delay;
+            if (as_recorded && !limits_each_wait) deadline_end += std::max(delay, Clock::duration::zero());
             const auto until = limits_each_wait ? late : std::min(deadline_end, late);
             while (!stop_requested() && Clock::now() < until) {
                 if (client_left(wait_slice_ms(until))) return false;
@@ -4817,7 +4858,17 @@ int main(int argc, char** argv) {
 
         enum class Delivered { Yes, SessionOver, NotTaken };
         /* Sends a reply over a stream, as --fault wants it. */
-        const auto deliver = [&](std::vector<uint8_t> reply, const std::string& transport, auto&& read_some, auto&& write_all, auto&& client_left, size_t& rx_bytes) {
+        const auto deliver = [&](std::vector<uint8_t> reply, const auto& times, const std::string& transport, auto&& read_some, auto&& write_all, auto&& client_left, size_t& rx_bytes) {
+            auto due = Clock::now();
+            size_t next = 0;
+            /* Waits for the time of the piece that begins here. */
+            const auto wait_as_recorded = [&](size_t off) {
+                for (; next < times.size() && times[next].at <= off; ++next) {
+                    due += times[next].after;
+                    if (!wait_before_reply(due - Clock::now(), client_left, true)) return false;
+                }
+                return true;
+            };
             ServeFaults::Delivery delivery;
             const auto action = faults.answer(transport, reply, delivery);
             if (action == ServeFaults::Answer::Disconnect) {
@@ -4830,11 +4881,14 @@ int main(int argc, char** argv) {
                 while (read_some(ignored, sizeof(ignored), deadline_end) > 0) {}
                 return Delivered::SessionOver;
             }
-            if (!wait_before_reply(delivery.delay_ms, client_left)) return Delivered::SessionOver;
-            const size_t piece = delivery.piece_bytes > 0 ? delivery.piece_bytes : reply.size();
-            for (size_t off = 0; off < reply.size(); off += piece) {
-                if (off > 0 && !wait_before_reply(5, client_left)) return Delivered::SessionOver;
-                if (!write_all(reply.data() + off, std::min(piece, reply.size() - off))) return Delivered::NotTaken;
+            if (!wait_as_recorded(0) || !wait_before_reply(std::chrono::milliseconds(delivery.delay_ms), client_left)) return Delivered::SessionOver;
+            due += std::chrono::milliseconds(delivery.delay_ms);
+            for (size_t off = 0, end = 0; off < reply.size(); off = end) {
+                if (off > 0 && delivery.piece_bytes > 0 && !wait_before_reply(std::chrono::milliseconds(5), client_left)) return Delivered::SessionOver;
+                if (!wait_as_recorded(off)) return Delivered::SessionOver;
+                end = delivery.piece_bytes > 0 ? std::min(off + delivery.piece_bytes, reply.size()) : reply.size();
+                if (next < times.size()) end = std::min(end, times[next].at);
+                if (!write_all(reply.data() + off, end - off)) return Delivered::NotTaken;
             }
             rx_bytes += reply.size();
             return Delivered::Yes;
@@ -4861,6 +4915,21 @@ int main(int argc, char** argv) {
         const auto serve_in_any_order = [&](auto&& read_some, auto&& write_all, auto&& client_left, const std::string& endpoint) -> int {
             AnyOrderClient client{ClientMemory{*book}};
             const auto done = [&](bool timed_out) { return emit_any_order_done(client, endpoint, activations_to_json(faults.injector), faults.fired, timed_out); };
+            std::vector<uint8_t> pending;
+            bool client_gone = false; // seen while the device was asked, or while it paused
+            /* What nobody has asked for comes at its time, or before the answer to what the client asks next. False if it has left. */
+            const auto wait_unless_asked = [&](Clock::duration delay) {
+                const auto until = Clock::now() + delay;
+                while (pending.empty() && !stop_requested() && Clock::now() < until) {
+                    uint8_t buf[4096];
+                    const int n = read_some(buf, sizeof(buf), until);
+                    if (n > 0) pending.assign(buf, buf + n);
+                    client_gone = n == 0;
+                    if (client_gone || (n < 0 && Clock::now() < until)) return false;
+                }
+                renew_deadline();
+                return true;
+            };
             /* Sends one message of the recording. A result ends the session. */
             const auto send = [&](const RecordedMessage& message, const RecordedMessage& recorded, std::span<const uint8_t> received,
                                   size_t exchange, bool asked) -> std::optional<int> {
@@ -4870,12 +4939,17 @@ int main(int argc, char** argv) {
                 if (asked) ++requests_answered;
                 Delivered sent = Delivered::Yes;
                 if (stop_requested()) return std::nullopt; // nobody waits for it any more
+                const auto times = recorded_times(message.pieces, message.bytes.size(), prepared->size());
                 if (asked) {
-                    sent = deliver(std::move(*prepared), serve_transport, read_some, write_all, client_left, client.rx_bytes);
-                } else if (write_all(prepared->data(), prepared->size())) {
-                    client.rx_bytes += prepared->size();
+                    sent = deliver(std::move(*prepared), times, serve_transport, read_some, write_all, client_left, client.rx_bytes);
                 } else {
-                    sent = Delivered::NotTaken;
+                    for (size_t i = 0, off = 0; off < prepared->size() && sent == Delivered::Yes; ++i) {
+                        if (i < times.size() && !wait_unless_asked(times[i].after)) return std::nullopt;
+                        const size_t end = i + 1 < times.size() ? times[i + 1].at : prepared->size();
+                        if (write_all(prepared->data() + off, end - off)) client.rx_bytes += end - off;
+                        else sent = Delivered::NotTaken;
+                        off = end;
+                    }
                 }
                 if (sent == Delivered::Yes) return std::nullopt;
                 const bool timed_out = !stop_requested() && (write_timed_out || remaining_ms() <= 0);
@@ -4888,9 +4962,7 @@ int main(int argc, char** argv) {
             }
 
             constexpr size_t kMostPending = 1024u * 1024u;
-            std::vector<uint8_t> pending;
             bool no_more = false; // of the request that has come
-            bool client_gone = false; // seen while the device was asked
             /* Sends a request to the device, and its reply to the client. A result ends the session. */
             const auto ask_device = [&](const std::vector<uint8_t>& request, const RequestBook::Match& match) -> std::optional<int> {
                 client.tx_bytes += request.size();
@@ -5103,7 +5175,8 @@ int main(int argc, char** argv) {
                     emit_serve_result(err, "ERROR: " + msg);
                     return 1;
                 }
-                const Delivered sent = deliver(std::move(*synth), transport, read_some, write_all, client_left, rx_bytes);
+                const auto times = recorded_times(reply_pieces(exchanges[idx]).front(), exchanges[idx].replies.front().size(), synth->size());
+                const Delivered sent = deliver(std::move(*synth), times, transport, read_some, write_all, client_left, rx_bytes);
                 if (sent == Delivered::SessionOver) return finish(idx);
                 if (sent == Delivered::NotTaken) {
                     const bool timed_out = !stop_requested() && (write_timed_out || remaining_ms() <= 0);
@@ -5247,16 +5320,23 @@ int main(int argc, char** argv) {
                         prepared.push_back(std::move(*reply));
                     }
                     if (asked && !prepared.empty()) ++requests_answered;
-                    for (auto& reply : prepared) {
+                    auto due = Clock::now();
+                    for (size_t r = 0; r < prepared.size(); ++r) {
+                        auto& reply = prepared[r];
                         if (stop_requested()) return true; // nobody waits for it any more
+                        const auto times = recorded_times(messages[r].pieces, messages[r].bytes.size(), reply.size());
                         ServeFaults::Delivery delivery;
-                        if (asked && faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
+                        const bool held_back = asked && faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send;
+                        due += (times.empty() ? Clock::duration::zero() : times.front().after) + std::chrono::milliseconds(delivery.delay_ms);
+                        if (held_back) {
                             all_sent = false;
                             continue;
                         }
-                        if (delivery.delay_ms > 0) {
-                            const auto before = Clock::now();
-                            (void)wait_before_reply(delivery.delay_ms, only_wait);
+                        if (const auto before = Clock::now(); due > before) {
+                            // What nobody has asked for comes at its time, or before the answer to what is asked next.
+                            if (asked) (void)wait_before_reply(due - before, only_wait);
+                            else if (wait_socket(sock, false, due) == Ready::Yes) due = Clock::now();
+                            renew_deadline();
                             // The others were not quiet in this time: nobody listened to them.
                             for (auto& other : senders) other.heard += Clock::now() - before;
                         }
@@ -5425,13 +5505,21 @@ int main(int argc, char** argv) {
                 auto send_prepared_replies = [&](size_t idx, const std::vector<std::vector<uint8_t>>& prepared) -> SendResult {
                     bool all_sent = true;
                     size_t bytes = 0;
-                    for (std::vector<uint8_t> reply : prepared) {
+                    const auto pieces = reply_pieces(exchanges[idx]);
+                    auto due = Clock::now();
+                    for (size_t r = 0; r < prepared.size(); ++r) {
+                        std::vector<uint8_t> reply = prepared[r];
+                        if (const auto times = recorded_times(pieces[r], 0, 0); !times.empty()) {
+                            due += times.front().after;
+                            (void)wait_before_reply(due - Clock::now(), only_wait, true);
+                        }
                         ServeFaults::Delivery delivery;
                         if (faults.answer("udp", reply, delivery) != ServeFaults::Answer::Send) {
                             all_sent = false;
                             continue;
                         }
-                        (void)wait_before_reply(delivery.delay_ms, only_wait);
+                        (void)wait_before_reply(std::chrono::milliseconds(delivery.delay_ms), only_wait);
+                        due += std::chrono::milliseconds(delivery.delay_ms);
                         if (const SendResult sent = send_datagram(locked_peer, reply); sent != SendResult::Ok) return sent;
                         renew_deadline();
                         bytes += reply.size();

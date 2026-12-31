@@ -16,6 +16,7 @@ on:
       - scripts/test_cli_growing.py
       - scripts/test_cli_record_proxy.py
       - scripts/test_cli_record_replay.py
+      - scripts/test_cli_recorded_times.py
       - scripts/test_cli_rules.py
       - scripts/test_cli_send.py
       - scripts/test_cli_serve.py
@@ -97,7 +98,7 @@ jobs:
         working-directory: PeripheralLink
         run: >
           ctest --test-dir build/macos-arm64-modern --output-on-failure --no-tests=error
-          -R '^cli_(any_order|ask_device|growing_fields|record_proxy|record_replay|recording_rules|serve_recording|send|terminal)$'
+          -R '^cli_(any_order|ask_device|growing_fields|record_proxy|record_replay|recorded_times|recording_rules|serve_recording|send|terminal)$'
       - name: Serial Port & Real Replay over a Terminal
         working-directory: PeripheralLink
         run: |

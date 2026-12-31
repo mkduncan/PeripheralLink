@@ -335,6 +335,11 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_framing
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_framing.py"
                              "$<TARGET_FILE:pl-cli>")
+            add_test(NAME cli_recorded_times
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_recorded_times.py"
+                             "$<TARGET_FILE:pl-cli>")
+            # Its times are those of a machine that has something else to do now and then, not of one that is always busy.
+            set_tests_properties(cli_recorded_times PROPERTIES RUN_SERIAL TRUE)
             # The slowest ones first, so that "ctest --parallel" does not wait for one of them at the end.
             set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order PROPERTIES COST 100)
         endif()

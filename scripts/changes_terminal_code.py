@@ -28,6 +28,7 @@ TESTS = (
     "scripts/test_cli_growing.py",
     "scripts/test_cli_record_proxy.py",
     "scripts/test_cli_record_replay.py",
+    "scripts/test_cli_recorded_times.py",
     "scripts/test_cli_rules.py",
     "scripts/test_cli_send.py",
     "scripts/test_cli_serve.py",

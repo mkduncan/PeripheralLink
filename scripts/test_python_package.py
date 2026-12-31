@@ -590,6 +590,19 @@ def check_recorded_devices(pl) -> None:
             else:
                 raise AssertionError((transport, requests))
 
+    # With the times of the recording, or some times less.
+    from test_cli_any_order import write_messages
+
+    write_messages(Path("slow.jsonl"), [("tx", identify, 1.0), ("rx", replies[identify], 1.6), ("tx", weigh, 2.0), ("rx", replies[weigh], 2.6)])
+    for transport in transports:
+        for options, wanted_s in (({}, 1.2), ({"speed": 4, "any_order": True}, 0.3)):
+            with peripherallink.testing.serve("slow.jsonl", transport=transport, recorded_times=True, **options) as device:
+                began = time.perf_counter()
+                program(transport, device, [identify, weigh])
+                took_s = time.perf_counter() - began - (0.5 if transport == "terminal" else 0)  # which program() waits at its end
+            assert wanted_s - 0.01 < took_s < wanted_s + 1, (transport, options, took_s)
+            print(f"[python] RECORDED_TIMES_OK transport={transport} wanted_s={wanted_s} took_s={took_s:.3f}")
+
     # The test's own failure stays the one that is reported, unless the program has sent something wrong before it.
     for requests, expected in (([identify], ZeroDivisionError), ([b"WHO?\r\n"], AssertionError)):
         try:
@@ -601,7 +614,8 @@ def check_recorded_devices(pl) -> None:
             assert expected is ZeroDivisionError or isinstance(error.__cause__, ZeroDivisionError), repr(error.__cause__)
         else:
             raise AssertionError("the test's own failure is lost")
-    for recording, options in (("missing.jsonl", {}), ("device.jsonl", {"transport": "usb"}), ("device.jsonl", {"fault": "no_such_fault"})):
+    for recording, options in (("missing.jsonl", {}), ("device.jsonl", {"transport": "usb"}), ("device.jsonl", {"fault": "no_such_fault"}),
+                               ("device.jsonl", {"speed": 10})):
         try:
             with peripherallink.testing.serve(recording, **options):
                 raise AssertionError(f"served {recording} {options}")

@@ -55,13 +55,21 @@ void take_replies(const RecordedExchange& ex, std::vector<RecordedMessage>& repl
         last_ns = slice.timestamp_ns;
         return paused;
     };
+    const auto pieces = reply_pieces(ex);
     for (size_t r = 0; r < ex.replies.size(); ++r) {
         const auto& bytes = ex.replies[r];
         const auto& slices = ex.reply_slices[r];
+        const auto part = [&](size_t from, size_t to) {
+            RecordedMessage message = part_of(bytes, ex.reply_rules[r], from, to);
+            for (const RecordedPiece& piece : pieces[r]) {
+                if (piece.at >= from && (piece.at < to || bytes.empty())) message.pieces.push_back({piece.at - from, piece.after});
+            }
+            return message;
+        };
         const auto late = std::ranges::find_if(slices, is_late); // over a stream the pieces are in one message
         const size_t cut = late == slices.end() ? bytes.size() : late->offset;
-        if (cut > 0 || late == slices.end()) replies.push_back(part_of(bytes, ex.reply_rules[r], 0, cut));
-        if (late != slices.end()) unasked.push_back(part_of(bytes, ex.reply_rules[r], cut, bytes.size()));
+        if (cut > 0 || late == slices.end()) replies.push_back(part(0, cut));
+        if (late != slices.end()) unasked.push_back(part(cut, bytes.size()));
     }
 }
 

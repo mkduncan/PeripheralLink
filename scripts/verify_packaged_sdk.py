@@ -44,6 +44,7 @@ from pathlib import Path
 import test_cli_record_proxy
 import test_cli_any_order
 import test_cli_framing
+import test_cli_recorded_times
 import test_cli_terminal
 import test_cli_ask_device
 import test_cli_growing
@@ -972,6 +973,7 @@ def _extract_archive(archive_path: Path, dest_dir: Path) -> list[str]:
 SHARED_SUITES = (
     "cli_serve_recording", "cli_record_proxy", "cli_send", "cli_recording_rules",
     "cli_growing_fields", "cli_any_order", "cli_ask_device", "cli_terminal", "cli_framing",
+    "cli_recorded_times",
 )
 _cli_tested_by_ctest = ""  # SHA-256 of the pl-cli that passed them in this CI job; empty without --tested-by
 
@@ -2096,6 +2098,7 @@ def _verify_packaged_recording_rules(cli_path: Path) -> tuple[list[str], list[st
             test_cli_ask_device.verify_ask_device(str(cli_path), Path(td))
             test_cli_terminal.run([str(cli_path)])
             test_cli_framing.verify_framing(str(cli_path))
+            test_cli_recorded_times.verify_recorded_times(str(cli_path))
             return [], transports
     except (AssertionError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
         return [f"packaged recording rules/diff verification failed: {exc}"], []

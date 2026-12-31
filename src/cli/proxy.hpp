@@ -276,16 +276,18 @@ public:
     ProxyLog(TrafficRecorder& recorder, std::string device_id, std::string uri, bool keep_datagrams)
         : recorder_(recorder), device_id_(std::move(device_id)), uri_(std::move(uri)), keep_datagrams_(keep_datagrams) {}
 
+    /* A reply has the time of its first byte, and a request that of its last one: between them is what the device took. */
     void add(RecordDirection dir, std::span<const uint8_t> data) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (!open_ || keep_datagrams_ || dir != dir_) {
             finish_turn();
             open_ = true;
             dir_ = dir;
-            began_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
+            at_ns_ = now_ns;
             if (dir == RecordDirection::Tx) ++requests_;
             cost_ += kEntryCost;
         }
+        if (dir == RecordDirection::Tx) at_ns_ = now_ns;
         turn_.insert(turn_.end(), data.begin(), data.end());
         cost_ += data.size();
         (dir == RecordDirection::Tx ? tx_bytes_ : rx_bytes_) += data.size();
@@ -294,7 +296,7 @@ public:
     void finish_turn() {
         if (!std::exchange(open_, false)) return;
         recorder_.record("cli-rec-" + std::to_string(requests_), device_id_, uri_, dir_,
-                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, began_ns_);
+                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_);
         turn_.clear();
     }
 
@@ -310,7 +312,7 @@ private:
     bool keep_datagrams_;
     bool open_{false};
     RecordDirection dir_{RecordDirection::Tx};
-    int64_t began_ns_{0};
+    int64_t at_ns_{0};
     std::vector<uint8_t> turn_;
     size_t cost_{0};
     size_t requests_{0};
