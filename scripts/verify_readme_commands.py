@@ -54,6 +54,10 @@ REQUIRED_MARKERS = (
     "pl-recorded:any-order-send",
     "pl-recorded:ask-serve",
     "pl-recorded:ask-send",
+    "pl-recorded:times-serve",
+    "pl-recorded:terminal-bash",
+    "pl-recorded:terminal-powershell",
+    "pl-recorded:terminal-serve",
     "pl-example:cpp-cmake",
     "pl-example:cpp-main",
     "pl-example:cpp-build-bash",
@@ -383,7 +387,7 @@ def _run_recorded_device_blocks(
     is_windows: bool,
     env: dict[str, str],
 ) -> list[str]:
-    """Run all marked blocks of 'A Recorded Device in Place of the Real One' and of 'Recordings That Fit the Next Run Too' verbatim."""
+    """Run all marked blocks from 'A Recorded Device in Place of the Real One' to 'Talk to a Device Yourself' verbatim."""
     import time
 
     path_setup = blocks["pl-recorded:path-powershell" if is_windows else "pl-recorded:path-bash"].strip()
@@ -513,6 +517,31 @@ def _run_recorded_device_blocks(
         if ask_proc is not None:
             _stop_proc(ask_proc)
         _stop_proc(sim_proc)
+
+    # 7. A session with the terminal, which the printer answers, and then its recording. And the times of a recording.
+    sim_proc = _start_bg(with_path(sim_cmd), work_dir, rec_env)
+    try:
+        if not _wait_tcp_port("127.0.0.1", 9100, timeout_s=10.0):
+            return ["[terminal] pl-cli simulate did not open 127.0.0.1:9100 in time"]
+        typed = blocks["pl-recorded:terminal-powershell" if is_windows else "pl-recorded:terminal-bash"].strip()
+        tp = subprocess.run(with_path(typed), cwd=str(work_dir), env=rec_env, text=True, capture_output=True, timeout=30)
+        if tp.returncode != 0 or EXPECTED_ID_REPLY not in tp.stdout or "PAPER=OK" not in tp.stdout or not (work_dir / "typed.jsonl").is_file():
+            return [f"[terminal] got {tp.returncode} out={tp.stdout!r} err={tp.stderr!r}"]
+    finally:
+        _stop_proc(sim_proc)
+        time.sleep(0.1)
+    for marker in ("pl-recorded:terminal-serve", "pl-recorded:times-serve"):
+        serve_proc = _start_bg(with_path(blocks[marker].strip()), work_dir, rec_env)
+        try:
+            s_ok, s_lines, _ = _drain_for_marker(serve_proc, "SERVE_READY", timeout_s=10.0)
+            if not s_ok:
+                return [f"[{marker}] pl-cli serve did not emit SERVE_READY: {''.join(s_lines)!r}"]
+            sp = subprocess.run(with_path(send_cmd), cwd=str(work_dir), env=rec_env, text=True, capture_output=True, timeout=20)
+            if sp.returncode != 0 or EXPECTED_ID_REPLY not in sp.stdout:
+                return [f"[{marker}] got {sp.returncode} out={sp.stdout!r} err={sp.stderr!r} serve={''.join(s_lines)!r}"]
+        finally:
+            _stop_proc(serve_proc)
+            time.sleep(0.1)
     return []
 
 
