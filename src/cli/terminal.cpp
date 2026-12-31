@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "terminal.hpp"
 
 #include <algorithm>
@@ -422,7 +425,7 @@ void wait_for_input(Session& s) {
     std::vector<uint8_t> buf(65536);
     while (!s.is_over()) {
         struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-        if (::poll(&pfd, 1, static_cast<int>(kSlice.count())) == 0) continue;
+        if (::poll(&pfd, 1, static_cast<int>(kSlice.count())) <= 0) continue;
         const ssize_t n = ::read(STDIN_FILENO, buf.data(), buf.size());
         if (n < 0 && try_again(errno)) continue;
         if (n <= 0) return input_has_ended(s);

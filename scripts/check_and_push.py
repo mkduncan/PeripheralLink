@@ -271,6 +271,8 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 cmd.append(f"-D{d}")
             cmd.append(windows_to_wsl_path(abs_path))
         elif compiler == "clang-cl":
+            # CMakeLists.txt defines it only for the library.
+            is_library = abs_path.is_relative_to(ROOT / "src") and abs_path.relative_to(ROOT / "src").parts[0] not in ("cli", "mcp", "studio")
             exe = str(Path(r"C:\Program Files\LLVM\bin\clang-cl.exe")) if Path(r"C:\Program Files\LLVM\bin\clang-cl.exe").is_file() else "clang-cl"
             cmd = [
                 exe,
@@ -280,7 +282,7 @@ def syntax_check_files(files: list[Path], requested_compiler: str) -> None:
                 "/utf-8",
                 "/W4",
                 "/D_CRT_SECURE_NO_WARNINGS",
-                "/DNOMINMAX",
+                *(["/DNOMINMAX"] if is_library else []),
                 f'/DPL_SOURCE_DIR="{ROOT.resolve().as_posix()}"',
                 f"/I{ROOT / 'include'}",
                 f"/I{ROOT / 'src'}",

@@ -176,10 +176,10 @@ JsonValue DeviceProfile::to_json() const {
     sess["liveness_command"] = session.liveness_command;
     sess["download_chunk_bytes"] = static_cast<int64_t>(session.download_chunk_bytes);
     sess["download_pace_ms"] = static_cast<int64_t>(session.download_pace_ms);
-    if (std::string_view name; session.reply_framing) {
-        std::string value = session.reply_framing.format(name);
-        if (session.reply_framing.kind == ReplyFraming::Kind::Length) sess[std::string(name)] = static_cast<int64_t>(session.reply_framing.length);
-        else sess[std::string(name)] = std::move(value);
+    if (std::string_view key; session.reply_framing) {
+        std::string value = session.reply_framing.format(key);
+        if (session.reply_framing.kind == ReplyFraming::Kind::Length) sess[std::string(key)] = static_cast<int64_t>(session.reply_framing.length);
+        else sess[std::string(key)] = std::move(value);
     }
     j["session"] = std::move(sess);
 
