@@ -342,6 +342,14 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #98 quick checks (`1ed3ef0`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27 suites, Windows 26 of 26. The wheel's job was cancelled by the next push | Win/Linux | 2026-12-31 | 4/0/10 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52943976824 |
 | **Fuzzing before 0.15.0 (`1ed3ef0`)** | `feat/0.15.0-talk` | Four targets, 10 minutes each: no finding | Linux | 2026-12-31 | 4/0/0 | Profiles have new keys | https://github.com/mkduncan/PeripheralLink/actions/runs/52944054521 |
 | **Second dry run of 0.15.0 (`1ed3ef0`) - FAIL** | `feat/0.15.0-talk` | macOS, 26 of 27 suites: `cli_terminal` waited for a `7`, which an earlier test had shown, and typed on too early | Win/Linux/macOS | 2026-12-31 | 5/2/3 | The test waits for the whole line now | https://github.com/mkduncan/PeripheralLink/actions/runs/52943989976 |
+| **PR #98 quick checks (`f38c71e`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27 suites, Windows 26 of 26 | Win/Linux | 2026-12-31 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52950355661 |
+| **Third dry run of 0.15.0 (`f38c71e`)** | `feat/0.15.0-talk` | The archives, the README and the guides on six machines OK. Only the CI gate failed, which waits for the full set | Win/Linux/macOS | 2026-12-31 | 12/1/1 | Archives of 0.15.0 | https://github.com/mkduncan/PeripheralLink/actions/runs/52950365551 |
+| **10 minutes of repeated tests (`f38c71e`) - FAIL** | `feat/0.15.0-talk` | 12 of 13 jobs. Windows 2022: `cli_terminal` paused for 250 ms, and the busy machine took longer to show a piece | Win/Linux | 2026-12-31 | 13/1/0 | The test waits for the piece now | https://github.com/mkduncan/PeripheralLink/actions/runs/52950368547 |
+| **PR #98 quick checks (`927fe4c`)** | `feat/0.15.0-talk` (PR #98) | Linux 27 of 27, Windows 26 of 26, macOS over a terminal 11 of 11 (`52957620725`) | Win/Linux/macOS | 2026-12-31 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/52957620838 |
+| **PR #98 Full (`927fe4c`)** | `feat/0.15.0-talk` (PR #98) | CTest 27 of 27; the longest Windows job took 8.5 minutes; 87.01% of lines covered | Win/Linux/macOS | 2026-12-31 | 20/0/0 | V1, V2, V3 (PTY), V4 | https://github.com/mkduncan/PeripheralLink/actions/runs/52961152103 |
+| **`main` Push (`5dbe6c2`)** | `main` (PR #98) | `hygiene` OK; the rest skipped, same tree as `52961152103` | Linux | 2026-12-31 | 1/0/13 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/52972971140 |
+| **Fuzzing `main` (`5dbe6c2`)** | `main` | Four targets, 10 minutes each: no finding | Linux | 2026-12-31 | 4/0/0 | Before 0.15.0 | https://github.com/mkduncan/PeripheralLink/actions/runs/52972983329 |
+| **Fourth dry run of 0.15.0 (`5dbe6c2`) - FAIL** | `main` | macOS: `cli_recorded_times` opened the terminal again before `serve` had seen it closed, which makes two clients one. Every reply was right | Win/Linux/macOS | 2026-12-31 | 6/1/3 | The test waits for the end of the client now | https://github.com/mkduncan/PeripheralLink/actions/runs/52972980276 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -450,6 +458,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `feat/0.15.0-guides` | `5d3bf7e` | PR #96 (merged `b0dacdc`) | Merged & deleted; full `52910932529` (`20/20`) |
 | `proof/break-length` | | Never merged; PR #97 closed | Deleted; `52910371172` |
 | `proof/macos-times` | | Never merged; PR #100 closed | Deleted; `52917907692` |
+| `feat/0.15.0-talk` | `927fe4c` | PR #98 (merged `5dbe6c2`) | Merged & deleted; full `52961152103` (`20/20`) |
 | `proof/0.15.0-defects` | | Never merged; PR #99 closed | Deleted; `52928042008` |
 
 ### Verified Release Asset Digests (`v0.12.0`)
