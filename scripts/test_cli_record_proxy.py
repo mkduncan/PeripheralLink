@@ -1241,7 +1241,7 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
-def measure_the_end(cli_exe: str, tmp: Path, options: list[str]) -> dict:
+def measure_the_end(cli_exe: str, tmp: Path, options: list[str], pause: float) -> dict:
     """test_program_sends_and_leaves over TCP, with the time of everything."""
     rec = tmp / "measured.jsonl"
     data = random.Random(2).randbytes(1024 * 1024)
@@ -1255,7 +1255,7 @@ def measure_the_end(cli_exe: str, tmp: Path, options: list[str]) -> dict:
             answers.append((time.monotonic(), b"block %d\n" % len(answers)))
             channel.send(answers[-1][1])
             sent_at.append(time.monotonic())
-            time.sleep(0.005)
+            time.sleep(pause)
 
     device = Device("tcp", slow)
     try:
@@ -1287,29 +1287,13 @@ def measure_the_end(cli_exe: str, tmp: Path, options: list[str]) -> dict:
 
 
 def measure_main(cli_exe: str) -> int:
-    kinds: dict[str, list[str]] = {"2000": []}
-    seen: dict[str, list[dict]] = {kind: [] for kind in kinds}
     with tempfile.TemporaryDirectory(prefix="pl_proxy_") as td:
-        tmp = Path(td)
-        for transport in ("tcp", "udp"):
-            test_unchanged_and_served(cli_exe, tmp, transport)
-        for test in (test_free_conversation, test_udp_replies, test_both_directions_at_once, test_side_that_stops_reading,
-                     test_program_leaves_a_device_that_does_not_read, test_idle_timeout_longer_than_timeout, test_device_pauses):
-            test(cli_exe, tmp)
-        for _ in range(4):
-            for kind, options in kinds.items():
-                seen[kind].append(measure_the_end(cli_exe, Path(td), options))
-    for kind, rounds in seen.items():
-        replies = [r for r in rounds if r["got"] == r["sent"] and r["recorded"] != r["answers"]]
-        data = [r for r in rounds if r["got"] != r["sent"]]
-        works = sorted(r["device_worked_after_program_left_s"] for r in rounds)
-        print(f"MEASURED timeout_ms={kind} rounds={len(rounds)} only_replies_missing={len(replies)} data_missing={len(data)} "
-              f"with_the_warning={sum(r['still_sending'] for r in replies + data)} "
-              f"device_worked_s median={works[len(works) // 2]} longest={works[-1]}")
-        near = [r for r in rounds if r not in replies and r not in data and r["device_worked_after_program_left_s"] > 0.6]
-        print("   seconds of processor time:", round(time.process_time(), 1), "threads:", [t.name for t in threading.enumerate()])
-        for r in (replies + data + near)[:9]:
-            print("  ", json.dumps({k: v for k, v in r.items() if k not in ("warning", "rc", "all_taken")}))
+        for timeout_ms in (2000, 10000):
+            for step in range(17):
+                pause = 0.095 + 0.0025 * step
+                r = measure_the_end(cli_exe, Path(td), ["--timeout", str(timeout_ms)], pause)
+                print(f"SWEEP timeout_ms={timeout_ms} pause_s={pause:.4f} answers={r['answers']} recorded={r['recorded']} sent={r['sent']} got={r['got']} "
+                      f"worked_s={r['device_worked_after_program_left_s']} still_sending={r['still_sending']} rc={r['rc']}", flush=True)
     return 1  # so that the summary keeps the output
 
 

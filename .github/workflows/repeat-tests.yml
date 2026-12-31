@@ -71,7 +71,7 @@ jobs:
           if os.environ["MACHINES"] == "macos":
               add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
           else:
-              for copy in range(3):
+              for copy in range(1):
                   add("windows-2022", "windows-x64", 2, 10, "serve-proxy", readme=None)
                   machines[-1]["copy"] = copy
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -104,7 +104,7 @@ jobs:
           README="${{ inputs.run_readme_verify }}"
           if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
           if [ -z "$DUR" ]; then DUR="30"; fi
-          if [ -z "$MAXR" ]; then MAXR="0"; fi
+          if [ -z "$MAXR" ]; then MAXR="1"; fi
           if [ -z "$README" ]; then README="false"; fi
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
             DUR="10"
