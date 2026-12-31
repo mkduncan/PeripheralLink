@@ -15,6 +15,8 @@ Required README HTML markers immediately preceding fenced code blocks:
   <!-- pl-example:java-bash -->
   <!-- pl-example:java-powershell -->
 
+The blocks of docs/guides/ run after those of the README, with the same unpacked SDK (see verify_guides.py).
+
 Stdlib-only and Python 3.9+ compatible.
 """
 from __future__ import annotations
@@ -32,6 +34,8 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+
+from verify_guides import GUIDES, run_guides, wrong_command_is_noticed
 
 REQUIRED_MARKERS = (
     "pl-quickstart:bash",
@@ -518,6 +522,7 @@ def verify_readme(
     serve_dir: Path | None = None,
     archive_name: str | None = None,
     live_release: bool = False,
+    guides: Path | None = None,
 ) -> tuple[bool, list[str]]:
     blocks, errs = extract_blocks(readme_path)
     if errs:
@@ -583,6 +588,11 @@ def verify_readme(
             ))
             errs.extend(_run_java_example(blocks, sdk_root, work_dir, is_windows, env))
             errs.extend(_run_recorded_device_blocks(blocks, sdk_root, work_dir, is_windows, env))
+            if guides is not None and not errs:
+                errs, counts = run_guides(guides, sdk_root, is_windows, env, _shell_cmd)
+                if not errs and not wrong_command_is_noticed(guides, sdk_root, is_windows, env, _shell_cmd):
+                    errs = ["[guides] a guide with a command that does not exist passed"]
+                print(f"GUIDE_COMMANDS platform={platform} " + " ".join(f"{k}={v}" for k, v in counts.items()), flush=True)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, [f"verify_readme exception: {exc}"]
         finally:
@@ -676,13 +686,14 @@ def main() -> int:
         serve_dir=Path(args.serve_dir) if args.serve_dir else None,
         archive_name=args.archive_name,
         live_release=args.live_release,
+        guides=GUIDES,
     )
     if not ok:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    print(f"README_COMMANDS_VERIFY_OK platform={args.platform} quickstart=ok cpp=ok c=ok java=ok recorded=ok diff=ok")
+    print(f"README_COMMANDS_VERIFY_OK platform={args.platform} quickstart=ok cpp=ok c=ok java=ok recorded=ok diff=ok guides=ok")
     return 0
 
 

@@ -2,6 +2,17 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Changed behaviour
+- **`pl-cli` refuses an option that it does not know (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, a mistyped option was ignored without a word, and the command did something else than asked. Now the exit code is `2` and the option is named. A command for the device that begins with `--` comes after a lone `--`.
+- **`pl-cli --profile` with a name that is not built in is an error (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, the default settings were used without a word, also when a file was named, for which `--profile-file` is right. Now the exit code is `2`, and the names that exist are printed.
+- **`send_break` takes 1 to 5,000 ms and refuses anything else (`src/providers/serial/serial_provider.cpp`):** until now, a duration outside of that became 250 ms.
+
+### Fixed
+- **`send_break` on Linux and macOS holds the line for the time that it is asked for (`src/providers/serial/serial_provider.cpp`, `tests/test_posix_serial_break.cpp`):** it sent a break of the system's own length, about a quarter to half a second, and reported the length that it was asked for.
+- **The guides name commands that exist (`docs/guides/`, `scripts/verify_guides.py`):** the guide for profiles gave a file to `--profile`, showed a profile that the schema refuses, and called a C++ function that does not exist; the guide for testing named an option `--record`. CI now runs each block of the guides that it can run, on Windows, Linux, and macOS, and the others say why they do not run.
+
 ## [0.14.0] - 2026-12-31
 
 ### Added

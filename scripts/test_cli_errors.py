@@ -77,6 +77,17 @@ def main() -> int:
         r = run_cli(cli_exe, ["--json"] + args)
         assert r.returncode == 2, f"expected 2 for {args}, got {r.returncode}: {r.stdout}"
 
+    # An option that does not exist, wherever it stands, and a profile that is not built in
+    for args in (["--record", "x.jsonl", "list"], ["send", "sim-tcp:192.0.2.10:9100", "@ID?", "--line-ending", "lf"], ["doctor", "--jsn"]):
+        r = run_cli(cli_exe, args)
+        assert r.returncode == 2 and "Unknown option --" in r.stdout, f"expected 2 for {args}, got {r.returncode}: {r.stdout}"
+    ref_file = str(repo_root / "profiles" / "reference-label-printer.json")
+    r = run_cli(cli_exe, ["--profile", ref_file, "send", "sim-tcp:192.0.2.10:9100", "@ID?"])
+    assert r.returncode == 2 and "--profile-file" in r.stdout and "pl-ref-lp1" in r.stdout, f"expected 2 for --profile with a file, got {r.returncode}: {r.stdout}"
+    r = run_cli(cli_exe, ["send", "sim-tcp:192.0.2.10:9100", "--", "--NO-SUCH-COMMAND"])
+    assert "Unknown option" not in r.stdout and "ERR" in r.stdout, f"expected the printer to refuse the command, got {r.returncode}: {r.stdout}"
+    print("CLI_UNKNOWN_OPTIONS_OK")
+
     # Startup failures & valid --profile-file
     r = run_cli(cli_exe, ["--json", "--plugin", "/nonexistent/pl_missing_plugin.so", "list"])
     assert r.returncode == 1, f"expected 1 for missing plugin, got {r.returncode}"

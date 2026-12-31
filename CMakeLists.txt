@@ -246,6 +246,13 @@ if(PL_BUILD_TESTS)
     pl_apply_flags(test_bluetooth_wifi)
     add_test(NAME bluetooth_wifi COMMAND test_bluetooth_wifi)
 
+    if(UNIX)
+        add_executable(test_posix_serial_break tests/test_posix_serial_break.cpp)
+        target_link_libraries(test_posix_serial_break PRIVATE peripherallink ${CMAKE_DL_LIBS})
+        pl_apply_flags(test_posix_serial_break)
+        add_test(NAME serial_break COMMAND test_posix_serial_break)
+    endif()
+
     add_executable(test_parallel_scenarios tests/test_parallel_scenarios.cpp)
     target_link_libraries(test_parallel_scenarios PRIVATE peripherallink)
     pl_apply_flags(test_parallel_scenarios)
@@ -316,8 +323,17 @@ if(PL_BUILD_TESTS)
             add_test(NAME cli_ask_device
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_ask_device.py"
                              "$<TARGET_FILE:pl-cli>")
+            # The slowest ones first, so that "ctest --parallel" does not wait for one of them at the end.
+            set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order PROPERTIES COST 100)
         endif()
     endif()
+
+    # A folder for each test, so that tests which run at the same time do not meet.
+    get_property(PL_TEST_NAMES DIRECTORY PROPERTY TESTS)
+    foreach(PL_TEST_NAME IN LISTS PL_TEST_NAMES)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-dirs/${PL_TEST_NAME}")
+        set_tests_properties(${PL_TEST_NAME} PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-dirs/${PL_TEST_NAME}")
+    endforeach()
 endif()
 
 if(PL_BUILD_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")

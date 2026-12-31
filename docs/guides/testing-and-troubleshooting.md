@@ -14,29 +14,53 @@ PeripheralLink labels every verification result with an explicit fidelity level 
 
 ## 2. Running the Hardware-Free Verification Lab
 
-### Windows (x64, Standard User — Zero Drivers Needed)
+### With an Unpacked SDK
+
+Nothing has to be built, no driver installed, and no right beyond that of an ordinary user is needed. `pl-cli` is expected on the `PATH`.
+
+The simulated label printer answers, and every registered transport passes the conformance checks:
+
+<!-- pl-guide:shell expect="PL-REF-LP1 FW=1.0.0" -->
+```bash
+pl-cli send sim-tcp:192.0.2.10:9100 "@ID?"
+```
+
+<!-- pl-guide:shell -->
+```bash
+pl-cli --json verify
+```
+
+Look for a device that listens on a TCP port. Only `pl-cli` can do this: `pl-mcp-server` has no such tool, so an agent cannot scan a network with it.
+
+<!-- pl-guide:shell expect="probed_count" -->
+```bash
+pl-cli --json discover --probe 127.0.0.1/32 --probe-port 9100 --probe-max-hosts 1 --probe-timeout 500
+```
+
+### From a Checkout on Windows
+
+<!-- pl-not-run: builds the whole project from a checkout with Visual Studio; the Windows jobs of ci.yml run the same steps -->
 ```powershell
-# Configure & build MSVC x64 (SDK, CLI, Studio GUI, MCP Server, Java JNI, Tests, Benchmarks)
+# From an "x64 Native Tools" prompt: SDK, CLI, Studio, MCP server, JNI library, tests and benchmarks
 cmake -S . -B build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_BUILD_GUI=ON -DPL_BUILD_MCP=ON -DPL_BUILD_JAVA=ON
 cmake --build build/msvc-x64
 ctest --test-dir build/msvc-x64 --output-on-failure
 
-# Independent Python TCP oracle against live V2 ReferenceTcpServer
+# A TCP client of its own, written in Python, against the simulated printer behind a real socket
 python scripts/test_tcp_oracle.py build/msvc-x64/pl-cli.exe
 
-# MCP server policy, untrusted-data boundary, quota & audit-log verification
+# The MCP server: policy, quotas, audit log, and data from a device kept apart from instructions
 python scripts/test_mcp_server.py build/msvc-x64/pl-mcp-server.exe
 
-# Bounded active IPv4 TCP probing (strictly CLI-only; excluded from pl-mcp-server so agents cannot scan networks)
-build/msvc-x64/pl-cli.exe --json discover --probe 127.0.0.1/32 --probe-port 9100 --probe-max-hosts 1 --probe-timeout 500
-
-# Run reproducible benchmark suite (writes JSON with min/max/mean/median/stddev/P95/P99)
+# Benchmarks, written as JSON with min/max/mean/median/stddev/P95/P99
 build/msvc-x64/pl_benchmark.exe verification/benchmark-results.json
 ```
 
 ### Linux V3 (WSL2 Ubuntu / Native Linux)
+
+<!-- pl-not-run: needs a checkout of PeripheralLink-Virtualization and network namespaces; the job linux-v3-pty-netns of ci.yml makes the same checks -->
 ```bash
-# Runs real OS-visible Linux V3 PTY (/dev/pts/*) + unprivileged netns/veth (198.51.100.1 <-> 198.51.100.2)
+# A real pseudo-terminal (/dev/pts/*) and a pair of virtual network adapters (198.51.100.1 <-> 198.51.100.2)
 sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
 ```
 
@@ -55,6 +79,8 @@ sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
   - *Disposable Test VM only:* Self-signed test certificate added to the VM's Trusted Root + Trusted Publishers stores, with test-signing enabled inside the VM only.
   - *Production Windows 10/11:* Requires an EV code-signing certificate and Microsoft Hardware Dev Center attestation / WHQL HLK submission. PeripheralLink ships **zero signing keys** and makes **zero claim of WHQL/EV certification**.
 - **Clean Install / Uninstall (inside disposable VM):**
+
+  <!-- pl-not-run: installs a driver, which belongs in a disposable virtual machine and never on a machine in use -->
   ```cmd
   pnputil /add-driver pl_vserial.inf /install
   pnputil /delete-driver oemXX.inf /uninstall /force
@@ -71,7 +97,14 @@ When an owner chooses to test against physical hardware later:
 1. Confirm the target device is explicitly owned and safe to query; verify `pl-cli --json discover` lists the expected binding.
 2. Start with **read-only** queries (`@ID?`, `GET_DEVICE_ID`, SNMP GET, passive discovery) before sending any state-changing commands.
 3. For `pl-mcp-server`, physical device writes are **denied by default** (`DENIED_PHYSICAL_POLICY`); unlocking requires explicit `--allow-physical-writes` and an audit log path.
-4. Enable recording (`--record`) with default redaction on to capture JSONL/PCAPNG/btsnoop diagnostics without storing credentials.
+4. Record the session with `pl-cli record <file> <address>`. Credentials are redacted, unless you give `--keep-credentials`. With the simulated printer in place of a device:
+
+   <!-- pl-guide:shell expect="Recorded 6" -->
+   ```bash
+   pl-cli record session.jsonl sim-tcp:192.0.2.10:9100
+   ```
+
+   `--commands <file>` sends the lines of a file of yours, and `--proxy` records another program's traffic with the device (see "A Recorded Device in Place of the Real One" in the README).
 
 ## 5. Troubleshooting & Known Limitations
 

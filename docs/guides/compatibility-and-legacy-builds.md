@@ -33,6 +33,7 @@ To avoid static imports of newer Win32 APIs when targeting Windows 7 SP1 or Wind
 ## 3. Reproducing Modern vs. Legacy Builds Locally
 
 ### Windows 7 SP1 Legacy x64 & x86 (Static `/MT` CRT, Subsystem `6.01`)
+<!-- pl-not-run: builds from a checkout with Visual Studio for x64 and for x86; the matrix job windows-extended of ci.yml does it -->
 ```powershell
 # From VS x64 Native Tools Command Prompt:
 cmake --preset win7-x64-legacy
@@ -54,6 +55,7 @@ PeripheralLink's source avoids static references to `wlanapi.dll`, `WSAPoll`, `i
 **Verification status:** `win7-x64-legacy` and `win7-x86-legacy` are built targeting Windows 7 (PE Subsystem `6.01`, static `/MT`), pass `9/9` CTest + MCP E2E + Python V2 TCP oracle under MSVC `19.52` on `windows-2025` CI (`docs/VERIFICATION.md`), and have never run on Windows 7. `winvista-x86-legacy`, `winxp-x86-legacy`, `v142`, `v141_xp`, MinGW-w64 builds, and live runtime execution on Windows 7/Vista/XP remain unverified/blocked.
 
 ### Legacy Linux (`x86_64` Static `libstdc++`, `i686`, `armhf`)
+<!-- pl-not-run: builds the whole project from a checkout; the job linux-extended of ci.yml does it -->
 ```bash
 # Static libgcc/libstdc++ on x86_64 (for older Linux distros):
 cmake --preset linux-x64-legacy
