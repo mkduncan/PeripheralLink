@@ -2,7 +2,7 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.15.0] - 2026-12-31
 
 ### Added
 - **`pl-cli terminal <address>` connects a keyboard to a device (`src/cli/terminal.cpp`, `src/cli/main.cpp`, `scripts/test_cli_terminal.py`):** over a serial port, TCP, USB or Bluetooth. What the device says is shown as soon as it comes, also while the user types, and every key goes to the device at once. `--line-end`, `--echo`, `--hex` and `--time` say what is sent and shown; `--record <file>` writes a recording for `serve`; `Ctrl+]` ends it. Without a keyboard, it copies the bytes of a file or of another program. The console has its old settings again however `pl-cli` ends; after `kill -9` on Linux and macOS, `stty sane` brings them back.

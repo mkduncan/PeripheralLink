@@ -509,7 +509,7 @@ static void test_growing_fields() {
 
     // The file
     pl::VerifiedSession session;
-    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "printer", 0, "0.14.0"};
+    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "printer", 0, "0.15.0"};
     session.entries.resize(2);
     session.entries[0].seq = 1; session.entries[0].direction = pl::RecordDirection::Tx; session.entries[0].payload = bytes("?\n");
     session.entries[1].seq = 2; session.entries[1].direction = pl::RecordDirection::Rx; session.entries[1].payload = recorded;
@@ -604,7 +604,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.14.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.15.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -651,7 +651,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     /* Format 2 rules: round-trip, seal, strict schema rejection, streaming compare & reply synthesis */
     {
         pl::VerifiedSession s2;
-        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.14.0"};
+        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.15.0"};
         const std::string req_s = "SEQ=0001 W? C=0000\r\n";
         const std::string rep_s = "SEQ=0001 T=00:00:00 W=012.50 C=0000\r\n";
 
@@ -1070,7 +1070,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.14.0";
+    mock.version = "0.15.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -1383,7 +1383,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.14.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.15.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);
