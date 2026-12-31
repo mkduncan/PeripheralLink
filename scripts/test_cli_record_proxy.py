@@ -1241,7 +1241,87 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def measure_the_end(cli_exe: str, tmp: Path, pause: float = 0.005) -> dict:
+    """test_program_sends_and_leaves over TCP, with the time of everything."""
+    rec = tmp / "measured.jsonl"
+    data = random.Random(2).randbytes(1024 * 1024)
+    got = bytearray()
+    answers: list[tuple[float, bytes]] = []
+    sent_at: list[float] = []
+
+    def slow(channel: Channel) -> None:
+        while block := channel.recv(16384):
+            got.extend(block)
+            answers.append((time.monotonic(), b"block %d\n" % len(answers)))
+            channel.send(answers[-1][1])
+            sent_at.append(time.monotonic())
+            time.sleep(pause)
+
+    device = Device("tcp", slow)
+    try:
+        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+            channel = open_channel(proxy.ready)
+            channel.send(data)
+            all_taken = wait_until_sent(channel.sock)
+            channel.close()
+            left = time.monotonic()
+            rc, done = proxy.finish()
+            ended = time.monotonic()
+        had = len(answers)
+        got_then = len(got)
+        entries = recorded(rec)
+        sent = sum(len(p) for d, p in entries if d == 0)
+        in_file = sum(p.count(b"\n") for d, p in entries if d == 1)
+        times = [t for t, _ in answers[:had]]
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        return {
+            "rc": rc, "all_taken": all_taken, "answers": had, "recorded": in_file, "sent": sent, "got": got_then,
+            "device_worked_after_program_left_s": round(times[-1] - left, 2), "longest_gap_s": round(max(gaps, default=0), 2),
+            "last_answers_before_end_s": [round(ended - t, 2) for t in times[-4:]],
+            "last_sent_before_end_s": [round(ended - t, 2) for t in sent_at[-2:]],
+            "end_after_program_left_s": round(ended - left, 2),
+            "still_sending": "still sending" in done.get("warning", ""), "warning": done.get("warning", ""),
+        }
+    finally:
+        device.close()
+
+
+def measure_main(cli_exe: str) -> int:
+    longest_stall = [0.0]
+    over = threading.Event()
+
+    def watch() -> None:
+        while not over.is_set():
+            began = time.monotonic()
+            time.sleep(0.001)
+            longest_stall[0] = max(longest_stall[0], time.monotonic() - began)
+
+    threading.Thread(target=watch, daemon=True).start()
+    missing, rounds, works, gaps = [], 0, [], []
+    with tempfile.TemporaryDirectory(prefix="pl_proxy_") as td:
+        slow = measure_the_end(cli_exe, Path(td), 0.2)  # a device that surely needs longer than --timeout
+        until = time.monotonic() + 110
+        while time.monotonic() < until:
+            r = measure_the_end(cli_exe, Path(td))
+            rounds += 1
+            works.append(r["device_worked_after_program_left_s"])
+            gaps.append(r["longest_gap_s"])
+            if r["recorded"] != r["answers"] or r["sent"] != r["got"] or r["still_sending"]:
+                missing.append(r)
+    over.set()
+    print(f"MEASURED rounds={rounds} missing={len(missing)} still_sending={sum(r['still_sending'] for r in missing)} "
+          f"device_worked_max_s={max(works)} median_s={sorted(works)[len(works) // 2]} longest_gap_s={max(gaps)} longest_stall_of_a_thread_s={longest_stall[0]:.2f}")
+    print("SLOW", json.dumps(slow))
+    for r in missing[:12]:
+        print("MISSING", json.dumps(r))
+    return 1  # so that the summary keeps the output
+
+
 def main() -> int:
+    return measure_main(sys.argv[1])
+
+
+def main_as_it_was() -> int:
     if len(sys.argv) < 2:
         print("Usage: test_cli_record_proxy.py <path-to-pl-cli>", file=sys.stderr)
         return 2
