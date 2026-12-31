@@ -179,13 +179,14 @@ def test_pauses_and_errors(pl_cli: str) -> None:
         code, out, _ = run(pl_cli, "send", device.uri, "05", "--hex", "--reply-length-at", "1:2:be")
         assert code == 0 and out["reply_hex"] == b"\x02\x00\x04abcd".hex() and out["elapsed_ms"] >= 600, (code, out)
         code, out, _ = run(pl_cli, "--timeout", "400", "send", device.uri, "05", "--hex", "--reply-length-at", "1:2:be")
-        assert code == 1 and out["error_code"] == "TIMEOUT" and "0200046162" in out["error"] and 390 <= out["elapsed_ms"] < 5000, (code, out)
+        # Nobody knows whether the device has carried the command out.
+        assert code == 1 and out["error_code"] == "DELIVERY_INDETERMINATE" and "0200046162" in out["error"] and 390 <= out["elapsed_ms"] < 5000, (code, out)
     with Device(in_two(0, b"\xc0a\xdbb", b"\xc0")) as device:
         code, out, _ = run(pl_cli, "send", device.uri, "05", "--hex", "--reply-frame", "slip")
         assert code == 1 and out["error_code"] == "PROTOCOL" and "61DB62" in out["error"], (code, out)
     with Device(lambda connection: connection.recv(100)) as device:  # which closes the connection
         code, out, _ = run(pl_cli, "send", device.uri, "05", "--hex", "--reply-length", "3")
-        assert code == 1 and out["error_code"] == "DISCONNECTED", (code, out)
+        assert code == 1 and out["error_code"] == "DELIVERY_INDETERMINATE", (code, out)
     printer = "sim-tcp:192.0.2.10:9100"
     for args, message in (
         (("send", printer, "0", "--hex"), "hexadecimal"),
@@ -200,7 +201,7 @@ def test_pauses_and_errors(pl_cli: str) -> None:
     # A command in text, and a reply that ends where the option says.
     code, out, _ = run(pl_cli, "send", printer, "@ID?", "--reply-until", "0D0A")
     assert code == 0 and bytes.fromhex(out["reply_hex"]).startswith(b"PL-REF-LP1") and out["termination"] == "complete", (code, out)
-    print("[test_cli_framing] FRAMING_ERRORS_OK pause=ignored incomplete=TIMEOUT no_frame=PROTOCOL")
+    print("[test_cli_framing] FRAMING_ERRORS_OK pause=ignored incomplete=DELIVERY_INDETERMINATE no_frame=PROTOCOL")
 
 
 def verify_framing(pl_cli: str) -> None:

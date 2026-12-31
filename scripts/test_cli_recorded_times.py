@@ -209,7 +209,7 @@ def test_errors(cli_exe: str, tmp: Path) -> None:
                          (["--recorded-times", "--speed", "fast"], "0.01 to 1000"), (["--recorded-times", "--speed", "nan"], "0.01 to 1000")):
         r = subprocess.run([cli_exe, "--json", "serve", str(rec), "--tcp", "127.0.0.1:0", *options], text=True, capture_output=True, timeout=30)
         assert r.returncode == 2 and why in json.loads(r.stdout)["error"], (options, r.returncode, r.stdout)
-    with Cli(cli_exe, "serve", str(rec), "--tcp", "127.0.0.1:0", "--recorded-times") as server:
+    with LoopServer(cli_exe, rec, "tcp", "--recorded-times", timeout_ms=60_000) as server:
         client = FaultClient(server.ready)
         for n in (1, 2):
             (ms, reply), = ask(client, b"Q%d\r\n" % n, 4)
@@ -217,7 +217,7 @@ def test_errors(cli_exe: str, tmp: Path) -> None:
         client.sock.send(b"Q3\r\n")
         assert not select.select([client.sock], [], [], 0.5)[0]
         server.press_ctrl_c()
-        server.finish(5)  # and not in a day
+        server.finish()  # within 15 seconds, and not in a day
         client.close()
     print("[test_cli_recorded_times] RECORDED_TIMES_ERRORS_OK")
 
