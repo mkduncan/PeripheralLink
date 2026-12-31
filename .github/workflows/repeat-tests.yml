@@ -71,7 +71,7 @@ jobs:
           if os.environ["MACHINES"] == "macos":
               add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
           else:
-              for runner in ("windows-2022", "windows-2025"):
+              for runner in ("windows-2022",):
                   add(runner, "windows-x64", 2, 10, "serve-proxy", readme=None)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("machines=" + json.dumps(machines), file=out)
@@ -102,7 +102,7 @@ jobs:
           MAXR="${{ inputs.max_rounds }}"
           README="${{ inputs.run_readme_verify }}"
           if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
-          if [ -z "$DUR" ]; then DUR="10"; fi
+          if [ -z "$DUR" ]; then DUR="15"; fi
           if [ -z "$MAXR" ]; then MAXR="0"; fi
           if [ -z "$README" ]; then README="false"; fi
           if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref_name }}" == repeat/smoke-* ]]; then
@@ -112,7 +112,7 @@ jobs:
             RUN_ID="${BASH_REMATCH[1]}"
           fi
           WORKERS="${{ matrix.workers }}"
-          BUSY="auto"
+          BUSY="6"
           if [ "$MAXR" = "1" ]; then
             WORKERS="1"
             BUSY="0"

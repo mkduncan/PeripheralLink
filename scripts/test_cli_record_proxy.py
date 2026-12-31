@@ -1241,7 +1241,7 @@ def test_refusals(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
-def measure_the_end(cli_exe: str, tmp: Path, pause: float = 0.005) -> dict:
+def measure_the_end(cli_exe: str, tmp: Path, options: list[str]) -> dict:
     """test_program_sends_and_leaves over TCP, with the time of everything."""
     rec = tmp / "measured.jsonl"
     data = random.Random(2).randbytes(1024 * 1024)
@@ -1255,11 +1255,11 @@ def measure_the_end(cli_exe: str, tmp: Path, pause: float = 0.005) -> dict:
             answers.append((time.monotonic(), b"block %d\n" % len(answers)))
             channel.send(answers[-1][1])
             sent_at.append(time.monotonic())
-            time.sleep(pause)
+            time.sleep(0.005)
 
     device = Device("tcp", slow)
     try:
-        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
+        with Cli(cli_exe, *options, "record", str(rec), device.uri, "--proxy", "--tcp", "127.0.0.1:0") as proxy:
             channel = open_channel(proxy.ready)
             channel.send(data)
             all_taken = wait_until_sent(channel.sock)
@@ -1267,9 +1267,9 @@ def measure_the_end(cli_exe: str, tmp: Path, pause: float = 0.005) -> dict:
             left = time.monotonic()
             rc, done = proxy.finish()
             ended = time.monotonic()
-        had = len(answers)
-        got_then = len(got)
         entries = recorded(rec)
+        got_then = len(got)
+        had = len(answers)  # in the order of the test
         sent = sum(len(p) for d, p in entries if d == 0)
         in_file = sum(p.count(b"\n") for d, p in entries if d == 1)
         times = [t for t, _ in answers[:had]]
@@ -1287,33 +1287,22 @@ def measure_the_end(cli_exe: str, tmp: Path, pause: float = 0.005) -> dict:
 
 
 def measure_main(cli_exe: str) -> int:
-    longest_stall = [0.0]
-    over = threading.Event()
-
-    def watch() -> None:
-        while not over.is_set():
-            began = time.monotonic()
-            time.sleep(0.001)
-            longest_stall[0] = max(longest_stall[0], time.monotonic() - began)
-
-    threading.Thread(target=watch, daemon=True).start()
-    missing, rounds, works, gaps = [], 0, [], []
+    kinds = {"2000": [], "10000": ["--timeout", "10000"]}
+    seen: dict[str, list[dict]] = {kind: [] for kind in kinds}
     with tempfile.TemporaryDirectory(prefix="pl_proxy_") as td:
-        slow = measure_the_end(cli_exe, Path(td), 0.2)  # a device that surely needs longer than --timeout
-        until = time.monotonic() + 110
+        until = time.monotonic() + 250
         while time.monotonic() < until:
-            r = measure_the_end(cli_exe, Path(td))
-            rounds += 1
-            works.append(r["device_worked_after_program_left_s"])
-            gaps.append(r["longest_gap_s"])
-            if r["recorded"] != r["answers"] or r["sent"] != r["got"] or r["still_sending"]:
-                missing.append(r)
-    over.set()
-    print(f"MEASURED rounds={rounds} missing={len(missing)} still_sending={sum(r['still_sending'] for r in missing)} "
-          f"device_worked_max_s={max(works)} median_s={sorted(works)[len(works) // 2]} longest_gap_s={max(gaps)} longest_stall_of_a_thread_s={longest_stall[0]:.2f}")
-    print("SLOW", json.dumps(slow))
-    for r in missing[:12]:
-        print("MISSING", json.dumps(r))
+            for kind, options in kinds.items():
+                seen[kind].append(measure_the_end(cli_exe, Path(td), options))
+    for kind, rounds in seen.items():
+        replies = [r for r in rounds if r["got"] == r["sent"] and r["recorded"] != r["answers"]]
+        data = [r for r in rounds if r["got"] != r["sent"]]
+        works = sorted(r["device_worked_after_program_left_s"] for r in rounds)
+        print(f"MEASURED timeout_ms={kind} rounds={len(rounds)} only_replies_missing={len(replies)} data_missing={len(data)} "
+              f"with_the_warning={sum(r['still_sending'] for r in replies + data)} "
+              f"device_worked_s median={works[len(works) // 2]} longest={works[-1]}")
+        for r in (replies + data)[:6]:
+            print("  ", json.dumps({k: v for k, v in r.items() if k not in ("warning", "rc", "all_taken")}))
     return 1  # so that the summary keeps the output
 
 
