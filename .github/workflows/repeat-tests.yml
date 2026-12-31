@@ -71,14 +71,15 @@ jobs:
           if os.environ["MACHINES"] == "macos":
               add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
           else:
-              for runner in ("windows-2022",):
-                  add(runner, "windows-x64", 2, 10, "serve-proxy", readme=None)
+              for copy in range(3):
+                  add("windows-2022", "windows-x64", 2, 10, "serve-proxy", readme=None)
+                  machines[-1]["copy"] = copy
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("machines=" + json.dumps(machines), file=out)
           print(json.dumps(machines, indent=1))
 
   repeat:
-    name: Repeat ${{ matrix.part }} (${{ matrix.runner }})
+    name: Repeat ${{ matrix.part }} (${{ matrix.runner }}) ${{ matrix.copy }}
     needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -352,7 +353,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}
+          name: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}-${{ matrix.copy }}
           path: repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json
           retention-days: 14
           if-no-files-found: ignore

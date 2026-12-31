@@ -309,7 +309,7 @@ def run_repeat_suite(
                                 st["passed"] += 1
                             else:
                                 st["failed"] += 1
-                                if len(st["failures"]) < 10:
+                                if len(st["failures"]) < 100:
                                     st["failures"].append({
                                         "worker": worker_id,
                                         "round": round_idx,
