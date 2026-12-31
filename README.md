@@ -262,18 +262,18 @@ pl-cli terminal serial:COM3@9600,8N1,none
 
 Every key goes to the device at once and as it is, `Ctrl+C` included. `Ctrl+]` ends the session. The Enter key sends CR LF, or what `--line-end cr|lf|none` says. Many devices send back what you type; if yours does not, `--echo` shows it. `--hex` shows every byte as a number, `--time` puts the time before each line, and `--record session.jsonl` writes a recording that `pl-cli serve` can answer from later.
 
-The input need not be a keyboard: the bytes of a file or of another program go to the device as they are, and the session ends when the device has then been silent for `--timeout` (2 seconds by default). With the printer of the section above in one terminal (`pl-cli simulate`), this asks it two things:
+The input need not be a keyboard: the bytes of a file or of another program go to the device as they are, and the session ends when the device has then been silent for `--timeout` (2 seconds by default). With the printer of the section above in one terminal (`pl-cli simulate`), this asks it for its name:
 
 Linux / macOS:
 <!-- pl-recorded:terminal-bash -->
 ```bash
-printf '@ID?\r\n@STAT?\r\n' | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
+printf '@ID?\r\n' | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
 ```
 
 Windows (PowerShell):
 <!-- pl-recorded:terminal-powershell -->
 ```powershell
-"@ID?", "@STAT?" | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
+"@ID?" | pl-cli terminal tcp:127.0.0.1:9100 --record typed.jsonl
 ```
 
 And without the printer, the recording answers the same:
@@ -282,6 +282,8 @@ And without the printer, the recording answers the same:
 ```bash
 pl-cli serve typed.jsonl --tcp 127.0.0.1:9200 --loop --any-order
 ```
+
+What you send before the device has said anything counts as one request. So the lines of a file that are sent all at once are one request in the recording, and `serve` answers them only together.
 
 The terminal has its old settings again when `pl-cli` ends, also after an error, or when something else ends it. Only `kill -9` leaves Linux and macOS no time for that: type `stty sane` and press Enter, even if you do not see it. On Windows, a second `pl-cli` waits for this and puts them back; if both were killed, close the window.
 

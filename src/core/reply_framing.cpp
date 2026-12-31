@@ -138,9 +138,8 @@ std::optional<std::string> ReplyFramer::take(size_t size) {
 Result<std::optional<std::string>> ReplyFramer::next() {
     using Kind = ReplyFraming::Kind;
     std::optional<std::string> none;
-    const auto too_long = [&] {
-        waiting_.clear();
-        looked_at_ = 0;
+    const auto too_long = [&](size_t size) {
+        (void)take(size);
         return wrong(ErrorCode::ResourceLimit, "The reply has more than " + std::to_string(ReplyFraming::kMaxReply) + " bytes");
     };
     switch (framing_.kind) {
@@ -155,7 +154,7 @@ Result<std::optional<std::string>> ReplyFramer::next() {
                 value = value * 256u + static_cast<uint8_t>(waiting_[at]);
             }
             const int64_t follow = static_cast<int64_t>(value) + framing_.more;
-            if (follow > static_cast<int64_t>(ReplyFraming::kMaxReply)) return too_long();
+            if (follow > static_cast<int64_t>(ReplyFraming::kMaxReply) - static_cast<int64_t>(head)) return too_long(waiting_.size());
             if (follow < 0) {
                 const std::string shown = as_hex(std::string_view(waiting_).substr(0, std::min<size_t>(head, 64)));
                 waiting_.clear();
@@ -173,9 +172,10 @@ Result<std::optional<std::string>> ReplyFramer::next() {
         const size_t at = waiting_.find(end, looked_at_);
         if (at == std::string::npos) {
             looked_at_ = waiting_.size() - std::min(waiting_.size(), end.size() - 1);
-            if (waiting_.size() > ReplyFraming::kMaxReply) return too_long();
+            if (waiting_.size() > ReplyFraming::kMaxReply) return too_long(waiting_.size());
             return none;
         }
+        if (at + end.size() > ReplyFraming::kMaxReply) return too_long(at + end.size());
         std::string reply = *take(at + end.size());
         if (framing_.kind == Kind::Until) return reply;
         reply.pop_back();

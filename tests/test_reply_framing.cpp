@@ -3,6 +3,7 @@
 #include "pl/session.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -158,6 +159,28 @@ void test_wrong() {
     check(one("reply-length-at", "0:1:be:-3", "\x02").error().code == pl::ErrorCode::Protocol, "a length that is too small is noticed");
     check(one("reply-length-at", "0:4:be", "\xFF\xFF\xFF\xFF").error().code == pl::ErrorCode::ResourceLimit, "a length without measure is refused");
     check(one("reply-until", "03", std::string(pl::ReplyFraming::kMaxReply + 1, 'a')).error().code == pl::ErrorCode::ResourceLimit, "a reply without end is refused");
+
+    // The limit is the same whether the end has come or not, and a reply behind one that is too long is not lost.
+    for (const auto& [name, value, end] : std::vector<std::array<std::string, 3>>{
+             {"reply-until", "0A", "\n"}, {"reply-frame", "slip", "\xC0"}, {"reply-frame", "cobs", std::string(1, '\0')}}) {
+        for (const size_t size : {pl::ReplyFraming::kMaxReply, pl::ReplyFraming::kMaxReply + 1}) {
+            // For COBS, blocks of 255 bytes and a shorter one at the end.
+            std::string wire;
+            while (wire.size() < size - 1) {
+                const size_t block = std::min<size_t>(value == "cobs" ? 255 : size, size - 1 - wire.size());
+                wire += (value == "cobs" ? static_cast<char>(block) : 'x') + std::string(block - 1, 'x');
+            }
+            pl::ReplyFramer framer(*pl::ReplyFraming::parse(name, value));
+            framer.add(bytes_of(wire + end + "\x02x" + end));
+            const auto reply = framer.next();
+            if (size > pl::ReplyFraming::kMaxReply) check(!reply && reply.error().code == pl::ErrorCode::ResourceLimit, name + " " + value + ": one byte too many");
+            else check(reply && *reply && (*reply)->size() + 5000 > size, name + " " + value + ": the longest reply");
+            const auto next = framer.next();
+            check(next && *next && framer.waiting().empty(), name + " " + value + ": the reply behind a long one");
+        }
+    }
+    check(one("reply-length-at", "0:4:be", std::string("\x00\x0F\xFF\xFC", 4)).has_value(), "the longest reply with a length");
+    check(one("reply-length-at", "0:4:be", std::string("\x00\x0F\xFF\xFD", 4)).error().code == pl::ErrorCode::ResourceLimit, "one byte too many with a length");
 
     // A bad frame spoils itself only.
     pl::ReplyFramer framer(*pl::ReplyFraming::parse("reply-frame", "slip"));

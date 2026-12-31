@@ -525,7 +525,7 @@ def _run_recorded_device_blocks(
             return ["[terminal] pl-cli simulate did not open 127.0.0.1:9100 in time"]
         typed = blocks["pl-recorded:terminal-powershell" if is_windows else "pl-recorded:terminal-bash"].strip()
         tp = subprocess.run(with_path(typed), cwd=str(work_dir), env=rec_env, text=True, capture_output=True, timeout=30)
-        if tp.returncode != 0 or EXPECTED_ID_REPLY not in tp.stdout or "PAPER=OK" not in tp.stdout or not (work_dir / "typed.jsonl").is_file():
+        if tp.returncode != 0 or EXPECTED_ID_REPLY not in tp.stdout or not (work_dir / "typed.jsonl").is_file():
             return [f"[terminal] got {tp.returncode} out={tp.stdout!r} err={tp.stderr!r}"]
     finally:
         _stop_proc(sim_proc)

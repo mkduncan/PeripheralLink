@@ -117,6 +117,11 @@ int main() {
     const auto kept = set("{}");
     check(kept && kept->find("baud_rate")->as_int() == 115200 && kept->find("stop_bits")->as_int() == 1, "and says so");
     check(set(R"({"baud_rate":12345,"stop_bits":2})").has_value(), "12345 is set");
+    for (const char* no_such : {R"({"stop_bits":1.5})", R"({"data_bits":7,"stop_bits":1.5})", R"({"data_bits":5,"stop_bits":2})"}) {
+        const auto answer = set(no_such);
+        check(!answer && answer.error().code == pl::ErrorCode::Unsupported, std::string(no_such) + " is refused");
+    }
+    check(set(R"({"data_bits":5,"stop_bits":1.5})").has_value(), "five data bits and one and a half stop bits are set");
 
     (void)(*device)->close();
     ::close(device_end);

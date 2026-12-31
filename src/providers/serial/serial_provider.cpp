@@ -430,13 +430,14 @@ bool set_other_speed(int fd, uint32_t baud) {
 int32_t apply_line_settings(int fd, const SerialSettings& settings, int64_t* out_os_err) {
     struct termios tio{};
     if (tcgetattr(fd, &tio) != 0) return PL_ERR_UNSUPPORTED;
+    /* CSTOPB means one and a half stop bits with five data bits, and two with more. */
+    if (settings.stop_bits != 1 && (settings.stop_bits == 15) != (settings.data_bits == 5)) return PL_ERR_UNSUPPORTED;
     cfmakeraw(&tio);
     const auto speed = speed_code(settings.baud_rate);
     cfsetispeed(&tio, speed.value_or(B9600));
     cfsetospeed(&tio, speed.value_or(B9600));
     tio.c_cflag &= ~static_cast<tcflag_t>(CSIZE);
     tio.c_cflag |= (settings.data_bits == 5) ? CS5 : (settings.data_bits == 6) ? CS6 : (settings.data_bits == 7) ? CS7 : CS8;
-    /* One and a half exist only with five data bits, where the system means them by two. */
     if (settings.stop_bits == 1) tio.c_cflag &= ~static_cast<tcflag_t>(CSTOPB); else tio.c_cflag |= CSTOPB;
     tio.c_cflag &= ~static_cast<tcflag_t>(PARENB | PARODD);
 #ifdef CMSPAR
