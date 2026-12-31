@@ -444,7 +444,7 @@ def test_a_recording_is_served(command: list[str], folder: Path, transport: str,
             device.wait_for(len(asked))
             device.send(reply)
             if console:
-                console.wait_for(reply.split()[-1])
+                console.wait_for(reply.splitlines()[-1])
             else:
                 assert session.process.stdout.read(len(reply)) == reply
         if console:
