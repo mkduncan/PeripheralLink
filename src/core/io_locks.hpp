@@ -14,6 +14,11 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
 
 namespace pl {
 
@@ -61,6 +66,14 @@ public:
     [[nodiscard]] int slice_ms() const {
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(until_ - std::chrono::steady_clock::now()).count();
         return static_cast<int>(std::clamp<int64_t>(left, 0, kIoSliceMs));
+    }
+    /* To save energy, macOS lets sleep_for end up to 75 ms late, but not poll. */
+    void sleep() const {
+#if defined(_WIN32)
+        std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms()));
+#else
+        (void)::poll(nullptr, 0, slice_ms());
+#endif
     }
 
 private:

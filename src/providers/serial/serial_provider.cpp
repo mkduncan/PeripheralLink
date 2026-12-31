@@ -1158,7 +1158,7 @@ int32_t serial_mgmt_query(PlTransportHandle h, const char* action_c, const char*
             }
 #endif
             const IoWait wait(dur_ms);
-            while (!wait.over() && !inst->io.interrupted()) std::this_thread::sleep_for(std::chrono::milliseconds(wait.slice_ms()));
+            while (!wait.over() && !inst->io.interrupted()) wait.sleep();
             const bool held = wait.over();
 #if defined(_WIN32)
             if (!ClearCommBreak(inst->win_handle)) return PL_ERR_IO;
