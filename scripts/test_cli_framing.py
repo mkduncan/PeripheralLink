@@ -11,6 +11,7 @@ Verify the replies of devices that do not speak in lines: `send --hex` and `rece
 from __future__ import annotations
 
 import json
+import os
 import random
 import socket
 import subprocess
@@ -24,6 +25,8 @@ REPLIES = 1000
 LIMIT_S = 0.020
 # Where a machine with other work now and then stops a process for longer than that.
 REPLIES_THAT_MAY_BE_LATE = REPLIES // 50
+# repeat_tests.py takes the processors away for longer than the limits of this test. It counts then what is lost, not what is late.
+UNDER_LOAD = "PL_TEST_UNDER_LOAD" in os.environ
 EVERY_BYTE = bytes(range(256))
 
 
@@ -164,7 +167,7 @@ def test_replies_in_pieces(pl_cli: str, option: str, value: str, wire, gives_con
     delays = sorted(shown - ended for shown, ended in zip(shown_at, ended_at))
     late = sum(delay > LIMIT_S for delay in delays)
     figures = f"median_ms={delays[REPLIES // 2] * 1000:.1f} longest_ms={delays[-1] * 1000:.1f} later_than_20ms={late}"
-    assert late <= REPLIES_THAT_MAY_BE_LATE, figures
+    assert UNDER_LOAD or late <= REPLIES_THAT_MAY_BE_LATE, figures
     print(f"[test_cli_framing] FRAMING_PIECES_OK {option[2:]}={value} replies={REPLIES} bytes={sum(map(len, wires))} {figures}")
 
 

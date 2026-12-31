@@ -32,6 +32,8 @@ REQUESTS_EACH = 20
 WITHIN_MS = 30.0
 # The clock of the test and that of the system's timers are read a moment apart.
 EARLY_MS = 2.0
+# repeat_tests.py takes the processors away for longer than the limits of this test. Nothing may be early then, but late.
+UNDER_LOAD = "PL_TEST_UNDER_LOAD" in os.environ
 
 
 def ask(client: FaultClient, request: bytes, size: int, wait_s: float = 20) -> list[tuple[float, bytes]]:
@@ -53,7 +55,7 @@ def ask(client: FaultClient, request: bytes, size: int, wait_s: float = 20) -> l
 
 def check_time(got_ms: float, wanted_ms: float, what: object, late_ms: float = 500.0) -> None:
     """A busy machine can hold any program up. How exact the times are is in the figures of the first test."""
-    assert wanted_ms - EARLY_MS <= got_ms < wanted_ms + late_ms, (what, got_ms, wanted_ms)
+    assert wanted_ms - EARLY_MS <= got_ms < wanted_ms + late_ms * (4 if UNDER_LOAD else 1), (what, got_ms, wanted_ms)
 
 
 def test_replies_at_their_time(cli_exe: str, tmp: Path, transport: str) -> None:
@@ -83,7 +85,8 @@ def test_replies_at_their_time(cli_exe: str, tmp: Path, transport: str) -> None:
     within = sum(abs(ms - DELAY_MS) <= WITHIN_MS for ms in took)
     print(f"[test_cli_recorded_times] RECORDED_TIMES_OK transport={transport} recorded_ms={DELAY_MS:.0f} requests={len(took)} "
           f"within_30_ms={within} shortest_ms={took[0]:.1f} median_ms={statistics.median(took):.1f} longest_ms={took[-1]:.1f}")
-    assert took[0] >= DELAY_MS - EARLY_MS and statistics.median(took) <= DELAY_MS + WITHIN_MS and within >= 0.9 * len(took), took
+    assert took[0] >= DELAY_MS - EARLY_MS, took
+    assert UNDER_LOAD or (statistics.median(took) <= DELAY_MS + WITHIN_MS and within >= 0.9 * len(took)), took
 
 
 def test_pieces_speed_and_faults(cli_exe: str, tmp: Path, transport: str) -> None:

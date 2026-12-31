@@ -40,6 +40,8 @@ KEYS = 200
 KEY_LIMIT_S = 0.050
 # Where a machine with other work now and then stops a process for longer than that.
 KEYS_THAT_MAY_BE_LATE = KEYS // 50
+# repeat_tests.py takes the processors away for longer than the limits of this test. It counts then what is lost, not what is late.
+UNDER_LOAD = "PL_TEST_UNDER_LOAD" in os.environ
 # How long the end of a session may take that waits for nothing. A busy Windows machine has needed 1.9 seconds.
 ENDS_S = 20
 
@@ -341,8 +343,8 @@ def test_a_key_is_not_held_up(command: list[str], console, transport: str, bytes
         late = sum(delay > KEY_LIMIT_S for delay in delays)
         rate = sent[0] / (lasted + 0.5)
         figures = f"keys={KEYS} median_ms={delays[KEYS // 2] * 1000:.1f} longest_ms={delays[-1] * 1000:.1f} later_than_50ms={late} device_sent_mb_per_s={rate / 1e6:.2f}"
-        assert late <= KEYS_THAT_MAY_BE_LATE, figures
-        assert rate >= bytes_per_s * 0.9, f"the program did not keep up: {figures}"
+        assert UNDER_LOAD or late <= KEYS_THAT_MAY_BE_LATE, figures
+        assert UNDER_LOAD or rate >= bytes_per_s * 0.9, f"the program did not keep up: {figures}"
     print(f"[test_cli_terminal] TERMINAL_KEY_DELAY_OK transport={transport} {figures}")
 
 
