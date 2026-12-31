@@ -130,18 +130,24 @@ def test_unasked(cli_exe: str, tmp: Path, transport: str) -> None:
     rec = tmp / f"unasked-{transport}.jsonl"
     write_messages(rec, [("tx", b"GO\r\n", 5.0), ("rx", b"OK\r\n", 5.1), ("rx", b"EVENT\r\n", 8.1), ("tx", b"ID?\r\n", 9.0), ("rx", b"X1\r\n", 9.2)])
     with LoopServer(cli_exe, rec, transport, "--any-order", "--recorded-times", "--speed", "2", "--until-stdin-ends", timeout_ms=60_000) as server:
+        def leave(client: FaultClient) -> None:
+            """A terminal does not tell the device that a program has left if the next one opens it at once."""
+            client.close()
+            if transport == "pty":
+                assert server.next_line()["ok"] is True
+
         client = new_client(server)
         assert ask(client, b"GO\r\n", 4)[0][1] == b"OK\r\n"
         (ms, event), = ask(client, b"", 7)
         assert event == b"EVENT\r\n", event
         check_time(ms, 1500 - 50, (transport, "waited for"))
-        client.close()
+        leave(client)
         impatient = new_client(server)
         assert ask(impatient, b"GO\r\n", 4)[0][1] == b"OK\r\n"
         pieces = ask(impatient, b"ID?\r\n", 11)
         assert b"".join(piece for _, piece in pieces) == b"EVENT\r\nX1\r\n", pieces
         check_time(pieces[-1][0], 100, (transport, "not waited for"))
-        impatient.close()
+        leave(impatient)
         leaves = new_client(server)
         assert ask(leaves, b"GO\r\n", 4)[0][1] == b"OK\r\n"
         leaves.close()  # before the event
