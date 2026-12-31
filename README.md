@@ -420,7 +420,7 @@ address = sys.argv[1] if len(sys.argv) > 1 else "sim-tcp:192.0.2.10:9100"
 try:
     with peripherallink.open(address) as device:
         device.write(b"@ID?\r\n")
-        print(device.read().decode().strip())
+        print(device.read_until(b"\r\n").decode().strip())
 except peripherallink.Error as error:
     sys.exit(f"{address}: {error}")
 ```
@@ -441,7 +441,11 @@ python -m venv pl-venv
 .\pl-venv\Scripts\python example.py
 ```
 
-The package talks to devices that send and take a stream of bytes, so not to `udp:` addresses, where `write` and `read` raise `UNSUPPORTED`. `write` takes `bytes` and returns when all of them are written. `read` returns the `bytes` that have come, as soon as there are any, so a long reply takes several calls. Both, and `open`, take a `timeout` in seconds (5 by default, 300 at most). `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
+`write` takes `bytes` and returns when all of them are written. `read_until(b"\r\n")` returns the reply up to this end, `read_exactly(n)` returns `n` bytes, and `read` whatever has come, as soon as there is something. Each of them, and `open`, takes a `timeout` in seconds (5 by default, 300 at most), and if it is over, what has come is kept for the next read. One thread can write while another one reads. With a `udp:` address, `write` sends one datagram and `read` returns one.
+
+A serial port also has `dtr` and `rts`, which can be set, `cts` and `dsr`, `send_break(seconds)`, `set_speed(baud_rate, ...)`, and `flush`, which returns when all has been sent. What a device cannot do raises `UNSUPPORTED`. The guide [Coming from a Package for Serial Ports](docs/guides/coming-from-a-serial-package.md) shows the same program with such a package and with this one.
+
+`peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
 
 #### Testing Your Program Without the Device
 
@@ -459,10 +463,7 @@ import peripherallink
 
 def _ask(printer: peripherallink.Device, command: bytes) -> str:
     printer.write(command)
-    reply = b""
-    while not reply.endswith(b"\r\n"):
-        reply += printer.read()
-    return reply.decode().strip()
+    return printer.read_until(b"\r\n").decode().strip()
 
 
 def run_job(address: str, copies: int = 1) -> tuple[str, str]:
@@ -601,6 +602,6 @@ sh ../PeripheralLink-Virtualization/scripts/verify_linux_v3.sh
 
 - **Verification Ledger:** [`docs/VERIFICATION.md`](docs/VERIFICATION.md) and [`verification/internal-review.md`](verification/internal-review.md)
 - **Normative Specifications:** [`docs/specs/`](docs/specs/)
-- **Guides:** [`writing-device-profile.md`](docs/guides/writing-device-profile.md), [`adding-transport-provider.md`](docs/guides/adding-transport-provider.md), [`testing-and-troubleshooting.md`](docs/guides/testing-and-troubleshooting.md), [`compatibility-and-legacy-builds.md`](docs/guides/compatibility-and-legacy-builds.md)
+- **Guides:** [`coming-from-a-serial-package.md`](docs/guides/coming-from-a-serial-package.md), [`writing-device-profile.md`](docs/guides/writing-device-profile.md), [`adding-transport-provider.md`](docs/guides/adding-transport-provider.md), [`testing-and-troubleshooting.md`](docs/guides/testing-and-troubleshooting.md), [`compatibility-and-legacy-builds.md`](docs/guides/compatibility-and-legacy-builds.md)
 - **Engineering Case Study:** [`docs/portfolio/case-study.md`](docs/portfolio/case-study.md)
 - **Authorship Disclosure:** Designed and directed by Michael Duncan (`mkduncan`) with substantial AI engineering assistance for specification drafting, C/C++/Java/Python implementation, internal code review, and test tooling. All verification results are restricted strictly to reproducible local and GitHub Actions CI runs recorded in [`docs/VERIFICATION.md`](docs/VERIFICATION.md).

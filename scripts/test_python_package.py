@@ -6,8 +6,11 @@ with the commands of the README, and without a package index.
 1. The README's Python example, taken out of the file and run as printed, talks to the simulated printer and to a TCP device.
 2. In that environment (this file again, with --inside): every byte arrives unchanged; strings and bytes are kept apart;
    errors carry the SDK's codes, all of them; every call ends in time; devices are listed; a plugin is loaded (--plugin).
+   A reply is read to its end wherever it is cut; a write goes on while a read waits; the settings and the lines of a
+   serial port can be changed; datagrams stay whole. What a transport lacks is an error that names it.
 3. A recorded device takes the place of a real one over every transport: a right program passes, and a wrong one fails with
    the exchange named. The README's test does the same with pytest, and leaves no process behind when it is interrupted.
+   A type checker accepts the examples of the README and of the guide for users of a serial package, whose program runs too.
 4. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
    device each, leak neither memory nor handles. A planted leak of either kind is noticed.
 
@@ -265,6 +268,148 @@ def check_plugin(pl, plugin: str) -> None:
     assert "scheme" in before.lower() and after and "scheme" not in after.lower(), (before, after)
 
 
+def check_reads_to_an_end(pl) -> None:
+    """The end is found at every place where a reply can be cut in two, and what comes after it is kept."""
+    data, end = b"", b""
+    first_has_come = threading.Event()
+
+    def in_two_pieces(connection: socket.socket) -> None:
+        while cut := connection.recv(1):
+            connection.sendall(data[: cut[0]])
+            assert first_has_come.wait(30)
+            connection.sendall(data[cut[0]:])
+
+    cuts = 0
+    with TcpDevice(in_two_pieces) as server, pl.open(server.uri) as device:
+        receive = device._receive
+
+        def tell_the_device(*arguments: object) -> bytes:
+            piece = receive(*arguments)
+            first_has_come.set()
+            return piece
+
+        device._receive = tell_the_device
+        for data, end in ((b"one\r\r\ntwo\r\n", b"\r\n"), (b"aaab\xffaabtail", b"aab"), (b"\0\xff\0\0\xff\xffrest", b"\0\xff\xff"), (b"OK\n>", b"\n")):
+            first = data[: data.index(end) + len(end)]
+            for cut in range(1, len(data)):
+                first_has_come.clear()
+                device.write(bytes([cut]))
+                assert device.read_until(end) == first, (data, end, cut)
+                assert device.read_exactly(len(data) - len(first)) == data[len(first):], (data, end, cut)
+                cuts += 1
+
+    with TcpDevice(lambda connection: connection.sendall(b"no end") or connection.recv(1)) as endless, pl.open(endless.uri) as device:
+        for action, why in ((lambda: device.read_until(b"\r\n", timeout=0.3), "after 6 bytes"), (lambda: device.read_exactly(7, timeout=0.3), "after 6 of 7 bytes")):
+            try:
+                raise AssertionError(f"it returned {action()!r}")
+            except pl.Error as error:
+                assert error.code == pl.ErrorCode.TIMEOUT and why in str(error), repr(error)
+        assert device.read(3) == b"no " and device.read() == b"end", "a call that ends too early loses what has come"
+        expect(ValueError, lambda: device.read_until(b""))
+        expect(TypeError, lambda: device.read_until("\r\n"))
+        expect(ValueError, lambda: device.read_exactly(0))
+    print(f"READ_UNTIL_OK cuts={cuts}", flush=True)
+
+
+def longest_write_while_reading(device, answer) -> float:
+    """Writes 20 times while a read of 5 seconds waits. `answer()` lets it end. Returns the longest write in ms."""
+    read, took = [], []
+    reader = threading.Thread(target=lambda: read.append(device.read(timeout=5)))
+    reader.start()
+    time.sleep(0.2)
+    for _ in range(20):
+        began = time.monotonic()
+        device.write(b"W")
+        took.append((time.monotonic() - began) * 1000)
+    assert reader.is_alive(), f"the read did not wait for its data: {read}"
+    answer()
+    reader.join(10)
+    assert read == [b"!"], read
+    # A machine that is busy can hold one of them up. A lock would hold up each of them, for as long as the read waits.
+    assert sorted(took)[len(took) // 2] < 50 and max(took) < 1000, took
+    return max(took)
+
+
+def check_writes_while_it_reads(pl) -> None:
+    connections = []
+    with TcpDevice(lambda connection: connections.append(connection) or [0 for _ in iter(lambda: connection.recv(100), b"")]) as listens:
+        with pl.open(listens.uri) as device:
+            print(f"WRITE_WHILE_READING_OK transport=tcp longest_ms={longest_write_while_reading(device, lambda: connections[0].sendall(b'!')):.1f}", flush=True)
+    if os.name == "posix":
+        import pty
+        import tty
+
+        master, port = pty.openpty()
+        tty.setraw(port)
+        try:
+            with pl.open(f"serial:{os.ttyname(port)}@9600,8N1,none") as device:
+                print(f"WRITE_WHILE_READING_OK transport=serial longest_ms={longest_write_while_reading(device, lambda: os.write(master, b'!')):.1f}", flush=True)
+                assert os.read(master, 100) == b"W" * 20
+        finally:
+            os.close(port)
+            os.close(master)
+
+
+def check_serial_ports(pl) -> None:
+    code = pl.ErrorCode
+    with pl.open("sim-serial:echo") as device:
+        for on in (False, True):
+            device.dtr = device.rts = on
+            assert device.dtr is on and device.rts is on
+        assert isinstance(device.cts, bool) and isinstance(device.dsr, bool)
+        device.set_speed(9600, data_bits=7, parity="E", stop_bits=2)
+        device.send_break(0.01)
+        device.flush()
+        for wrong in (lambda: device.set_speed(0), lambda: device.set_speed(9600, parity="X"), lambda: device.set_speed(9600, data_bits=9)):
+            expect_error(pl, code.INVALID_ARG, wrong)
+        for seconds in (0, 6):
+            expect(ValueError, lambda: device.send_break(seconds))
+    if os.name == "posix":
+        import pty
+        import termios
+
+        master, port = pty.openpty()
+        try:
+            with pl.open(f"serial:{os.ttyname(port)}@9600,8N1,none") as device:
+                assert termios.tcgetattr(port)[4:6] == [termios.B9600, termios.B9600]
+                device.set_speed(19200)
+                assert termios.tcgetattr(port)[4:6] == [termios.B19200, termios.B19200], "the speed has not changed"
+                began = time.monotonic()
+                device.send_break(0.4)
+                assert 0.39 <= time.monotonic() - began < 5
+        finally:
+            os.close(port)
+            os.close(master)
+    with echo_device() as echo, pl.open(echo.uri) as device:
+        for name, action in (("get_modem_lines", lambda: device.dtr), ("set_modem_lines", lambda: setattr(device, "rts", True)),
+                             ("send_break", device.send_break), ("set_line_settings", lambda: device.set_speed(9600))):
+            try:
+                raise AssertionError(f"it returned {action()!r}")
+            except pl.Error as error:
+                assert error.code == code.UNSUPPORTED and f"the ethernet transport does not support {name}" in str(error), repr(error)
+
+
+def check_datagrams(pl) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(10)
+        with pl.open(f"udp:127.0.0.1:{server.getsockname()[1]}") as device:
+            sent = [b"first", bytes(range(256)) * 5, b"", b"last"]
+            for data in sent:
+                device.write(data)
+                received, client = server.recvfrom(65536)
+                assert received == data, received
+            for data in sent:
+                server.sendto(data, client)
+            assert [device.read(1) for _ in sent] == sent, "a datagram did not stay whole"
+            expect_error(pl, pl.ErrorCode.TIMEOUT, lambda: device.read(timeout=0.2))
+            for action in (device.read_until, lambda: device.read_exactly(1), device.flush):
+                try:
+                    raise AssertionError(f"it returned {action()!r}")
+                except pl.Error as error:
+                    assert error.code == pl.ErrorCode.UNSUPPORTED and " transport " in str(error) and "udp:127.0.0.1" in str(error), repr(error)
+
+
 def check_long_reply(pl) -> None:
     block = random.Random(1).randbytes(1024 * 1024)
 
@@ -347,7 +492,8 @@ def inside(args: argparse.Namespace) -> None:
     assert Path(pl.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), f"not the installed package: {pl.__file__}"
     from importlib.metadata import version
     assert pl.sdk_version() == version("peripherallink"), (pl.sdk_version(), version("peripherallink"))
-    checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes)]
+    checks = [check_talks, check_errors, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes),
+              check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
     checks += [check_recorded_devices, check_learn_show_and_forbid]
@@ -788,6 +934,18 @@ def ends_with_everything(command: list[str], folder: Path, environment: dict[str
     return True, printed + "".join(tail)
 
 
+def check_types(python: Path, folder: Path, environment: dict[str, str]) -> None:
+    """The type checker knows the package, accepts the programs that users are shown, and notices a mistake in one."""
+    run([str(python), "-m", "pip", "install", "--quiet", "mypy==1.18.2"], folder, environment)
+    programs = ["example.py", "job.py", "test_job.py", "weigh.py"]
+    checked = run([str(python), "-m", "mypy", "--strict", "--allow-untyped-defs", *programs], folder, environment)
+    (folder / "wrong.py").write_text((folder / "weigh.py").read_text(encoding="utf-8").replace('b"W', '"W'), encoding="utf-8")
+    wrong = subprocess.run([str(python), "-m", "mypy", "wrong.py"], cwd=folder, env=environment, text=True, capture_output=True, timeout=300)
+    assert wrong.returncode == 1 and 'has incompatible type "str"' in wrong.stdout, (wrong.returncode, wrong.stdout, wrong.stderr)
+    (folder / "wrong.py").unlink()
+    print(f"TYPES_OK {checked.strip()}")
+
+
 def check_nothing_is_left(python: Path, folder: Path, environment: dict[str, str]) -> None:
     (folder / "interrupted.py").write_text(INTERRUPTED_TEST, encoding="utf-8")
     (folder / "left_behind.py").write_text(LEFT_BEHIND, encoding="utf-8")
@@ -836,6 +994,19 @@ def main() -> int:
             printed = run([str(python), "example.py", device.uri], folder, environment)
         assert printed.strip() == "A DEVICE OF MY OWN", printed
 
+        guide = (repo_root / "docs/guides/coming-from-a-serial-package.md").read_text(encoding="utf-8")
+        (folder / "weigh.py").write_text(readme_block(guide, "pl-guide:file weigh.py"), encoding="utf-8")
+
+        def weigh(connection: socket.socket) -> None:
+            assert connection.recv(100) == b"W\r\n"
+            connection.sendall(b"12.5 kg\r")
+            connection.sendall(b"\n")
+            connection.recv(1)
+
+        with TcpDevice(weigh) as device:
+            printed = run([str(python), "weigh.py", device.uri], folder, environment)
+        assert printed.strip() == "12.5 kg", printed
+
         command = [str(python), "-I", str(Path(__file__).resolve()), "--inside", "--codes", sdk_codes(repo_root)]
         if args.plugin:
             command += ["--plugin", str(Path(args.plugin).resolve())]
@@ -859,6 +1030,7 @@ def main() -> int:
             timeout=120,
         )
         assert wrong.returncode == 1 and "exchange 2: the program has sent b'@WHO?" in wrong.stdout, (wrong.returncode, wrong.stdout, wrong.stderr)
+        check_types(python, folder, environment)
         check_nothing_is_left(python, folder, environment)
         version = run([str(python), "--version"], folder, environment).strip()
     print(f"PYTHON_PACKAGE_OK {wheels[0].name} python={version.split()[-1]} plugin={'loaded' if args.plugin else 'none'} heavy={str(args.heavy).lower()}")
