@@ -5068,8 +5068,9 @@ int main(int argc, char** argv) {
                     if (!book->requests().empty()) return emit_unknown_request(book->find(pending), pending, endpoint, "", false, activations_to_json(faults.injector));
                     return emit_unknown_request(match, pending, endpoint, "", false, activations_to_json(faults.injector));
                 }
-                const std::vector<uint8_t> received(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(match.length));
-                pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(match.length));
+                std::vector<uint8_t> received(pending.begin() + static_cast<ptrdiff_t>(match.length), pending.end());
+                received.swap(pending); // a long request must not stay in memory twice
+                received.resize(match.length);
                 client.tx_bytes += received.size();
                 ++client.requests;
                 asked_by_anybody[match.request] = true;
