@@ -414,6 +414,36 @@ def test_both_directions_at_once(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_terminal_that_waits_for_its_reader(cli_exe: str, tmp: Path) -> None:
+    """A device behind a terminal that takes nothing more until its answers are read: it has room for a few thousand bytes."""
+    rec = tmp / "echo.jsonl"
+    data = random.Random(2).randbytes(200_000)
+
+    def echo(channel: Channel) -> None:
+        while piece := channel.recv(1024, 600.0):
+            channel.send(piece)
+
+    device = Device("pty", echo)
+    try:
+        for program in ("tcp", "pty"):
+            with Cli(cli_exe, "--timeout", "3000", "record", str(rec), device.uri, "--proxy", *port_args(program)) as proxy:
+                channel = open_channel(proxy.ready)
+                writer = threading.Thread(target=channel.send, args=(data,), daemon=True)
+                began = time.monotonic()
+                writer.start()
+                assert channel.recv_exact(len(data)) == data
+                took = time.monotonic() - began
+                writer.join(timeout=20)
+                channel.close()
+                rc, done = proxy.finish()
+            assert rc == 0 and done["tx_bytes"] == done["rx_bytes"] == len(data), (rc, done)
+            for direction in (0, 1):
+                assert b"".join(p for d, p in recorded(rec) if d == direction) == data, direction
+            print(f"[test_cli_record_proxy] WAITS_FOR_ITS_READER program={program} bytes_each_way={len(data)} seconds={took:.1f}")
+    finally:
+        device.close()
+
+
 def send_until_closed(channel: Channel, data: bytes) -> None:
     try:
         channel.send(data)
@@ -1297,6 +1327,7 @@ def main() -> int:
         test_how_a_session_ends(cli_exe, tmp)
         test_program_without_traffic(cli_exe, tmp)
         if os.name == "posix":
+            test_terminal_that_waits_for_its_reader(cli_exe, tmp)
             test_terminal_program_that_only_listens(cli_exe, tmp)
             test_terminal_modes(cli_exe, tmp)
         test_ctrl_c_and_credentials(cli_exe, tmp)

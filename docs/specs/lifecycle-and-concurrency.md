@@ -112,7 +112,7 @@ Every mutex in `PeripheralLink` belongs to a strictly ordered numeric rank **L1 
    - Caller retains ownership of the buffer for the duration of the synchronous call.
    - Because OS asynchronous I/O (specifically Windows `OVERLAPPED` `ReadFile`/`WriteFile` and USB `WinUsb_ReadPipe`/`WritePipe`) continues writing into the buffer until the kernel completes or cancels the IRP, the SDK **MUST NOT** return from a cancelled or timed-out synchronous call while the OS kernel still holds a pointer to a caller's stack buffer!
    - **Safe Ownership Rule:** Every async OS operation stages data in a heap-allocated, refcounted `IoOperation` (`std::shared_ptr<IoOpContext>`) owning its `OVERLAPPED` struct and internal staging buffer (or pinned refcounted buffer). On caller timeout/cancellation:
-     1. Issue OS cancel (`CancelIoEx(handle, &op->overlapped)` / `WinUsb_AbortPipe` / `PL_OP_CANCEL`).
+     1. Issue OS cancel (`CancelIoEx(handle, &op->overlapped)` / `PL_OP_CANCEL`).
      2. Wait a short bounded cancel-drain window (e.g., `50 ms`) for immediate completion.
      3. If the OS has not completed yet, the caller receives `Timeout`/`Cancelled` promptly while the `IoContext` retains the `std::shared_ptr<IoOpContext>` until final kernel completion fires — guaranteeing **zero use-after-free** even under buggy drivers, verified by ASan and Driver Verifier.
 2. **Contract (`PLK1`) Request Tracking:** Every in-flight contract request is keyed by monotonic `request_id` (`uint64_t`) and `device_generation` (`uint32_t`). Late completions whose `device_generation` mismatches the active device are discarded cleanly without corrupting the new session.
@@ -152,7 +152,7 @@ Unbounded queues are strictly forbidden (`REQ-SEC-001`, Section 9.6). Every queu
    - Every operation binds a `std::stop_callback` linking caller cancellation + connection shutdown `stop_source_` + context shutdown `stop_source_`.
    - Cancellation maps deterministically to platform primitives:
      - **Windows File/Serial/USBPRINT/LPT:** `CancelIoEx(handle, overlapped)`
-     - **Windows WinUSB:** `WinUsb_AbortPipe(iface, pipe_id)`
+     - **Windows WinUSB:** `CancelIoEx(device, &op->overlapped)`; `WinUsb_AbortPipe(iface, pipe_id)` only if the system refuses that
      - **Windows Winsock / Linux Sockets:** wakeup event/pipe breaking `WSAPoll`/`poll`, or `shutdown()` during close
      - **Linux POSIX Serial/PTY/ppdev:** `eventfd` / self-pipe paired in `poll()`
      - **Shared Contract (`PLK1`):** `PL_OP_CANCEL` carrying `target_request_id`
@@ -170,7 +170,7 @@ Destroying a `DeviceSession`, `DeviceHandle`, or `SdkContext` while asynchronous
 
 1. **Reject New Work:** Atomically set `closing_ = true` / transition connections to `Closing`. Any new `connect`/`read`/`write`/`send_command` immediately returns `ErrorCode::Closing`.
 2. **Signal Cancellation:** Invoke `stop_source_.request_stop()` hierarchically (`SdkContext` -> `DeviceSession` -> `IDevice` -> pending `IoOperation`s).
-3. **Cancel OS & Contract I/O:** Issue `CancelIoEx`, `WinUsb_AbortPipe`, `PL_OP_CANCEL` / `PL_OP_SESSION_CLOSE`, and wake `poll`/`WSAPoll` reactors.
+3. **Cancel OS & Contract I/O:** Issue `CancelIoEx`, `PL_OP_CANCEL` / `PL_OP_SESSION_CLOSE`, and wake `poll`/`WSAPoll` reactors.
 4. **Pause & Drain Session Timers:** Stop liveness timers and monitor readers; wake all callers blocked on `session_comm_mutex_` or bounded queues with `ErrorCode::Cancelled`.
 5. **Wait Bounded In-Flight Drain:** Wait for `in_flight_ops == 0` up to `shutdown_drain_deadline`. Close OS handles (`CloseHandle`, `closesocket`, `close`) ONLY after cancellation has been issued and handle refcount reaches zero (preventing handle reuse races!).
 6. **Join Worker & Callback Strands:** Drain remaining queued shutdown events on the callback strand, then join all internal worker threads cleanly (never `std::thread::detach()`).

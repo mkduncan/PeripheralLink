@@ -9,13 +9,14 @@
  * Tests the exact same bulk transfer sizes as test_linux_usbfs_gadget_v4.cpp:
  *   {1, 63, 64, 256, 512 (+ explicit ZLP), 513, 4096} bytes, byte-for-byte,
  * plus SetupAPI discovery, EP0 control transfers, timeout, and std::stop_token
- * cancellation via WinUsb_AbortPipe.
+ * cancellation.
  */
 #include "pl/diagnostics.hpp"
 #include "pl/providers.hpp"
 #include "pl/registry.hpp"
 #include "winusb_label_check.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -313,7 +314,7 @@ int main(int argc, char** argv) {
                     CHECK(timeout_ok);
                 }
 
-                /* 7. Active std::stop_token cancellation (WinUsb_AbortPipe) */
+                /* 7. Active std::stop_token cancellation */
                 {
                     std::stop_source ss;
                     std::thread killer([&ss]() {
@@ -333,7 +334,7 @@ int main(int argc, char** argv) {
                     CHECK(cancel_ok);
                 }
 
-                /* 8. Pipe remains usable after WinUsb_AbortPipe + clear_halt */
+                /* 8. Pipe remains usable after a cancelled transfer + clear_halt */
                 CHECK(ep->clear_halt(0x81).has_value());
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 {
@@ -345,6 +346,53 @@ int main(int argc, char** argv) {
                     post_cancel_ok = wn.has_value() && *wn == 16 && rn.has_value() && *rn == 16 &&
                                      std::memcmp(rx.data(), tx.data(), 16) == 0;
                     CHECK(post_cancel_ok);
+                }
+
+                /* 9. A write does not wait for the read of another thread */
+                if (auto* strm = (*dev)->as_stream()) {
+                    double slowest_write_ms = 0;
+                    for (int round = 0; round < 5; ++round) {
+                        std::vector<std::byte> tx(64, static_cast<std::byte>(round + 1)), rx(64);
+                        pl::Result<size_t> waited = size_t{0};
+                        std::thread reader([&]() { waited = strm->read(rx, pl::Deadline::from_ms(5000)); });
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        auto t0 = std::chrono::steady_clock::now();
+                        auto w = strm->write(tx, pl::Deadline::from_ms(5000));
+                        slowest_write_ms = std::max(slowest_write_ms,
+                                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                        reader.join();
+                        CHECK(w.has_value() && *w == 64 && waited.has_value() && *waited == 64 && rx == tx);
+                    }
+                    std::cout << "WINUSB_WRITE_WHILE_READING_MS=" << slowest_write_ms << "\n" << std::flush;
+                    CHECK(slowest_write_ms < 50);
+
+                    /* 10. A write that the device has no room for ends with its time, and the next one goes through once there is room */
+                    std::vector<std::byte> block(4096, std::byte{0x5A}), back(4096);
+                    size_t taken = 0;
+                    pl::Result<size_t> full = size_t{0};
+                    double waited_ms = 0;
+                    while (taken < 1024u * 1024u) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        full = strm->write(block, pl::Deadline::from_ms(500));
+                        waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        if (!full) break;
+                        taken += *full;
+                    }
+                    std::cout << "WINUSB_WRITE_WITHOUT_ROOM_MS=" << waited_ms << " taken=" << taken << "\n" << std::flush;
+                    CHECK(!full && full.error().code == pl::ErrorCode::Timeout);
+                    CHECK(waited_ms >= 450 && waited_ms < 1500);
+                    size_t came = 0;
+                    while (came < taken) {
+                        const auto n = strm->read(back, pl::Deadline::from_ms(1000));
+                        if (!n) break;
+                        came += *n;
+                    }
+                    CHECK(came == taken);
+                    const auto again = strm->write(std::span(block).first(64), pl::Deadline::from_ms(2000));
+                    const auto read_again = strm->read(back, pl::Deadline::from_ms(2000));
+                    CHECK(again && *again == 64 && read_again && *read_again == 64);
+                } else {
+                    CHECK(false);
                 }
             }
             (void)(*dev)->close();
