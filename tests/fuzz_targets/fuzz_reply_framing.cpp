@@ -166,12 +166,9 @@ void check_frames(const ReplyFraming& framing, std::string_view data) {
             block.clear();
         };
         for (const char c : data) {
-            if (c == '\0') {
-                close();
-                continue;
-            }
-            if (block.size() == 254) close();
-            block += c;
+            if (block.size() == 254) close(); // a full block stands for no zero after it
+            if (c == '\0') close();
+            else block += c;
         }
         close();
         sent += '\0';

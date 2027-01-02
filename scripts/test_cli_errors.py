@@ -118,7 +118,7 @@ def main() -> int:
     if len(sys.argv) < 3:
         print("Usage: test_cli_errors.py <path-to-pl-cli> <repo-root>", file=sys.stderr)
         return 2
-    cli_exe = sys.argv[1]
+    cli_exe = str(Path(sys.argv[1]).resolve())
     repo_root = Path(sys.argv[2])
 
     # Help and usage paths
