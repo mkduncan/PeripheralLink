@@ -667,10 +667,10 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
             (void)api.abort_pipe(iface_h, pipe_id);
         }
         DWORD drained = 0;
-        (void)api.get_ov_res(iface_h, &ov, &drained, TRUE);
+        const bool has_ended = api.get_ov_res(iface_h, &ov, &drained, TRUE) != FALSE; // before it could be cancelled
         if (out_actual) *out_actual = drained;
         /* What has come belongs to the caller, even if the transfer was to bring more. */
-        if (!is_ctrl && (pipe_id & 0x80u) != 0u && drained > 0) return PL_OK;
+        if (!is_ctrl && drained > 0 && (has_ended || (pipe_id & 0x80u) != 0u)) return PL_OK;
         return cancelled ? PL_ERR_CANCELLED : PL_ERR_TIMEOUT;
     }
     DWORD done = 0;
