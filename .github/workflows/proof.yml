@@ -1,0 +1,31 @@
+name: What is left of the console
+on:
+  push:
+    branches: ["proof/0.16.0-serve-time"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  look:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-pkg-windows-x64
+          path: pkg
+          run-id: 53276850097
+          github-token: ${{ github.token }}
+      - name: Look
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p sdk
+          unzip -q -o "$(find pkg -name 'peripherallink-*-windows-x64.zip' | head -1)" -d sdk
+          CLI="$(cygpath -w "$(find "$PWD/sdk" -name pl-cli.exe | head -1)")"
+          for n in 1 2 3 4; do python -c "while True: pass" & done
+          python scripts/proof_console.py "$CLI" 720
+          taskkill //F //IM python.exe || true
