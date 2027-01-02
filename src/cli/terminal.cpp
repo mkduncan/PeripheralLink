@@ -39,6 +39,8 @@ void SessionLog::add(RecordDirection dir, std::span<const uint8_t> data) {
     if (tx) {
         tx_size_ = data.size();
         tx_at_before_ = std::exchange(turn.at_ns, now_ns);
+    } else {
+        turn.pieces.add(data.size(), PieceTimes::now_us());
     }
     turn.bytes.insert(turn.bytes.end(), data.begin(), data.end());
     cost_ += data.size();
@@ -61,8 +63,9 @@ void SessionLog::take_back(size_t size) {
         cost += kRecordingMessageCost;
         turn = turns_.erase(turn);
         if (turn != turns_.end() && turn != turns_.begin()) {
-            auto& before = (turn - 1)->bytes;
-            before.insert(before.end(), turn->bytes.begin(), turn->bytes.end());
+            Turn& before = *(turn - 1);
+            before.bytes.insert(before.bytes.end(), turn->bytes.begin(), turn->bytes.end());
+            before.pieces.add(turn->pieces);
             cost += kRecordingMessageCost;
             turns_.erase(turn);
         }
@@ -76,7 +79,7 @@ void SessionLog::write_to(TrafficRecorder& recorder, const std::string& device_i
     for (const Turn& turn : turns_) {
         const bool tx = turn.dir == RecordDirection::Tx;
         if (tx) ++request;
-        recorder.record("cli-rec-" + std::to_string(request), device_id, uri, turn.dir, tx ? "tx" : "rx", turn.bytes, turn.at_ns);
+        recorder.record("cli-rec-" + std::to_string(request), device_id, uri, turn.dir, tx ? "tx" : "rx", turn.bytes, turn.at_ns, turn.pieces.pieces());
     }
 }
 

@@ -70,6 +70,7 @@ private:
         RecordDirection direction;
         std::vector<uint8_t> bytes;
         int64_t at_ns;
+        PieceTimes pieces{}; // of a reply
     };
 
     [[nodiscard]] bool reach();

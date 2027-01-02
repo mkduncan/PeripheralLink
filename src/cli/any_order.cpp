@@ -54,7 +54,7 @@ void take_replies(const RecordedExchange& ex, std::vector<RecordedMessage>& repl
     std::optional<int64_t> last_ns;
     const auto is_late = [&](const RecordedExchange::SourceSlice& slice) {
         paused = paused || (last_ns && slice.timestamp_ns - *last_ns > kUnaskedAfterNs);
-        last_ns = slice.timestamp_ns;
+        last_ns = slice.ended_ns();
         return paused;
     };
     const auto pieces = reply_pieces(ex);

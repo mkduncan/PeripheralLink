@@ -6,23 +6,28 @@ Over TCP, UDP, and (POSIX) a terminal: a reply that the device gave after 600 ms
 --any-order; so do the pieces of a reply, and what the device sent unasked. --speed divides the times, --fault adds to
 them, and they do not count for --timeout. What `record` and `record --proxy` write has the times of the device.
 
-Usage: test_cli_recorded_times.py <path-to-pl-cli>
+A reply that `record --proxy` or `terminal --record` has seen in three pieces comes in these pieces again, with the same
+pauses, also when the recording has rules. With --old-cli, only this: a published release reads such a recording as one
+without the pauses, or says what it does not know.
+
+Usage: test_cli_recorded_times.py <path-to-pl-cli> [--old-cli <path>]
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import select
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from test_cli_any_order import new_client, write_messages
-from test_cli_record_proxy import Cli, Device, open_channel, port_args
+from test_cli_growing import ok_json
+from test_cli_record_proxy import Channel, Cli, Device, open_channel, port_args
 from test_cli_serve import FaultClient, LoopServer
 
 TRANSPORTS = ("tcp", "udp") if os.name == "nt" else ("tcp", "udp", "pty")
@@ -32,6 +37,9 @@ REQUESTS_EACH = 20
 WITHIN_MS = 30.0
 # The clock of the test and that of the system's timers are read a moment apart.
 EARLY_MS = 2.0
+LIST = b"LIST?\r\n"
+PIECES = [b"01 BOLTS\r\n", b"02 NUTS\r\n", b"03 WASHERS\r\n"]
+PAUSE_S = 0.2
 # repeat_tests.py takes the processors away for longer than the limits of this test. Nothing may be early then, but late.
 UNDER_LOAD = "PL_TEST_UNDER_LOAD" in os.environ
 
@@ -210,6 +218,139 @@ def test_what_is_recorded(cli_exe: str, tmp: Path) -> None:
     print("[test_cli_recorded_times] RECORDED_DELAYS_OK record record_proxy")
 
 
+def entries_of(rec: Path) -> list[dict]:
+    return [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
+
+
+def record_a_list(cli_exe: str, tmp: Path, transport: str, writer: str) -> Path:
+    """A device that looks up each line of its reply, as one of the two commands has seen it."""
+    def looks_up(channel: Channel) -> None:
+        while channel.recv(100):
+            for number, piece in enumerate(PIECES):
+                time.sleep(PAUSE_S if number else 0)
+                channel.send(piece)
+
+    rec = tmp / f"list-{writer}-{transport}.jsonl"
+    device = Device(transport, session=looks_up)
+    try:
+        if writer == "terminal":
+            r = subprocess.run([cli_exe, "--json", "--timeout", "1500", "terminal", device.uri, "--record", str(rec)], input=LIST, capture_output=True, timeout=60)
+            assert r.returncode == 0 and r.stdout == b"".join(PIECES), (r.returncode, r.stdout, r.stderr)
+        else:
+            with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+                channel = open_channel(proxy.ready)
+                channel.send(LIST)
+                assert channel.recv_exact(len(b"".join(PIECES))) == b"".join(PIECES)
+                channel.close()
+                rc, done = proxy.finish()
+            assert rc == 0, done
+    finally:
+        device.close()
+    return rec
+
+
+def wanted_times(rec: Path) -> list[float]:
+    """When each piece came in the recording, in milliseconds after the request."""
+    request, reply = entries_of(rec)
+    first = (reply["timestamp_ns"] - request["timestamp_ns"]) / 1e6
+    assert [size for size, _ in reply["pieces"]] == [len(piece) for piece in PIECES], reply
+    return [first + after_us / 1000 for _, after_us in reply["pieces"]]
+
+
+def test_pauses_within_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
+    for writer in ("terminal", "proxy"):
+        rec = record_a_list(cli_exe, tmp, transport, writer)
+        wanted = wanted_times(rec)
+        for number, ms in enumerate(wanted):
+            check_time(ms, number * PAUSE_S * 1000, (writer, wanted), late_ms=250)
+        for options, factor in ((["--recorded-times"], 1.0), (["--recorded-times", "--speed", "2"], 0.5)):
+            with Cli(cli_exe, "serve", str(rec), *port_args(transport), *options) as server:
+                client = FaultClient(server.ready)
+                got = ask(client, LIST, len(b"".join(PIECES)))
+                assert [piece for _, piece in got] == PIECES, (writer, got)
+                for (ms, _), at in zip(got, wanted):
+                    check_time(ms, at * factor, (transport, writer, options))
+                client.close()
+        with Cli(cli_exe, "serve", str(rec), *port_args(transport)) as server:  # without the option, all of it comes at once
+            client = FaultClient(server.ready)
+            (ms, _), = ask(client, LIST, len(b"".join(PIECES)))
+            assert UNDER_LOAD or ms < PAUSE_S * 1000, (writer, ms)
+            client.close()
+
+    request, reply = entries_of(rec)
+    twenty = tmp / f"list-twenty-{transport}.jsonl"
+    write_messages(twenty, [message for n in range(REQUESTS_EACH) for message in
+                            (("tx", LIST, 10.0 * n + 1), ("rx", b"".join(PIECES), 10.0 * n + 1 + wanted[0] / 1000, reply["pieces"]))])
+
+    def one_client(number: int) -> list[list[tuple[float, bytes]]]:
+        file, order = (rec, ["--any-order"]) if number % 2 else (twenty, [])
+        with Cli(cli_exe, "--timeout", "3000", "serve", str(file), *port_args(transport), "--recorded-times", *order) as server:
+            client = FaultClient(server.ready)
+            got = [ask(client, LIST, len(b"".join(PIECES))) for _ in range(REQUESTS_EACH)]
+            client.close()
+            rc, done = server.finish()
+            assert rc == 0 and done["ok"] is True, (rc, done)
+        return got
+
+    with ThreadPoolExecutor(CLIENTS) as pool:
+        replies = [reply for got in pool.map(one_client, range(CLIENTS)) for reply in got]
+    in_three = [[ms for ms, _ in got] for got in replies if [piece for _, piece in got] == PIECES]
+    off = sorted(max(abs(ms - at) for ms, at in zip(times, wanted)) for times in in_three)
+    within = sum(worst <= WITHIN_MS for worst in off)
+    print(f"[test_cli_recorded_times] RECORDED_PAUSES_OK transport={transport} recorded_ms={','.join(f'{at:.0f}' for at in wanted)} requests={len(replies)} "
+          f"in_three_pieces={len(in_three)} each_within_30_ms={within} furthest_off_ms={off[-1]:.1f} median_off_ms={statistics.median(off):.1f}")
+    for times in in_three:
+        assert all(ms >= at - EARLY_MS for ms, at in zip(times, wanted)), (times, wanted)
+    assert UNDER_LOAD or within >= 0.9 * len(replies), (within, off)
+
+
+def add_rules(cli_exe: str, rec: Path) -> None:
+    ok_json(cli_exe, "recording", "allow", str(rec), "--exchange", "1", "--direction", "rx", "--match", "02", "--kind", "digits")
+
+
+def test_pauses_and_rules(cli_exe: str, tmp: Path) -> None:
+    rec = tmp / "pauses-and-rules.jsonl"
+    pieces = [[len(piece), 200_000 * number] for number, piece in enumerate(PIECES)]
+    write_messages(rec, [("tx", LIST, 1.0), ("rx", b"".join(PIECES), 1.0, pieces)])
+    add_rules(cli_exe, rec)
+    shown = ok_json(cli_exe, "recording", "show", str(rec))
+    assert shown["format_version"] == 2 and shown["entries"][1]["pieces"] == pieces and shown["entries"][0]["pieces"] == [], shown
+    text = subprocess.run([cli_exe, "recording", "show", str(rec)], capture_output=True, text=True, timeout=30).stdout
+    assert "3 pieces, after 0, 200 and 400 ms" in text, text
+    with Cli(cli_exe, "serve", str(rec), "--tcp", "127.0.0.1:0", "--recorded-times") as server:
+        client = FaultClient(server.ready)
+        got = ask(client, LIST, len(b"".join(PIECES)))
+        assert [piece for _, piece in got] == PIECES, got
+        check_time(got[-1][0], 400, "with a rule")
+        client.close()
+    for wrong, why in (([[3, 0]], "bytes of the payload"), ([[10, 5], *pieces[1:]], "time 0"), ([*pieces[:2], [12, 100]], "after the one before it"),
+                       ([*pieces, [1, 500_000]], "bytes of the payload"), ("x", "a list"), ([[30]], "[bytes, microseconds]")):
+        write_messages(rec, [("tx", LIST, 1.0), ("rx", b"".join(PIECES), 1.0, wrong)])
+        r = subprocess.run([cli_exe, "--json", "recording", "show", str(rec)], text=True, capture_output=True, timeout=30)
+        assert r.returncode == 2 and why in json.loads(r.stdout)["error"], (wrong, r.returncode, r.stdout)
+    print("[test_cli_recorded_times] RECORDED_PAUSES_AND_RULES_OK")
+
+
+def test_an_older_release(cli_exe: str, old_cli: str, tmp: Path) -> None:
+    rec = record_a_list(cli_exe, tmp, "tcp", "proxy")
+    assert len(wanted_times(rec)) == 3
+    for options in ([], ["--any-order"]):
+        with Cli(old_cli, "serve", str(rec), "--tcp", "127.0.0.1:0", *options) as server:
+            client = FaultClient(server.ready)
+            assert b"".join(piece for _, piece in ask(client, LIST, len(b"".join(PIECES)))) == b"".join(PIECES)
+            client.close()
+            rc, done = server.finish()
+            assert rc == 0 and done["ok"] is True, (rc, done)
+    assert bytes.fromhex(ok_json(old_cli, "recording", "show", str(rec))["entries"][1]["payload_hex"]) == b"".join(PIECES)
+    add_rules(cli_exe, rec)
+    for command in (["serve", str(rec), "--tcp", "127.0.0.1:0"], ["recording", "show", str(rec)]):
+        r = subprocess.run([old_cli, "--json", *command], text=True, capture_output=True, timeout=30)
+        said = json.loads(r.stdout)
+        assert r.returncode != 0 and "Unknown field 'pieces'" in said["error"], (command, r.returncode, said)
+    version = ok_json(old_cli, "doctor")["sdk_version"]
+    print(f"[test_cli_recorded_times] PAUSES_IN_AN_OLDER_RELEASE_OK version={version} without_rules=read_as_before with_rules=refused error={said['error']!r}")
+
+
 def test_errors(cli_exe: str, tmp: Path) -> None:
     rec = tmp / "errors.jsonl"
     # A recording can hold any time, such as none, one before the request, or one so late that the numbers end.
@@ -238,16 +379,25 @@ def verify_recorded_times(cli_exe: str) -> None:
             test_pieces_speed_and_faults(cli_exe, Path(td), transport)
             test_times_do_not_count(cli_exe, Path(td), transport)
             test_unasked(cli_exe, Path(td), transport)
+            if transport != "udp":  # where a reply in pieces is several replies
+                test_pauses_within_a_reply(cli_exe, Path(td), transport)
+        test_pauses_and_rules(cli_exe, Path(td))
         test_what_is_recorded(cli_exe, Path(td))
         test_errors(cli_exe, Path(td))
     print("[test_cli_recorded_times] RECORDED_TIMES_ALL_OK")
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("Usage: test_cli_recorded_times.py <path-to-pl-cli>", file=sys.stderr)
-        return 2
-    verify_recorded_times(str(Path(sys.argv[1]).resolve()))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("cli")
+    parser.add_argument("--old-cli")
+    args = parser.parse_args()
+    cli_exe = str(Path(args.cli).resolve())
+    if args.old_cli:
+        with tempfile.TemporaryDirectory(prefix="pl_cli_times_") as td:
+            test_an_older_release(cli_exe, str(Path(args.old_cli).resolve()), Path(td))
+    else:
+        verify_recorded_times(cli_exe)
     return 0
 
 

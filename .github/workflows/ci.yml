@@ -616,11 +616,11 @@ jobs:
         run: |
           ctest --test-dir build/linux-x64-modern --verbose --parallel 4 --output-junit "$PWD/build/linux-x64-modern/ctest-junit.xml"
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
-      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings, and Read Long Ones of v0.14.0 & v0.15.0
+      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings, Read Long Ones of v0.14.0 & v0.15.0, and Give Them One with Pauses
         working-directory: PeripheralLink
         run: |
           set -euo pipefail
-          for test in v0.11.0:rules v0.12.0:growing v0.14.0:long_recordings v0.15.0:long_recordings; do
+          for test in v0.11.0:rules v0.12.0:growing v0.14.0:long_recordings v0.15.0:long_recordings v0.14.0:recorded_times v0.15.0:recorded_times; do
             OLD="${test%%:*}"
             OLD_DIR="$PWD/build/old-$OLD"
             rm -rf "$OLD_DIR"

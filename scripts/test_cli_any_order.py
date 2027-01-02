@@ -79,14 +79,14 @@ def record_device(cli_exe: str, tmp: Path, transport: str) -> Path:
     return rec
 
 
-def write_messages(path: Path, messages: list[tuple[str, bytes, float]]) -> None:
-    """A recording of (`tx` or `rx`, bytes, time in seconds)."""
+def write_messages(path: Path, messages: list[tuple]) -> None:
+    """A recording of (`tx` or `rx`, bytes, time in seconds), and for a reply with pauses its pieces."""
     lines = [{"record_type": "pl_session_header", "format_version": 1, "target_uri": "tcp:127.0.0.1:9100", "profile_id": "any-order-test",
               "sim_seed": 0, "sdk_version": "0.15.0"}]
     payloads = hashlib.sha256()
-    for seq, (side, payload, at_s) in enumerate(messages, start=1):
+    for seq, (side, payload, at_s, *pieces) in enumerate(messages, start=1):
         lines.append({"seq": seq, "timestamp_ns": int(at_s * 1e9), "correlation_id": "any", "device_id": "any", "transport": "tcp:127.0.0.1:9100",
-                      "direction": int(side == "rx"), "summary": side, "payload_hex": payload.hex(), "redacted": False})
+                      "direction": int(side == "rx"), "summary": side, "payload_hex": payload.hex(), "redacted": False, **({"pieces": pieces[0]} if pieces else {})})
         payloads.update(struct.pack(">BI", int(side == "rx"), len(payload)) + payload)
     body = "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines).encode()
     footer = {"record_type": "pl_session_footer", "entry_count": len(messages), "entries_sha256": hashlib.sha256(body).hexdigest(),

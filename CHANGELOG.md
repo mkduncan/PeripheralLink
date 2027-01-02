@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Pauses within a reply (`include/pl/recorder.hpp`, `src/cli/piece_times.hpp`, `src/cli/main.cpp`, `scripts/test_cli_recorded_times.py`):** `record --proxy`, `terminal --record` and `serve --ask` write down when each piece of a reply came, and `serve --recorded-times` sends the pieces with these pauses. `recording show` prints them, and so does `show()` in Python. A reply without a pause of 10 ms has no such list, and its recording stays as it was. 0.15.0 and older read a recording with the list as before, unless it has rules: then they refuse it with `Unknown field 'pieces' in entry with rules`.
+
 ### Changed behaviour
 - **Only a file with a wrong checksum is reported as tampered (`src/core/recorder.cpp`, `src/cli/main.cpp`, `scripts/test_cli_long_recordings.py`):** `serve` and `replay` said `"tampered": true` and `ERROR [TAMPERED/INVALID]` for every file that they could not use, also for one that does not exist. Now `tampered` is `false` and the line begins with `ERROR:` if the file is missing, cut off, too long, or of a format that this version does not know. A wrong checksum is `"tampered": true` and `ERROR [TAMPERED]`. The exit code stays `3`. In C++, `import_verified_jsonl` returns `Security` for a wrong checksum, where it returned `Protocol`.
 - **`write_verified_jsonl` refuses a message of more than 200 MiB (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`):** with `ResourceLimit`. Nobody could have read the file.
