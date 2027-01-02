@@ -1,5 +1,9 @@
+<<<<<<< HEAD
 name: PeripheralLink Scheduled Fuzz (4x10m Fatal ASan + UBSan)
 # A branch for one measurement on macOS. It is not merged.
+=======
+name: PeripheralLink Scheduled Fuzz (5x10m Fatal ASan + UBSan)
+>>>>>>> feat/0.16.0-asyncio
 
 on:
   workflow_dispatch:
@@ -9,17 +13,14 @@ permissions:
 
 jobs:
   memory:
-    name: Memory for long recordings on macOS, before and after
+    name: Memory of Python for long recordings on macOS, before and after
     runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink
-      - uses: actions/checkout@v4
-        with:
-          ref: f0b8204006524a40c89c1be1500edf8c6cc4cb40
-          path: before/PeripheralLink
+          fetch-depth: 0
       - id: lock
         run: python3 -c 'import json; print("contract_sha=" + next(s["sha"] for s in json.load(open("PeripheralLink/siblings.lock"))["siblings"] if s["repo"].endswith("-Contract")))' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
@@ -27,29 +28,50 @@ jobs:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
-      - name: Build both
+      - name: Build, and two wheels
         run: |
           set -euo pipefail
-          cp -R PeripheralLink-Contract before/
-          (cd before/PeripheralLink && cmake --preset macos-arm64-modern && cmake --build build/macos-arm64-modern --target pl-cli --parallel 4) > before.log 2>&1 || { tail -50 before.log; exit 1; }
           cd PeripheralLink
           cmake --preset macos-arm64-modern -DPL_BUILD_PYTHON=ON
           cmake --build build/macos-arm64-modern --target pl-cli peripherallink_c --parallel 4
+          cd ..
+          wheel() {
+            python3 PeripheralLink/scripts/build_python_wheel.py --library PeripheralLink/build/macos-arm64-modern/libperipherallink_c.dylib               --cli PeripheralLink/build/macos-arm64-modern/pl-cli --platform macos-arm64 --out-dir "$1"
+            python3 -m venv "$1/venv"
+            "$1/venv/bin/pip" install --no-index "$1"/*.whl
+          }
+          wheel after
+          git -C PeripheralLink show 24f1a4864ea511509d1d225876e9f2542c60611c:bindings/python/peripherallink/testing.py > testing_before.py
+          cp PeripheralLink/bindings/python/peripherallink/testing.py testing_after.py
+          cp testing_before.py PeripheralLink/bindings/python/peripherallink/testing.py
+          wheel before
+          cp testing_after.py PeripheralLink/bindings/python/peripherallink/testing.py
       - name: Measure, whatever it is
         run: |
-          set -uo pipefail
-          cp -R PeripheralLink/scripts measure
-          sed -i '' 's/^MOST_MEMORY = 4$/MOST_MEMORY = 99/' measure/test_cli_long_recordings.py
-          grep -n '^MOST_MEMORY = 99' measure/test_cli_long_recordings.py
-          echo BEFORE; python3 measure/test_cli_long_recordings.py before/PeripheralLink/build/macos-arm64-modern/pl-cli
-          echo AFTER; python3 measure/test_cli_long_recordings.py PeripheralLink/build/macos-arm64-modern/pl-cli
-      - name: The test itself
-        if: always()
-        run: python3 PeripheralLink/scripts/test_cli_long_recordings.py PeripheralLink/build/macos-arm64-modern/pl-cli
-      - name: Python
-        if: always()
-        run: |
           set -euo pipefail
-          python3 PeripheralLink/scripts/build_python_wheel.py --library PeripheralLink/build/macos-arm64-modern/libperipherallink_c.dylib \
-            --cli PeripheralLink/build/macos-arm64-modern/pl-cli --platform macos-arm64 --out-dir wheel-out
-          python3 PeripheralLink/scripts/test_python_package.py --wheel wheel-out
+          cat > measure.py <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("PeripheralLink/scripts").resolve()))
+          import test_cli_long_recordings as long
+          import test_python_package as package
+          cli = [str(Path("PeripheralLink/build/macos-arm64-modern/pl-cli").resolve())]
+          for size in (8 * long.MIB, 9 * long.MIB, long.LARGEST):
+              for way in ("in", "out"):
+                  data = long.random_bytes(size)
+                  request, reply = (long.ASKS, data) if way == "in" else (data, long.TAKEN)
+                  file = Path(f"long-{size}-{way}.jsonl").absolute()
+                  long.record_with_proxy(cli, file, request, reply)
+                  for which in ("before", "after"):
+                      python = str(Path(which, "venv/bin/python").absolute())
+                      times = []
+                      for _ in range(20):
+                          with long.Measured([python, "-c", package.SHOW_LONG, str(file), str(Path(long.__file__).parent)]) as show:
+                              code, out, error = show.end()
+                          assert code == 0, error[-500:]
+                          times.append((json.loads(out)[1] or show.peak) / file.stat().st_size)
+                      print(f"PYTHON_SHOW {which} size={size} way={way} rounds=20 times_the_file={min(times):.2f} to {max(times):.2f}", flush=True)
+          PY
+          python3 measure.py
+      - name: The test itself
+        run: python3 PeripheralLink/scripts/test_python_package.py --wheel after

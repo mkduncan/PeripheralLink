@@ -5,9 +5,13 @@
  * byte on unchanged in both directions, and records it.
  */
 
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -17,6 +21,7 @@
 #include "pl/capabilities.hpp"
 #include "pl/recorder.hpp"
 #include "pl/recording_limits.hpp"
+#include "piece_times.hpp"
 
 namespace pl::cli {
 
@@ -193,6 +198,63 @@ private:
 };
 #endif
 
+/* Writes to a stream in a thread of its own, so that the caller can read while a write waits. */
+class WriterBesideReads {
+public:
+    explicit WriterBesideReads(IStream& stream) : stream_(stream), thread_([this] { run(); }) {}
+    WriterBesideReads(const WriterBesideReads&) = delete;
+    WriterBesideReads& operator=(const WriterBesideReads&) = delete;
+    /* Gives up what it is writing. */
+    ~WriterBesideReads() {
+        stop_.request_stop();
+        {
+            std::lock_guard lk(mu_);
+            over_ = true;
+        }
+        changed_.notify_all();
+        thread_.join();
+    }
+
+    /* Returns nothing if the write is not done after `wait`. It goes on, and the next call, with the same data, asks for it again. */
+    std::optional<Result<size_t>> write(std::span<const std::byte> data, uint32_t timeout_ms, std::chrono::milliseconds wait) {
+        std::unique_lock lk(mu_);
+        if (!busy_) {
+            data_.assign(data.begin(), data.end());
+            timeout_ms_ = timeout_ms;
+            busy_ = true;
+            changed_.notify_all();
+        }
+        if (!changed_.wait_for(lk, wait, [&] { return result_.has_value(); })) return std::nullopt;
+        busy_ = false;
+        return std::exchange(result_, std::nullopt);
+    }
+
+private:
+    void run() {
+        std::unique_lock lk(mu_);
+        while (true) {
+            changed_.wait(lk, [&] { return over_ || (busy_ && !result_); });
+            if (over_) return;
+            lk.unlock();
+            auto result = stream_.write(data_, Deadline::from_ms(timeout_ms_), stop_.get_token());
+            lk.lock();
+            result_ = std::move(result);
+            changed_.notify_all();
+        }
+    }
+
+    IStream& stream_;
+    std::stop_source stop_;
+    std::mutex mu_;
+    std::condition_variable changed_;
+    std::vector<std::byte> data_;
+    uint32_t timeout_ms_{0};
+    bool busy_{false}; // the caller has not got the result yet
+    std::optional<Result<size_t>> result_;
+    bool over_{false};
+    std::thread thread_; // the last one: it uses all the others
+};
+
 /* The device, opened through its provider. */
 class DevicePort {
 public:
@@ -238,12 +300,30 @@ public:
         return {ReadResult::Failed};
     }
 
+    /*
+     * From now on write() returns 0 after a few milliseconds, whatever the provider does: a device that answers may take
+     * nothing more until its answers are read. Until the write is done, the caller has to repeat it with the same data.
+     */
+    void write_beside_reads() {
+        if (stream_ && !can_repeat_write_) writer_.emplace(*stream_);
+    }
+    /* Gives up a write that is not done. */
+    void stop_writing() { writer_.reset(); }
+
     /* Returns how much was written, 0 if the device takes nothing now, or -1 after an error. */
     int write(std::span<const uint8_t> data) {
+        constexpr std::chrono::milliseconds kMoment{5};
         const auto bytes = std::as_bytes(data);
-        const auto r = stream_ ? stream_->write(bytes.first(std::min(bytes.size(), largest_write_)),
-                                                Deadline::from_ms(can_repeat_write_ ? 20u : timeout_ms_))
-                               : datagram_->send_to(bytes, "", Deadline::from_ms(timeout_ms_));
+        Result<size_t> r = size_t{0};
+        if (writer_) {
+            auto done = writer_->write(bytes.first(std::min(bytes.size(), largest_write_)), timeout_ms_, kMoment);
+            if (!done) return 0;
+            r = std::move(*done);
+        } else if (stream_) {
+            r = stream_->write(bytes.first(std::min(bytes.size(), largest_write_)), Deadline::from_ms(can_repeat_write_ ? 20u : timeout_ms_));
+        } else {
+            r = datagram_->send_to(bytes, "", Deadline::from_ms(timeout_ms_));
+        }
         if (r) return static_cast<int>(*r);
         if (stream_ && can_repeat_write_ && r.error().code == ErrorCode::Timeout) return 0;
         hung_up_ = r.error().code == ErrorCode::Disconnected;
@@ -267,6 +347,7 @@ private:
     size_t largest_write_{0};
     std::string error_;
     bool hung_up_{false};
+    std::optional<WriterBesideReads> writer_;
 };
 
 /* Writes the traffic down in the order in which it came. A recording of a stream has one entry for each turn. */
@@ -275,7 +356,10 @@ public:
     ProxyLog(TrafficRecorder& recorder, std::string device_id, std::string uri, bool keep_datagrams)
         : recorder_(recorder), device_id_(std::move(device_id)), uri_(std::move(uri)), keep_datagrams_(keep_datagrams) {}
 
-    /* A reply has the time of its first byte, and a request that of its last one: between them is what the device took. */
+    /*
+     * A reply has the time of its first byte, and a request that of its last one: between them is what the device took. Where
+     * the device pauses within a reply is in its pieces.
+     */
     void add(RecordDirection dir, std::span<const uint8_t> data) {
         const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (!open_ || keep_datagrams_ || dir != dir_) {
@@ -287,6 +371,7 @@ public:
             cost_ += kRecordingMessageCost;
         }
         if (dir == RecordDirection::Tx) at_ns_ = now_ns;
+        else pieces_.add(data.size(), PieceTimes::now_us());
         turn_.insert(turn_.end(), data.begin(), data.end());
         cost_ += data.size();
         (dir == RecordDirection::Tx ? tx_bytes_ : rx_bytes_) += data.size();
@@ -295,8 +380,9 @@ public:
     void finish_turn() {
         if (!std::exchange(open_, false)) return;
         recorder_.record("cli-rec-" + std::to_string(requests_), device_id_, uri_, dir_,
-                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_);
+                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_, pieces_.pieces());
         turn_ = {}; // a long one must not stay in memory beside its copy
+        pieces_ = {};
     }
 
     [[nodiscard]] bool full() const noexcept { return cost_ >= kMaxRecordingBytes; }
@@ -313,6 +399,7 @@ private:
     RecordDirection dir_{RecordDirection::Tx};
     int64_t at_ns_{0};
     std::vector<uint8_t> turn_;
+    PieceTimes pieces_; // of a reply
     size_t cost_{0};
     size_t requests_{0};
     size_t tx_bytes_{0};
@@ -331,9 +418,9 @@ struct ProxyEnd {
 /*
  * Passes traffic between the program and the device until one of them closes.
  *
- * One thread serves both sides, because a provider lets no write in while a read waits. It waits at the side that is
- * expected to speak next: at the device after a request, otherwise at the program. So a question and its answer pass
- * without delay, and neither side can block the other for more than a few milliseconds.
+ * One thread serves both sides. It waits at the side that is expected to speak next: at the device after a request,
+ * otherwise at the program. So a question and its answer pass without delay, and neither side can block the other for more
+ * than a few milliseconds. Only a write that cannot be given up and repeated has a thread of its own.
  *
  * A side that takes nothing more may still have sent something before it left. That is read to its end and passed on.
  * A program that has only finished sending still listens. The device is told so when it has all that was sent before.
@@ -395,6 +482,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         if (error.empty() && !to_device.parts.empty()) {
             error = "The last " + std::to_string(to_device.bytes) + " bytes or more that the program sent did not reach the device";
         }
+        device.stop_writing();
         return {by, std::move(error), device_still_sends, to_program.parts.empty(), device_open};
     };
     const auto not_read = [&](std::chrono::milliseconds limit, const char* option) {
@@ -415,6 +503,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         }
     };
 
+    device.write_beside_reads();
     while (!stop_requested()) {
         const auto pass_began = Clock::now();
         moved = false;

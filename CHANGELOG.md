@@ -2,15 +2,35 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.16.0] - 2027-01-02
+
+### Added
+- **Pauses within a reply (`include/pl/recorder.hpp`, `src/cli/piece_times.hpp`, `src/cli/main.cpp`, `scripts/test_cli_recorded_times.py`):** `record --proxy`, `terminal --record` and `serve --ask` write down when each piece of a reply came, and `serve --recorded-times` sends the pieces with these pauses. `recording show` prints them, and so does `show()` in Python. A reply without a pause of 10 ms has no such list, and its recording stays as it was. 0.15.0 and older read a recording with the list as before, unless it has rules: then they refuse it with `Unknown field 'pieces' in entry with rules`.
+- **Python: `asyncio` (`bindings/python/peripherallink/aio.py`, `bindings/python/peripherallink/__init__.py`, `scripts/test_python_package.py`):** `async with peripherallink.open_async(address) as device:` gives a device whose `read_until`, `read_exactly`, `read`, `write`, `flush`, `send_break` and `set_speed` are awaited, so that one thread can talk to many devices. A read that is cancelled loses nothing. `dtr`, `rts`, `cts` and `dsr` are not in it.
+- **Python: one line after another (`bindings/python/peripherallink/__init__.py`, `scripts/test_python_package.py`):** `for line in device.lines():`, and `async for` with `asyncio`.
 
 ### Changed behaviour
 - **Only a file with a wrong checksum is reported as tampered (`src/core/recorder.cpp`, `src/cli/main.cpp`, `scripts/test_cli_long_recordings.py`):** `serve` and `replay` said `"tampered": true` and `ERROR [TAMPERED/INVALID]` for every file that they could not use, also for one that does not exist. Now `tampered` is `false` and the line begins with `ERROR:` if the file is missing, cut off, too long, or of a format that this version does not know. A wrong checksum is `"tampered": true` and `ERROR [TAMPERED]`. The exit code stays `3`. In C++, `import_verified_jsonl` returns `Security` for a wrong checksum, where it returned `Protocol`.
 - **`write_verified_jsonl` refuses a message of more than 200 MiB (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`):** with `ResourceLimit`. Nobody could have read the file.
+- **An option that belongs to another command is an error (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, such an option was accepted and did nothing: `pl-cli send <address> STATUS --speed 10` sent, without a word about `--speed`. Now the exit code is `2`, and the commands that have the option are named. `--json`, `--timeout`, `--profile`, `--profile-file` and `--plugin` go with every command.
 
 ### Fixed
 - **A long recording can be read again (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`, `src/core/json.cpp`, `scripts/test_cli_long_recordings.py`):** a recording in which 8 MiB or more went one way without an answer was written completely, but `serve`, `replay`, `recording` and the Python package refused it and called it tampered. `record --proxy` did this since 0.10.0 and `terminal --record` since 0.15.0. Now everything that the two commands can write is read, also the files that older versions have written. The limits of both commands and of the reader are in one header, and it does not compile if they do not fit together. Any other JSON keeps its limit of 16 MiB.
+- **A write to a USB device of Windows ends when its time is over (`src/providers/usb/usb_provider.cpp`, `tests/test_windows_winusb_v4.cpp`):** when a device had no room for more, the write could wait for ever, and closing the device too. This was found with the virtual USB device of the lab; nobody has reported it from a real one.
+- **`record --proxy` reads a device while a write to it waits (`src/cli/proxy.hpp`, `scripts/test_cli_record_proxy.py`):** a serial or USB device that took nothing more until its answers were read stopped the session: nobody read them until the write had run out of time. This is what a device does that sends back what it gets and has room for a few thousand bytes. Over TCP, it has worked since 0.10.0.
 - **A long message no longer takes minutes, or many times its size in memory (`src/core/recorder.cpp`, `src/core/diagnostics.cpp`, `src/cli/main.cpp`):** `pl-cli` needs less than four times the size of the file. `serve` compares a long request as it comes and not from its beginning each time.
+
+### Changed
+- **A COM port and a USB device of Windows are read and written at the same time (`scripts/test_on_a_device.py`, `scripts/test_cli_terminal.py`, `tests/test_windows_winusb_v4.cpp`):** `pl-cli terminal`, `send` and `record --proxy`, and the Python package with one thread that reads and one that writes. The COM port is a virtual COM port in a virtual machine, not a real one (`V3`), and so is the USB device. 100,000 bytes each way come unchanged, a write ends within 50 ms while a read of 5 seconds waits, the other end of the COM port sees a change of speed, `DTR` and `RTS`, and the console is in order after `Ctrl+]`, `Ctrl+C` and the end of the port. The two faults of the SDK that this found, in `record --proxy` and in a write to a USB device, are under Fixed. Runs of the lab: `53247602007` and `53263327237` (virtual machine), `53247604406` (hosted Windows).
+- **A fuzz target for replies that are not lines (`tests/fuzz_targets/fuzz_reply_framing.cpp`):** it compares what `ReplyFramer` cuts from any bytes, in pieces of any size, with a second way to do the same, and reads the keys of a profile for it. It runs for a minute in CI and for ten minutes each week.
+- **The workflows ask a second Ubuntu mirror (`scripts/apt_install.sh`):** a job no longer fails because the first one is slow.
+- **Version bump and `v0.15.0` baselines:** version `0.15.0 -> 0.16.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.15.0`.
+
+### Known not to work
+- **No real serial port and no real USB device has been tried:** the COM port and the USB device of Windows are virtual ones in a virtual machine, and the serial ports of Linux and macOS are their terminals. `pl-cli terminal` has not been tried over Bluetooth.
+- **The pauses are only those of a reply over a stream (`src/cli/piece_times.hpp`):** those within a request, and those shorter than 10 ms, are not written down. A datagram comes in one piece.
+- **`recording show` needs more memory than the other commands (`src/cli/main.cpp`):** up to nine times the size of the file when it has many small messages, such as 270 MB for a session of ten hours with four messages each second.
+- **The RFC 2217 plugin makes a write wait for a read up to its version 0.2.5:** its locks are its own, and this release does not change it.
 
 ## [0.15.0] - 2026-12-31
 

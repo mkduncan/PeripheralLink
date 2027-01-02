@@ -96,7 +96,7 @@ jobs:
       - name: Check C API & Extension ABI Compatibility vs v0.15.0
         run: |
           set -euo pipefail
-          command -v clang >/dev/null || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade clang)
+          command -v clang >/dev/null || bash scripts/apt_install.sh clang
           python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.15.0 --require-clang
           python3 scripts/check_abi_compat.py --repo-root . --baseline-ref v0.15.0 --require-clang --self-test
       - name: Determine CI Budget Mode (Docs-Only & Same-Tree Check)
@@ -590,7 +590,7 @@ jobs:
           echo "Pinned PeripheralLink-Provider-Rfc2217: $rfc_got"
           test "$rfc_got" = "${{ needs.hygiene.outputs.rfc_sha }}"
       - name: Install Ninja, ccache, GCC 14 & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache g++-14 python3-jsonschema
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build ccache g++-14 python3-jsonschema
       - uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
@@ -616,11 +616,11 @@ jobs:
         run: |
           ctest --test-dir build/linux-x64-modern --verbose --parallel 4 --output-junit "$PWD/build/linux-x64-modern/ctest-junit.xml"
           python3 scripts/test_tcp_oracle.py build/linux-x64-modern/pl-cli
-      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings, and Read Long Ones of v0.14.0 & v0.15.0
+      - name: Verify Published v0.11.0 Refuses Format 2 & v0.12.0 Format 3 Recordings, Read Long Ones of v0.14.0 & v0.15.0, and Give Them One with Pauses
         working-directory: PeripheralLink
         run: |
           set -euo pipefail
-          for test in v0.11.0:rules v0.12.0:growing v0.14.0:long_recordings v0.15.0:long_recordings; do
+          for test in v0.11.0:rules v0.12.0:growing v0.14.0:long_recordings v0.15.0:long_recordings v0.14.0:recorded_times v0.15.0:recorded_times; do
             OLD="${test%%:*}"
             OLD_DIR="$PWD/build/old-$OLD"
             rm -rf "$OLD_DIR"
@@ -757,8 +757,7 @@ jobs:
       - name: Install Ninja & jsonschema (ARM64)
         run: |
           set -euo pipefail
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv
+          bash PeripheralLink/scripts/apt_install.sh ninja-build python3-venv
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'
       # The machine images hold Temurin for their own processor only. For any other, setup-java would download it.
@@ -884,11 +883,11 @@ jobs:
             preset: clang-fuzz
             extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
             run_fuzz: true
-          - label: Clang libFuzzer (Recording Rules, 60s, ASan + Fatal UBSan)
+          - label: Clang libFuzzer (Recording Rules & Reply Framing, 2x60s, ASan + Fatal UBSan)
             preset: clang-fuzz
             extra_flags: "-DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19"
             run_fuzz: true
-            fuzz_target: fuzz_recording_rules
+            fuzz_rules_and_replies: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -906,7 +905,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja, ccache, Clang 19, GCC 14 libstdc++ & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build ccache clang-19 g++-14 python3-jsonschema
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build ccache clang-19 g++-14 python3-jsonschema
       - uses: actions/cache@v4
         if: ${{ matrix.run_fuzz == false }}
         with:
@@ -958,9 +957,11 @@ jobs:
         working-directory: PeripheralLink
         run: |
           set -o pipefail
-          if [ -n "${{ matrix.fuzz_target }}" ]; then
-            ./build/${{ matrix.preset }}/${{ matrix.fuzz_target }} -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
+          if [ "${{ matrix.fuzz_rules_and_replies }}" = true ]; then
+            ./build/${{ matrix.preset }}/fuzz_recording_rules -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
             grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
+            ./build/${{ matrix.preset }}/fuzz_reply_framing -max_total_time=60 -print_final_stats=1 2>&1 | tee build/fuzz.log
+            grep -Eq '^CUT_INTO_REPLIES=[1-9]' build/fuzz.log
           else
             ./build/${{ matrix.preset }}/fuzz_json_profile -max_total_time=60 -print_final_stats=1
             ./build/${{ matrix.preset }}/fuzz_snmp_ber -max_total_time=60 -print_final_stats=1
@@ -990,7 +991,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja, Clang 19, LLVM 19 & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build clang-19 llvm-19 g++-14 python3-jsonschema
       - uses: actions/download-artifact@v4
         with:
           name: sdk-kvm-coverage-profraw
@@ -1318,7 +1319,7 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ needs.hygiene.outputs.contract_sha }}"
       - name: Install Ninja & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-jsonschema
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build python3-jsonschema
       - name: Install Contract Package & Build SDK Against Exported Target
         run: |
           set -euo pipefail
@@ -1430,7 +1431,7 @@ jobs:
           echo "Pinned PeripheralLink-Provider-Rfc2217: $got"
           test "$got" = "${{ needs.hygiene.outputs.rfc_sha }}"
       - name: Install Ninja, iproute2, ser2net, socat & python3-jsonschema
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build iproute2 ser2net socat python3-jsonschema
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build iproute2 ser2net socat python3-jsonschema
       - name: Build SDK & Linux PTY Bridge
         run: |
           set -euo pipefail
@@ -1598,11 +1599,10 @@ jobs:
           ls -l /dev/kvm
       - name: Install Build, Kernel, QEMU, virtme-ng & jsonschema Dependencies
         run: |
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
+          bash PeripheralLink/scripts/apt_install.sh ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl \
             qemu-system-x86 virtiofsd busybox-static python3-pip python3-jsonschema \
             bluez bluez-test-tools hostapd wpasupplicant iw iproute2 clang-19 llvm-19 g++-14
-          if ! sudo apt-get install -y --no-upgrade virtme-ng; then
+          if ! bash PeripheralLink/scripts/apt_install.sh virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
           sudo chmod 666 /dev/kvm
@@ -1742,7 +1742,7 @@ jobs:
           Write-Host "README_COMMANDS_LIVE_RELEASE_OK platform=${{ matrix.platform }} release=v${{ steps.relcheck.outputs.readme_ver }}"
       - name: Install Ninja (Linux Pre-Release Build)
         if: runner.os == 'Linux' && steps.relcheck.outputs.live_published != 'true'
-        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build
+        run: bash PeripheralLink/scripts/apt_install.sh ninja-build
       - name: Install Ninja (macOS Pre-Release Build)
         if: runner.os == 'macOS' && steps.relcheck.outputs.live_published != 'true'
         run: brew install ninja

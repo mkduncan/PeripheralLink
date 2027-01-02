@@ -178,6 +178,14 @@ Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_
                                               int64_t unix_seconds,
                                               bool enforce_max_rules = true);
 
+/* A part of a reply that came at once. */
+struct MessagePiece {
+    size_t bytes{0};
+    int64_t after_us{0}; // since the first one
+
+    [[nodiscard]] bool operator==(const MessagePiece&) const = default;
+};
+
 struct RecordedEntry {
     uint64_t seq{0};
     int64_t timestamp_ns{0};
@@ -189,6 +197,7 @@ struct RecordedEntry {
     std::vector<uint8_t> payload;
     bool redacted{false};
     std::vector<FieldRule> rules;
+    std::vector<MessagePiece> pieces; // of a reply that came with pauses: all of it. Empty if nobody has looked, or if there were none
 
     [[nodiscard]] JsonValue to_json() const;
     static Result<RecordedEntry> from_json(const JsonValue& j);
@@ -219,14 +228,18 @@ public:
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
     void set_redact_credentials(bool redact) noexcept { redact_ = redact; }
 
-    /* The timestamp is the present time unless one is given. */
+    /*
+     * The timestamp is the present time unless one is given. The pieces are left out if credentials are taken out of the
+     * payload, because then nobody knows where they end.
+     */
     void record(std::string correlation_id,
                 std::string device_id,
                 std::string transport,
                 RecordDirection dir,
                 std::string summary,
                 std::span<const uint8_t> payload = {},
-                int64_t timestamp_ns = 0);
+                int64_t timestamp_ns = 0,
+                std::vector<MessagePiece> pieces = {});
 
     [[nodiscard]] std::vector<RecordedEntry> filter(std::string_view transport_filter = {},
                                                     std::string_view correlation_filter = {},

@@ -414,11 +414,46 @@ def test_both_directions_at_once(cli_exe: str, tmp: Path) -> None:
         device.close()
 
 
+def test_terminal_that_waits_for_its_reader(cli_exe: str, tmp: Path) -> None:
+    """A device behind a terminal that takes nothing more until its answers are read: it has room for a few thousand bytes."""
+    rec = tmp / "echo.jsonl"
+    data = random.Random(2).randbytes(200_000)
+
+    def echo(channel: Channel) -> None:
+        while piece := channel.recv(1024, 600.0):
+            channel.send(piece)
+
+    device = Device("pty", echo)
+    try:
+        for program in ("tcp", "pty"):
+            with Cli(cli_exe, "--timeout", "3000", "record", str(rec), device.uri, "--proxy", *port_args(program)) as proxy:
+                channel = open_channel(proxy.ready)
+                writer = threading.Thread(target=channel.send, args=(data,), daemon=True)
+                began = time.monotonic()
+                writer.start()
+                assert channel.recv_exact(len(data)) == data
+                took = time.monotonic() - began
+                writer.join(timeout=20)
+                channel.close()
+                rc, done = proxy.finish()
+            assert rc == 0 and done["tx_bytes"] == done["rx_bytes"] == len(data), (rc, done)
+            for direction in (0, 1):
+                assert b"".join(p for d, p in recorded(rec) if d == direction) == data, direction
+            print(f"[test_cli_record_proxy] WAITS_FOR_ITS_READER program={program} bytes_each_way={len(data)} seconds={took:.1f}")
+    finally:
+        device.close()
+
+
 def send_until_closed(channel: Channel, data: bytes) -> None:
     try:
         channel.send(data)
     except OSError:
         pass  # the recording has ended
+
+
+def show_taken(what: str, done: dict, offered: int) -> None:
+    """How much got through before a side stood still. The tests need it to be less than what was offered, and the machine decides it."""
+    print(f"[test_cli_record_proxy] STOOD_STILL {what}: recorded tx={done['tx_bytes']} rx={done['rx_bytes']} of {offered} bytes offered")
 
 
 def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
@@ -438,6 +473,7 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
             time.sleep(1.5)
             proxy.press_ctrl_c()
             rc, done = proxy.finish()
+        show_taken("the device does not read, Ctrl+C", done, len(data))
         assert rc == 1 and done["ended_by"] == "ctrl_c" and "did not reach the device" in done["error"], (rc, done)
     finally:
         over.set()
@@ -454,6 +490,7 @@ def test_side_that_stops_reading(cli_exe: str, tmp: Path) -> None:
                 if silent == "device":
                     threading.Thread(target=push, args=(channel,), daemon=True).start()
                 rc, done = proxy.finish()
+            show_taken(f"the {silent} does not read", done, len(data))
             assert rc == 1 and done["ended_by"] == "idle", (silent, rc, done)
             assert done["error"].startswith(f"The {silent} did not read"), (silent, done)
             assert 0 < done["tx_bytes"] + done["rx_bytes"] < len(data) and rec.exists(), (silent, done)
@@ -483,6 +520,7 @@ def test_program_leaves_a_device_that_does_not_read(cli_exe: str, tmp: Path) -> 
             channel.close()
             rc, done = proxy.finish()
             took = time.monotonic() - left
+        show_taken(f"the program leaves a device that does not read, after it has sent {sent}", done, len(data))
         assert rc == 1 and done["ended_by"] == "program" and took < 2 * 1.5 + SAVES_S, (rc, done, took)
         assert done["error"].startswith("The device did not read the program's data for 1500 ms (--timeout)"), done
         assert b"".join(p for _, p in recorded(rec)) == data[:sent] and done["tx_bytes"] == sent > 256 * 1024, (sent, done)
@@ -505,6 +543,7 @@ def test_idle_timeout_longer_than_timeout(cli_exe: str, tmp: Path) -> None:
             threading.Thread(target=send_until_closed, args=(channel, bytes(48 * 1024 * 1024)), daemon=True).start()
             rc, done = proxy.finish()
             ended = time.monotonic()
+        show_taken("the device does not read, --idle-timeout-ms longer than --timeout", done, 48 * 1024 * 1024)
         assert rc == 1 and done["ended_by"] == "idle", (rc, done)
         assert lasted_at_least(began, ended, 2.5) and ended - began < 2.5 + SAVES_S, (ended - began, done)
         assert done["error"].startswith("The device did not read the program's data for 2500 ms (--idle-timeout-ms)"), done
@@ -565,29 +604,39 @@ def test_program_sends_and_leaves(cli_exe: str, tmp: Path, transport: str) -> No
     data = random.Random(2).randbytes(1024 * 1024)
     got = bytearray()
     answers = []
+    longest = 0.0  # that the device took between two answers, on a machine that has other work
 
     def slow(channel: Channel) -> None:
+        nonlocal longest
+        last = time.monotonic()
         while block := channel.recv(16384):
             got.extend(block)
             answers.append(b"block %d\n" % len(answers))
             channel.send(answers[-1])
+            last, before = time.monotonic(), last
+            longest = max(longest, last - before)
             time.sleep(0.005)
 
     device = Device("tcp", slow)
     try:
-        with Cli(cli_exe, "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
+        # After the program has left, the recording ends when the device has been silent for so long. A busy one has needed 3.9 s.
+        with Cli(cli_exe, "--timeout", "12000", "record", str(rec), device.uri, "--proxy", *port_args(transport)) as proxy:
             channel = open_channel(proxy.ready)
             channel.send(data)
             all_taken = transport == "pty" or wait_until_sent(channel.sock)
             channel.close()
             rc, done = proxy.finish()
-        assert rc == 0 and done["ended_by"] == "program", (rc, done)
+        entries = [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
+        last = [(e["timestamp_ns"], "tx" if e["direction"] == 0 else "rx", bytes.fromhex(e["payload_hex"])[-20:]) for e in entries[-4:]]
+        what = (f"{transport}: exit code {rc}, warning {done.get('warning')!r}; the device took up to {longest:.2f} s between two of its "
+                f"{len(answers)} answers; the last entries: {last}; pl-cli said: {json.dumps(done)}")
+        assert rc == 0 and done["ended_by"] == "program", what
         sent = b"".join(p for d, p in recorded(rec) if d == 0)
-        assert hashlib.sha256(sent).digest() == hashlib.sha256(got).digest(), (len(sent), len(got))
-        assert data.startswith(sent) and (len(sent) == len(data) or not all_taken), (len(sent), len(data))
+        assert hashlib.sha256(sent).digest() == hashlib.sha256(got).digest(), (len(sent), len(got), what)
+        assert data.startswith(sent) and (len(sent) == len(data) or not all_taken), (len(sent), len(data), what)
         replies = b"".join(p for d, p in recorded(rec) if d == 1)
-        assert replies == b"".join(answers), (len(answers), replies[-20:])  # also those after the program has left
-        assert ("may be missing" in done.get("warning", "")) is (transport == "tcp"), done
+        assert replies == b"".join(answers), (answers[-1], replies[-20:], what)  # also those after the program has left
+        assert ("may be missing" in done.get("warning", "")) is (transport == "tcp"), what
     finally:
         device.close()
 
@@ -662,6 +711,7 @@ def test_device_that_talks_and_does_not_read(cli_exe: str, tmp: Path) -> None:
             channel.close()
             rc, done = proxy.finish()
             took = time.monotonic() - left
+        show_taken("the device talks and does not read", done, 32 * 1024 * 1024)
         assert rc == 1 and done["ended_by"] == "program" and took < 1.5 + SAVES_S, (rc, done, took)
         assert done["error"].startswith("The device did not read the program's data for 1500 ms"), done
     finally:
@@ -730,6 +780,7 @@ def test_device_leaves(cli_exe: str, tmp: Path) -> None:
             rc, done = proxy.finish()
             push.join(timeout=20)
             channel.close()
+        show_taken("the device leaves while the program sends", done, 32 * 1024 * 1024)
         assert rc == 1 and done["ended_by"] == "device" and "did not reach the device" in done["error"], (rc, done)
         if os.name == "posix":  # on Windows a reset also takes the answer with it
             assert [p for d, p in recorded(rec) if d == 1] == [b"full"], recorded(rec)[-1][1][:20]
@@ -1276,6 +1327,7 @@ def main() -> int:
         test_how_a_session_ends(cli_exe, tmp)
         test_program_without_traffic(cli_exe, tmp)
         if os.name == "posix":
+            test_terminal_that_waits_for_its_reader(cli_exe, tmp)
             test_terminal_program_that_only_listens(cli_exe, tmp)
             test_terminal_modes(cli_exe, tmp)
         test_ctrl_c_and_credentials(cli_exe, tmp)

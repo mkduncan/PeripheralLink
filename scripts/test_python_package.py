@@ -386,6 +386,216 @@ def check_writes_while_it_reads(pl) -> None:
             os.close(master)
 
 
+def check_lines(pl) -> None:
+    lines = [b"12.5 KG\r\n", b"\r\n", b"12.75 KG\r\n"]
+    with TcpDevice(lambda connection: [connection.sendall(piece) for piece in (b"".join(lines)[:11], b"".join(lines)[11:] + b"13")] and connection.recv(1)) as scale:
+        with pl.open(scale.uri) as device:
+            assert [line for _, line in zip(range(3), device.lines())] == lines
+            expect_error(pl, pl.ErrorCode.TIMEOUT, lambda: next(device.lines(timeout=0.2)))
+            assert device.read() == b"13"
+    with TcpDevice(lambda connection: time.sleep(1.2) or connection.sendall(b"late\n")) as slow, pl.open(slow.uri) as device:
+        lines_of_it = device.lines(b"\n")
+        assert next(lines_of_it) == b"late\n"
+        expect_error(pl, pl.ErrorCode.DISCONNECTED, lambda: next(lines_of_it))
+
+
+def check_asyncio(pl) -> None:
+    """One thread talks to ten devices. What a read that is cancelled would have got is there for the next one."""
+    import asyncio
+    import contextlib
+    import gc
+    import random
+
+    sent_at: dict[tuple[int, int], float] = {}
+
+    def answers(number: int):
+        def serve(connection: socket.socket) -> None:
+            for n, request in enumerate(connection.makefile("rb")):
+                time.sleep(0.005 * number)
+                sent_at[number, n] = time.perf_counter()
+                connection.sendall(b"%d: " % number + request)
+        return serve
+
+    async def ask(number: int, device) -> list[float]:
+        took = []
+        for n in range(50):
+            await device.write(b"%d\r\n" % n)
+            reply = await device.read_until()
+            took.append((time.perf_counter() - sent_at[number, n]) * 1000)
+            assert reply == b"%d: %d\r\n" % (number, n), reply
+        return took
+
+    async def talk(uris: list[str]) -> list[float]:
+        async with contextlib.AsyncExitStack() as stack:
+            devices = [await stack.enter_async_context(pl.open_async(uri)) for uri in uris]
+            return [ms for took in await asyncio.gather(*(ask(number, device) for number, device in enumerate(devices))) for ms in took]
+
+    with contextlib.ExitStack() as stack:
+        servers = [stack.enter_context(TcpDevice(answers(number))) for number in range(10)]
+        took = sorted(asyncio.run(talk([server.uri for server in servers])))
+    print(f"ASYNCIO_TEN_DEVICES_OK replies={len(took)} longest_ms={took[-1]:.1f} median_ms={took[len(took) // 2]:.1f}", flush=True)
+    assert took[-1] < 50 or "PL_TEST_UNDER_LOAD" in os.environ, took[-20:]
+
+    rng = random.Random(1)
+    lines = [rng.randbytes(rng.randrange(100)).replace(b"\n", b"") + b"\n" for _ in range(300)]
+
+    def talk_in_pieces(connection: socket.socket) -> None:
+        for line in lines:
+            cut = rng.randrange(len(line))
+            for piece in (line[:cut], line[cut:]):
+                connection.sendall(piece)
+                time.sleep(0.001)
+        connection.recv(1)
+
+    async def cancel_most(uri: str) -> int:
+        got, cancelled = [], 0
+        complaints = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: complaints.append(context))
+        async with pl.open_async(uri) as device:
+            while len(got) < len(lines):
+                read = asyncio.create_task(device.read_until(b"\n"))
+                await asyncio.sleep(random.choice((0, 0.001, 0.002)))  # 0 is once around the loop, also where time comes in steps of 15 ms
+                read.cancel()
+                try:
+                    got.append(await read)
+                except asyncio.CancelledError:
+                    cancelled += 1
+            assert got == lines, "a read that was cancelled has lost something"
+
+            # What waits when the device is closed ends. Nobody waits for the time that it had.
+            waits = [asyncio.create_task(action) for action in (device.read(timeout=300), device.read_exactly(5, timeout=300))]
+            await asyncio.sleep(0.1)
+            waits.pop().cancel()
+            began = time.perf_counter()
+        assert time.perf_counter() - began < 5, "closing waited for a read"
+        for action in (waits[0], device.read(), device.write(b"x")):
+            await fails(action, pl.ErrorCode.NOT_OPEN)
+        gc.collect()
+        assert not complaints, complaints
+        return cancelled
+
+    async def fails(action, code) -> None:
+        try:
+            raise AssertionError(f"it returned {await action!r}")
+        except pl.Error as error:
+            assert error.code == code, error
+
+    with TcpDevice(talk_in_pieces) as talker:
+        cancelled = asyncio.run(cancel_most(talker.uri))
+    assert cancelled > 100, cancelled
+
+    async def wait_beside_a_read(uri: str, is_cancelled: bool) -> float:
+        took = []
+        async with pl.open_async(uri) as device:
+            for _ in range(10):
+                read = asyncio.create_task(device.read())
+                await asyncio.sleep(0.02)
+                if is_cancelled:
+                    read.cancel()
+                began = time.perf_counter()
+                await fails(device.read(timeout=0.01), pl.ErrorCode.TIMEOUT)
+                took.append(time.perf_counter() - began)
+                read.cancel()
+        return min(took)
+
+    async def reads_take_turns(uri: str) -> None:
+        """A read that waits gets its turn before the next one of a task that reads and reads, and what has come needs no wait."""
+        async with pl.open_async(uri) as device:
+            order = []
+
+            async def reads(name: str, count: int) -> None:
+                for _ in range(count):
+                    order.append((name, await device.read_exactly(1)))
+
+            tasks = [asyncio.create_task(reads("busy", 3)), asyncio.create_task(reads("other", 1))]
+            await asyncio.sleep(0.05)
+            await device.write(b"1234567")
+            await asyncio.gather(*tasks)
+            assert order == [("busy", b"1"), ("other", b"2"), ("busy", b"3"), ("busy", b"4")], order
+            assert await device.read_exactly(1) == b"5"
+            read = asyncio.create_task(device.read())
+            await asyncio.sleep(0)  # once around the loop is enough
+            assert read.done() and read.result() == b"67"
+
+    async def write_behind_another(uri: str) -> None:
+        """A write that does not get its turn in time sends nothing, and neither does one that is cancelled before it."""
+        async with pl.open_async(uri) as device:
+            busy = asyncio.create_task(device._in(device._writer, lambda: time.sleep(1)))  # a write that takes its time
+            await asyncio.sleep(0.05)
+            cancelled = asyncio.create_task(device.write(b"cancelled"))
+            await asyncio.sleep(0.05)
+            cancelled.cancel()
+            began = time.perf_counter()
+            await fails(device.write(b"late", timeout=0.05), pl.ErrorCode.TIMEOUT)
+            took = time.perf_counter() - began
+            assert not busy.done() and took < 0.5, took
+            await device.write(b"next")
+            assert cancelled.cancelled() and await device.read_exactly(4) == b"next"
+            await fails(device.read(timeout=0.1), pl.ErrorCode.TIMEOUT)
+
+    async def cancel_the_closing(uri: str) -> None:
+        async with pl.open_async(uri) as device:
+            write = asyncio.create_task(device._in(device._writer, lambda: time.sleep(0.5)))  # a write that takes its time
+            await asyncio.sleep(0.1)
+            closing = asyncio.create_task(device.close())
+            await asyncio.sleep(0.1)
+            closing.cancel()
+            await asyncio.wait({write, closing})
+            assert closing.cancelled() and write.exception() is None, (closing, write)
+            until = time.monotonic() + 10
+            while device._device._handle and time.monotonic() < until:
+                await asyncio.sleep(0.01)
+            assert not device._device._handle, "the device is still open"
+
+    with TcpDevice(lambda connection: connection.sendall(connection.recv(100)) or connection.recv(1)) as echo:
+        asyncio.run(reads_take_turns(echo.uri))
+        asyncio.run(write_behind_another(echo.uri))
+    with TcpDevice(lambda connection: connection.recv(1)) as silent:
+        for is_cancelled in (True, False):
+            shortest = asyncio.run(wait_beside_a_read(silent.uri, is_cancelled))
+            assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms, {is_cancelled=}"
+        asyncio.run(cancel_the_closing(silent.uri))
+
+    async def the_rest() -> None:
+        async with pl.open_async(PRINTER) as printer:
+            await printer.write(b"@ID?\r\n@ID?\r\n")
+            replies = [line async for line in some(printer.lines(), 2)]
+            assert replies[0] == replies[1] and replies[0].endswith(b"\r\n"), replies
+            await fails(printer.read_until(timeout=0.1), pl.ErrorCode.TIMEOUT)
+            for wrong, kind in ((lambda: printer.write("text"), TypeError), (lambda: printer.read(0), ValueError), (lambda: printer.read(timeout=301), ValueError)):
+                try:
+                    await wrong()
+                except kind:
+                    continue
+                raise AssertionError(kind)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as responder:
+            responder.bind(("127.0.0.1", 0))
+            async with pl.open_async(f"udp:127.0.0.1:{responder.getsockname()[1]}") as device:
+                await device.write(b"one")
+                data, address = responder.recvfrom(100)
+                for datagram in (data + b"!", b"", b"two"):
+                    responder.sendto(datagram, address)
+                assert [await device.read(1) for _ in range(3)] == [b"one!", b"", b"two"]
+                await fails(device.read_until(), pl.ErrorCode.UNSUPPORTED)
+        await fails(pl.open_async("tcp:127.0.0.1:1", timeout=10).__aenter__(), pl.ErrorCode.DISCONNECTED)  # Windows asks a closed port for 2 s
+
+    async def some(lines, count: int):
+        async for line in lines:
+            yield line
+            count -= 1
+            if not count:
+                return
+
+    with TcpDevice(lambda connection: connection.sendall(b"bye") or None) as leaves:
+        async def read_the_last() -> None:
+            async with pl.open_async(leaves.uri) as device:
+                assert await device.read_exactly(3) == b"bye"
+                await fails(device.read(), pl.ErrorCode.DISCONNECTED)
+        asyncio.run(read_the_last())
+    asyncio.run(the_rest())
+    print(f"ASYNCIO_CANCELLED_READS_OK lines={len(lines)} cancelled={cancelled}", flush=True)
+
+
 def check_serial_ports(pl) -> None:
     code = pl.ErrorCode
     with pl.open("sim-serial:echo") as device:
@@ -561,10 +771,10 @@ def inside(args: argparse.Namespace) -> None:
     from importlib.metadata import version
     assert pl.sdk_version() == version("peripherallink"), (pl.sdk_version(), version("peripherallink"))
     checks = [check_talks, check_errors, check_a_thread_gets_its_own_error, check_a_timeout_covers_the_whole_call, check_strings_and_bytes_are_kept_apart, check_lists_devices, lambda pl: check_all_codes(pl, args.codes),
-              check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_signals_are_no_failure, check_datagrams]
+              check_reads_to_an_end, check_lines, check_writes_while_it_reads, check_asyncio, check_serial_ports, check_signals_are_no_failure, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
-    checks += [check_recorded_devices, check_learn_show_and_forbid]
+    checks += [check_recorded_devices, check_learn_show_and_forbid, check_programs_on_a_device]
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
     checks.append(check_long_recordings)  # the last one: what it leaves free would hide what the one before looks for
@@ -617,6 +827,14 @@ def check_long_recordings(pl) -> None:
                 assert long.ask({"port": int(port)}, request, len(reply)) == reply
             print(f"  a recording of {size} bytes in one direction: read, with {peak / file.stat().st_size:.1f} times its size in memory", flush=True)
             file.unlink()
+
+
+def check_programs_on_a_device(pl) -> None:
+    """What the lab runs on a pair of COM ports and on a USB device, here on stand-ins for them."""
+    import peripherallink.testing
+
+    script = Path(__file__).resolve().parent / "test_on_a_device.py"
+    print(run([sys.executable, str(script), str(peripherallink.testing._PL_CLI)], Path.cwd(), dict(os.environ)), end="", flush=True)
 
 
 def check_recorded_devices(pl) -> None:
@@ -1067,7 +1285,7 @@ def ends_with_everything(command: list[str], folder: Path, environment: dict[str
 def check_types(python: Path, folder: Path, environment: dict[str, str]) -> None:
     """The type checker knows the package, accepts the programs that users are shown, and notices a mistake in one."""
     run([str(python), "-m", "pip", "install", "--quiet", "mypy==1.18.2"], folder, environment)
-    programs = ["example.py", "job.py", "test_job.py", "weigh.py"]
+    programs = ["example.py", "several.py", "job.py", "test_job.py", "weigh.py"]
     checked = run([str(python), "-m", "mypy", "--strict", "--allow-untyped-defs", *programs], folder, environment)
     (folder / "wrong.py").write_text((folder / "weigh.py").read_text(encoding="utf-8").replace('b"W', '"W'), encoding="utf-8")
     wrong = subprocess.run([str(python), "-m", "mypy", "wrong.py"], cwd=folder, env=environment, text=True, capture_output=True, timeout=300)
@@ -1123,6 +1341,11 @@ def main() -> int:
         with TcpDevice(answer) as device:
             printed = run([str(python), "example.py", device.uri], folder, environment)
         assert printed.strip() == "A DEVICE OF MY OWN", printed
+
+        (folder / "several.py").write_text(readme_block(readme, "pl-example:python-async"), encoding="utf-8")
+        with TcpDevice(answer) as one, TcpDevice(answer) as other:
+            printed = run([str(python), "several.py", one.uri, other.uri], folder, environment)
+        assert printed.splitlines() == ["A DEVICE OF MY OWN"] * 2, printed
 
         guide = (repo_root / "docs/guides/coming-from-a-serial-package.md").read_text(encoding="utf-8")
         (folder / "weigh.py").write_text(readme_block(guide, "pl-guide:file weigh.py"), encoding="utf-8")

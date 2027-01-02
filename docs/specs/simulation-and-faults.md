@@ -244,6 +244,15 @@ Written only when at least one rule has `"max_length"` or `"fill":"counter"`; SD
 - **Counter:** `"fill":"counter","count_from":K` (`0 <= K <= 9999999999`, kind `digits`, `Rx` entries only). `serve` puts `K` plus the number of requests with a recorded reply that came before into the field, over all clients with `--loop`; a request whose reply `--fault` held back counts too, and so does one that `--ask` has just added. With a fixed length, or below `min_length`, the number has leading zeros. A number that is too long for the field starts again at zero. A repeated UDP request gets the same bytes again and is not counted. Like the other fills, it comes before the checksums and before `--fault`.
 - **Synthetic Example (Format 3 reply):** `JOBS=9 C=XXXX\r\n` with `{"offset":5,"length":1,"min_length":1,"max_length":4,"kind":"digits"}` and `crc16`/`hex_upper` on `XXXX` (`offset: 9, length: 4, cover_offset: 0, cover_length: 9`) also accepts `JOBS=1024 C=YYYY\r\n`, where `YYYY` is the checksum of `JOBS=1024 C=`.
 
+#### Pauses Within a Reply (`pieces`, any format)
+
+An `Rx` entry may say when its bytes came: `"pieces":[[7,0],[5,200113],[6,401020]]` are 7 bytes at `timestamp_ns`, 5 more 200,113 microseconds later, and 6 more 401,020 microseconds after the first ones. An entry without the field is as before, and nobody knows whether its reply had pauses.
+
+- **Who Writes It:** `record --proxy`, `terminal --record` and `serve --ask`, for a reply of which something came 10 ms or more after its first byte. What comes within 10 ms is one piece. A reply has 10,000 pieces at most; if there are more, the shortest pauses are left out.
+- **What Is Refused:** pieces without a byte, pieces that together have more or fewer bytes than the payload, a first time other than `0`, a time before the one ahead of it or more than a year later, and pieces of anything but a reply.
+- **Older Versions:** a file of format 1 is read as before, without the pauses. In a file with rules, 0.15.0 and older refuse the entry with `Unknown field 'pieces' in entry with rules`.
+- **Digests:** `entries_sha256` covers the pieces, and `payload_sha256` does not. Where credentials were taken out of a reply, its pieces are left out too.
+
 #### Requests in Any Order (`serve --any-order`)
 
 Without the option, a program must send the requests of the recording in their order. With it, each of them may come at any time and as often as the program likes. The file is the same.
@@ -263,11 +272,11 @@ Without the option, a program must send the requests of the recording in their o
 
 Without the option, `serve` answers at once. With it, the reply comes as long after the request as it did in the recording, so that a program shows whether it waits long enough.
 
-- **What Counts:** the time of an entry. `record`, `record --proxy` and `terminal --record` give a request the time of its last byte, and a reply that of its first one. If a reply has several entries, each comes at its own time; if a field that grows has changed the length of the reply, all of it comes at the time of the first one. An entry without a time, or with one before the entry ahead of it, comes at once. No pause is longer than a day.
+- **What Counts:** the time of an entry. `record`, `record --proxy` and `terminal --record` give a request the time of its last byte, and a reply that of its first one. If a reply has several entries, or an entry has several pieces, each comes at its own time; if a field that grows has changed the length of the reply, all of it comes at the time of the first one. An entry without a time, or with one before the entry ahead of it, comes at once. No pause is longer than a day.
 - **Speed:** `--speed <n>` divides every time by `n`, from 0.01 to 1000.
 - **Limits:** this time does not count for `--timeout`. `--fault` adds its delay to it.
 - **With `--any-order`:** an answer has the time that it had in the recording, each time it is given. What nobody asked for comes at its time, or, if the program asks something before that, ahead of the answer. With `--ask`, a reply of the device has the device's time, and from then on that one.
-- **What It Is Not:** pauses within a reply are not in a recording of `record --proxy`, because everything up to the next request is one entry.
+- **What It Is Not:** a recording of 0.15.0 or older, and one of `record`, does not have the pauses within a reply. Over UDP, a datagram always comes as a whole.
 
 #### Asking the Real Device (`serve --any-order --ask <uri|name>`)
 

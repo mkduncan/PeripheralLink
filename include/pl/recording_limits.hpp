@@ -24,6 +24,10 @@ inline constexpr size_t kMaxMessageBytes = 200u * 1024u * 1024u;
 /* A message is one line of JSON with two characters for each byte. All else in it has the limit of any other JSON. */
 inline constexpr size_t kMaxMessageLine = 2u * kMaxMessageBytes + JsonLimits{}.max_bytes;
 
+/* So many pieces of a reply have their time at most. A piece is a list of two numbers. */
+inline constexpr size_t kMaxMessagePieces = 10'000u;
+
+static_assert(3u * kMaxMessagePieces < JsonLimits{}.max_nodes / 2u, "the rest of the line needs its share");
 static_assert(kMaxMessageBytes >= kMaxRedactionGrowth * (kMaxRecordingBytes + kMaxRecordingPiece),
               "a full recording of a single message has to be readable");
 

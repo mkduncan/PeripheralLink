@@ -205,6 +205,7 @@ AskedDevice::Outcome AskedDevice::ask(std::span<const uint8_t> request, const As
             const std::span<const uint8_t> piece = std::span(buf_).first(r.size);
             if (target_.datagrams || !answered) parts_.push_back({RecordDirection::Rx, {}, system_now_ns()});
             parts_.back().bytes.insert(parts_.back().bytes.end(), piece.begin(), piece.end());
+            parts_.back().pieces.add(piece.size(), PieceTimes::now_us());
             answered = true;
             listens = listens && asker.give(piece);
             quiet_since = Clock::now();
@@ -256,7 +257,7 @@ std::vector<RecordedEntry> AskedDevice::entries(size_t requests_before, bool kee
     for (const Part& part : parts_) {
         const bool asks = part.direction == RecordDirection::Tx;
         if (asks) ++request;
-        recorder.record("cli-rec-" + std::to_string(request), target_.id, target_.uri, part.direction, asks ? "tx" : "rx", part.bytes, part.at_ns);
+        recorder.record("cli-rec-" + std::to_string(request), target_.id, target_.uri, part.direction, asks ? "tx" : "rx", part.bytes, part.at_ns, part.pieces.pieces());
     }
     auto entries = recorder.filter();
     if (!keep_credentials && !entries.empty() && asked_with_credentials()) entries.front().redacted = true;

@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to fetch packaged binaries and wheels from (e.g. v0.15.0). Ignored if release_run_id is set."
+        description: "Release tag to fetch packaged binaries and wheels from (e.g. v0.16.0). Ignored if release_run_id is set."
         required: false
         type: string
-        default: "v0.15.0"
+        default: "v0.16.0"
       release_run_id:
         description: "Workflow run ID of release.yml to download sdk-pkg-<platform> artifacts from (overrides release_tag)."
         required: false
@@ -106,7 +106,7 @@ jobs:
           DUR="${{ inputs.duration_minutes }}"
           MAXR="${{ inputs.max_rounds }}"
           README="${{ inputs.run_readme_verify }}"
-          if [ -z "$TAG" ]; then TAG="v0.15.0"; fi
+          if [ -z "$TAG" ]; then TAG="v0.16.0"; fi
           if [ -z "$DUR" ]; then DUR="45"; fi
           if [ -z "$MAXR" ]; then MAXR="0"; fi
           if [ -z "$README" ]; then README="false"; fi
@@ -334,7 +334,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          command -v ninja >/dev/null 2>&1 || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build)
+          command -v ninja >/dev/null 2>&1 || (bash PeripheralLink/scripts/apt_install.sh ninja-build)
 
       - name: Install Ninja for Live README Verification (macOS)
         if: steps.params.outputs.run_readme == 'true' && matrix.readme_job && runner.os == 'macOS'

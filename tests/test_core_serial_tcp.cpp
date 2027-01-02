@@ -31,6 +31,7 @@
 #include "pl/session.hpp"
 #include "pl/simulator.hpp"
 #include "pl/tcp_server.hpp"
+#include "../src/cli/piece_times.hpp"
 
 namespace {
 
@@ -510,7 +511,7 @@ static void test_growing_fields() {
 
     // The file
     pl::VerifiedSession session;
-    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "printer", 0, "0.15.0"};
+    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "printer", 0, "0.16.0"};
     session.entries.resize(2);
     session.entries[0].seq = 1; session.entries[0].direction = pl::RecordDirection::Tx; session.entries[0].payload = bytes("?\n");
     session.entries[1].seq = 2; session.entries[1].direction = pl::RecordDirection::Rx; session.entries[1].payload = recorded;
@@ -537,6 +538,74 @@ static void test_growing_fields() {
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"min_length\":1,", "")).has_value());
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9", "\"count_from\":10000000000")).has_value());
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9,", "")).has_value());
+}
+
+/* When each piece of a reply came */
+void test_pieces() {
+    pl::cli::PieceTimes times;
+    times.add(0, 5);
+    times.add(4, 1'000'000);
+    times.add(1, 1'009'999); // with the first ones
+    times.add(2, 1'010'000);
+    times.add(3, 900'000); // a clock that goes back
+    times.add(5, 1'300'000);
+    CHECK((times.pieces() == std::vector<pl::MessagePiece>{{5, 0}, {5, 10'000}, {5, 300'000}}));
+    pl::cli::PieceTimes later;
+    CHECK(later.pieces().empty());
+    later.add(7, 1'500'000);
+    CHECK(later.pieces().empty()); // all at once
+    times.add(later);
+    CHECK(times.pieces().size() == 4 && times.pieces().back() == (pl::MessagePiece{7, 500'000}));
+
+    // A device that never stops talking
+    pl::cli::PieceTimes many;
+    size_t bytes = 0;
+    for (int64_t i = 0; i < 100'000; ++i) {
+        many.add(3, i * 10'000);
+        bytes += 3;
+        CHECK(many.pieces().size() <= pl::kMaxMessagePieces);
+    }
+    const auto pieces = many.pieces();
+    size_t together = 0;
+    for (const auto& piece : pieces) together += piece.bytes;
+    CHECK(together == bytes && pieces.size() > pl::kMaxMessagePieces / 4);
+
+    pl::VerifiedSession session;
+    session.meta.target_uri = "tcp:127.0.0.1:9100";
+    session.entries.resize(2);
+    session.entries[0].seq = 1; session.entries[0].direction = pl::RecordDirection::Tx; session.entries[0].payload = {'?'};
+    session.entries[1].seq = 2; session.entries[1].direction = pl::RecordDirection::Rx; session.entries[1].payload.assign(bytes, 'x');
+    const auto file = (std::filesystem::temp_directory_path() / "pl_test_pieces.jsonl").string();
+    const auto written = [&] { return pl::TrafficRecorder::write_verified_jsonl(file, session).has_value(); };
+    const auto loaded = [&] { return pl::TrafficRecorder::import_verified_jsonl(file); };
+    CHECK(written() && loaded()->entries[1].pieces.empty());
+    CHECK(pl::RecordedEntry(session.entries[1]).to_json().find("pieces") == nullptr); // as before
+    session.entries[1].pieces = pieces;
+    CHECK(written() && loaded()->entries[1].pieces == pieces && loaded()->meta.format_version == 1);
+    const auto again = pl::RecordedEntry::from_json(session.entries[1].to_json());
+    CHECK(again.has_value() && again->pieces == pieces);
+    session.entries[1].rules = {pl::FieldRule{.offset = 0, .length = 1, .kind = pl::RuleKind::Any, .values = {}}};
+    CHECK(written() && loaded()->entries[1].pieces == pieces && loaded()->meta.format_version == 2);
+    for (const auto& wrong : std::vector<std::vector<pl::MessagePiece>>{
+             {{bytes - 1, 0}}, {{bytes, 0}, {1, 5}}, {{bytes, 1}}, {{1, 0}, {1, 9}, {bytes - 2, 8}}, {{0, 0}, {bytes, 1}}, {{1, 0}, {bytes - 1, INT64_MAX}},
+             {{SIZE_MAX, 0}, {bytes + 1, 1}}, std::vector<pl::MessagePiece>(pl::kMaxMessagePieces + 1, {1, 0})}) {
+        session.entries[1].pieces = wrong;
+        CHECK(!written());
+    }
+    session.entries[1].pieces.clear();
+    session.entries[0].pieces = {{1, 0}}; // of a request
+    CHECK(!written());
+    std::filesystem::remove(file);
+
+    // Where credentials are taken out, nobody knows any more which bytes came when.
+    const std::string secret = "user=a password=hunter2\r\n";
+    for (const bool keep : {false, true}) {
+        pl::TrafficRecorder recorder(4);
+        recorder.set_redact_credentials(!keep);
+        recorder.record("c", "d", "t", pl::RecordDirection::Rx, "rx", {reinterpret_cast<const uint8_t*>(secret.data()), secret.size()}, 1,
+                        {{5, 0}, {secret.size() - 5, 20'000}});
+        CHECK(recorder.filter().front().pieces.size() == (keep ? 2u : 0u));
+    }
 }
 
 /* One message can be half of a full recording, and no longer fits into what any other JSON may have. */
@@ -685,7 +754,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     vrec.record("c1", "dev1", "sim-tcp:192.0.2.10:9100", pl::RecordDirection::Rx, "rx",
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rmsg.data()), rmsg.size()));
     auto vjsonl = tmp / "pl_test_verified.jsonl";
-    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.15.0"};
+    pl::SessionMetadata meta{1, "sim-tcp:192.0.2.10:9100", "pl-ref-lp1", 42, "0.16.0"};
     std::string e_sha, p_sha;
     CHECK(vrec.export_verified_jsonl(vjsonl.string(), meta, &e_sha, &p_sha).has_value());
     CHECK(e_sha.size() == 64 && p_sha.size() == 64);
@@ -732,7 +801,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
     /* Format 2 rules: round-trip, seal, strict schema rejection, streaming compare & reply synthesis */
     {
         pl::VerifiedSession s2;
-        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.15.0"};
+        s2.meta = pl::SessionMetadata{2, "tcp:127.0.0.1:9100", "scale", 0, "0.16.0"};
         const std::string req_s = "SEQ=0001 W? C=0000\r\n";
         const std::string rep_s = "SEQ=0001 T=00:00:00 W=012.50 C=0000\r\n";
 
@@ -866,6 +935,7 @@ void test_recorder_pcapng_btsnoop_and_redaction() {
         std::filesystem::remove(f2);
     }
     test_growing_fields();
+    test_pieces();
 }
 
 void test_conformance_kit_and_c_abi() {
@@ -1151,7 +1221,7 @@ void test_capability_gating_and_fidelity_defaults() {
     mock.provider_id = "io.github.mkduncan.peripherallink.test.mockcap";
     mock.transport_kind = "mockcap";
     mock.display_name = "Mock Capability Provider";
-    mock.version = "0.15.0";
+    mock.version = "0.16.0";
     mock.uri_schemes = kTestSchemes;
     mock.capabilities = kEmptyCaps;
     mock.config_schema_json = "{\"type\":\"object\"}";
@@ -1464,7 +1534,7 @@ void test_diagnostics_bus_edge_and_redaction_paths() {
 
 void test_c_api_comprehensive_and_error_paths() {
     CHECK(pl_abi_version() == PL_C_ABI_VERSION);
-    CHECK(std::strcmp(pl_sdk_version(), "0.15.0") == 0);
+    CHECK(std::strcmp(pl_sdk_version(), "0.16.0") == 0);
     CHECK(std::strcmp(pl_status_name(PL_OK), "OK") == 0);
     CHECK(std::strcmp(pl_status_name(PL_ERR_IO), "IO") == 0);
     CHECK(std::strcmp(pl_status_name(-999), "UNKNOWN") == 0);

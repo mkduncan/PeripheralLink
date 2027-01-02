@@ -252,6 +252,11 @@ def make_console():
     return WindowsConsole() if WINDOWS else PosixConsole()
 
 
+def device_for(transport) -> Device:
+    """A new stand-in, or the device that another test has given. `test_on_a_device.py` uses the tests below with its own."""
+    return Device(transport) if isinstance(transport, str) else transport
+
+
 # ---------------------------------------------------------------- sessions
 
 class Session:
@@ -278,10 +283,10 @@ class Session:
         return code, json.loads(text) if text.strip() else {}
 
 
-def test_bytes_arrive_unchanged(command: list[str], transport: str) -> None:
+def test_bytes_arrive_unchanged(command: list[str], transport) -> None:
     rng = random.Random(0x7E51)
     typed, said = rng.randbytes(BYTES), rng.randbytes(BYTES)
-    with Device(transport) as device:
+    with device_for(transport) as device:
         session = Session(command, device, "--timeout", "3000")
         shown = []
         reader = threading.Thread(target=lambda: shown.append(session.process.stdout.read()))
@@ -299,11 +304,11 @@ def test_bytes_arrive_unchanged(command: list[str], transport: str) -> None:
     print(f"[test_cli_terminal] TERMINAL_UNCHANGED_OK transport={transport} bytes_each_way={BYTES}")
 
 
-def test_a_key_is_not_held_up(command: list[str], console, transport: str, bytes_per_s: int) -> None:
+def test_a_key_is_not_held_up(command: list[str], console, transport, bytes_per_s: int) -> None:
     line = b"0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n"
     stop = threading.Event()
     sent = [0]
-    with Device(transport) as device:
+    with device_for(transport) as device:
         session = Session(command, device, console=console)
 
         def speak() -> None:
@@ -348,9 +353,9 @@ def test_a_key_is_not_held_up(command: list[str], console, transport: str, bytes
     print(f"[test_cli_terminal] TERMINAL_KEY_DELAY_OK transport={transport} {figures}")
 
 
-def test_keys_and_line_ends(command: list[str], console) -> None:
+def test_keys_and_line_ends(command: list[str], console, transport="tcp") -> None:
     for option, wanted in ((None, b"\r\n"), ("cr", b"\r"), ("lf", b"\n"), ("crlf", b"\r\n"), ("none", b"")):
-        with Device() as device:
+        with device_for(transport) as device:
             session = Session(command, device, *(["--line-end", option] if option else []), console=console)
             assert console.settings() != console.before, "the console still waits for whole lines"
             typed = b"A\x00\x03\x1a\x11\x13\x04" + "\u00e9".encode() + b"\rB"
@@ -373,7 +378,7 @@ def children_of(pid: int) -> str:
                           creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip()
 
 
-def test_the_console_is_restored(command: list[str], console) -> None:
+def test_the_console_is_restored(command: list[str], console, transport="tcp") -> None:
     def device_leaves(_session: Session, device: Device) -> None:
         device.close()
 
@@ -391,13 +396,15 @@ def test_the_console_is_restored(command: list[str], console) -> None:
         session.process.kill()
 
     ends = {"user": user_leaves, "device": device_leaves, "killed": killed}
+    if not isinstance(transport, str):
+        del ends["device"]  # it has to last for the other ends
     if WINDOWS:
         ends["ctrl_c"] = signalled(signal.CTRL_BREAK_EVENT)
     else:
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
             ends[name] = signalled(getattr(signal, name))
     for name, leave in ends.items():
-        with Device() as device:
+        with device_for(transport) as device:
             session = Session(command, device, console=console)
             assert console.settings() != console.before, name
             console.type(b"x")
@@ -429,9 +436,9 @@ def test_the_console_is_restored(command: list[str], console) -> None:
 REPLIES = {b"@ID?\r\n": b"SCALE 7\r\n", b"@WEIGHT?\r\n": b"12.5 KG\r\nSTABLE\r\n", b"\x02\x00\xff\x03\r\n": bytes(range(256))}
 
 
-def test_a_recording_is_served(command: list[str], folder: Path, transport: str, console=None) -> None:
+def test_a_recording_is_served(command: list[str], folder: Path, transport, console=None) -> None:
     recording = folder / f"terminal-{transport}{'-console' if console else ''}.jsonl"
-    with Device(transport) as device:
+    with device_for(transport) as device:
         session = Session(command, device, "--record", str(recording), console=console)
         asked = b""
         for request, reply in REPLIES.items():
