@@ -1,9 +1,5 @@
-<<<<<<< HEAD
-name: PeripheralLink Scheduled Fuzz (4x10m Fatal ASan + UBSan)
-# A branch for one measurement on macOS. It is not merged.
-=======
 name: PeripheralLink Scheduled Fuzz (5x10m Fatal ASan + UBSan)
->>>>>>> feat/0.16.0-asyncio
+# A branch for one measurement on macOS. It is not merged.
 
 on:
   workflow_dispatch:
