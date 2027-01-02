@@ -5112,10 +5112,12 @@ int main(int argc, char** argv) {
                     compared += static_cast<size_t>(std::ranges::mismatch(want, got).in1 - want.begin());
                     pl::RuleCompareResult cmp;
                     cmp.ok = compared == received.size();
-                    cmp.mismatch_offset = cmp.ok ? 0u : compared;
-                    cmp.length = compared;
-                    cmp.missing = expected.size() - compared;
-                    cmp.incomplete = cmp.missing > 0;
+                    if (cmp.ok) {
+                        cmp.missing = expected.size() - compared;
+                        cmp.incomplete = cmp.missing > 0;
+                    } else {
+                        cmp.mismatch_offset = compared;
+                    }
                     return cmp;
                 };
                 size_t missing = pl::match_with_rules(expected, req_rules, {}).missing;

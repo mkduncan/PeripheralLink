@@ -292,7 +292,7 @@ def test_tcp_unexpected_request_exchange2(cli_exe: str, rec_path: Path, pairs: l
         err = parse_ndjson_lines(rest, expected_count=1)[0]
         assert err["ok"] is False
         assert err["mismatch_exchange"] == 2, f"expected 1-based mismatch_exchange=2, got {err}"
-        assert "exchange 2" in err["error"], err
+        assert "exchange 2" in err["error"] and err["incomplete"] is False, err
     finally:
         if proc.poll() is None:
             proc.kill()
