@@ -1489,6 +1489,13 @@ Result<size_t> TrafficRecorder::import_jsonl(std::string_view file_path) {
 
 namespace {
 
+/* macOS keeps freed memory for a request of about the same size. */
+void give_back_freed_memory() {
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
+}
+
 struct SessionText {
     std::string text;
     std::string entries_sha256;
@@ -1525,7 +1532,9 @@ Result<SessionText> session_text(const SessionMetadata& meta, const Entries& ent
     hdr["sdk_version"] = meta.sdk_version;
 
     SessionText out;
-    out.text.reserve(expected_size(entries));
+    const size_t size = expected_size(entries);
+    if (size > kMaxRecordingBytes / 8) give_back_freed_memory(); // the copies of a long message
+    out.text.reserve(size);
     out.text += hdr.dump();
     out.text.push_back('\n');
     for (const auto& e : entries) append_line(out.text, e);
@@ -1809,11 +1818,8 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
     while (f.read(piece.data(), static_cast<std::streamsize>(piece.size())) || f.gcount() > 0) text.append(piece.data(), static_cast<size_t>(f.gcount()));
     if (f.bad()) return std::unexpected(Error::make(ErrorCode::Io, "Failed reading " + path, "recorder", "import_verified_jsonl"));
     auto session = import_verified_jsonl_text(text);
-#ifdef __APPLE__
-    // macOS keeps freed memory for a request of about the same size. Of a long message, that is twice the size of the file.
     std::string{}.swap(text);
-    malloc_zone_pressure_relief(nullptr, 0);
-#endif
+    give_back_freed_memory(); // of a long message, twice the size of the file
     return session;
 } catch (const std::bad_alloc&) {
     return std::unexpected(Error::make(ErrorCode::ResourceLimit, "There is not enough memory to read the recording", "recorder", "import_verified_jsonl"));
