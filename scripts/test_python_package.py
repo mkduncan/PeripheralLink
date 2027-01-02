@@ -517,6 +517,22 @@ def check_asyncio(pl) -> None:
             await asyncio.sleep(0)  # once around the loop is enough
             assert read.done() and read.result() == b"67"
 
+    async def write_behind_another(uri: str) -> None:
+        """A write that does not get its turn in time sends nothing, and neither does one that is cancelled before it."""
+        async with pl.open_async(uri) as device:
+            busy = asyncio.create_task(device._in(device._writer, lambda: time.sleep(1)))  # a write that takes its time
+            await asyncio.sleep(0.05)
+            cancelled = asyncio.create_task(device.write(b"cancelled"))
+            await asyncio.sleep(0.05)
+            cancelled.cancel()
+            began = time.perf_counter()
+            await fails(device.write(b"late", timeout=0.05), pl.ErrorCode.TIMEOUT)
+            took = time.perf_counter() - began
+            assert not busy.done() and took < 0.5, took
+            await device.write(b"next")
+            assert cancelled.cancelled() and await device.read_exactly(4) == b"next"
+            await fails(device.read(timeout=0.1), pl.ErrorCode.TIMEOUT)
+
     async def cancel_the_closing(uri: str) -> None:
         async with pl.open_async(uri) as device:
             write = asyncio.create_task(device._in(device._writer, lambda: time.sleep(0.5)))  # a write that takes its time
@@ -533,6 +549,7 @@ def check_asyncio(pl) -> None:
 
     with TcpDevice(lambda connection: connection.sendall(connection.recv(100)) or connection.recv(1)) as echo:
         asyncio.run(reads_take_turns(echo.uri))
+        asyncio.run(write_behind_another(echo.uri))
     with TcpDevice(lambda connection: connection.recv(1)) as silent:
         for is_cancelled in (True, False):
             shortest = asyncio.run(wait_beside_a_read(silent.uri, is_cancelled))

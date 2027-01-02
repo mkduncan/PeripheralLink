@@ -36,7 +36,7 @@ class AsyncDevice:
     async def write(self, data: bytes, timeout: float = 5.0) -> None:
         """Returns when all of `data` is written. Over UDP, it is one datagram."""
         data = bytes(memoryview(data))  # which nobody changes while it is written
-        await self._in(self._writer, lambda: self._device.write(data, timeout))
+        await self._write_in_time(timeout, lambda left: self._device.write(data, left))
 
     async def read(self, size: int = 65536, timeout: float = 5.0) -> bytes:
         """Returns what has come, at most `size` bytes, as soon as there is something. Over UDP, it returns one whole datagram."""
@@ -82,7 +82,7 @@ class AsyncDevice:
 
     async def flush(self, timeout: float = 5.0) -> None:
         """Returns when all that was written has left this computer, as far as the system knows."""
-        await self._in(self._writer, lambda: self._device.flush(timeout))
+        await self._write_in_time(timeout, self._device.flush)
 
     async def send_break(self, seconds: float = 0.25) -> None:
         """Holds the line of a serial port in the break state, for at most 5 seconds."""
@@ -110,6 +110,21 @@ class AsyncDevice:
     async def _in(self, executor: ThreadPoolExecutor, call: Callable[[], None]) -> None:
         self._check_open()
         await asyncio.get_running_loop().run_in_executor(executor, call)
+
+    async def _write_in_time(self, timeout: float, call: Callable[[float], None]) -> None:
+        """Calls it in the thread that writes, with the time that is then left. Waiting for the calls before it counts."""
+        seconds = _milliseconds(timeout) / 1000
+        until = time.monotonic() + seconds
+        self._check_open()
+        called = self._writer.submit(lambda: call(max(0.001, until - time.monotonic())))
+        done = asyncio.wrap_future(called)
+        try:
+            await asyncio.wait({done}, timeout=seconds)
+            if not done.done() and called.cancel():  # which one that has begun refuses; it ends in a moment
+                raise Error(ErrorCode.TIMEOUT, f"waiting for another write to {self.uri}")
+            await done
+        finally:
+            done.cancel()
 
     def _check_open(self) -> None:
         if self._closed:
