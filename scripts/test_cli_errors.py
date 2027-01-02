@@ -3,6 +3,8 @@
 Exercise pl-cli subcommands and error paths across argument parsing,
 startup failures, device commands, provisioning, and record/replay validation.
 """
+from __future__ import annotations
+
 import ctypes
 import hashlib
 import json
@@ -15,7 +17,74 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+# Each command with what makes it end at once. Most of them miss something, and say so.
+COMMANDS = {
+    "list": [], "discover": [], "inspect": [], "connect": [], "send": [], "receive": [], "monitor": [], "terminal": [], "download": [],
+    "provision": [], "simulate": ["0", "1"], "verify": [], "benchmark": ["1"], "doctor": [], "scenario": ["run"], "record": [], "replay": [], "serve": [],
+    "virtual list": [], "virtual create": [], "virtual remove": [], "fault list": [], "fault schema": [], "fault inject": [], "fault clear": [],
+    "recording allow": [], "recording forbid": [], "recording show": [], "recording seal": [], "recording diff": [],
+}
+TALK = "inspect, connect, send, receive, monitor, terminal, download, provision, record, replay, serve, fault list, fault inject, fault clear"
+# The options with a value that is right, and the commands that have them; None if all do.
+OPTIONS = (
+    ({"--json": None, "--profile": "pl-ref-lp1", "--profile-file": "no-such.json", "--plugin": "no-such.so", "--timeout": "100"}, None),
+    ({"--probe": "127.0.0.1/32", "--probe-port": "9", "--probe-max-hosts": "1", "--probe-timeout": "1"}, "discover"),
+    ({"--peer": "127.0.0.1:9", "--batch-hex": "no-such.txt", "--pace-us": "1", "--no-reply": None, "--idempotent": None}, "send"),
+    ({"--reply-length": "1", "--reply-until": "0A", "--reply-frame": "slip", "--reply-length-at": "0:1:be"}, "send, receive"),
+    ({"--hex": None}, "send, receive, terminal"),
+    ({"--out-jsonl": "out.jsonl"}, "receive"),
+    ({"--line-end": "lf", "--echo": None, "--time": None, "--record": "out.jsonl"}, "terminal"),
+    ({"--commands": "no-such.txt", "--proxy": None}, "record"),
+    ({"--idle-timeout-ms": "1"}, "receive, record"),
+    ({"--tcp": "127.0.0.1:0", "--udp": "127.0.0.1:0", "--pty": None}, "record, serve"),
+    ({"--keep-credentials": None}, "terminal, record, serve"),
+    ({"--count": "1"}, "receive, serve"),
+    ({"--loop": None, "--until-stdin-ends": None, "--any-order": None, "--ask": "tcp:127.0.0.1:9", "--accept-other-device": None,
+      "--recorded-times": None, "--speed": "2", "--fault": "partial_read"}, "serve"),
+    ({"--probability-ppm": "1", "--delay-ms": "1", "--limit-bytes": "1", "--max-activations": "1"}, "serve, fault inject"),
+    ({"--fault-file": "no-such.json", "--target-device": "x", "--target-transport": "tcp", "--rule-id": "x", "--uri": "sim-tcp:192.0.2.10:9100",
+      "--command": "@ID?", "--action": "status", "--action-arg": "x"}, "fault inject"),
+    ({"--device": "x"}, "fault list, fault inject, fault clear"),
+    ({"--name": "x", "--serial": "x", "--firmware": "x", "--set": "a=b", "--paper-out": None, "--cover-open": None}, "virtual create"),
+    ({"--offset": "0", "--entry": "1", "--exchange": "1", "--direction": "tx"}, "recording allow, recording forbid"),
+    ({"--length": "1", "--min-length": "1", "--max-length": "1", "--after": "x", "--match": "x", "--kind": "any", "--case": "any",
+      "--values": "a,b", "--value": "a", "--values-hex": "00,01", "--value-hex": "00", "--algorithm": "xor", "--encoding": "binary",
+      "--cover-offset": "0", "--cover-length": "1", "--poly": "1", "--init": "0", "--xor-out": "0", "--ref-in": None, "--ref-out": None,
+      "--from-request": "0", "--fill-time": "hms_utc", "--count-from": "0", "--learn": None, "--output": "out.jsonl"}, "recording allow"),
+    ({"--accept-edited-bytes": None}, "recording seal"),
+    ({"--suggest": None}, "recording diff"),
+    ({"--virtual-state": "no-such-state.json"}, TALK + ", virtual list, virtual create, virtual remove"),
+    ({"--fault-state": "no-such-faults.json"}, TALK + ", verify, benchmark, scenario"),
+)
+
+
+def check_every_option_with_every_command(cli_exe, repo_root: Path, tmp: Path) -> None:
+    """An option goes with the commands that have it. Any other command refuses it and names those."""
+    known = {option for options, _ in OPTIONS for option in options}
+    in_source = set(re.findall(r'\ba == "(--[a-z][a-z0-9-]*)"', (repo_root / "src/cli/main.cpp").read_text(encoding="utf-8")))
+    assert known == in_source, f"not tried here: {in_source - known}; not in main.cpp: {known - in_source}"
+
+    def attempt(option: str, value: str | None, owners: str | None, command: str) -> str:
+        words = [option, *([] if value is None else [value])]
+        result = subprocess.run([cli_exe, *command.split(), *COMMANDS[command], *words], cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, encoding="utf-8", timeout=60)
+        refused = re.search(r"ERROR: (--\S+) is not an option of pl-cli ([a-z ]+), but of: (.+)", result.stdout)
+        if owners is None or command in owners.split(", "):
+            return f"{command} {words}: {result.stdout}" if refused else ""
+        if not refused or result.returncode != 2 or (refused[1], command.startswith(refused[2])) != (option, True):
+            return f"{command} {words} is not refused ({result.returncode}): {result.stdout}"
+        named = {c for word in refused[3].split(", ") for c in COMMANDS if c == word or c.startswith(word + " ")}
+        return "" if named == set(owners.split(", ")) else f"{command} {words} names {refused[3]}, and it belongs to {owners}"
+
+    with ThreadPoolExecutor(8) as pool:
+        attempts = [pool.submit(attempt, option, value, owners, command)
+                    for options, owners in OPTIONS for option, value in options.items() for command in COMMANDS]
+        wrong = [text for text in (a.result() for a in attempts) if text]
+    assert not wrong, "\n".join(wrong[:20]) + f"\n{len(wrong)} of {len(attempts)}"
+    print(f"CLI_EVERY_OPTION_WITH_EVERY_COMMAND_OK options={len(known)} commands={len(COMMANDS)} tries={len(attempts)}")
 
 
 def run_cli(cli_exe, args):
@@ -91,6 +160,12 @@ def main() -> int:
     r = run_cli(cli_exe, ["send", "sim-tcp:192.0.2.10:9100", "--", "--NO-SUCH-COMMAND"])
     assert "Unknown option" not in r.stdout and "ERR" in r.stdout, f"expected the printer to refuse the command, got {r.returncode}: {r.stdout}"
     print("CLI_UNKNOWN_OPTIONS_OK")
+    # What an option takes is not an option, and behind a lone -- nothing is.
+    for args in (["recording", "allow", "no-such.jsonl", "--match", "--hex"], ["send", "sim-tcp:192.0.2.10:9100", "--", "--suggest"]):
+        r = run_cli(cli_exe, args)
+        assert "is not an option of" not in r.stdout, r.stdout
+    with tempfile.TemporaryDirectory(prefix="pl-options-") as td:
+        check_every_option_with_every_command(cli_exe, repo_root, Path(td))
 
     # Startup failures & valid --profile-file
     r = run_cli(cli_exe, ["--json", "--plugin", "/nonexistent/pl_missing_plugin.so", "list"])
