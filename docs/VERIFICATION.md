@@ -396,6 +396,9 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #107 quick checks (`bfebc4d`) - FAIL** | `feat/0.16.0-asyncio` (PR #107) | The same test expected `IO` for a closed port, which is `DISCONNECTED` | Win/Linux | 2027-01-02 | 3/2/9 | Fixed in `6f94f22` | https://github.com/mkduncan/PeripheralLink/actions/runs/53263896122 |
 | **PR #107 macOS terminal (`6f94f22`) - FAIL** | `feat/0.16.0-asyncio` (PR #107) | `cli_recorded_times`: the test's own device slept 150 ms longer than it wanted to, and the recording said so | `macos-15` | 2027-01-02 | 1/1/0 | The test compares with the moment of sending now | https://github.com/mkduncan/PeripheralLink/actions/runs/53266710418 |
 | **PR #107 quick checks (`6f94f22`)** | `feat/0.16.0-asyncio` (PR #107) | One thread with ten devices, 500 replies: the longest took 3.3 ms (Windows) and 5.2 ms (Linux). Cancelled reads lost nothing | Win/Linux | 2027-01-02 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/53266710417 |
+| **PR #106 Full (`6433f62`)** | `feat/0.16.0-windows-ports` (PR #106) | 28 of 28 suites on Linux and macOS, 27 of 27 on Windows. The new fuzz target runs in it | Win/Linux/macOS | 2027-01-02 | 20/0/0 | V1, V2, V3 (PTY), V4 | https://github.com/mkduncan/PeripheralLink/actions/runs/53274877844 |
+| **PR #107 quick checks (`24f1a48`)** | `feat/0.16.0-asyncio` (PR #107) | Linux 28 of 28, Windows 27 of 27, macOS over a terminal (`53275273333`) 12 of 12. `pl-cli` writes a long recording with at most 3.6 times its size on macOS | Win/Linux/macOS | 2027-01-02 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/53275273269 |
+| **Release dry run on the branch (`24f1a48`) - FAIL** | `feat/0.16.0-asyncio` (PR #107) | macOS: `show()` of the Python package needed 4.2 times the size of a recording of 16 MiB, 4 allowed. The other packages were built. The gate found no full set yet, as expected | Win/Linux/macOS | 2027-01-02 | 5/2/3 | Fixed in `42fc0e0` | https://github.com/mkduncan/PeripheralLink/actions/runs/53276850097 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -509,7 +512,11 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `fix/0.15.0-terminal-visitors` | `6bef61a` | PR #101 (merged `63e70ab`) | Merged & deleted; full `52987595867` (`20/20`) |
 | `repeat/measurements` (joins `repeat/run-53000776235`, `repeat/large-entry`, `repeat/large-said`) | not merged | PR #102 (closed) | Deleted; measurements only, no CI run of its own |
 | `fix/0.16.0-long-recordings` | `b7a5416` | PR #103 (merged `6257392`) | Merged & deleted; full `53265948075` (`20/20`) |
-| `proof/0.16.0-item2`, `proof/0.16.0-macos-memory` | | Never merged, no PR | Deleted; `53232638805`, `53263281462` |
+| `fix/0.16.0-repairs` | `e3c4cdd` | PR #105 (merged with #106) | Merged & deleted |
+| `feat/0.16.0-windows-ports` | `6433f62` | PR #106 (merged `116d05d`) | Merged & deleted; full `53274877844` (`20/20`) |
+| `feat/0.16.0-pauses` | `a8689d2` | PR #104 (merged with #107) | Merged & deleted |
+| `feat/0.16.0-asyncio` | see PR | PR #107 | The last one of 0.16.0, with the release preparation |
+| `proof/0.16.0-item2`, `proof/0.16.0-macos-memory`, `proof/0.16.0-winusb-write` | | Never merged, no PR | Deleted; `53232638805`, `53263281462` |
 
 ### Verified Release Asset Digests (`v0.12.0`)
 
