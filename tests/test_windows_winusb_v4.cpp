@@ -16,6 +16,7 @@
 #include "pl/registry.hpp"
 #include "winusb_label_check.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -345,6 +346,28 @@ int main(int argc, char** argv) {
                     post_cancel_ok = wn.has_value() && *wn == 16 && rn.has_value() && *rn == 16 &&
                                      std::memcmp(rx.data(), tx.data(), 16) == 0;
                     CHECK(post_cancel_ok);
+                }
+
+                /* 9. A write does not wait for the read of another thread */
+                if (auto* strm = (*dev)->as_stream()) {
+                    double slowest_write_ms = 0;
+                    for (int round = 0; round < 5; ++round) {
+                        std::vector<std::byte> tx(64, static_cast<std::byte>(round + 1)), rx(64);
+                        pl::Result<size_t> waited = size_t{0};
+                        std::thread reader([&]() { waited = strm->read(rx, pl::Deadline::from_ms(5000)); });
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        auto t0 = std::chrono::steady_clock::now();
+                        auto w = strm->write(tx, pl::Deadline::from_ms(5000));
+                        slowest_write_ms = std::max(slowest_write_ms,
+                                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                        reader.join();
+                        CHECK(w.has_value() && *w == 64 && waited.has_value() && *waited == 64 && rx == tx);
+                    }
+                    std::cout << "WINUSB_WRITE_WHILE_READING_MS=" << slowest_write_ms << "
+" << std::flush;
+                    CHECK(slowest_write_ms < 50);
+                } else {
+                    CHECK(false);
                 }
             }
             (void)(*dev)->close();
