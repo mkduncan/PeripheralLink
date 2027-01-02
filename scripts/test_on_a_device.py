@@ -355,8 +355,11 @@ def test_record_proxy(command: list[str], folder: Path, uri: str, name: str, mes
         try:
             ready = json.loads(process.stdout.readline())
             assert ready.get("event") == "ready", (what, ready)
+            began = time.monotonic()
             try:
                 talk(("127.0.0.1", int(ready["port"])), messages)
+                with open(Path(os.environ["RUNNER_TEMP"]) / f"wrong-{os.getpid()}-{what}.txt", "a") as report:
+                    print(f"{name} {what} exchanges={len(messages)} seconds={time.monotonic() - began:.2f}", file=report)
             except (AssertionError, OSError) as error:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(5)
