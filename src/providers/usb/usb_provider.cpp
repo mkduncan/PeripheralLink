@@ -661,11 +661,10 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
         }
     }
     if (cancelled || timed_out) {
-        if (!is_ctrl) {
+        /* WinUsb_AbortPipe returns when the pipe is empty, and the one of a virtual host controller (UdeCx) did not become empty
+         * while a write waited: the call never returned. ERROR_NOT_FOUND: the transfer has ended meanwhile. */
+        if (!win_compat::cancel_io_ex(dev_h, &ov) && GetLastError() != ERROR_NOT_FOUND && !is_ctrl) {
             (void)api.abort_pipe(iface_h, pipe_id);
-            (void)win_compat::cancel_io_ex(dev_h, &ov);
-        } else {
-            (void)win_compat::cancel_io_ex(dev_h, &ov);
         }
         DWORD drained = 0;
         (void)api.get_ov_res(iface_h, &ov, &drained, TRUE);

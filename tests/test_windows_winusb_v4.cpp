@@ -9,7 +9,7 @@
  * Tests the exact same bulk transfer sizes as test_linux_usbfs_gadget_v4.cpp:
  *   {1, 63, 64, 256, 512 (+ explicit ZLP), 513, 4096} bytes, byte-for-byte,
  * plus SetupAPI discovery, EP0 control transfers, timeout, and std::stop_token
- * cancellation via WinUsb_AbortPipe.
+ * cancellation.
  */
 #include "pl/diagnostics.hpp"
 #include "pl/providers.hpp"
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
                     CHECK(timeout_ok);
                 }
 
-                /* 7. Active std::stop_token cancellation (WinUsb_AbortPipe) */
+                /* 7. Active std::stop_token cancellation */
                 {
                     std::stop_source ss;
                     std::thread killer([&ss]() {
@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
                     CHECK(cancel_ok);
                 }
 
-                /* 8. Pipe remains usable after WinUsb_AbortPipe + clear_halt */
+                /* 8. Pipe remains usable after a cancelled transfer + clear_halt */
                 CHECK(ep->clear_halt(0x81).has_value());
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 {
