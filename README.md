@@ -287,6 +287,8 @@ What you send before the device has said anything counts as one request. So the 
 
 The terminal has its old settings again when `pl-cli` ends, also after an error, or when something else ends it. Only `kill -9` leaves Linux and macOS no time for that: type `stty sane` and press Enter, even if you do not see it. On Windows, a second `pl-cli` waits for this and puts them back; if both were killed, close the window.
 
+The tests type and listen at the same time over TCP and over the terminals of Linux and macOS. For Windows, they do so over a virtual COM port in a virtual machine, not a real one (`V3`, [run `53263327237`](https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/53263327237)), and over a virtual USB device there. No real serial port has been tried.
+
 ### Devices That Do Not Speak in Lines
 
 `pl-cli send` waits for a pause to know that the reply is complete. Many devices say themselves where it ends, and `send` and `receive` then wait for exactly that: `--reply-length <n>` for a number of bytes, `--reply-until <hex>` for the bytes at its end, `--reply-frame slip|cobs` for a frame, and `--reply-length-at <offset>:<bytes>:<be|le>` for a field that says how many bytes follow it. With `--hex`, the command and the reply are hexadecimal numbers, so every byte from `00` to `FF` can be sent and is shown:
