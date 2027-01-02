@@ -2,7 +2,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
+
+int64_t RecordedExchange::SourceSlice::ended_ns() const {
+    const int64_t took_ns = pieces.empty() ? 0 : pieces.back().after_us * 1000; // the reader lets it be a year at most
+    return timestamp_ns > std::numeric_limits<int64_t>::max() - took_ns ? std::numeric_limits<int64_t>::max() : timestamp_ns + took_ns;
+}
 
 std::vector<std::vector<RecordedPiece>> reply_pieces(const RecordedExchange& ex) {
     // A file can hold any time. Nobody waits for longer than this.
@@ -16,7 +22,13 @@ std::vector<std::vector<RecordedPiece>> reply_pieces(const RecordedExchange& ex)
             const int64_t at_ns = slice.timestamp_ns;
             const uint64_t after = before && at_ns > *before ? static_cast<uint64_t>(at_ns) - static_cast<uint64_t>(*before) : 0u;
             pieces.push_back({slice.offset, std::chrono::nanoseconds(std::min(after, kLongestPauseNs))});
-            before = at_ns;
+            size_t at = slice.offset;
+            for (size_t p = 1; p < slice.pieces.size(); ++p) {
+                at += slice.pieces[p - 1u].bytes;
+                const auto pause = static_cast<uint64_t>(slice.pieces[p].after_us - slice.pieces[p - 1u].after_us) * 1000u;
+                pieces.push_back({at, std::chrono::nanoseconds(std::min(pause, kLongestPauseNs))});
+            }
+            before = slice.ended_ns();
         }
     }
     return out;
@@ -68,16 +80,16 @@ bool group_exchanges(const std::vector<pl::RecordedEntry>& entries, bool datagra
             ex.several_requests = !datagrams && (!ex.request.empty() || has_several_lines(e.payload));
             const size_t shift = ex.request.size();
             ex.request.insert(ex.request.end(), e.payload.begin(), e.payload.end());
-            ex.request_slices.push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size(), e.timestamp_ns});
+            ex.request_slices.push_back({e.seq, shift, e.payload.size(), e.timestamp_ns});
             append_shifted_rules(ex.request_rules, e.rules, shift);
         } else if (datagrams || ex.replies.empty()) {
             ex.replies.push_back(e.payload);
             ex.reply_rules.push_back(e.rules);
-            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size(), e.timestamp_ns}});
+            ex.reply_slices.push_back({RecordedExchange::SourceSlice{e.seq, 0u, e.payload.size(), e.timestamp_ns, e.pieces}});
         } else {
             const size_t shift = ex.replies.front().size();
             ex.replies.front().insert(ex.replies.front().end(), e.payload.begin(), e.payload.end());
-            ex.reply_slices.front().push_back(RecordedExchange::SourceSlice{e.seq, shift, e.payload.size(), e.timestamp_ns});
+            ex.reply_slices.front().push_back({e.seq, shift, e.payload.size(), e.timestamp_ns, e.pieces});
             append_shifted_rules(ex.reply_rules.front(), e.rules, shift);
         }
     }

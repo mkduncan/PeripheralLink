@@ -21,6 +21,7 @@
 #include "pl/capabilities.hpp"
 #include "pl/recorder.hpp"
 #include "pl/recording_limits.hpp"
+#include "piece_times.hpp"
 
 namespace pl::cli {
 
@@ -355,7 +356,10 @@ public:
     ProxyLog(TrafficRecorder& recorder, std::string device_id, std::string uri, bool keep_datagrams)
         : recorder_(recorder), device_id_(std::move(device_id)), uri_(std::move(uri)), keep_datagrams_(keep_datagrams) {}
 
-    /* A reply has the time of its first byte, and a request that of its last one: between them is what the device took. */
+    /*
+     * A reply has the time of its first byte, and a request that of its last one: between them is what the device took. Where
+     * the device pauses within a reply is in its pieces.
+     */
     void add(RecordDirection dir, std::span<const uint8_t> data) {
         const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (!open_ || keep_datagrams_ || dir != dir_) {
@@ -367,6 +371,7 @@ public:
             cost_ += kRecordingMessageCost;
         }
         if (dir == RecordDirection::Tx) at_ns_ = now_ns;
+        else pieces_.add(data.size(), PieceTimes::now_us());
         turn_.insert(turn_.end(), data.begin(), data.end());
         cost_ += data.size();
         (dir == RecordDirection::Tx ? tx_bytes_ : rx_bytes_) += data.size();
@@ -375,8 +380,9 @@ public:
     void finish_turn() {
         if (!std::exchange(open_, false)) return;
         recorder_.record("cli-rec-" + std::to_string(requests_), device_id_, uri_, dir_,
-                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_);
+                         dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_, pieces_.pieces());
         turn_ = {}; // a long one must not stay in memory beside its copy
+        pieces_ = {};
     }
 
     [[nodiscard]] bool full() const noexcept { return cost_ >= kMaxRecordingBytes; }
@@ -393,6 +399,7 @@ private:
     RecordDirection dir_{RecordDirection::Tx};
     int64_t at_ns_{0};
     std::vector<uint8_t> turn_;
+    PieceTimes pieces_; // of a reply
     size_t cost_{0};
     size_t requests_{0};
     size_t tx_bytes_{0};

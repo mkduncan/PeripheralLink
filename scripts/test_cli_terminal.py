@@ -372,7 +372,9 @@ def test_keys_and_line_ends(command: list[str], console, transport="tcp") -> Non
 
 
 def children_of(pid: int) -> str:
-    query = f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {pid}' | ForEach-Object {{ $_.CommandLine }}"
+    """Those that pl-cli starts. Windows soon gives the number of a process that has ended to another one, which then seems to have its children."""
+    query = (f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {pid}' | Where-Object {{ $_.CommandLine -like '*--keep-console*' }} | "
+             "ForEach-Object { $_.CommandLine }")
     # Not in the console of the test: PowerShell changes its settings.
     return subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, timeout=120, check=True,
                           creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip()

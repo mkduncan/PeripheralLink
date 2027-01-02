@@ -17,6 +17,7 @@
 #include "pl/capabilities.hpp"
 #include "pl/recorder.hpp"
 #include "pl/recording_limits.hpp"
+#include "piece_times.hpp"
 
 namespace pl::cli {
 
@@ -53,6 +54,7 @@ private:
         RecordDirection dir;
         int64_t at_ns;
         std::vector<uint8_t> bytes;
+        PieceTimes pieces{}; // of a reply
     };
     mutable std::mutex mu_;
     std::vector<Turn> turns_;

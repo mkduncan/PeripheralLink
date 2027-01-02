@@ -32,11 +32,11 @@ SERVE_PROXY_SCRIPTS = ("test_cli_serve.py", "test_cli_record_proxy.py")
 REPO_ROOT_ARG_SCRIPTS = {"test_cli_errors.py", "test_cli_fault.py"}
 
 DEFAULT_ESTIMATE_S = {
-    "all": 420.0,
+    "all": 540.0,
     "serve-proxy": 240.0,
     "python": 240.0,
-    "rest-python": 180.0,
-    "rest": 120.0,
+    "rest-python": 300.0,
+    "rest": 240.0,
     "rules": 90.0,
 }
 
