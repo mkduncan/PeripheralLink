@@ -15,6 +15,7 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,11 +136,14 @@ def forbid(recording: str | os.PathLike[str], *, offset: int, entry: int | None 
 
 def _recording(*command: str) -> dict:
     """What `pl-cli recording` says. Its exit code is 3 if recordings differ."""
-    proc = subprocess.run([str(_PL_CLI), "--json", "recording", *command], capture_output=True, encoding="utf-8", timeout=120)
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise ValueError(f"pl-cli recording {command[0]} failed (exit {proc.returncode}): {proc.stderr or proc.stdout}") from exc
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as said:  # a long recording would be in memory twice on its way through a pipe
+        proc = subprocess.run([str(_PL_CLI), "--json", "recording", *command], stdout=said, stderr=subprocess.PIPE, encoding="utf-8", timeout=120)
+        said.seek(0)
+        try:
+            data = json.load(said)
+        except ValueError as exc:
+            said.seek(0)
+            raise ValueError(f"pl-cli recording {command[0]} failed (exit {proc.returncode}): {proc.stderr or said.read()}") from exc
     if proc.returncode not in (0, 3):
         raise ValueError(data.get("error") or f"pl-cli recording {command[0]} failed (exit {proc.returncode})")
     return data
