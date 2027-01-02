@@ -564,9 +564,10 @@ def inside(args: argparse.Namespace) -> None:
               check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_signals_are_no_failure, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
-    checks += [check_recorded_devices, check_learn_show_and_forbid, check_long_recordings, check_programs_on_a_device]
+    checks += [check_recorded_devices, check_learn_show_and_forbid, check_programs_on_a_device]
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
+    checks.append(check_long_recordings)  # the last one: what it leaves free would hide what the one before looks for
     for check in checks:
         check(pl)
 
