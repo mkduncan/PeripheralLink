@@ -363,8 +363,7 @@ int main(int argc, char** argv) {
                         reader.join();
                         CHECK(w.has_value() && *w == 64 && waited.has_value() && *waited == 64 && rx == tx);
                     }
-                    std::cout << "WINUSB_WRITE_WHILE_READING_MS=" << slowest_write_ms << "
-" << std::flush;
+                    std::cout << "WINUSB_WRITE_WHILE_READING_MS=" << slowest_write_ms << "\n" << std::flush;
                     CHECK(slowest_write_ms < 50);
                 } else {
                     CHECK(false);
