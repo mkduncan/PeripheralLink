@@ -834,7 +834,8 @@ def check_programs_on_a_device(pl) -> None:
     import peripherallink.testing
 
     script = Path(__file__).resolve().parent / "test_on_a_device.py"
-    print(run([sys.executable, str(script), str(peripherallink.testing._PL_CLI)], Path.cwd(), dict(os.environ)), end="", flush=True)
+    for n in range(5):
+        print(run([sys.executable, str(script), str(peripherallink.testing._PL_CLI)], Path.cwd(), dict(os.environ)), end="", flush=True)
 
 
 def check_recorded_devices(pl) -> None:

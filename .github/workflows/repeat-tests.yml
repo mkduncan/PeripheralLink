@@ -71,13 +71,7 @@ jobs:
           if os.environ["MACHINES"] == "macos":
               add("macos-15", "macos-arm64", 4, 20, "all", readme="all")
           else:
-              for runner, platform in (("ubuntu-24.04", "linux-x64"), ("ubuntu-22.04", "linux-x64"), ("ubuntu-24.04-arm", "linux-arm64")):
-                  add(runner, platform, 4, 20, "serve-proxy", "rest-python", readme="rest-python")
-              for runner in ("windows-2025", "windows-2022"):
-                  add(runner, "windows-x64", 2, 10, "serve-proxy", "rest", "python", readme="rest")
-              # Among the others the rules got two rounds in ten minutes here. By themselves they need ten.
-              add("windows-2022", "windows-x64", 3, 10, "rules", readme=None)
-              machines[-1]["min_rounds_short"] = 10
+              add("ubuntu-24.04-arm", "linux-arm64", 4, 20, "rest-python", readme="rest-python")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("machines=" + json.dumps(machines), file=out)
           print(json.dumps(machines, indent=1))
@@ -294,6 +288,10 @@ jobs:
             --min-rounds "${{ steps.params.outputs.min_rounds }}" \
             --json-out "repeat-summary-${{ matrix.runner }}-${{ matrix.part }}.json"
 
+      - name: What was wrong
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: for f in /tmp/wrong-*.txt; do echo "=== $f"; cat "$f"; done || true
       - name: Stop Linux Processor Holder
         if: always() && runner.os == 'Linux'
         shell: bash
