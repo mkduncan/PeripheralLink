@@ -454,7 +454,7 @@ def check_asyncio(pl) -> None:
         async with pl.open_async(uri) as device:
             while len(got) < len(lines):
                 read = asyncio.create_task(device.read_until(b"\n"))
-                await asyncio.sleep(0.003 * random.random())
+                await asyncio.sleep(random.choice((0, 0.001, 0.002)))  # 0 is once around the loop, also where time comes in steps of 15 ms
                 read.cancel()
                 try:
                     got.append(await read)
@@ -577,7 +577,7 @@ def check_asyncio(pl) -> None:
                     responder.sendto(datagram, address)
                 assert [await device.read(1) for _ in range(3)] == [b"one!", b"", b"two"]
                 await fails(device.read_until(), pl.ErrorCode.UNSUPPORTED)
-        await fails(pl.open_async("tcp:127.0.0.1:1", timeout=2).__aenter__(), pl.ErrorCode.IO)
+        await fails(pl.open_async("tcp:127.0.0.1:1", timeout=10).__aenter__(), pl.ErrorCode.IO)  # Windows asks a closed port for 2 s
 
     async def some(lines, count: int):
         async for line in lines:
