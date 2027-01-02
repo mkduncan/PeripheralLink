@@ -349,12 +349,19 @@ def talk(address: tuple[str, int], messages: list[tuple[bytes, bytes]]) -> None:
 
 def test_record_proxy(command: list[str], folder: Path, uri: str, name: str, messages: list[tuple[bytes, bytes]]) -> None:
     file = folder / "proxy.jsonl"
-    for what, line in (("record", ["record", str(file), uri, "--proxy"]), ("serve", ["serve", str(file)])):
-        process = subprocess.Popen([*command, "--json", "--timeout", "3000", *line, "--tcp", "127.0.0.1:0"], stdout=subprocess.PIPE)
+    # For `serve` with one client, --timeout limits the whole session, however many requests it has.
+    for what, line in (("record", ["--timeout", "3000", "record", str(file), uri, "--proxy"]), ("serve", ["--timeout", str(WAIT_S * 1000), "serve", str(file)])):
+        process = subprocess.Popen([*command, "--json", *line, "--tcp", "127.0.0.1:0"], stdout=subprocess.PIPE)
         try:
             ready = json.loads(process.stdout.readline())
             assert ready.get("event") == "ready", (what, ready)
-            talk(("127.0.0.1", int(ready["port"])), messages)
+            try:
+                talk(("127.0.0.1", int(ready["port"])), messages)
+            except (AssertionError, OSError) as error:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(5)
+                process.kill()
+                raise AssertionError(f"{what}: {error}; exit code {process.wait()}, {process.stdout.read()!r}") from error
             code = process.wait(WAIT_S)
             assert code == 0, (what, code, process.stdout.read())
         finally:
