@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p sdk
-          unzip -q -o "$(find pkg -name 'peripherallink-*-windows-x64.zip' | head -1)" -d sdk
+          python -m zipfile -e "$(find pkg -name 'peripherallink-*-windows-x64.zip' | head -1)" sdk
           CLI="$(cygpath -w "$(find "$PWD/sdk" -name pl-cli.exe | head -1)")"
           for n in 1 2 3 4; do python -c "while True: pass" & done
           python scripts/proof_console.py "$CLI" 720
