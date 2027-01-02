@@ -661,14 +661,29 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
         }
     }
     if (cancelled || timed_out) {
+        const bool say = (pipe_id & 0x80u) == 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto note = [&](const char* what, long long value) {
+            if (!say) return;
+            std::fprintf(stderr, "PROOF pipe=%02X %s=%lld err=%lu at_ms=%lld
+", static_cast<unsigned>(pipe_id), what, value, static_cast<unsigned long>(GetLastError()),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
+            std::fflush(stderr);
+        };
+        note("over", cancelled ? 1 : 0);
         if (!is_ctrl) {
-            (void)api.abort_pipe(iface_h, pipe_id);
-            (void)win_compat::cancel_io_ex(dev_h, &ov);
+            const BOOL aborted = api.abort_pipe(iface_h, pipe_id);
+            note("abort_pipe", aborted);
+            const BOOL dropped = win_compat::cancel_io_ex(dev_h, &ov);
+            note("cancel_io_ex", dropped);
         } else {
             (void)win_compat::cancel_io_ex(dev_h, &ov);
         }
+        for (int n = 0; say && n < 50 && WaitForSingleObject(ov.hEvent, 100) == WAIT_TIMEOUT; ++n) if (n % 10 == 9) note("still_waits", n);
         DWORD drained = 0;
-        (void)api.get_ov_res(iface_h, &ov, &drained, TRUE);
+        const BOOL got = api.get_ov_res(iface_h, &ov, &drained, TRUE);
+        note("get_overlapped_result", got);
+        note("drained", drained);
         if (out_actual) *out_actual = drained;
         /* What has come belongs to the caller, even if the transfer was to bring more. */
         if (!is_ctrl && (pipe_id & 0x80u) != 0u && drained > 0) return PL_OK;
