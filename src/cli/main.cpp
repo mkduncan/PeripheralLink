@@ -1001,6 +1001,19 @@ private:
     std::thread thread_;
 };
 
+/* "3 pieces, after 0, 200 and 401 ms" */
+static std::string described_pieces(const std::vector<pl::MessagePiece>& pieces) {
+    constexpr size_t kMostShown = 8;
+    std::string text = std::to_string(pieces.size()) + " pieces, after ";
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const bool last = i + 1u == pieces.size();
+        if (i >= kMostShown && !last) continue;
+        if (i > 0) text += i > kMostShown ? " ... " : last ? " and " : ", ";
+        text += std::to_string((pieces[i].after_us + 500) / 1000);
+    }
+    return text + " ms";
+}
+
 static uint32_t format_version_of(const std::vector<pl::RecordedEntry>& entries) {
     uint32_t version = 1;
     for (const auto& e : entries) version = std::max(version, pl::format_version_for(e.rules));
@@ -3421,6 +3434,15 @@ int main(int argc, char** argv) {
                         ++rule_count;
                     }
                     j["rules"] = std::move(rules);
+                    pl::JsonValue pieces = pl::JsonValue::array();
+                    for (const auto& piece : entry->pieces) {
+                        pl::JsonValue both = pl::JsonValue::array();
+                        both.push_back(static_cast<int64_t>(piece.bytes));
+                        both.push_back(piece.after_us);
+                        pieces.push_back(std::move(both));
+                    }
+                    if (!entry->pieces.empty()) summary += "\n      " + described_pieces(entry->pieces);
+                    j["pieces"] = std::move(pieces);
                     shown.push_back(std::move(j));
                 }
             }
@@ -5840,8 +5862,8 @@ int main(int argc, char** argv) {
                 if (last) srv.close();
                 client_here = true;
                 renew_deadline();
-                // The pieces of a partial read leave at once.
-                if (faults.active()) set_option(cli, IPPROTO_TCP, TCP_NODELAY, int{1});
+                // The pieces of a reply leave at once.
+                if (faults.active() || opt.recorded_times) set_option(cli, IPPROTO_TCP, TCP_NODELAY, int{1});
 
                 /* Tells the client that nothing more will come, and gives it a moment to leave. Returns what it sends instead. */
                 bool finished = false;

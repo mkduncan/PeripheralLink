@@ -1,6 +1,7 @@
 #include "learn_rules.hpp"
 
 #include "exchanges.hpp"
+#include "piece_times.hpp"
 
 #include <algorithm>
 #include <array>
@@ -401,12 +402,22 @@ void add_to_entries(const Message& m, const std::vector<RecordedExchange::Source
     const bool as_one = std::ranges::any_of(m.found, [&](const FoundRule& f) { return piece_of(f.rule) == pieces.end(); });
     if (as_one) {
         const auto whole = entry_of(pieces.front());
+        pl::cli::PieceTimes times;
+        bool has_times = false;
+        const auto keep_times = [&](const pl::RecordedEntry& e) {
+            has_times = has_times || !e.pieces.empty();
+            if (e.pieces.empty()) times.add(e.payload.size(), e.timestamp_ns / 1000);
+            for (const auto& piece : e.pieces) times.add(piece.bytes, e.timestamp_ns / 1000 + piece.after_us);
+        };
+        keep_times(*whole);
         for (size_t p = 1; p < pieces.size(); ++p) {
             const auto more = entry_of(pieces[p]);
+            keep_times(*more);
             whole->payload.insert(whole->payload.end(), more->payload.begin(), more->payload.end());
             whole->redacted = whole->redacted || more->redacted;
             entries.erase(more);
         }
+        whole->pieces = has_times ? times.pieces() : std::vector<pl::MessagePiece>{};
     }
     for (const FoundRule& f : m.found) {
         const auto& piece = as_one ? pieces.front() : *piece_of(f.rule);

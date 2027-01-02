@@ -240,7 +240,7 @@ pl-cli send tcp:127.0.0.1:9200 "@STAT?"
 pl-cli serve device.jsonl --tcp 127.0.0.1:9200 --loop --recorded-times
 ```
 
-`--speed 10` makes everything ten times faster, and `--speed 0.5` takes twice as long. It works with `--any-order` and with `--fault`, whose delay comes on top. A recording has the time at which a reply began, and not the pauses within it.
+`--speed 10` makes everything ten times faster, and `--speed 0.5` takes twice as long. It works with `--any-order` and with `--fault`, whose delay comes on top. A reply that came in pieces comes in the same pieces again, with the pauses between them, if `record --proxy` or `terminal --record` of version 0.16 or later has recorded it.
 
 #### Rules by Hand
 
@@ -248,7 +248,7 @@ You can also write the rules yourself. `pl-cli recording allow <file>` takes a p
 
 `recording show <file>` prints each message with its rules, and `recording forbid` takes a rule back. If you edit rules by hand, run `pl-cli recording seal <file>` to check them and to renew the SHA-256 footer; without it, `serve` and `replay` refuse the file as tampered. They say so only if the checksum is wrong, not if the file is missing or damaged in another way. If the recorded bytes were changed too, `seal` says so and exits with `3`; with `--accept-edited-bytes` it seals them all the same. All of these write the new file beside the old one and then exchange the two, so a full disk leaves the recording as it was.
 
-A recording without rules has format 1, and one with rules format 2. One with `--max-length` or `--count-from` has format 3, which needs version 0.13 of this SDK or later; an older one refuses the file.
+A recording without rules has format 1, and one with rules format 2. One with `--max-length` or `--count-from` has format 3, which needs version 0.13 of this SDK or later; an older one refuses the file. A reply that came in pieces has the time of each piece. Version 0.15 and older ignore that in a recording without rules, and refuse one with rules.
 
 Datagram devices use `--udp`, and on Linux and macOS `--pty` opens a terminal in place of a serial port. That terminal is raw, without echo. On Linux it is so from the start, until a program sets another mode. macOS sets its default mode whenever a program opens the port, and `pl-cli` makes it raw again within milliseconds if the program sets no mode itself; what such a program sends before that has CR LF in place of LF. With `serve --loop` on Linux, a client that opens the port at the very moment when another one leaves gets its own replies at the first try, whenever it speaks, if it begins with the first request of the recording. A reply to the one before it can only reach it if that one leaves while the device is writing, so empty the input after opening the port, as serial libraries do. On a very busy machine, the rest of such a reply can come even after that. On macOS, nothing tells the device that the port was closed in between, so such a client can be taken for the one that broke off, and has to ask again. If a program there has opened the port with `O_NONBLOCK` and closes it right after a request, macOS can drop the request before the device reads it, and the device then does not report it.
 

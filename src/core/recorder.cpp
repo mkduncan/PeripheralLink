@@ -1247,6 +1247,7 @@ Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_
 namespace {
 
 constexpr std::string_view kPayloadKey = "payload_hex";
+constexpr int64_t kLongestReplyUs = 366ll * 24 * 3600 * 1'000'000; // so that it can be added to a timestamp
 
 JsonValue without_payload(const RecordedEntry& e) {
     JsonValue j = JsonValue::object();
@@ -1264,7 +1265,51 @@ JsonValue without_payload(const RecordedEntry& e) {
         for (const auto& r : e.rules) arr.push_back(r.to_json());
         j["rules"] = std::move(arr);
     }
+    if (!e.pieces.empty()) {
+        JsonValue arr = JsonValue::array();
+        for (const auto& piece : e.pieces) {
+            JsonValue both = JsonValue::array();
+            both.push_back(static_cast<int64_t>(piece.bytes));
+            both.push_back(piece.after_us);
+            arr.push_back(std::move(both));
+        }
+        j["pieces"] = std::move(arr);
+    }
     return j;
+}
+
+VoidResult refuse_pieces(const std::string& why) {
+    return std::unexpected(Error::make(ErrorCode::Protocol, "Invalid 'pieces' in recorded entry: " + why, "recorder", "validate_pieces"));
+}
+
+VoidResult parse_pieces(const JsonValue& j, std::vector<MessagePiece>& out) {
+    if (!j.is_array()) return refuse_pieces("it must be a list");
+    for (const auto& both : j.as_array()) {
+        if (!both.is_array() || both.as_array().size() != 2 || !both.as_array()[0].is_int() || !both.as_array()[1].is_int() ||
+            both.as_array()[0].as_int() < 1) {
+            return refuse_pieces("each one must be [bytes, microseconds], with a byte at least");
+        }
+        out.push_back({static_cast<size_t>(both.as_array()[0].as_int()), both.as_array()[1].as_int()});
+    }
+    return {};
+}
+
+VoidResult validate_pieces(const RecordedEntry& e) {
+    constexpr const char* kAllBytes = "together they must have the bytes of the payload";
+    if (e.pieces.empty()) return {};
+    if (e.direction != RecordDirection::Rx) return refuse_pieces("only a reply can have them");
+    if (e.pieces.size() > kMaxMessagePieces) return refuse_pieces("there are more than " + std::to_string(kMaxMessagePieces));
+    if (e.pieces.front().after_us != 0) return refuse_pieces("the first one must have the time 0");
+    size_t rest = e.payload.size();
+    int64_t last_us = 0;
+    for (const auto& piece : e.pieces) {
+        if (piece.bytes == 0 || piece.bytes > rest) return refuse_pieces(kAllBytes);
+        rest -= piece.bytes;
+        if (piece.after_us < last_us || piece.after_us > kLongestReplyUs) return refuse_pieces("each one must come after the one before it, within a year");
+        last_us = piece.after_us;
+    }
+    if (rest != 0) return refuse_pieces(kAllBytes);
+    return {};
 }
 
 /* The line of to_json().dump(), without a second copy of a payload that can be half of the file. */
@@ -1285,7 +1330,7 @@ size_t expected_size(const Entries& entries) {
     constexpr size_t kRest = 256;
     size_t size = 1024;
     for (const auto& e : entries) {
-        size += kRest + 2u * e.payload.size() + e.correlation_id.size() + e.device_id.size() + e.transport.size() + e.summary.size();
+        size += kRest + 24u * e.pieces.size() + 2u * e.payload.size() + e.correlation_id.size() + e.device_id.size() + e.transport.size() + e.summary.size();
     }
     return size;
 }
@@ -1305,6 +1350,9 @@ Result<RecordedEntry> entry_without_payload(const JsonValue& j) {
         auto parsed_rules = parse_rules_from_json(*rv);
         if (!parsed_rules) return std::unexpected(parsed_rules.error());
         e.rules = std::move(*parsed_rules);
+    }
+    if (auto* pv = j.find("pieces")) {
+        if (auto ok = parse_pieces(*pv, e.pieces); !ok) return std::unexpected(ok.error());
     }
     return e;
 }
@@ -1326,6 +1374,7 @@ Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
     auto e = entry_without_payload(j);
     if (!e) return e;
     if (auto* v = j.find(kPayloadKey); v && v->is_string()) e->payload = hex_to_bytes(v->as_string());
+    if (auto ok = validate_pieces(*e); !ok) return std::unexpected(ok.error());
     return e;
 }
 
@@ -1344,7 +1393,8 @@ void TrafficRecorder::record(std::string correlation_id,
                              RecordDirection dir,
                              std::string summary,
                              std::span<const uint8_t> payload,
-                             int64_t timestamp_ns) {
+                             int64_t timestamp_ns,
+                             std::vector<MessagePiece> pieces) {
     if (!enabled_) return;
     RecordedEntry e;
     e.timestamp_ns = timestamp_ns != 0 ? timestamp_ns : std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1363,6 +1413,7 @@ void TrafficRecorder::record(std::string correlation_id,
         if (red_pay != as_text) {
             e.redacted = true;
             e.payload.assign(red_pay.begin(), red_pay.end());
+            pieces.clear();
         } else {
             e.payload.assign(payload.begin(), payload.end());
         }
@@ -1370,6 +1421,7 @@ void TrafficRecorder::record(std::string correlation_id,
         e.summary = std::move(summary);
         e.payload.assign(payload.begin(), payload.end());
     }
+    e.pieces = std::move(pieces);
 
     std::lock_guard lk(mu_);
     e.seq = next_seq_++;
@@ -1457,6 +1509,7 @@ Result<SessionText> session_text(const SessionMetadata& meta, const Entries& ent
                 return std::unexpected(ok.error());
             }
         }
+        if (auto ok = validate_pieces(e); !ok) return std::unexpected(ok.error());
     }
 
     JsonValue hdr = JsonValue::object();
@@ -1647,7 +1700,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         }
         if (fmt_ver >= 2 || (seal_mode && has_rules)) {
             if (auto ok = check_only_keys(*ej,
-                {"seq", "timestamp_ns", "correlation_id", "device_id", "transport", "direction", "summary", "payload_hex", "redacted", "rules"},
+                {"seq", "timestamp_ns", "correlation_id", "device_id", "transport", "direction", "summary", "payload_hex", "redacted", "rules", "pieces"},
                 "entry with rules"); !ok) {
                 return std::unexpected(ok.error());
             }
@@ -1677,6 +1730,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
                 return std::unexpected(ok.error());
             }
         }
+        if (auto ok = validate_pieces(*e); !ok) return std::unexpected(ok.error());
         if (i > 1 && e->seq <= prev_seq) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Non-monotonic seq in recorded entry", "recorder", "import_verified_jsonl"));
         }

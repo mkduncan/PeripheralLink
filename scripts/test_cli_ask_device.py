@@ -237,6 +237,9 @@ def test_in_pieces(cli_exe: str, tmp: Path, transport: str) -> None:
         rc, _, summary = server.finish()
     assert rc == 0 and summary["added_exchanges"] == 1 and device.asked == [b"SLOW?\r\n"], (rc, summary, device.asked)
     assert added(cli_exe, old, rec) == [4]
+    if transport != "udp":  # where each of them is a reply of its own
+        reply = json.loads(rec.read_text(encoding="utf-8").splitlines()[-2])
+        assert sum(size for size, _ in reply["pieces"]) == len(b"".join(SLOW_REPLY)) and reply["pieces"][-1][1] > 10_000, reply
     device.switch_off()
 
 

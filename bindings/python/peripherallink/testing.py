@@ -92,6 +92,8 @@ class Message:
     payload: bytes
     redacted: bool
     rules: list[dict]
+    pieces: list[tuple[int, float]] = field(default_factory=list)
+    """Of a reply that came with pauses: how many bytes came at once, and how many seconds after the first ones."""
 
 
 def learn(recordings: Iterable[str | os.PathLike[str]], output: str | os.PathLike[str] | None = None) -> Learned:
@@ -114,7 +116,8 @@ def learn(recordings: Iterable[str | os.PathLike[str]], output: str | os.PathLik
 
 def show(recording: str | os.PathLike[str]) -> list[Message]:
     """The messages of a recording with their rules. Raises `ValueError` if the file is not a recording."""
-    return [Message(item["exchange"], item["direction"], item["entry"], bytes.fromhex(item["payload_hex"]), item["redacted"], item["rules"])
+    return [Message(item["exchange"], item["direction"], item["entry"], bytes.fromhex(item["payload_hex"]), item["redacted"], item["rules"],
+                    [(size, after_us / 1e6) for size, after_us in item["pieces"]])
             for item in _recording("show", os.path.abspath(recording))["entries"]]
 
 
@@ -187,8 +190,8 @@ def serve(recording: str | os.PathLike[str], *, transport: str = "tcp", fault: s
     several connections. A request gets its recorded answers one after another, and then the last one again. Only a
     request that is not in the recording fails the test; `unused` lists those that never came.
 
-    With `recorded_times`, as much time passes before each reply as the device took in the recording, or `speed` times
-    less. Without it, a reply comes at once.
+    With `recorded_times`, as much time passes before each reply, and within it, as the device took in the recording, or
+    `speed` times less. Without it, a reply comes at once.
     """
     if transport not in ("tcp", "udp", "terminal"):
         raise ValueError(f"transport is {transport!r}, not tcp, udp, or terminal")
