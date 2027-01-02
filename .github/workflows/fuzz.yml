@@ -1,83 +1,115 @@
 name: PeripheralLink Scheduled Fuzz (5x10m Fatal ASan + UBSan)
+# A branch for three proofs. It is not merged.
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 5 * * 0'
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  weekly-fuzz-sdk:
-    name: Scheduled libFuzzer (${{ matrix.target }}, 10m, Fatal ASan + UBSan)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  second-mirror:
+    name: The first mirror does not exist (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - fuzz_json_profile
-          - fuzz_snmp_ber
-          - fuzz_ble_prov_http_tftp
-          - fuzz_recording_rules
-          - fuzz_reply_framing
-    env:
-      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        runner: [ ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm ]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          sed -i 's|http://azure\.[a-z.]*/|http://wrong-name.invalid/|' scripts/apt_install.sh
+          grep -n wrong-name.invalid scripts/apt_install.sh
+          bash scripts/apt_install.sh ninja-build iproute2 socat ccache | tee apt.log
+          grep -Eq '^APT_INSTALL_OK mirror=http://(archive|ports)\.ubuntu\.com/' apt.log
+          ninja --version
+
+  planted-fault:
+    name: The fuzz target finds a planted fault
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink
-      - name: Read Pinned Contract SHA (siblings.lock)
-        id: lock
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
-          import json
-          with open("PeripheralLink/siblings.lock", "r", encoding="utf-8") as f:
-              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
-          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
-          PY
+      - id: lock
+        run: python3 -c 'import json; print("contract_sha=" + next(s["sha"] for s in json.load(open("PeripheralLink/siblings.lock"))["siblings"] if s["repo"].endswith("-Contract")))' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
-      - name: Verify Pinned Contract SHA
-        run: |
-          set -euo pipefail
-          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
-          echo "Pinned PeripheralLink-Contract: $got"
-          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
-      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
-        timeout-minutes: 10
-        run: bash PeripheralLink/scripts/apt_install.sh ninja-build clang-19 g++-14
-      - name: Configure & Build Fuzz Target
+      - run: bash PeripheralLink/scripts/apt_install.sh ninja-build clang-19 g++-14
+      - name: An end that comes in two pieces is overlooked
         working-directory: PeripheralLink
         run: |
+          set -euo pipefail
+          sed -i 's|looked_at_ = waiting_.size() - std::min(waiting_.size(), end.size() - 1);|looked_at_ = waiting_.size();|' src/core/reply_framing.cpp
+          git diff --exit-code src/core/reply_framing.cpp && exit 1
           cmake --preset clang-fuzz -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
-          cmake --build build/clang-fuzz --target ${{ matrix.target }} --parallel 4
-      - name: Run 10-Minute Fuzz Campaign
-        working-directory: PeripheralLink
-        run: |
-          set -euo pipefail
-          mkdir -p fuzz-artifacts
-          echo "=== Running 600s fuzz campaign: ${{ matrix.target }} ==="
-          ./build/clang-fuzz/${{ matrix.target }} -artifact_prefix=fuzz-artifacts/${{ matrix.target }}- -max_total_time=600 -print_final_stats=1 2>&1 | tee build/fuzz.log
-          if [ "${{ matrix.target }}" = fuzz_recording_rules ]; then
-            grep -Eq '^COMPARED_UNDER_A_GROWING_FIELD=[1-9]' build/fuzz.log
-          elif [ "${{ matrix.target }}" = fuzz_reply_framing ]; then
-            grep -Eq '^CUT_INTO_REPLIES=[1-9]' build/fuzz.log
+          cmake --build build/clang-fuzz --target fuzz_reply_framing --parallel 4
+          if ./build/clang-fuzz/fuzz_reply_framing -max_total_time=600 -print_final_stats=1 > fuzz.log 2>&1; then
+            tail -30 fuzz.log; echo "the planted fault was not found"; exit 1
           fi
-      - name: Upload Crash Artifacts on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
+          tail -60 fuzz.log
+          grep -q 'SUMMARY: libFuzzer: deadly signal' fuzz.log
+          echo PLANTED_FAULT_FOUND
+
+  program-sends-and-leaves:
+    name: 200 rounds of test_program_sends_and_leaves under load (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: sdk-fuzz-crashes-${{ matrix.target }}
-          path: PeripheralLink/fuzz-artifacts/
-          if-no-files-found: ignore
-          retention-days: 14
+          path: PeripheralLink
+      - id: lock
+        shell: bash
+        run: python -c 'import json; print("contract_sha=" + next(s["sha"] for s in json.load(open("PeripheralLink/siblings.lock"))["siblings"] if s["repo"].endswith("-Contract")))' | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B build-cli -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON -DPL_BUILD_TESTS=OFF
+          cmake --build build-cli --parallel 4 --target pl-cli
+      - shell: python
+        run: |
+          import os, sys, tempfile, threading, time, traceback
+          from pathlib import Path
+          sys.path.insert(0, "PeripheralLink/scripts")
+          import repeat_tests, test_cli_record_proxy as proxy
+          cli = str(Path("build-cli/pl-cli.exe").resolve())
+          os.environ["PL_TEST_UNDER_LOAD"] = "1"
+          busy = repeat_tests.start_busy_loops(os.cpu_count())
+          lock, left, failed, took = threading.Lock(), [200], [], []
+          def work():
+              while True:
+                  with lock:
+                      if not left[0]: return
+                      left[0] -= 1
+                  began = time.monotonic()
+                  with tempfile.TemporaryDirectory() as folder:
+                      try:
+                          proxy.test_program_sends_and_leaves(cli, Path(folder), "tcp")
+                      except BaseException:
+                          failed.append(traceback.format_exc())
+                  took.append(time.monotonic() - began)
+          workers = [threading.Thread(target=work) for _ in range(3)]
+          for w in workers: w.start()
+          for w in workers: w.join()
+          for p in busy: p.kill()
+          for f in failed: print(f)
+          print(f"SENDS_AND_LEAVES rounds={len(took)} failed={len(failed)} busy_processes={len(busy)} workers=3 longest_round_s={max(took):.1f}", flush=True)
+          os._exit(1 if failed or len(took) != 200 else 0)
