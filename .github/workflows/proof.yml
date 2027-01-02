@@ -1,0 +1,45 @@
+name: Lost key
+on:
+  push:
+    branches: ["proof/0.16.0-lost-key"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  look:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-pkg-linux-arm64
+          path: pkg
+          run-id: 53276850097
+          github-token: ${{ github.token }}
+      - name: Look for it
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-index "$(find pkg -name '*.whl' | head -1)"
+          CLI=$(/tmp/venv/bin/python -c 'import peripherallink.testing as t; print(t._PL_CLI)')
+          sudo python3 scripts/hold_processor.py "$(seq -s, 0 $(($(nproc) - 1)))" 50 150 </dev/null >/dev/null 2>&1 &
+          for n in 1 2 3 4; do (while :; do :; done) & done
+          end=$((SECONDS + 420))
+          worker() {
+            n=0; bad=0
+            while [ $SECONDS -lt $end ]; do
+              n=$((n + 1))
+              timeout 300 /tmp/venv/bin/python scripts/test_on_a_device.py "$CLI" > "/tmp/out-$1-$n.txt" 2>&1 || { bad=$((bad + 1)); echo "worker $1 round $n failed"; tail -4 "/tmp/out-$1-$n.txt"; }
+            done
+            echo "worker $1: $n rounds, $bad failed"
+          }
+          for w in 1 2 3 4; do worker $w & pids="${pids:-} $!"; done
+          wait $pids
+          sudo pkill -9 -f '[s]cripts/hold_processor.py' || true
+          for f in /tmp/wrong-*.txt; do echo "=== $f"; cat "$f"; done

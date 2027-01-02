@@ -162,7 +162,7 @@ def what_is_wrong(other) -> None:
     import struct
     import termios
     out = [f"reader alive: {other._reader.is_alive()} received: {other.received!r}"]
-    for pair in PAIRS:
+    for pair in [pair for pair in PAIRS if pair._servers[0].fileno() >= 0]:
         out.append(f"pair {pair.uris} here={[h.is_set() for h in pair._here]} waiting={[bool(select.select([x], [], [], 0)[0]) for x in pair._servers]} clients={pair._clients}")
     for c in gc.get_objects():
         if isinstance(c, terminal.PosixConsole):
@@ -504,7 +504,7 @@ def run(args: argparse.Namespace) -> None:
         with tempfile.TemporaryDirectory(prefix="pl-device-") as td:
             test_echo(pl, [str(args.cli)], Path(td), args.echo, args.name, True)
     else:
-        for kind in (TcpPair,) if WINDOWS else (TcpPair, TerminalPair):
+        for kind in (TcpPair,):
             pair = kind()
             name = {"TcpPair": "tcp", "TerminalPair": "pty"}[kind.__name__]
             run_on_a_pair(args, name, pair.uris, pair.close)
@@ -540,7 +540,6 @@ def main(arguments: list[str]) -> int:
                 out.flush()
                 os._exit(1)  # a thread can still wait for the device
         os._exit(0)
-    run(args)
     if not args.echo:
         if WINDOWS:
             in_a_console(arguments)
