@@ -311,7 +311,10 @@ def test_a_session_of_ten_hours(command: list[str], folder: Path, slow_build: bo
         figures.append(f"{what}={took:.1f}s,{cli.peak / file.stat().st_size:.1f}")
 
     began = time.monotonic()
-    check("seal", read_by_seal(command, file), began)
+    with Cli(command, "recording", "seal", str(file)) as seal:  # which writes the file as the commands that record do
+        code, out, _ = seal.end()
+    assert code == 0 and json.loads(out)["entry_count"] == 2 * count, out[-500:]
+    check("seal", seal, began)
     began = time.monotonic()
     with Cli(command, "recording", "show", str(file)) as show:
         code, out, _ = show.end()
