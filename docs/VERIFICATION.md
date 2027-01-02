@@ -399,6 +399,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | **PR #106 Full (`6433f62`)** | `feat/0.16.0-windows-ports` (PR #106) | 28 of 28 suites on Linux and macOS, 27 of 27 on Windows. The new fuzz target runs in it | Win/Linux/macOS | 2027-01-02 | 20/0/0 | V1, V2, V3 (PTY), V4 | https://github.com/mkduncan/PeripheralLink/actions/runs/53274877844 |
 | **PR #107 quick checks (`24f1a48`)** | `feat/0.16.0-asyncio` (PR #107) | Linux 28 of 28, Windows 27 of 27, macOS over a terminal (`53275273333`) 12 of 12. `pl-cli` writes a long recording with at most 3.6 times its size on macOS | Win/Linux/macOS | 2027-01-02 | 5/0/9 | V1, V2, V3 (PTY) | https://github.com/mkduncan/PeripheralLink/actions/runs/53275273269 |
 | **Release dry run on the branch (`24f1a48`) - FAIL** | `feat/0.16.0-asyncio` (PR #107) | macOS: `show()` of the Python package needed 4.2 times the size of a recording of 16 MiB, 4 allowed. The other packages were built. The gate found no full set yet, as expected | Win/Linux/macOS | 2027-01-02 | 5/2/3 | Fixed in `42fc0e0` | https://github.com/mkduncan/PeripheralLink/actions/runs/53276850097 |
+| **Memory of Python on macOS, before and after (`42fc0e0`)** | `proof/0.16.0-macos-memory` (never merged) | `show()` on recordings of 8, 9 and 64 MiB each way, 20 times each. Before: 3.0 to 4.5 times the size of the file. After: 3.0 to 3.3 | `macos-15` | 2027-01-02 | 1/0/0 | For 0.16.0 | https://github.com/mkduncan/PeripheralLink/actions/runs/53284203871 |
 | **`main` Push (`0c40ab1`)** | `main` (PR #65) | `hygiene` OK; 10 jobs skipped via `51547557320` | `ubuntu-24.04` | 2026-12-24 | 1/0/10 | Same-tree skip | https://github.com/mkduncan/PeripheralLink/actions/runs/51567703800 |
 | **`v0.8.0` Dry-Run (`0c40ab1`)** | `main` (`workflow_dispatch`) | Att1-2 `macos-15` 0-step cancel; Att3 `159403778497` OK; `0` drafts | Win/Linux/macOS | 2026-12-24 | 10/0/0 (Att3) | `v0.8.0` dry run | https://github.com/mkduncan/PeripheralLink/actions/runs/51567719718 |
 | **`v0.8.0` Release (`0c40ab1`)** | `tag v0.8.0` | Att1 `15m07s`; `6/6` digests OK; tools zip `1,646,639` B (`9.31%`) | Win/Linux/macOS | 2026-12-24 | 10/0/0 | Release `v0.8.0` | https://github.com/mkduncan/PeripheralLink/actions/runs/51579546267 |
@@ -516,7 +517,7 @@ Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited fo
 | `feat/0.16.0-windows-ports` | `6433f62` | PR #106 (merged `116d05d`) | Merged & deleted; full `53274877844` (`20/20`) |
 | `feat/0.16.0-pauses` | `a8689d2` | PR #104 (merged with #107) | Merged & deleted |
 | `feat/0.16.0-asyncio` | see PR | PR #107 | The last one of 0.16.0, with the release preparation |
-| `proof/0.16.0-item2`, `proof/0.16.0-macos-memory`, `proof/0.16.0-winusb-write` | | Never merged, no PR | Deleted; `53232638805`, `53263281462` |
+| `proof/0.16.0-item2`, `proof/0.16.0-macos-memory`, `proof/0.16.0-winusb-write` | | Never merged, no PR | Deleted; `53232638805`, `53263281462`, `53284203871` |
 
 ### Verified Release Asset Digests (`v0.12.0`)
 
