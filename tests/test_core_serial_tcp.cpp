@@ -25,6 +25,7 @@
 #include "pl/profile.hpp"
 #include "pl/providers.hpp"
 #include "pl/recorder.hpp"
+#include "pl/recording_limits.hpp"
 #include "pl/reference_printer.hpp"
 #include "pl/registry.hpp"
 #include "pl/session.hpp"
@@ -536,6 +537,86 @@ static void test_growing_fields() {
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"min_length\":1,", "")).has_value());
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9", "\"count_from\":10000000000")).has_value());
     CHECK(!pl::TrafficRecorder::seal_verified_jsonl_text(edited("\"count_from\":9,", "")).has_value());
+}
+
+/* One message can be half of a full recording, and no longer fits into what any other JSON may have. */
+void test_long_recordings() {
+    const auto sha = [](const std::string& text) {
+        return pl::TrafficRecorder::sha256_hex({reinterpret_cast<const uint8_t*>(text.data()), text.size()});
+    };
+    // Around the end of a block, where the length no longer fits behind the data.
+    const std::pair<size_t, std::string_view> known[] = {
+        {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+        {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+        {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+        {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+        {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+        {119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"},
+        {120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"},
+        {1000000, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"},
+    };
+    for (const auto& [size, hex] : known) CHECK(sha(std::string(size, 'a')) == hex);
+
+    const auto file = (std::filesystem::temp_directory_path() / "pl_test_long.jsonl").string();
+    const auto content = [&] {
+        std::ifstream in(file, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    pl::VerifiedSession session;
+    session.meta = pl::SessionMetadata{1, "tcp:127.0.0.1:9100", "scale", 0, "0.15.0"};
+    session.entries.resize(3);
+    for (uint64_t i = 0; i < 3; ++i) session.entries[i].seq = i + 1;
+    session.entries[0].payload = {'A', '?'};
+    session.entries[0].summary = "\"payload_hex\":\"00\" \\ \x01\t\n\xC3\xA4"; // the payload belongs behind the key, not into this
+    session.entries[1].direction = session.entries[2].direction = pl::RecordDirection::Rx;
+    for (size_t i = 0; i < 9u * 1024u * 1024u; ++i) session.entries[1].payload.push_back(static_cast<uint8_t>(i * i >> 7));
+    CHECK(pl::TrafficRecorder::write_verified_jsonl(file, session).has_value());
+    const auto loaded = pl::TrafficRecorder::import_verified_jsonl(file);
+    CHECK(loaded.has_value() && loaded->entries.size() == 3);
+    const std::string written = content();
+    std::string lines;
+    for (size_t i = 0; loaded && i < 3; ++i) {
+        CHECK(loaded->entries[i].payload == session.entries[i].payload && loaded->entries[i].summary == session.entries[i].summary);
+        lines += session.entries[i].to_json().dump() + "\n";
+    }
+    CHECK(written.find(lines) != std::string::npos); // each entry is written as its own JSON
+
+    pl::TrafficRecorder other;
+    CHECK(other.import_jsonl(file).has_value());
+    CHECK(other.filter()[2].payload == session.entries[1].payload);
+
+    // Only a wrong checksum is a question of security.
+    const auto code_after = [&](std::string_view from, std::string_view to) {
+        std::string changed = written;
+        const size_t at = changed.rfind(from);
+        CHECK(at != std::string::npos);
+        changed.replace(at, from.size(), to);
+        const auto result = pl::TrafficRecorder::import_verified_jsonl_text(changed);
+        return result ? pl::ErrorCode::Ok : result.error().code;
+    };
+    CHECK(code_after("\"payload_hex\":\"413f\"", "\"payload_hex\":\"423f\"") == pl::ErrorCode::Security);
+    CHECK(code_after("\"payload_sha256\":\"", "\"payload_sha256\":\"0") == pl::ErrorCode::Protocol);
+    CHECK(code_after("\"entry_count\":3", "\"entry_count\":4") == pl::ErrorCode::Protocol);
+    CHECK(pl::TrafficRecorder::import_verified_jsonl(file + ".missing").error().code == pl::ErrorCode::NotFound);
+
+    // Any other JSON keeps its limit, and nothing is written that is too long to be read.
+    CHECK(pl::parse_json("\"" + std::string(pl::JsonLimits{}.max_bytes, 'a') + "\"").error().code == pl::ErrorCode::ResourceLimit);
+    std::filesystem::remove(file);
+    session.entries[1].payload.assign(pl::kMaxMessageBytes + 1, 0);
+    const auto refused = pl::TrafficRecorder::write_verified_jsonl(file, session);
+    CHECK(!refused && refused.error().code == pl::ErrorCode::ResourceLimit && !std::filesystem::exists(file));
+
+    // What a message grows by when credentials are taken out. A single one at its end adds ten bytes at most.
+    for (const std::string_view each : {"psk=,", "PSK=&", "psk= ", "PASS ,", "token=,", "\"psk\":\"\"", "\"psk\":\"psk=\"", "psk=\"\"psk\""}) {
+        std::string text;
+        for (int i = 0; i < 1000; ++i) text += each;
+        const std::string redacted = pl::DiagnosticsBus::redact_sensitive(text);
+        CHECK(redacted != text && redacted.size() <= pl::kMaxRedactionGrowth * text.size() + 10);
+    }
+    for (const std::string_view none : {"", "p", "psk", "psk:", "a passenger", "\"psk", "tokens = 3", "PASS", "authorization"}) {
+        CHECK(pl::DiagnosticsBus::redact_sensitive(none) == none);
+    }
+    CHECK(pl::DiagnosticsBus::redact_sensitive("x\nAuthORIZATION: Basic abc") == "x\nAuthORIZATION: [REDACTED]");
 }
 
 void test_recorder_pcapng_btsnoop_and_redaction() {
@@ -2081,6 +2162,7 @@ int main() {
     test_session_traits_and_shared_state();
     test_available_bytes_over_real_tcp();
     test_simulator_determinism_and_faults();
+    test_long_recordings();
     test_recorder_pcapng_btsnoop_and_redaction();
     test_conformance_kit_and_c_abi();
     test_audit_hardening_regressions();

@@ -7,7 +7,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -104,6 +106,7 @@ std::vector<pl::FieldRule> in_one_form(std::vector<pl::FieldRule> rules) {
 /* The same for two messages that differ only in what their rules allow. */
 std::string identity_of(const RecordedMessage& message) {
     std::string key;
+    key.reserve(message.bytes.size() + 1);
     std::vector<bool> in_field(message.bytes.size());
     for (const auto& r : message.rules) std::fill_n(in_field.begin() + static_cast<ptrdiff_t>(r.offset), r.length, true);
     for (const auto& r : in_one_form(message.rules)) key += r.to_json().dump(-1);
@@ -236,6 +239,17 @@ Places places_of(const RecordedMessage& message) {
     }
     follow_with({places.all.size()});
     return places;
+}
+
+/* The fewest and the most bytes of a message that fits. */
+std::pair<size_t, size_t> lengths_of(const RecordedMessage& message) {
+    std::pair<size_t, size_t> lengths{message.bytes.size(), message.bytes.size()};
+    for (const auto& r : message.rules) {
+        if (!r.grows()) continue;
+        lengths.first -= r.length - r.min_length;
+        lengths.second += r.max_length - r.length;
+    }
+    return lengths;
 }
 
 struct Span {
@@ -410,14 +424,21 @@ std::vector<size_t> RequestBook::take(const RecordedExchange& ex, size_t number,
 }
 
 std::optional<RequestBook::Ambiguous> RequestBook::ambiguous() const {
-    std::vector<Places> places;
-    places.reserve(requests_.size());
-    for (const auto& request : requests_) places.push_back(places_of(request.message()));
+    // The places of a message need a hundred times its memory. So they are made only for two that can have the same length.
+    std::vector<std::pair<size_t, size_t>> lengths;
+    lengths.reserve(requests_.size());
+    for (const auto& request : requests_) lengths.push_back(lengths_of(request.message()));
+    std::vector<std::optional<Places>> places(requests_.size());
+    const auto places_at = [&](size_t i) -> const Places& {
+        if (!places[i]) places[i] = places_of(requests_[i].message());
+        return *places[i];
+    };
     for (size_t i = 0; i < requests_.size(); ++i) {
         if (requests_[i].message().rules.empty()) continue; // two without rules are different
         for (size_t j = 0; j < requests_.size(); ++j) {
             if (j == i || (j < i && !requests_[j].message().rules.empty())) continue;
-            if (both_fit(places[i], places[j]) == BothFit::Undecided) {
+            if (lengths[i].second < lengths[j].first || lengths[j].second < lengths[i].first) continue;
+            if (both_fit(places_at(i), places_at(j)) == BothFit::Undecided) {
                 return Ambiguous{&requests_[std::min(i, j)].answers.front(), &requests_[std::max(i, j)].answers.front()};
             }
         }

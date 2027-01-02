@@ -26,6 +26,7 @@ TESTS = (
     "scripts/test_cli_any_order.py",
     "scripts/test_cli_ask_device.py",
     "scripts/test_cli_growing.py",
+    "scripts/test_cli_long_recordings.py",
     "scripts/test_cli_record_proxy.py",
     "scripts/test_cli_record_replay.py",
     "scripts/test_cli_recorded_times.py",

@@ -1,5 +1,6 @@
 #include "pl/json.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,9 +12,22 @@
 namespace pl {
 namespace {
 
+bool needs_no_escape(char c) noexcept { return static_cast<unsigned char>(c) >= 0x20u && c != '"' && c != '\\'; }
+
+/* The beginning of the text that can be taken over as it is. In one piece, so that a long string is not copied as it grows. */
+std::string_view plain_part(std::string_view s) noexcept {
+    return s.substr(0, static_cast<size_t>(std::ranges::find_if_not(s, needs_no_escape) - s.begin()));
+}
+
 void escape_json_string(std::string_view s, std::string& out) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    while (true) {
+        const std::string_view plain = plain_part(s);
+        out += plain;
+        s.remove_prefix(plain.size());
+        if (s.empty()) break;
+        const auto c = static_cast<unsigned char>(s.front());
+        s.remove_prefix(1);
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -22,18 +36,26 @@ void escape_json_string(std::string_view s, std::string& out) {
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+            default: {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
                 break;
+            }
         }
     }
     out.push_back('"');
+}
+
+/* About as long as the text becomes if nothing in it needs an escape, and not shorter. */
+size_t expected_size(const JsonValue& v, size_t indent, size_t level) {
+    constexpr size_t kLongestNumber = 32;
+    if (v.is_string()) return v.as_string().size() + 2;
+    const size_t each = 5 + (level + 1) * indent;
+    size_t size = kLongestNumber + level * indent;
+    for (const auto& item : v.as_array()) size += each + expected_size(item, indent, level + 1);
+    for (const auto& [key, item] : v.as_object()) size += each + key.size() + expected_size(item, indent, level + 1);
+    return size;
 }
 
 void dump_impl(const JsonValue& v, int indent, int level, std::string& out) {
@@ -198,7 +220,11 @@ private:
         if (pos_ >= in_.size() || in_[pos_] != '"') return fail("Expected '\"'");
         ++pos_;
         std::string out;
-        while (pos_ < in_.size()) {
+        while (true) {
+            const std::string_view plain = plain_part(in_.substr(pos_));
+            out += plain;
+            pos_ += plain.size();
+            if (pos_ >= in_.size()) break;
             unsigned char c = static_cast<unsigned char>(in_[pos_++]);
             if (c == '"') return out;
             if (c < 0x20u) return fail("Unescaped control character in string");
@@ -238,8 +264,6 @@ private:
                     default:
                         return fail("Invalid escape character");
                 }
-            } else {
-                out.push_back(static_cast<char>(c));
             }
         }
         return fail("Unterminated string");
@@ -622,6 +646,7 @@ JsonValue& JsonValue::operator[](std::string key) {
 
 std::string JsonValue::dump(int indent) const {
     std::string out;
+    out.reserve(expected_size(*this, static_cast<size_t>(std::max(indent, 0)), 0));
     dump_impl(*this, indent, 0, out);
     return out;
 }
