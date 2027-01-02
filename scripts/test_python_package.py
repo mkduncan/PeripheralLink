@@ -512,8 +512,8 @@ def check_asyncio(pl) -> None:
 
     with TcpDevice(lambda connection: connection.recv(1)) as silent:
         shortest = asyncio.run(wait_after_a_cancelled_read(silent.uri))
-    assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms"
         asyncio.run(cancel_the_closing(silent.uri))
+    assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms"
 
     async def the_rest() -> None:
         async with pl.open_async(PRINTER) as printer:
