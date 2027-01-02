@@ -152,10 +152,13 @@ class AsyncDevice:
 
     def _has_come(self, coming: asyncio.Future[bytes | None]) -> None:
         self._coming = None
-        if self._closed or coming.cancelled():
+        if coming.cancelled():
             return
-        self._failure = coming.exception()
-        data = None if self._failure else coming.result()
+        failure = coming.exception()  # also if nobody wants it any more, or asyncio prints that it was never retrieved
+        if self._closed:
+            return
+        self._failure = failure
+        data = None if failure else coming.result()
         if data is not None:
             if self._device._datagrams:
                 self._datagrams.append(data)

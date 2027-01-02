@@ -403,6 +403,7 @@ def check_asyncio(pl) -> None:
     """One thread talks to ten devices. What a read that is cancelled would have got is there for the next one."""
     import asyncio
     import contextlib
+    import gc
     import random
 
     sent_at: dict[tuple[int, int], float] = {}
@@ -448,6 +449,8 @@ def check_asyncio(pl) -> None:
 
     async def cancel_most(uri: str) -> int:
         got, cancelled = [], 0
+        complaints = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: complaints.append(context))
         async with pl.open_async(uri) as device:
             while len(got) < len(lines):
                 read = asyncio.create_task(device.read_until(b"\n"))
@@ -467,6 +470,8 @@ def check_asyncio(pl) -> None:
         assert time.perf_counter() - began < 5, "closing waited for a read"
         for action in (waits[0], device.read(), device.write(b"x")):
             await fails(action, pl.ErrorCode.NOT_OPEN)
+        gc.collect()
+        assert not complaints, complaints
         return cancelled
 
     async def fails(action, code) -> None:
