@@ -75,7 +75,8 @@ def test_replies_at_their_time(cli_exe: str, tmp: Path, transport: str) -> None:
 
     def one_client(number: int) -> list[float]:
         options = ["--recorded-times", *(["--any-order"] if number % 2 else [])]
-        with Cli(cli_exe, "--timeout", "3000", "serve", str(rec), *port_args(transport), *options) as server:
+        # Without --any-order, --timeout limits all of them together.
+        with Cli(cli_exe, "--timeout", "60000", "serve", str(rec), *port_args(transport), *options) as server:
             assert server.ready["recorded_times"] is True and server.ready["speed"] == 1, server.ready
             client = FaultClient(server.ready)
             took = []
@@ -291,7 +292,8 @@ def test_pauses_within_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
 
     def one_client(number: int) -> list[list[tuple[float, bytes]]]:
         file, order = (rec, ["--any-order"]) if number % 2 else (twenty, [])
-        with Cli(cli_exe, "--timeout", "3000", "serve", str(file), *port_args(transport), "--recorded-times", *order) as server:
+        # Without --any-order, --timeout limits all of them together.
+        with Cli(cli_exe, "--timeout", "60000", "serve", str(file), *port_args(transport), "--recorded-times", *order) as server:
             client = FaultClient(server.ready)
             got = [ask(client, LIST, len(b"".join(PIECES))) for _ in range(REQUESTS_EACH)]
             client.close()
