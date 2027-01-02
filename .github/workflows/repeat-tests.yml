@@ -334,7 +334,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          command -v ninja >/dev/null 2>&1 || (timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build)
+          command -v ninja >/dev/null 2>&1 || (bash PeripheralLink/scripts/apt_install.sh ninja-build)
 
       - name: Install Ninja for Live README Verification (macOS)
         if: steps.params.outputs.run_readme == 'true' && matrix.readme_job && runner.os == 'macOS'

@@ -7,10 +7,15 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Changed behaviour
 - **Only a file with a wrong checksum is reported as tampered (`src/core/recorder.cpp`, `src/cli/main.cpp`, `scripts/test_cli_long_recordings.py`):** `serve` and `replay` said `"tampered": true` and `ERROR [TAMPERED/INVALID]` for every file that they could not use, also for one that does not exist. Now `tampered` is `false` and the line begins with `ERROR:` if the file is missing, cut off, too long, or of a format that this version does not know. A wrong checksum is `"tampered": true` and `ERROR [TAMPERED]`. The exit code stays `3`. In C++, `import_verified_jsonl` returns `Security` for a wrong checksum, where it returned `Protocol`.
 - **`write_verified_jsonl` refuses a message of more than 200 MiB (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`):** with `ResourceLimit`. Nobody could have read the file.
+- **An option that belongs to another command is an error (`src/cli/main.cpp`, `scripts/test_cli_errors.py`):** until now, such an option was accepted and did nothing: `pl-cli send <address> STATUS --speed 10` sent, without a word about `--speed`. Now the exit code is `2`, and the commands that have the option are named. `--json`, `--timeout`, `--profile`, `--profile-file` and `--plugin` go with every command.
 
 ### Fixed
 - **A long recording can be read again (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`, `src/core/json.cpp`, `scripts/test_cli_long_recordings.py`):** a recording in which 8 MiB or more went one way without an answer was written completely, but `serve`, `replay`, `recording` and the Python package refused it and called it tampered. `record --proxy` did this since 0.10.0 and `terminal --record` since 0.15.0. Now everything that the two commands can write is read, also the files that older versions have written. The limits of both commands and of the reader are in one header, and it does not compile if they do not fit together. Any other JSON keeps its limit of 16 MiB.
 - **A long message no longer takes minutes, or many times its size in memory (`src/core/recorder.cpp`, `src/core/diagnostics.cpp`, `src/cli/main.cpp`):** `pl-cli` needs less than four times the size of the file. `serve` compares a long request as it comes and not from its beginning each time.
+
+### Changed
+- **A fuzz target for replies that are not lines (`tests/fuzz_targets/fuzz_reply_framing.cpp`):** it compares what `ReplyFramer` cuts from any bytes, in pieces of any size, with a second way to do the same, and reads the keys of a profile for it. It runs for a minute in CI and for ten minutes each week.
+- **The workflows ask a second Ubuntu mirror (`scripts/apt_install.sh`):** a job no longer fails because the first one is slow.
 
 ## [0.15.0] - 2026-12-31
 
