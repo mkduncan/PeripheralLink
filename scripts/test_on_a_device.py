@@ -504,7 +504,7 @@ def run(args: argparse.Namespace) -> None:
         with tempfile.TemporaryDirectory(prefix="pl-device-") as td:
             test_echo(pl, [str(args.cli)], Path(td), args.echo, args.name, True)
     else:
-        for kind in (TcpPair,):
+        for kind in (TcpPair,) if WINDOWS else (TcpPair, TerminalPair):
             pair = kind()
             name = {"TcpPair": "tcp", "TerminalPair": "pty"}[kind.__name__]
             run_on_a_pair(args, name, pair.uris, pair.close)
@@ -540,6 +540,7 @@ def main(arguments: list[str]) -> int:
                 out.flush()
                 os._exit(1)  # a thread can still wait for the device
         os._exit(0)
+    run(args)
     if not args.echo:
         if WINDOWS:
             in_a_console(arguments)

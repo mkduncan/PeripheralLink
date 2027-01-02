@@ -30,7 +30,7 @@ jobs:
           CLI=$(/tmp/venv/bin/python -c 'import peripherallink.testing as t; print(t._PL_CLI)')
           sudo python3 scripts/hold_processor.py "$(seq -s, 0 $(($(nproc) - 1)))" 50 150 </dev/null >/dev/null 2>&1 &
           for n in 1 2 3 4; do (while :; do :; done) & done
-          end=$((SECONDS + 420))
+          end=$((SECONDS + 540))
           worker() {
             n=0; bad=0
             while [ $SECONDS -lt $end ]; do
