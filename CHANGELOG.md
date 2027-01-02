@@ -23,6 +23,13 @@ All notable changes to `PeripheralLink` are documented in this file.
 ### Changed
 - **A fuzz target for replies that are not lines (`tests/fuzz_targets/fuzz_reply_framing.cpp`):** it compares what `ReplyFramer` cuts from any bytes, in pieces of any size, with a second way to do the same, and reads the keys of a profile for it. It runs for a minute in CI and for ten minutes each week.
 - **The workflows ask a second Ubuntu mirror (`scripts/apt_install.sh`):** a job no longer fails because the first one is slow.
+- **Version bump and `v0.15.0` baselines:** version `0.15.0 -> 0.16.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.15.0`.
+
+### Known not to work
+- **No real serial port and no real USB device has been tried:** the COM port and the USB device of Windows are virtual ones in a virtual machine, and the serial ports of Linux and macOS are their terminals. `pl-cli terminal` has not been tried over Bluetooth.
+- **The pauses are only those of a reply over a stream (`src/cli/piece_times.hpp`):** those within a request, and those shorter than 10 ms, are not written down. A datagram comes in one piece.
+- **`recording show` needs more memory than the other commands (`src/cli/main.cpp`):** up to nine times the size of the file when it has many small messages, such as 270 MB for a session of ten hours with four messages each second.
+- **The RFC 2217 plugin makes a write wait for a read up to its version 0.2.5:** its locks are its own, and this release does not change it.
 
 ## [0.15.0] - 2026-12-31
 
