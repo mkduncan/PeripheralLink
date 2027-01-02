@@ -61,9 +61,9 @@ def ask(client: FaultClient, request: bytes, size: int, wait_s: float = 20) -> l
     return pieces
 
 
-def check_time(got_ms: float, wanted_ms: float, what: object, late_ms: float = 500.0) -> None:
+def check_time(got_ms: float, wanted_ms: float, what: object, late_ms: float = 500.0, early_ms: float = EARLY_MS) -> None:
     """A busy machine can hold any program up. How exact the times are is in the figures of the first test."""
-    assert wanted_ms - EARLY_MS <= got_ms < wanted_ms + late_ms * (4 if UNDER_LOAD else 1), (what, got_ms, wanted_ms)
+    assert wanted_ms - early_ms <= got_ms < wanted_ms + late_ms * (4 if UNDER_LOAD else 1), (what, got_ms, wanted_ms)
 
 
 def test_replies_at_their_time(cli_exe: str, tmp: Path, transport: str) -> None:
@@ -188,7 +188,8 @@ def test_what_is_recorded(cli_exe: str, tmp: Path) -> None:
         plain = tmp / "plain.jsonl"
         r = subprocess.run([cli_exe, "--json", "--commands", str(commands), "record", str(plain), device.uri], text=True, capture_output=True, timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
-        check_time(delays_in(plain)[0], 300, "record", late_ms=250)
+        # `record` looks at the clock when the request has left. hold_processor.py can stop it between the two, for 25 ms.
+        check_time(delays_in(plain)[0], 300, "record", late_ms=250, early_ms=EARLY_MS + (25 if UNDER_LOAD else 0))
     finally:
         device.close()
 
