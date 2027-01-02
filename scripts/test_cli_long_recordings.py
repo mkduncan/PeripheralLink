@@ -134,17 +134,22 @@ class Device:
         self._server.settimeout(WAIT_S)
         self.uri = f"tcp:127.0.0.1:{self._server.getsockname()[1]}"
         self.received = b""
+        self._connection: socket.socket | None = None
         self._thread = threading.Thread(target=self._run, args=(asked, answer), daemon=True)
         self._thread.start()
 
     def _run(self, asked: int, answer: bytes) -> None:
         with contextlib.suppress(OSError):
             connection, _ = self._server.accept()
+            self._connection = connection
             with connection:
                 connection.settimeout(WAIT_S)
                 self.received = receive(connection, asked)
                 connection.sendall(answer)
                 connection.recv(1)  # until the other side leaves
+
+    def leave(self) -> None:
+        self._connection.shutdown(socket.SHUT_RDWR)
 
     def __enter__(self) -> "Device":
         return self
@@ -185,9 +190,10 @@ def record_with_terminal(command: list[str], file: Path, request: bytes, reply: 
             terminal.process.stdin.write(request)
             terminal.process.stdin.flush()
             assert terminal.process.stdout.read(len(reply)) == reply, "something else was shown"
+            device.leave()  # or the session goes on for --timeout
             code, _, error = terminal.end()
         end = json.loads(error)
-        assert code == 0 and end["entries"] == 2 and "warning" not in end and device.received == request, (code, end)
+        assert code == 0 and end["ended_by"] == "device" and end["entries"] == 2 and "warning" not in end and device.received == request, (code, end)
     return terminal
 
 
@@ -325,8 +331,8 @@ def test_a_session_of_ten_hours(command: list[str], folder: Path, slow_build: bo
     began = time.monotonic()
     with Cli(command, "serve", str(file), "--tcp", "127.0.0.1:0", "--any-order") as server:
         ready = json.loads(server.process.stdout.readline())
-        last = count - 1
-        assert ask(ready, b"W%d\r\n" % last, 100).startswith(b"%d.5 kg\r\n" % last)
+        last = b"%d.5 kg\r\n" % (count - 1)
+        assert ask(ready, b"W%d\r\n" % (count - 1), len(last)) == last
         code, out, _ = server.end()
     assert code == 0, out[-500:]
     check("serve_any_order", server, began)
