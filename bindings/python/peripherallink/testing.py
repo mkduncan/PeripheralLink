@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import mmap
 import os
 import signal
 import subprocess
@@ -136,14 +137,17 @@ def forbid(recording: str | os.PathLike[str], *, offset: int, entry: int | None 
 
 def _recording(*command: str) -> dict:
     """What `pl-cli recording` says. Its exit code is 3 if recordings differ."""
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as said:  # a long recording would be in memory twice on its way through a pipe
+    with tempfile.TemporaryFile() as said:  # a long recording would be in memory twice on its way through a pipe
         proc = subprocess.run([str(_PL_CLI), "--json", "recording", *command], stdout=said, stderr=subprocess.PIPE, encoding="utf-8", timeout=120)
-        said.seek(0)
         try:
-            data = json.load(said)
-        except ValueError as exc:
+            # Read as usual, the bytes of the file would stay with the process on macOS, also when nobody needs them any more.
+            with mmap.mmap(said.fileno(), 0, access=mmap.ACCESS_READ) as answer:
+                text = str(answer, "utf-8")
+            data = json.loads(text)
+        except ValueError as exc:  # also if there is no answer
             said.seek(0)
-            raise ValueError(f"pl-cli recording {command[0]} failed (exit {proc.returncode}): {proc.stderr or said.read()}") from exc
+            raise ValueError(f"pl-cli recording {command[0]} failed (exit {proc.returncode}): "
+                             f"{proc.stderr or said.read().decode('utf-8', 'replace')}") from exc
     if proc.returncode not in (0, 3):
         raise ValueError(data.get("error") or f"pl-cli recording {command[0]} failed (exit {proc.returncode})")
     return data
