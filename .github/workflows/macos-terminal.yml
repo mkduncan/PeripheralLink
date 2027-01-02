@@ -1,6 +1,6 @@
 name: macOS Terminal Tests (Draft Pull Requests)
 
-# macOS treats a terminal differently from Linux, and the quick checks of a draft in ci.yml do not run there.
+# macOS treats a terminal differently from Linux, and freed memory too, and the quick checks of a draft in ci.yml do not run there.
 # A draft that changes the terminal code or its tests therefore runs these tests on one macOS machine.
 # Every other change meets them in the full set of ci.yml, which this workflow does not replace.
 on:
@@ -14,6 +14,7 @@ on:
       - scripts/test_cli_any_order.py
       - scripts/test_cli_ask_device.py
       - scripts/test_cli_growing.py
+      - scripts/test_cli_long_recordings.py
       - scripts/test_cli_record_proxy.py
       - scripts/test_cli_record_replay.py
       - scripts/test_cli_recorded_times.py
@@ -98,7 +99,7 @@ jobs:
         working-directory: PeripheralLink
         run: >
           ctest --test-dir build/macos-arm64-modern --verbose --no-tests=error
-          -R '^cli_(any_order|ask_device|framing|growing_fields|record_proxy|record_replay|recorded_times|recording_rules|serve_recording|send|terminal)$'
+          -R '^cli_(any_order|ask_device|framing|growing_fields|long_recordings|record_proxy|record_replay|recorded_times|recording_rules|serve_recording|send|terminal)$'
       - name: Serial Port & Real Replay over a Terminal
         working-directory: PeripheralLink
         run: |
