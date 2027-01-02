@@ -665,8 +665,7 @@ int32_t winusb_wait_overlapped(const WinUsbApi& api, HANDLE dev_h, PVOID iface_h
         const auto t0 = std::chrono::steady_clock::now();
         const auto note = [&](const char* what, long long value) {
             if (!say) return;
-            std::fprintf(stderr, "PROOF pipe=%02X %s=%lld err=%lu at_ms=%lld
-", static_cast<unsigned>(pipe_id), what, value, static_cast<unsigned long>(GetLastError()),
+            std::fprintf(stderr, "PROOF pipe=%02X %s=%lld err=%lu at_ms=%lld\n", static_cast<unsigned>(pipe_id), what, value, static_cast<unsigned long>(GetLastError()),
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
             std::fflush(stderr);
         };
