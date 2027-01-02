@@ -10,6 +10,7 @@ with the commands of the README, and without a package index.
    serial port can be changed; datagrams stay whole. What a transport lacks is an error that names it.
 3. A recorded device takes the place of a real one over every transport: a right program passes, and a wrong one fails with
    the exchange named. The README's test does the same with pytest, and leaves no process behind when it is interrupted.
+   A recording of 8, 9, and 64 MiB in one direction is read, with less than four times its size in memory.
    A type checker accepts the examples of the README and of the guide for users of a serial package, whose program runs too.
 4. With --heavy: a reply of 1 MiB arrives whole, and 10,000 opens and closes, of the simulated printer and of a TCP
    device each, leak neither memory nor handles. A planted leak of either kind is noticed.
@@ -563,11 +564,58 @@ def inside(args: argparse.Namespace) -> None:
               check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_signals_are_no_failure, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
-    checks += [check_recorded_devices, check_learn_show_and_forbid]
+    checks += [check_recorded_devices, check_learn_show_and_forbid, check_long_recordings]
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
     for check in checks:
         check(pl)
+
+
+# Under Windows the python of a virtual environment only starts another one, so the process reports its own peak.
+SHOW_LONG = """\
+import hashlib, json, os, sys
+import peripherallink.testing
+messages = [(m.direction, len(m.payload), hashlib.sha256(m.payload).hexdigest()) for m in peripherallink.testing.show(sys.argv[1])]
+peak = 0
+if os.name == "nt":
+    import ctypes
+    sys.path.insert(0, sys.argv[2])
+    from test_cli_long_recordings import peak_on_windows
+    ctypes.windll.kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    peak = peak_on_windows(ctypes.windll.kernel32.GetCurrentProcess())
+print(json.dumps([messages, peak]))
+"""
+
+
+def check_long_recordings(pl) -> None:
+    """Up to what a recording takes in one direction: written by the package's pl-cli, and read by Python."""
+    import peripherallink.testing
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import test_cli_long_recordings as long
+
+    def said(direction: str, data: bytes) -> list:
+        return [direction, len(data), hashlib.sha256(data).hexdigest()]
+
+    command = [sys.executable, "-m", "peripherallink"]
+    for size, record, ways in ((8 * long.MIB, long.record_with_proxy, "in"), (9 * long.MIB, long.record_with_terminal, "out"),
+                               (long.LARGEST, long.record_with_proxy, "in out")):
+        data = long.random_bytes(size)
+        for request, reply in [(long.ASKS, data)] * ("in" in ways) + [(data, long.TAKEN)] * ("out" in ways):
+            file = Path(f"long-{size}.jsonl").absolute()
+            record(command, file, request, reply)
+            with long.Measured([sys.executable, "-c", SHOW_LONG, str(file), str(Path(long.__file__).parent)]) as show:
+                code, out, error = show.end()
+            assert code == 0, error[-500:]
+            messages, peak = json.loads(out)
+            peak = peak or show.peak
+            assert messages == [said("tx", request), said("rx", reply)], messages
+            assert peak < long.MOST_MEMORY * file.stat().st_size, (size, peak)
+            with peripherallink.testing.serve(file) as device:
+                host, port = device.address.split(":")
+                assert long.ask({"port": int(port)}, request, len(reply)) == reply
+            print(f"  a recording of {size} bytes in one direction: read, with {peak / file.stat().st_size:.1f} times its size in memory", flush=True)
+            file.unlink()
 
 
 def check_recorded_devices(pl) -> None:

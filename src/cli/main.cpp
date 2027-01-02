@@ -851,7 +851,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
         return true;
     };
     if (!out.empty() && known_is_complete()) return out;
-    uint8_t chunk[512];
+    std::vector<uint8_t> chunk(65536u); // with small ones, a long reply is compared with its rules too often
     const uint32_t eol_pause_ms = idle_gap_ms == 0 ? 50u : idle_gap_ms;
     const uint32_t mid_pause_ms = std::max(eol_pause_ms, 100u);
     uint32_t pause_ms = mid_pause_ms;
@@ -860,8 +860,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
         if (now >= end) break;
         const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
         const uint32_t slice_ms = std::min<uint32_t>(pause_ms, static_cast<uint32_t>(std::max<int64_t>(1, rem_ms)));
-        std::span<std::byte> rx_span(reinterpret_cast<std::byte*>(chunk), sizeof(chunk));
-        auto rr = stream->read(rx_span, pl::Deadline::from_ms(slice_ms));
+        auto rr = stream->read(std::as_writable_bytes(std::span(chunk)), pl::Deadline::from_ms(slice_ms));
         if (!rr) {
             if (rr.error().code == pl::ErrorCode::Timeout && (out.empty() || as_known)) continue;
             break;
@@ -870,7 +869,7 @@ std::vector<uint8_t> read_reply_bytes(pl::IStream* stream, uint32_t timeout_ms, 
         if (began_ns && out.empty()) {
             *began_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         }
-        out.insert(out.end(), chunk, chunk + *rr);
+        out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<ptrdiff_t>(*rr));
         if (as_known && known_is_complete()) break;
         if (as_known) {
             end = std::chrono::steady_clock::now() + limit;
@@ -1254,9 +1253,11 @@ struct ServeFaults {
 static bool read_text_file(const std::string& path, std::string& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    out = oss.str();
+    out.clear();
+    std::error_code no_size; // a pipe has none
+    if (const auto size = std::filesystem::file_size(path, no_size); !no_size) out.reserve(static_cast<size_t>(size));
+    char piece[65536];
+    while (f.read(piece, sizeof(piece)) || f.gcount() > 0) out.append(piece, static_cast<size_t>(f.gcount()));
     return true;
 }
 
@@ -3215,13 +3216,11 @@ int main(int argc, char** argv) {
                 return reject_usage("Usage: pl-cli recording seal <file> [--accept-edited-bytes]");
             }
             const std::string& path = opt.positional[2];
-            std::ifstream fin{path, std::ios::binary};
-            if (!fin) return reject_usage("Cannot open recording file: " + path);
-            std::ostringstream ss;
-            ss << fin.rdbuf();
-            fin.close();
+            std::string text;
+            if (!read_text_file(path, text)) return reject_usage("Cannot open recording file: " + path);
 
-            auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(ss.str(), opt.accept_edited_bytes);
+            auto sealed = pl::TrafficRecorder::seal_verified_jsonl_text(text, opt.accept_edited_bytes);
+            text = {};
             if (!sealed && sealed.error().code == pl::ErrorCode::Security) {
                 const std::string msg = sealed.error().message +
                                         ". The file was not sealed. To keep the changed bytes, use --accept-edited-bytes";
@@ -3994,12 +3993,13 @@ int main(int argc, char** argv) {
         auto loaded = pl::TrafficRecorder::import_verified_jsonl(in_path);
         if (!loaded) {
             pl::JsonValue err = pl::JsonValue::object();
+            const bool tampered = loaded.error().code == pl::ErrorCode::Security;
             err["ok"] = false;
             err["command"] = "replay";
             err["file"] = in_path;
-            err["tampered"] = true;
+            err["tampered"] = tampered;
             err["error"] = loaded.error().message;
-            print_result(err, opt.json_output, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
+            print_result(err, opt.json_output, (tampered ? "ERROR [TAMPERED]: " : "ERROR: ") + loaded.error().message);
             return 3;
         }
 
@@ -4300,13 +4300,14 @@ int main(int argc, char** argv) {
         // 1. Validate the recording BEFORE opening any port or PTY.
         auto loaded = pl::TrafficRecorder::import_verified_jsonl(in_path);
         if (!loaded) {
+            const bool tampered = loaded.error().code == pl::ErrorCode::Security;
             pl::JsonValue err = pl::JsonValue::object();
             err["ok"] = false;
             err["command"] = "serve";
             err["file"] = in_path;
-            err["tampered"] = true;
+            err["tampered"] = tampered;
             err["error"] = loaded.error().message;
-            emit_serve_result(err, "ERROR [TAMPERED/INVALID]: " + loaded.error().message);
+            emit_serve_result(err, (tampered ? "ERROR [TAMPERED]: " : "ERROR: ") + loaded.error().message);
             return 3;
         }
 
@@ -5033,6 +5034,13 @@ int main(int argc, char** argv) {
                     const int n = client_gone ? 0 : read_some(buf, sizeof(buf), ends_with_pause ? std::min(deadline_end, Clock::now() + pause) : deadline_end);
                     if (n > 0) {
                         pending.insert(pending.end(), buf, buf + n);
+                        // To look up a long request for each piece of it would take minutes: first comes what is there.
+                        for (size_t enough = in_part && pending.size() >= 65536u ? 2u * pending.size() : 0u; pending.size() < enough && !client_gone;) {
+                            const int more = read_some(buf, sizeof(buf), Clock::now() + std::chrono::milliseconds(1));
+                            if (more < 0) break;
+                            client_gone = more == 0;
+                            pending.insert(pending.end(), buf, buf + more);
+                        }
                         renew_deadline();
                         continue;
                     }
@@ -5086,6 +5094,7 @@ int main(int argc, char** argv) {
                 pl::JsonValue out = pl::JsonValue::object();
                 return emit_done(out, endpoint, served, tx_bytes, rx_bytes);
             };
+            std::vector<uint8_t> buf(65536u);
             for (size_t idx = 0; idx < exchanges.size(); ++idx) {
                 renew_deadline();
                 const size_t exchange_idx = idx + 1u;
@@ -5094,6 +5103,21 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> received;
                 received.reserve(expected.size());
 
+                // To compare a long request from its beginning for each piece of it would take minutes.
+                auto check_received = [&, compared = size_t{0}]() mutable {
+                    if (!req_rules.empty()) return pl::check_prefix_with_rules(expected, req_rules, received);
+                    const size_t known = std::min(received.size(), expected.size());
+                    const auto want = std::span(expected).first(known).subspan(compared);
+                    const auto got = std::span(received).first(known).subspan(compared);
+                    compared += static_cast<size_t>(std::ranges::mismatch(want, got).in1 - want.begin());
+                    pl::RuleCompareResult cmp;
+                    cmp.ok = compared == received.size();
+                    cmp.mismatch_offset = cmp.ok ? 0u : compared;
+                    cmp.length = compared;
+                    cmp.missing = expected.size() - compared;
+                    cmp.incomplete = cmp.missing > 0;
+                    return cmp;
+                };
                 size_t missing = pl::match_with_rules(expected, req_rules, {}).missing;
                 std::optional<pl::FieldRule> open_field;
                 size_t open_room = 0;
@@ -5120,9 +5144,7 @@ int main(int argc, char** argv) {
                         emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
-                    uint8_t buf[1024];
-                    const size_t want = std::min(sizeof(buf), missing);
-                    const int n = read_some(buf, want, deadline_end);
+                    const int n = read_some(buf.data(), std::min(buf.size(), missing), deadline_end);
                     if (n <= 0 && !client_here && stop_requested()) return kNoClient;
                     if (n <= 0 && faults.shown()) return finish(idx);
                     if (n <= 0) {
@@ -5145,17 +5167,17 @@ int main(int argc, char** argv) {
                         emit_serve_result(err, "ERROR: " + msg);
                         return 3;
                     }
-                    received.insert(received.end(), buf, buf + n);
+                    received.insert(received.end(), buf.begin(), buf.begin() + n);
                     // Of a field that grows only a few bytes are read at once, or a part of the next request would be
                     // among them. To compare the whole request each time would take seconds in a long field.
-                    if (open_field && open_room >= static_cast<size_t>(n) && std::all_of(buf, buf + n, [&](uint8_t b) {
+                    if (open_field && open_room >= static_cast<size_t>(n) && std::all_of(buf.begin(), buf.begin() + n, [&](uint8_t b) {
                             return pl::field_takes(*open_field, b, expected[open_field->offset + open_field->length]);
                         })) {
                         open_room -= static_cast<size_t>(n);
                         renew_deadline();
                         continue;
                     }
-                    const auto cmp = pl::check_prefix_with_rules(expected, req_rules, received);
+                    const auto cmp = check_received();
                     if (!cmp.ok) {
                         read_rest(received, transport, read_some);
                         std::string msg = "Unexpected request at exchange " + std::to_string(exchange_idx) +

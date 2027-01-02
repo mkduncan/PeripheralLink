@@ -5,24 +5,32 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
-#include <sstream>
+#include <new>
+#include <stdexcept>
+#include <system_error>
 
 #include "pl/diagnostics.hpp"
+#include "pl/recording_limits.hpp"
 #include "replace_file.hpp"
 
 namespace pl {
 namespace {
 
-std::string bytes_to_hex(const std::vector<uint8_t>& b) {
+void append_hex(std::string& out, std::span<const uint8_t> b) {
     static const char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(b.size() * 2);
     for (uint8_t x : b) {
         out.push_back(kHex[x >> 4]);
         out.push_back(kHex[x & 0x0Fu]);
     }
+}
+
+std::string bytes_to_hex(std::span<const uint8_t> b) {
+    std::string out;
+    out.reserve(b.size() * 2);
+    append_hex(out, b);
     return out;
 }
 
@@ -97,48 +105,65 @@ inline uint32_t rotr32(uint32_t x, unsigned n) noexcept {
     return (x >> n) | (x << (32u - n));
 }
 
-/* Self-contained FIPS 180-4 SHA-256 (zero third-party dependencies). */
-std::string sha256_hex_impl(const uint8_t* data, size_t len) {
-    static constexpr uint32_t kRound[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-    };
+/* Self-contained FIPS 180-4 SHA-256 (zero third-party dependencies). It takes the data in parts, and keeps no copy of it. */
+class Sha256 {
+public:
+    void add(std::span<const uint8_t> data) {
+        length_ += data.size();
+        if (waiting_ > 0) {
+            const size_t n = std::min(data.size(), block_.size() - waiting_);
+            std::ranges::copy(data.first(n), block_.begin() + static_cast<ptrdiff_t>(waiting_));
+            waiting_ += n;
+            data = data.subspan(n);
+            if (waiting_ < block_.size()) return;
+            take(block_);
+            waiting_ = 0;
+        }
+        for (; data.size() >= block_.size(); data = data.subspan(block_.size())) take(data.first(block_.size()));
+        std::ranges::copy(data, block_.begin());
+        waiting_ = data.size();
+    }
+    void add(std::string_view text) { add(std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size())); }
 
-    std::array<uint32_t, 8> h = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
+    /* To be called once, at the end. */
+    [[nodiscard]] std::string hex() {
+        std::vector<uint8_t> end{0x80u};
+        end.resize(1u + (119u - length_ % 64u) % 64u);
+        write_be64(end, length_ * 8u);
+        add(end);
+        std::vector<uint8_t> digest;
+        digest.reserve(32);
+        for (uint32_t word : h_) write_be32(digest, word);
+        return bytes_to_hex(digest);
+    }
 
-    uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
-    std::vector<uint8_t> msg;
-    msg.reserve(len + 72);
-    if (len > 0 && data) msg.insert(msg.end(), data, data + len);
-    msg.push_back(0x80u);
-    while ((msg.size() % 64u) != 56u) msg.push_back(0x00u);
-    write_be64(msg, bit_len);
-
-    uint32_t w[64] = {};
-    for (size_t off = 0; off < msg.size(); off += 64u) {
+private:
+    void take(std::span<const uint8_t> block) {
+        static constexpr uint32_t kRound[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+        uint32_t w[64] = {};
         for (size_t i = 0; i < 16u; ++i) {
-            size_t j = off + i * 4u;
-            w[i] = (static_cast<uint32_t>(msg[j]) << 24) |
-                   (static_cast<uint32_t>(msg[j + 1]) << 16) |
-                   (static_cast<uint32_t>(msg[j + 2]) << 8) |
-                   static_cast<uint32_t>(msg[j + 3]);
+            const size_t j = i * 4u;
+            w[i] = (static_cast<uint32_t>(block[j]) << 24) |
+                   (static_cast<uint32_t>(block[j + 1]) << 16) |
+                   (static_cast<uint32_t>(block[j + 2]) << 8) |
+                   static_cast<uint32_t>(block[j + 3]);
         }
         for (size_t i = 16u; i < 64u; ++i) {
             uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
             uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16] + s0 + w[i - 7] + s1;
         }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], hh = h_[7];
         for (size_t i = 0; i < 64u; ++i) {
             uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
             uint32_t ch = (e & f) ^ ((~e) & g);
@@ -149,24 +174,29 @@ std::string sha256_hex_impl(const uint8_t* data, size_t len) {
             hh = g; g = f; f = e; e = d + temp1;
             d = c; c = b; b = a; a = temp1 + temp2;
         }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += hh;
     }
 
-    std::vector<uint8_t> digest;
-    digest.reserve(32);
-    for (uint32_t word : h) write_be32(digest, word);
-    return bytes_to_hex(digest);
-}
+    std::array<uint32_t, 8> h_{
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    std::array<uint8_t, 64> block_{};
+    size_t waiting_{0};
+    uint64_t length_{0};
+};
 
-std::string compute_payload_sha256(const std::vector<RecordedEntry>& entries) {
-    std::vector<uint8_t> buf;
+template <typename Entries>
+std::string compute_payload_sha256(const Entries& entries) {
+    Sha256 sha;
     for (const auto& e : entries) {
-        buf.push_back(static_cast<uint8_t>(e.direction));
-        write_be32(buf, static_cast<uint32_t>(e.payload.size()));
-        buf.insert(buf.end(), e.payload.begin(), e.payload.end());
+        std::vector<uint8_t> before{static_cast<uint8_t>(e.direction)};
+        write_be32(before, static_cast<uint32_t>(e.payload.size()));
+        sha.add(before);
+        sha.add(e.payload);
     }
-    return sha256_hex_impl(buf.data(), buf.size());
+    return sha.hex();
 }
 
 constexpr size_t kMaxRulesPerEntry = 256;
@@ -904,9 +934,14 @@ RuleCompareResult match(std::span<const uint8_t> expected, std::span<const Field
     while (rec < expected.size()) {
         if (next == sorted.size() || rec < sorted[next]->offset) {
             const size_t end = next < sorted.size() ? sorted[next]->offset : expected.size();
-            for (; rec < end && live < data.size(); ++rec, ++live) {
-                if (data[live] != expected[rec]) return fail(live, nullptr);
+            const size_t n = std::min(end - rec, data.size() - live);
+            const auto want = expected.subspan(rec, n);
+            const auto got = data.subspan(live, n);
+            if (!std::equal(want.begin(), want.end(), got.begin())) { // which takes whole words at a time
+                return fail(live + static_cast<size_t>(std::ranges::mismatch(want, got).in1 - want.begin()), nullptr);
             }
+            rec += n;
+            live += n;
             if (rec < end) break;
             continue;
         }
@@ -1209,26 +1244,53 @@ Result<std::vector<uint8_t>> synthesize_reply(std::span<const uint8_t> recorded_
     return out;
 }
 
-JsonValue RecordedEntry::to_json() const {
+namespace {
+
+constexpr std::string_view kPayloadKey = "payload_hex";
+
+JsonValue without_payload(const RecordedEntry& e) {
     JsonValue j = JsonValue::object();
-    j["seq"] = static_cast<int64_t>(seq);
-    j["timestamp_ns"] = timestamp_ns;
-    j["correlation_id"] = correlation_id;
-    j["device_id"] = device_id;
-    j["transport"] = transport;
-    j["direction"] = static_cast<int64_t>(direction);
-    j["summary"] = summary;
-    j["payload_hex"] = bytes_to_hex(payload);
-    j["redacted"] = redacted;
-    if (!rules.empty()) {
+    j["seq"] = static_cast<int64_t>(e.seq);
+    j["timestamp_ns"] = e.timestamp_ns;
+    j["correlation_id"] = e.correlation_id;
+    j["device_id"] = e.device_id;
+    j["transport"] = e.transport;
+    j["direction"] = static_cast<int64_t>(e.direction);
+    j["summary"] = e.summary;
+    j[std::string(kPayloadKey)] = "";
+    j["redacted"] = e.redacted;
+    if (!e.rules.empty()) {
         JsonValue arr = JsonValue::array();
-        for (const auto& r : rules) arr.push_back(r.to_json());
+        for (const auto& r : e.rules) arr.push_back(r.to_json());
         j["rules"] = std::move(arr);
     }
     return j;
 }
 
-Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
+/* The line of to_json().dump(), without a second copy of a payload that can be half of the file. */
+void append_line(std::string& out, const RecordedEntry& e) {
+    const std::string line = without_payload(e).dump();
+    // In the text of another value the quotes have a backslash before them.
+    const std::string begins = "\"" + std::string(kPayloadKey) + "\":\"";
+    const size_t at = line.find(begins) + begins.size();
+    out.append(line, 0, at);
+    append_hex(out, e.payload);
+    out.append(line, at);
+    out.push_back('\n');
+}
+
+/* About as long as the lines of these entries. So much is reserved, because a long text must not be copied as it grows. */
+template <typename Entries>
+size_t expected_size(const Entries& entries) {
+    constexpr size_t kRest = 256;
+    size_t size = 1024;
+    for (const auto& e : entries) {
+        size += kRest + 2u * e.payload.size() + e.correlation_id.size() + e.device_id.size() + e.transport.size() + e.summary.size();
+    }
+    return size;
+}
+
+Result<RecordedEntry> entry_without_payload(const JsonValue& j) {
     if (!j.is_object()) return std::unexpected(Error::make(ErrorCode::SchemaInvalid, "RecordedEntry must be object", "recorder", "parse"));
     RecordedEntry e;
     if (auto* v = j.find("seq"); v && v->is_int()) e.seq = static_cast<uint64_t>(v->as_int());
@@ -1238,7 +1300,6 @@ Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
     if (auto* v = j.find("transport"); v && v->is_string()) e.transport = v->as_string();
     if (auto* v = j.find("direction"); v && v->is_int()) e.direction = static_cast<RecordDirection>(v->as_int());
     if (auto* v = j.find("summary"); v && v->is_string()) e.summary = v->as_string();
-    if (auto* v = j.find("payload_hex"); v && v->is_string()) e.payload = hex_to_bytes(v->as_string());
     if (auto* v = j.find("redacted"); v && v->is_bool()) e.redacted = v->as_bool();
     if (auto* rv = j.find("rules")) {
         auto parsed_rules = parse_rules_from_json(*rv);
@@ -1248,11 +1309,33 @@ Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
     return e;
 }
 
+/* One line of a recording, which can be longer than any other JSON. */
+Result<JsonValue> parse_entry(std::string_view line) {
+    return parse_json(line, JsonLimits{.max_bytes = kMaxMessageLine});
+}
+
+} // namespace
+
+JsonValue RecordedEntry::to_json() const {
+    JsonValue j = without_payload(*this);
+    j[std::string(kPayloadKey)] = bytes_to_hex(payload);
+    return j;
+}
+
+Result<RecordedEntry> RecordedEntry::from_json(const JsonValue& j) {
+    auto e = entry_without_payload(j);
+    if (!e) return e;
+    if (auto* v = j.find(kPayloadKey); v && v->is_string()) e->payload = hex_to_bytes(v->as_string());
+    return e;
+}
+
 TrafficRecorder::TrafficRecorder(size_t max_entries)
     : max_entries_(max_entries == 0 ? 1000 : max_entries) {}
 
 std::string TrafficRecorder::sha256_hex(std::span<const uint8_t> data) {
-    return sha256_hex_impl(data.data(), data.size());
+    Sha256 sha;
+    sha.add(data);
+    return sha.hex();
 }
 
 void TrafficRecorder::record(std::string correlation_id,
@@ -1275,9 +1358,9 @@ void TrafficRecorder::record(std::string correlation_id,
         e.redacted = (red != summary);
         e.summary = std::move(red);
         /* If payload looks like ASCII containing credential keywords, redact payload bytes */
-        std::string as_str(reinterpret_cast<const char*>(payload.data()), payload.size());
-        std::string red_pay = DiagnosticsBus::redact_sensitive(as_str);
-        if (red_pay != as_str) {
+        const std::string_view as_text(reinterpret_cast<const char*>(payload.data()), payload.size());
+        const std::string red_pay = DiagnosticsBus::redact_sensitive(as_text);
+        if (red_pay != as_text) {
             e.redacted = true;
             e.payload.assign(red_pay.begin(), red_pay.end());
         } else {
@@ -1337,7 +1420,7 @@ Result<size_t> TrafficRecorder::import_jsonl(std::string_view file_path) {
     std::lock_guard lk(mu_);
     while (std::getline(f, line)) {
         if (line.empty()) continue;
-        auto j = parse_json(line);
+        auto j = parse_entry(line);
         if (!j) return std::unexpected(j.error());
         auto e = RecordedEntry::from_json(*j);
         if (!e) return std::unexpected(e.error());
@@ -1350,16 +1433,24 @@ Result<size_t> TrafficRecorder::import_jsonl(std::string_view file_path) {
 
 namespace {
 
-VoidResult write_session(std::string_view file_path,
-                         const VerifiedSession& session,
-                         detail::IfBlocked if_blocked,
-                         std::string* out_entries_sha256,
-                         std::string* out_payload_sha256) {
-    if (session.meta.format_version < 1 || session.meta.format_version > kNewestFormat || session.meta.target_uri.empty()) {
+struct SessionText {
+    std::string text;
+    std::string entries_sha256;
+    std::string payload_sha256;
+};
+
+template <typename Entries>
+Result<SessionText> session_text(const SessionMetadata& meta, const Entries& entries) {
+    if (meta.format_version < 1 || meta.format_version > kNewestFormat || meta.target_uri.empty()) {
         return std::unexpected(Error::make(ErrorCode::InvalidArg, "Invalid session metadata", "recorder", "write_verified_jsonl"));
     }
     uint32_t out_ver = 1;
-    for (const auto& e : session.entries) {
+    for (const auto& e : entries) {
+        if (e.payload.size() > kMaxMessageBytes) {
+            return std::unexpected(Error::make(ErrorCode::ResourceLimit,
+                "The message with seq " + std::to_string(e.seq) + " has " + std::to_string(e.payload.size()) + " bytes, and a recording takes at most " +
+                std::to_string(kMaxMessageBytes) + " in one message", "recorder", "write_verified_jsonl"));
+        }
         out_ver = std::max(out_ver, format_version_for(e.rules));
         if (!e.rules.empty()) {
             if (auto ok = validate_entry_rules(e.payload, e.direction, e.rules); !ok) {
@@ -1371,34 +1462,39 @@ VoidResult write_session(std::string_view file_path,
     JsonValue hdr = JsonValue::object();
     hdr["record_type"] = "pl_session_header";
     hdr["format_version"] = static_cast<int64_t>(out_ver);
-    hdr["target_uri"] = session.meta.target_uri;
-    hdr["profile_id"] = session.meta.profile_id;
-    hdr["sim_seed"] = static_cast<int64_t>(session.meta.sim_seed);
-    hdr["sdk_version"] = session.meta.sdk_version;
+    hdr["target_uri"] = meta.target_uri;
+    hdr["profile_id"] = meta.profile_id;
+    hdr["sim_seed"] = static_cast<int64_t>(meta.sim_seed);
+    hdr["sdk_version"] = meta.sdk_version;
 
-    std::string body;
-    body += hdr.dump();
-    body.push_back('\n');
-    for (const auto& e : session.entries) {
-        body += e.to_json().dump();
-        body.push_back('\n');
-    }
+    SessionText out;
+    out.text.reserve(expected_size(entries));
+    out.text += hdr.dump();
+    out.text.push_back('\n');
+    for (const auto& e : entries) append_line(out.text, e);
 
-    std::string entries_sha = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
-    std::string payload_sha = compute_payload_sha256(session.entries);
+    Sha256 sha;
+    sha.add(out.text);
+    out.entries_sha256 = sha.hex();
+    out.payload_sha256 = compute_payload_sha256(entries);
 
     JsonValue ftr = JsonValue::object();
     ftr["record_type"] = "pl_session_footer";
-    ftr["entry_count"] = static_cast<int64_t>(session.entries.size());
-    ftr["entries_sha256"] = entries_sha;
-    ftr["payload_sha256"] = payload_sha;
+    ftr["entry_count"] = static_cast<int64_t>(entries.size());
+    ftr["entries_sha256"] = out.entries_sha256;
+    ftr["payload_sha256"] = out.payload_sha256;
 
-    body += ftr.dump();
-    body.push_back('\n');
-    if (auto written = detail::replace_file(std::string(file_path), body, if_blocked); !written) return written;
+    out.text += ftr.dump();
+    out.text.push_back('\n');
+    return out;
+}
 
-    if (out_entries_sha256) *out_entries_sha256 = entries_sha;
-    if (out_payload_sha256) *out_payload_sha256 = payload_sha;
+VoidResult write_session(std::string_view file_path, Result<SessionText> session, detail::IfBlocked if_blocked,
+                         std::string* out_entries_sha256, std::string* out_payload_sha256) {
+    if (!session) return std::unexpected(session.error());
+    if (auto written = detail::replace_file(std::string(file_path), session->text, if_blocked); !written) return written;
+    if (out_entries_sha256) *out_entries_sha256 = std::move(session->entries_sha256);
+    if (out_payload_sha256) *out_payload_sha256 = std::move(session->payload_sha256);
     return {};
 }
 
@@ -1408,20 +1504,19 @@ VoidResult TrafficRecorder::write_verified_jsonl(std::string_view file_path,
                                                  const VerifiedSession& session,
                                                  std::string* out_entries_sha256,
                                                  std::string* out_payload_sha256) {
-    return write_session(file_path, session, detail::IfBlocked::DropNew, out_entries_sha256, out_payload_sha256);
+    return write_session(file_path, session_text(session.meta, session.entries), detail::IfBlocked::DropNew,
+                         out_entries_sha256, out_payload_sha256);
 }
 
 VoidResult TrafficRecorder::export_verified_jsonl(std::string_view file_path,
                                                   const SessionMetadata& meta,
                                                   std::string* out_entries_sha256,
                                                   std::string* out_payload_sha256) const {
-    VerifiedSession s;
-    s.meta = meta;
-    {
+    auto session = [&] {
         std::lock_guard lk(mu_);
-        s.entries.assign(entries_.begin(), entries_.end());
-    }
-    return write_session(file_path, s, detail::IfBlocked::KeepNew, out_entries_sha256, out_payload_sha256);
+        return session_text(meta, entries_);
+    }();
+    return write_session(file_path, std::move(session), detail::IfBlocked::KeepNew, out_entries_sha256, out_payload_sha256);
 }
 
 namespace {
@@ -1431,7 +1526,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         return std::unexpected(Error::make(ErrorCode::Protocol, "Recording file is empty", "recorder", "import_verified_jsonl"));
     }
     std::string normalized;
-    if (seal_mode) {
+    if (seal_mode && raw.find('\r') != std::string_view::npos) {
         normalized.reserve(raw.size());
         for (size_t i = 0; i < raw.size(); ++i) {
             if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
@@ -1511,14 +1606,11 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
             return std::unexpected(Error::make(ErrorCode::Protocol, "Malformed session footer or SHA-256 field", "recorder", "import_verified_jsonl"));
         }
 
-        std::string body;
-        for (size_t i = 0; i + 1 < lines.size(); ++i) {
-            body.append(lines[i].data(), lines[i].size());
-            body.push_back('\n');
-        }
-        actual_esha = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        Sha256 sha;
+        sha.add(raw.substr(0, raw.size() - lines.back().size())); // all lines before the footer
+        actual_esha = sha.hex();
         if (actual_esha != ftr_esha->as_string()) {
-            return std::unexpected(Error::make(ErrorCode::Protocol, "Session entries_sha256 mismatch (tampered recording)", "recorder", "import_verified_jsonl"));
+            return std::unexpected(Error::make(ErrorCode::Security, "Session entries_sha256 mismatch (tampered recording)", "recorder", "import_verified_jsonl"));
         }
         if (static_cast<size_t>(ftr_cnt->as_int()) != entry_lines) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Session entry_count mismatch", "recorder", "import_verified_jsonl"));
@@ -1537,7 +1629,12 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
     uint32_t needed_version = 1;
     out.entries.reserve(entry_lines);
     for (size_t i = 1; i + 1 < lines.size(); ++i) {
-        auto ej = parse_json(lines[i]);
+        const auto ej = parse_entry(lines[i]);
+        if (!ej && ej.error().code == ErrorCode::ResourceLimit) {
+            return std::unexpected(Error::make(ErrorCode::ResourceLimit,
+                "Entry " + std::to_string(i) + " of the recording is too long to be read: " + ej.error().message + " (" +
+                std::to_string(lines[i].size()) + " bytes)", "recorder", "import_verified_jsonl"));
+        }
         if (!ej || !ej->is_object()) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Invalid entry JSON in recording", "recorder", "import_verified_jsonl"));
         }
@@ -1567,7 +1664,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         if (!hex_to_bytes_strict(pv->as_string(), strict_payload)) {
             return std::unexpected(Error::make(ErrorCode::Protocol, "Invalid hex in payload_hex", "recorder", "import_verified_jsonl"));
         }
-        auto e = RecordedEntry::from_json(*ej);
+        auto e = entry_without_payload(*ej);
         if (!e) return std::unexpected(e.error());
         e->payload = std::move(strict_payload);
         needed_version = std::max(needed_version, format_version_for(e->rules));
@@ -1604,9 +1701,15 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
         hdr["profile_id"] = out.meta.profile_id;
         hdr["sim_seed"] = static_cast<int64_t>(out.meta.sim_seed);
         hdr["sdk_version"] = out.meta.sdk_version;
-        std::string body = hdr.dump() + "\n";
-        for (const auto& e : out.entries) body += e.to_json().dump() + "\n";
-        out.entries_sha256 = sha256_hex_impl(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        Sha256 sha;
+        sha.add(hdr.dump() + "\n");
+        for (const auto& e : out.entries) {
+            std::string line;
+            line.reserve(expected_size(std::span(&e, 1)));
+            append_line(line, e);
+            sha.add(line);
+        }
+        out.entries_sha256 = sha.hex();
         out.payload_sha256 = compute_payload_sha256(out.entries);
         const JsonValue* recorded = ftr_j->find("payload_sha256");
         if (!accept_edited_bytes && (!recorded || !recorded->is_string() || recorded->as_string() != out.payload_sha256)) {
@@ -1619,7 +1722,7 @@ Result<VerifiedSession> parse_verified_jsonl_impl(std::string_view raw, bool sea
 
     std::string actual_psha = compute_payload_sha256(out.entries);
     if (actual_psha != ftr_j->find("payload_sha256")->as_string()) {
-        return std::unexpected(Error::make(ErrorCode::Protocol, "Session payload_sha256 mismatch (tampered payload)", "recorder", "import_verified_jsonl"));
+        return std::unexpected(Error::make(ErrorCode::Security, "Session payload_sha256 mismatch (tampered payload)", "recorder", "import_verified_jsonl"));
     }
     out.payload_sha256 = actual_psha;
     return out;
@@ -1635,14 +1738,23 @@ Result<VerifiedSession> TrafficRecorder::seal_verified_jsonl_text(std::string_vi
     return parse_verified_jsonl_impl(raw, true, accept_edited_bytes);
 }
 
-Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view file_path) {
-    std::ifstream f{std::string(file_path), std::ios::binary};
+Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view file_path) try {
+    const std::string path(file_path);
+    std::ifstream f{path, std::ios::binary};
     if (!f) {
         return std::unexpected(Error::make(ErrorCode::NotFound, "Cannot open verified JSONL file for read", "recorder", "import_verified_jsonl"));
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return import_verified_jsonl_text(ss.str());
+    std::string text;
+    std::error_code no_size; // a pipe has none
+    if (const auto size = std::filesystem::file_size(path, no_size); !no_size) text.reserve(static_cast<size_t>(std::min<uint64_t>(size, SIZE_MAX)));
+    std::array<char, 65536> piece;
+    while (f.read(piece.data(), static_cast<std::streamsize>(piece.size())) || f.gcount() > 0) text.append(piece.data(), static_cast<size_t>(f.gcount()));
+    if (f.bad()) return std::unexpected(Error::make(ErrorCode::Io, "Failed reading " + path, "recorder", "import_verified_jsonl"));
+    return import_verified_jsonl_text(text);
+} catch (const std::bad_alloc&) {
+    return std::unexpected(Error::make(ErrorCode::ResourceLimit, "There is not enough memory to read the recording", "recorder", "import_verified_jsonl"));
+} catch (const std::length_error&) {
+    return std::unexpected(Error::make(ErrorCode::ResourceLimit, "The recording is too large for this program", "recorder", "import_verified_jsonl"));
 }
 
 VoidResult TrafficRecorder::export_pcapng(std::string_view file_path, uint16_t link_type,

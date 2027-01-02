@@ -16,6 +16,7 @@
 
 #include "pl/capabilities.hpp"
 #include "pl/recorder.hpp"
+#include "pl/recording_limits.hpp"
 
 namespace pl::cli {
 
@@ -33,8 +34,6 @@ struct TerminalOptions {
  */
 class SessionLog {
 public:
-    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
-
     void add(RecordDirection dir, std::span<const uint8_t> data);
     /*
      * The device has not taken the last `size` bytes that were added for it. They are added before they are written,
@@ -50,7 +49,6 @@ public:
     }
 
 private:
-    static constexpr size_t kTurnCost = 256u;
     struct Turn {
         RecordDirection dir;
         int64_t at_ns;

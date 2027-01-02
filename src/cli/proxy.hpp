@@ -16,6 +16,7 @@
 #include "net.hpp"
 #include "pl/capabilities.hpp"
 #include "pl/recorder.hpp"
+#include "pl/recording_limits.hpp"
 
 namespace pl::cli {
 
@@ -271,10 +272,6 @@ private:
 /* Writes the traffic down in the order in which it came. A recording of a stream has one entry for each turn. */
 class ProxyLog {
 public:
-    // The recording is kept in memory until the end. This also bounds its many small entries.
-    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
-    static constexpr size_t kEntryCost = 256u;
-
     ProxyLog(TrafficRecorder& recorder, std::string device_id, std::string uri, bool keep_datagrams)
         : recorder_(recorder), device_id_(std::move(device_id)), uri_(std::move(uri)), keep_datagrams_(keep_datagrams) {}
 
@@ -287,7 +284,7 @@ public:
             dir_ = dir;
             at_ns_ = now_ns;
             if (dir == RecordDirection::Tx) ++requests_;
-            cost_ += kEntryCost;
+            cost_ += kRecordingMessageCost;
         }
         if (dir == RecordDirection::Tx) at_ns_ = now_ns;
         turn_.insert(turn_.end(), data.begin(), data.end());
@@ -299,10 +296,10 @@ public:
         if (!std::exchange(open_, false)) return;
         recorder_.record("cli-rec-" + std::to_string(requests_), device_id_, uri_, dir_,
                          dir_ == RecordDirection::Tx ? "tx" : "rx", turn_, at_ns_);
-        turn_.clear();
+        turn_ = {}; // a long one must not stay in memory beside its copy
     }
 
-    [[nodiscard]] bool full() const noexcept { return cost_ >= kMaxBytes; }
+    [[nodiscard]] bool full() const noexcept { return cost_ >= kMaxRecordingBytes; }
     [[nodiscard]] size_t requests() const noexcept { return requests_; }
     [[nodiscard]] size_t tx_bytes() const noexcept { return tx_bytes_; }
     [[nodiscard]] size_t rx_bytes() const noexcept { return rx_bytes_; }
@@ -369,7 +366,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
     };
     Queue to_device;
     Queue to_program;
-    std::vector<uint8_t> buf(65536u);
+    std::vector<uint8_t> buf(kMaxRecordingPiece);
     enum class Next { Program, DeviceReply, DeviceMore } next = Next::Program;
     bool program_open = true; // more may come from it
     bool program_listens = true;
@@ -484,7 +481,7 @@ inline ProxyEnd run_proxy(ProgramPort& program, DevicePort& device, ProxyLog& lo
         } else if ((device_has_all ? quiet : waited) >= timeout) {
             return end(left_first, not_read(timeout, "--timeout"));
         }
-        if (log.full()) return end("full", "The recording is full (" + std::to_string(ProxyLog::kMaxBytes / (1024u * 1024u)) + " MiB)");
+        if (log.full()) return end("full", "The recording is full (" + std::to_string(kMaxRecordingBytes / (1024u * 1024u)) + " MiB)");
 
         const bool has_room = to_device.bytes < kMaxQueued;
         if (program_open && device_listens && (has_room || waited >= timeout)) {

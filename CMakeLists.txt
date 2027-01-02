@@ -340,8 +340,14 @@ if(PL_BUILD_TESTS)
                              "$<TARGET_FILE:pl-cli>")
             # Its times are those of a machine that has something else to do now and then, not of one that is always busy.
             set_tests_properties(cli_recorded_times PROPERTIES RUN_SERIAL TRUE)
+            if(PL_ENABLE_ASAN OR PL_ENABLE_COVERAGE)
+                set(PL_SLOW_BUILD --slow-build)
+            endif()
+            add_test(NAME cli_long_recordings
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_cli_long_recordings.py"
+                             "$<TARGET_FILE:pl-cli>" ${PL_SLOW_BUILD})
             # The slowest ones first, so that "ctest --parallel" does not wait for one of them at the end.
-            set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order PROPERTIES COST 100)
+            set_tests_properties(cli_ask_device cli_record_proxy cli_serve_recording cli_any_order cli_long_recordings PROPERTIES COST 100)
         endif()
     endif()
 

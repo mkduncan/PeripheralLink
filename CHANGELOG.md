@@ -2,6 +2,16 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
+## [Unreleased]
+
+### Changed behaviour
+- **Only a file with a wrong checksum is reported as tampered (`src/core/recorder.cpp`, `src/cli/main.cpp`, `scripts/test_cli_long_recordings.py`):** `serve` and `replay` said `"tampered": true` and `ERROR [TAMPERED/INVALID]` for every file that they could not use, also for one that does not exist. Now `tampered` is `false` and the line begins with `ERROR:` if the file is missing, cut off, too long, or of a format that this version does not know. A wrong checksum is `"tampered": true` and `ERROR [TAMPERED]`. The exit code stays `3`. In C++, `import_verified_jsonl` returns `Security` for a wrong checksum, where it returned `Protocol`.
+- **`write_verified_jsonl` refuses a message of more than 200 MiB (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`):** with `ResourceLimit`. Nobody could have read the file.
+
+### Fixed
+- **A long recording can be read again (`include/pl/recording_limits.hpp`, `src/core/recorder.cpp`, `src/core/json.cpp`, `scripts/test_cli_long_recordings.py`):** a recording in which 8 MiB or more went one way without an answer was written completely, but `serve`, `replay`, `recording` and the Python package refused it and called it tampered. `record --proxy` did this since 0.10.0 and `terminal --record` since 0.15.0. Now everything that the two commands can write is read, also the files that older versions have written. The limits of both commands and of the reader are in one header, and it does not compile if they do not fit together. Any other JSON keeps its limit of 16 MiB.
+- **A long message no longer takes minutes, or many times its size in memory (`src/core/recorder.cpp`, `src/core/diagnostics.cpp`, `src/cli/main.cpp`):** `pl-cli` needs less than four times the size of the file. `serve` compares a long request as it comes and not from its beginning each time.
+
 ## [0.15.0] - 2026-12-31
 
 ### Added
@@ -29,6 +39,8 @@ All notable changes to `PeripheralLink` are documented in this file.
 - **`pl-cli terminal` has not been tried with a real serial port (`src/cli/terminal.cpp`):** the tests use TCP and the terminals of Linux and macOS. A COM port of Windows, and a USB device under Windows that is read and written at the same time, have only been compiled.
 - **`serve --recorded-times` does not know the pauses within a reply (`src/cli/proxy.hpp`):** `record --proxy` and `terminal --record` write what comes between two requests as one message with one time.
 - **The RFC 2217 plugin still makes a write wait for a read:** its locks are its own, and this release does not change it.
+- **Added on 31 December 2026:** a recording in which 8 MiB or more goes one way without an answer is written completely, but `serve` and `replay` refuse it ("Invalid entry JSON in recording") and report it as tampered. It is not: keep the file. `record --proxy` has done this since 0.10.0, and the new `terminal --record` does it too; a device that talks without a pause at 115200 baud gets there after about 12 minutes.
+- **Added on 31 December 2026:** `pl-cli terminal` was tried over TCP and over the terminals of Linux and macOS, not over USB or Bluetooth, and the delay of a key while data comes in at 1 MB/s was measured over TCP only.
 
 ### Changed
 - **Version bump and `v0.14.0` baselines:** version `0.14.0 -> 0.15.0` everywhere it is named; the ABI comparison and the check of the published release notes use `v0.14.0`.

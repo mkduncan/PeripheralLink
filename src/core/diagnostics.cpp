@@ -1,10 +1,47 @@
 #include "pl/diagnostics.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cctype>
+#include <span>
 
 namespace pl {
+namespace {
+
+/* Key=value, FTP PASS, and HTTP Authorization headers */
+constexpr std::string_view kKeys[] = {
+    "passphrase=", "password=", "psk=", "PASS ", "secret=", "token=", "community=", "authorization:"
+};
+/* JSON string fields: "passphrase": "..." / "password":"..." / "psk": "..." etc. */
+constexpr std::string_view kJsonKeys[] = {
+    "\"passphrase\"", "\"password\"", "\"psk\"", "\"secret\"", "\"token\"", "\"authorization\"", "\"community\""
+};
+
+bool ci_eq(char a, char b) {
+    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+}
+
+/* One look for all keys. Most of what a device says has none, and a recording can be 64 MiB of it. */
+bool holds_a_key(std::string_view text) {
+    std::array<bool, 256> begins_key{};
+    for (const auto& keys : {std::span<const std::string_view>(kKeys), std::span<const std::string_view>(kJsonKeys)}) {
+        for (const std::string_view key : keys) {
+            begins_key[static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(key.front())))] = true;
+            begins_key[static_cast<unsigned char>(std::toupper(static_cast<unsigned char>(key.front())))] = true;
+        }
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!begins_key[static_cast<unsigned char>(text[i])]) continue;
+        const auto is_here = [rest = text.substr(i)](std::string_view key) {
+            return rest.size() >= key.size() && std::equal(key.begin(), key.end(), rest.begin(), ci_eq);
+        };
+        if (std::ranges::any_of(kKeys, is_here) || std::ranges::any_of(kJsonKeys, is_here)) return true;
+    }
+    return false;
+}
+
+} // namespace
 
 JsonValue DiagnosticEvent::to_json() const {
     JsonValue obj = JsonValue::object();
@@ -39,6 +76,7 @@ void DiagnosticsBus::remove_sink(uint64_t sink_id) {
 
 std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
     std::string out(input);
+    if (!holds_a_key(out)) return out;
     // Puts what stays together anew. To replace in place would move the whole rest of the text for each credential.
     std::string redacted;
     size_t copied = 0; // so much of `out` is in `redacted`
@@ -54,16 +92,8 @@ std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
         redacted.clear();
         copied = 0;
     };
-    auto ci_eq = [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-    };
 
-    /* 1. Key=value, FTP PASS, and HTTP Authorization headers */
-    static const char* kKeys[] = {
-        "passphrase=", "password=", "psk=", "PASS ", "secret=", "token=", "community=", "authorization:"
-    };
-    for (const char* key : kKeys) {
-        std::string_view kv(key);
+    for (const std::string_view kv : kKeys) {
         size_t pos = 0;
         while (pos < out.size()) {
             auto it = std::search(out.begin() + static_cast<std::ptrdiff_t>(pos), out.end(), kv.begin(), kv.end(), ci_eq);
@@ -82,12 +112,7 @@ std::string DiagnosticsBus::redact_sensitive(std::string_view input) {
         finish_key();
     }
 
-    /* 2. JSON string fields: "passphrase": "..." / "password":"..." / "psk": "..." etc. */
-    static const char* kJsonKeys[] = {
-        "\"passphrase\"", "\"password\"", "\"psk\"", "\"secret\"", "\"token\"", "\"authorization\"", "\"community\""
-    };
-    for (const char* jkey : kJsonKeys) {
-        std::string_view jk(jkey);
+    for (const std::string_view jk : kJsonKeys) {
         size_t pos = 0;
         while (pos < out.size()) {
             auto it = std::search(out.begin() + static_cast<std::ptrdiff_t>(pos), out.end(), jk.begin(), jk.end(), ci_eq);

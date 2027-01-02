@@ -24,16 +24,16 @@ void SessionLog::add(RecordDirection dir, std::span<const uint8_t> data) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const bool tx = dir == RecordDirection::Tx;
     std::lock_guard lk(mu_);
-    const bool full = cost_ + data.size() + kTurnCost > kMaxBytes;
+    const bool full = cost_ + data.size() + kRecordingMessageCost > kMaxRecordingBytes;
     if (tx) tx_left_out_ = full;
     if (full) {
         left_out_ += data.size();
-        cost_ = kMaxBytes; // what comes next would leave a gap
+        cost_ = kMaxRecordingBytes; // what comes next would leave a gap
         return;
     }
     if (turns_.empty() || turns_.back().dir != dir) {
         turns_.push_back({dir, now_ns, {}});
-        cost_ += kTurnCost;
+        cost_ += kRecordingMessageCost;
     }
     Turn& turn = turns_.back();
     if (tx) {
@@ -58,12 +58,12 @@ void SessionLog::take_back(size_t size) {
     if (size == tx_size_) turn->at_ns = tx_at_before_;
     size_t cost = size;
     if (turn->bytes.empty()) {
-        cost += kTurnCost;
+        cost += kRecordingMessageCost;
         turn = turns_.erase(turn);
         if (turn != turns_.end() && turn != turns_.begin()) {
             auto& before = (turn - 1)->bytes;
             before.insert(before.end(), turn->bytes.begin(), turn->bytes.end());
-            cost += kTurnCost;
+            cost += kRecordingMessageCost;
             turns_.erase(turn);
         }
     }
