@@ -25,7 +25,7 @@ class AsyncDevice:
         self.uri = device.uri
         self._unread = bytearray()
         self._datagrams: deque[bytes] = deque()
-        self._one_reads = asyncio.Lock()
+        self._reads: deque[asyncio.Future[None]] = deque()  # one for each read; the first one is under way
         self._wanted_until = 0.0  # as long as somebody waits
         self._coming: asyncio.Future[bytes | None] | None = None
         self._failure: BaseException | None = None  # of a read that nobody has waited for to the end
@@ -42,8 +42,7 @@ class AsyncDevice:
         """Returns what has come, at most `size` bytes, as soon as there is something. Over UDP, it returns one whole datagram."""
         if size < 1:
             raise ValueError("size must be at least 1")
-        until = time.monotonic() + _milliseconds(timeout) / 1000
-        async with self._one_reads:
+        async with self._alone(timeout) as until:
             await self._more_than(0, until, f"reading from {self.uri}")
             return self._datagrams.popleft() if self._datagrams else self._take(size)
 
@@ -53,8 +52,7 @@ class AsyncDevice:
         if not end:
             raise ValueError("end must not be empty")
         self._device._need_a_stream("read_until")
-        until = time.monotonic() + _milliseconds(timeout) / 1000
-        async with self._one_reads:
+        async with self._alone(timeout) as until:
             looked_at = 0
             while (at := self._unread.find(end, looked_at)) < 0:
                 looked_at = max(0, len(self._unread) - len(end) + 1)
@@ -66,8 +64,7 @@ class AsyncDevice:
         if size < 1:
             raise ValueError("size must be at least 1")
         self._device._need_a_stream("read_exactly")
-        until = time.monotonic() + _milliseconds(timeout) / 1000
-        async with self._one_reads:
+        async with self._alone(timeout) as until:
             while len(self._unread) < size:
                 await self._more_than(len(self._unread), until, f"reading from {self.uri}, after {len(self._unread)} of {size} bytes")
             return self._take(size)
@@ -117,6 +114,25 @@ class AsyncDevice:
     def _check_open(self) -> None:
         if self._closed:
             raise Error(ErrorCode.NOT_OPEN, f"{self.uri} is closed")
+
+    @contextlib.asynccontextmanager
+    async def _alone(self, timeout: float) -> AsyncIterator[float]:
+        """Lets one read after another in. Gives the moment until which this one has time; waiting for its turn counts."""
+        seconds = _milliseconds(timeout) / 1000
+        until = time.monotonic() + seconds
+        turn = asyncio.get_running_loop().create_future()
+        self._reads.append(turn)
+        try:
+            if self._reads[0] is not turn:
+                await asyncio.wait({turn}, timeout=seconds)
+                if not turn.done():
+                    raise Error(ErrorCode.TIMEOUT, f"waiting for another read from {self.uri}")
+            yield until
+        finally:
+            was_first = self._reads[0] is turn
+            self._reads.remove(turn)
+            if was_first and self._reads:
+                self._reads[0].set_result(None)
 
     async def _more_than(self, size: int, until: float, doing: str) -> None:
         """Waits until more than `size` bytes, or a datagram, have come."""

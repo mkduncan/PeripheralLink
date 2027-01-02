@@ -484,17 +484,38 @@ def check_asyncio(pl) -> None:
         cancelled = asyncio.run(cancel_most(talker.uri))
     assert cancelled > 100, cancelled
 
-    async def wait_after_a_cancelled_read(uri: str) -> float:
+    async def wait_beside_a_read(uri: str, is_cancelled: bool) -> float:
         took = []
         async with pl.open_async(uri) as device:
             for _ in range(10):
                 read = asyncio.create_task(device.read())
                 await asyncio.sleep(0.02)
-                read.cancel()
+                if is_cancelled:
+                    read.cancel()
                 began = time.perf_counter()
                 await fails(device.read(timeout=0.01), pl.ErrorCode.TIMEOUT)
                 took.append(time.perf_counter() - began)
+                read.cancel()
         return min(took)
+
+    async def reads_take_turns(uri: str) -> None:
+        """A read that waits gets its turn before the next one of a task that reads and reads, and what has come needs no wait."""
+        async with pl.open_async(uri) as device:
+            order = []
+
+            async def reads(name: str, count: int) -> None:
+                for _ in range(count):
+                    order.append((name, await device.read_exactly(1)))
+
+            tasks = [asyncio.create_task(reads("busy", 3)), asyncio.create_task(reads("other", 1))]
+            await asyncio.sleep(0.05)
+            await device.write(b"1234567")
+            await asyncio.gather(*tasks)
+            assert order == [("busy", b"1"), ("other", b"2"), ("busy", b"3"), ("busy", b"4")], order
+            assert await device.read_exactly(1) == b"5"
+            read = asyncio.create_task(device.read())
+            await asyncio.sleep(0)  # once around the loop is enough
+            assert read.done() and read.result() == b"67"
 
     async def cancel_the_closing(uri: str) -> None:
         async with pl.open_async(uri) as device:
@@ -510,10 +531,13 @@ def check_asyncio(pl) -> None:
                 await asyncio.sleep(0.01)
             assert not device._device._handle, "the device is still open"
 
+    with TcpDevice(lambda connection: connection.sendall(connection.recv(100)) or connection.recv(1)) as echo:
+        asyncio.run(reads_take_turns(echo.uri))
     with TcpDevice(lambda connection: connection.recv(1)) as silent:
-        shortest = asyncio.run(wait_after_a_cancelled_read(silent.uri))
+        for is_cancelled in (True, False):
+            shortest = asyncio.run(wait_beside_a_read(silent.uri, is_cancelled))
+            assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms, {is_cancelled=}"
         asyncio.run(cancel_the_closing(silent.uri))
-    assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms"
 
     async def the_rest() -> None:
         async with pl.open_async(PRINTER) as printer:
