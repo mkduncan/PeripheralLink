@@ -133,7 +133,8 @@ class TcpEcho:
     def __init__(self) -> None:
         self._server = socket.create_server(("127.0.0.1", 0))
         self.uri = f"tcp:127.0.0.1:{self._server.getsockname()[1]}"
-        threading.Thread(target=self._run, daemon=True).start()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def _run(self) -> None:
         while True:
@@ -148,7 +149,12 @@ class TcpEcho:
             client.close()
 
     def close(self) -> None:
+        """Without the first call, Linux leaves the thread in accept(), where it can take clients of the next socket with this number."""
+        with contextlib.suppress(OSError):
+            self._server.shutdown(socket.SHUT_RDWR)
         self._server.close()
+        self._thread.join(WAIT_S)
+        assert not self._thread.is_alive(), "the device still waits for a client"
 
 
 # ---------------------------------------------------------------- the other end
@@ -350,7 +356,7 @@ def talk(address: tuple[str, int], messages: list[tuple[bytes, bytes]]) -> None:
 def test_record_proxy(command: list[str], folder: Path, uri: str, name: str, messages: list[tuple[bytes, bytes]]) -> None:
     file = folder / "proxy.jsonl"
     # For `serve` with one client, --timeout limits the whole session, however many requests it has.
-    for what, line in (("record", ["--timeout", "3000", "record", str(file), uri, "--proxy"]), ("serve", ["--timeout", str(WAIT_S * 1000), "serve", str(file)])):
+    for what, line in (("record", ["--timeout", "3000", "record", str(file), uri, "--proxy"]), ("serve", ["--timeout", "300000", "serve", str(file)])):
         process = subprocess.Popen([*command, "--json", *line, "--tcp", "127.0.0.1:0"], stdout=subprocess.PIPE)
         try:
             ready = json.loads(process.stdout.readline())
