@@ -106,6 +106,7 @@ std::vector<pl::FieldRule> in_one_form(std::vector<pl::FieldRule> rules) {
 /* The same for two messages that differ only in what their rules allow. */
 std::string identity_of(const RecordedMessage& message) {
     std::string key;
+    key.reserve(message.bytes.size() + 1);
     std::vector<bool> in_field(message.bytes.size());
     for (const auto& r : message.rules) std::fill_n(in_field.begin() + static_cast<ptrdiff_t>(r.offset), r.length, true);
     for (const auto& r : in_one_form(message.rules)) key += r.to_json().dump(-1);
