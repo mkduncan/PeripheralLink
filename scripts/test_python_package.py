@@ -577,7 +577,7 @@ def check_asyncio(pl) -> None:
                     responder.sendto(datagram, address)
                 assert [await device.read(1) for _ in range(3)] == [b"one!", b"", b"two"]
                 await fails(device.read_until(), pl.ErrorCode.UNSUPPORTED)
-        await fails(pl.open_async("tcp:127.0.0.1:1", timeout=10).__aenter__(), pl.ErrorCode.IO)  # Windows asks a closed port for 2 s
+        await fails(pl.open_async("tcp:127.0.0.1:1", timeout=10).__aenter__(), pl.ErrorCode.DISCONNECTED)  # Windows asks a closed port for 2 s
 
     async def some(lines, count: int):
         async for line in lines:
