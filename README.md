@@ -501,6 +501,34 @@ python -m venv pl-venv
 
 A serial port also has `dtr` and `rts`, which can be set, `cts` and `dsr`, `send_break(seconds)`, `set_speed(baud_rate, ...)`, and `flush`, which returns when all has been sent. What a device cannot do raises `UNSUPPORTED`. The guide [Coming from a Package for Serial Ports](docs/guides/coming-from-a-serial-package.md) shows the same program with such a package and with this one.
 
+`for line in device.lines():` reads one line after another, for as long as the device sends them.
+
+A program with `asyncio` talks to many devices in one thread. This one asks each of the devices on its command line, all at the same time:
+
+<!-- pl-example:python-async -->
+```python
+import asyncio
+import sys
+
+import peripherallink
+
+
+async def ask(address: str) -> str:
+    async with peripherallink.open_async(address) as device:
+        await device.write(b"@ID?\r\n")
+        return (await device.read_until(b"\r\n")).decode().strip()
+
+
+async def main() -> None:
+    for name in await asyncio.gather(*[ask(address) for address in sys.argv[1:]]):
+        print(name)
+
+
+asyncio.run(main())
+```
+
+What `open_async` gives has the same `write`, `read`, `read_until`, `read_exactly`, `lines`, `flush`, `send_break` and `set_speed`, each to `await`, and `async for line in device.lines():`. A read that is cancelled, by `asyncio.timeout` for example, loses nothing. The next one begins with what has come. `dtr`, `rts`, `cts` and `dsr` are only in what `open` gives. Each device has a thread that waits for it and one that writes, but your program needs none of its own.
+
 `peripherallink.discover()` lists the devices; each has one or more `bindings`, and `f"{binding['scheme']}:{binding['locator']}"` is an address for `open`. `peripherallink.load_plugin(path)` adds the addresses of a plugin. Whatever fails raises `peripherallink.Error`; its `code` is one of `peripherallink.ErrorCode`, such as `TIMEOUT` or `DISCONNECTED`, and its `os_error` is the system's own number, if there is one.
 
 #### Testing Your Program Without the Device

@@ -17,8 +17,15 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-__all__ = ["Device", "Error", "ErrorCode", "discover", "load_plugin", "open", "sdk_version"]
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from contextlib import AbstractAsyncContextManager
+
+    from .aio import AsyncDevice
+
+__all__ = ["Device", "Error", "ErrorCode", "discover", "load_plugin", "open", "open_async", "sdk_version"]
 
 
 class ErrorCode(enum.IntEnum):
@@ -215,6 +222,17 @@ class Device:
                 again = True
             return self._take(size)
 
+    def lines(self, end: bytes = b"\r\n", timeout: float | None = None) -> Iterator[bytes]:
+        """Each line that comes, with its end: `for line in device.lines():`. Without a `timeout` it waits for the next one as long as it takes."""
+        while True:
+            try:
+                line = self.read_until(end, 0.5 if timeout is None else timeout)  # a wait that is not longer, so that Ctrl+C ends it
+            except Error as error:
+                if timeout is None and error.code == ErrorCode.TIMEOUT:
+                    continue
+                raise
+            yield line
+
     def flush(self, timeout: float = 5.0) -> None:
         """Returns when all that was written has left this computer, as far as the system knows."""
         with self._writing:
@@ -329,6 +347,18 @@ def open(uri: str, timeout: float = 5.0) -> Device:
     handle = _handle()
     _check(_lib.pl_connect_uri(_context, _encoded(uri, "uri"), _milliseconds(timeout), ctypes.byref(handle)), f"opening {uri}")
     return Device(uri, handle)
+
+
+def open_async(uri: str, timeout: float = 5.0) -> AbstractAsyncContextManager[AsyncDevice]:
+    """Opens a device for a program with `asyncio`, which can wait for many devices at once in one thread.
+
+        async with peripherallink.open_async("tcp:192.0.2.10:9100") as device:
+            await device.write(b"@ID?\\r\\n")
+            print(await device.read_until(b"\\r\\n"))
+    """
+    from .aio import opened  # only a program that needs it loads asyncio
+
+    return opened(uri, timeout)
 
 
 def discover() -> list[dict]:

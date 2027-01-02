@@ -47,6 +47,7 @@ with peripherallink.open(address) as scale:
 | To do this | with `peripherallink` |
 | --- | --- |
 | read up to the end of a line, or any other end | `device.read_until(b"\r\n")` |
+| read one line after another | `for line in device.lines():` |
 | read a number of bytes | `device.read_exactly(8)` |
 | read what has come | `device.read()` |
 | wait until all has been sent | `device.flush()` |
@@ -57,5 +58,7 @@ with peripherallink.open(address) as scale:
 | list the ports | `peripherallink.discover()` |
 
 What a device cannot do is an `Error` with the code `UNSUPPORTED`. A network device has no DTR, for example, and neither has a terminal that a program has made.
+
+A program with `asyncio` opens a device with `async with peripherallink.open_async(address) as device:`, and then has `await device.read_until(b"\r\n")` and `async for line in device.lines():`. It needs no thread of its own.
 
 A program that has its own thread to read can end it with a short `timeout` in a loop: `close` waits for the call that is under way.
