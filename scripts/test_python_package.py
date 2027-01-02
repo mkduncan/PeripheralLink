@@ -484,6 +484,37 @@ def check_asyncio(pl) -> None:
         cancelled = asyncio.run(cancel_most(talker.uri))
     assert cancelled > 100, cancelled
 
+    async def wait_after_a_cancelled_read(uri: str) -> float:
+        took = []
+        async with pl.open_async(uri) as device:
+            for _ in range(10):
+                read = asyncio.create_task(device.read())
+                await asyncio.sleep(0.02)
+                read.cancel()
+                began = time.perf_counter()
+                await fails(device.read(timeout=0.01), pl.ErrorCode.TIMEOUT)
+                took.append(time.perf_counter() - began)
+        return min(took)
+
+    async def cancel_the_closing(uri: str) -> None:
+        async with pl.open_async(uri) as device:
+            write = asyncio.create_task(device._in(device._writer, lambda: time.sleep(0.5)))  # a write that takes its time
+            await asyncio.sleep(0.1)
+            closing = asyncio.create_task(device.close())
+            await asyncio.sleep(0.1)
+            closing.cancel()
+            await asyncio.wait({write, closing})
+            assert closing.cancelled() and write.exception() is None, (closing, write)
+            until = time.monotonic() + 10
+            while device._device._handle and time.monotonic() < until:
+                await asyncio.sleep(0.01)
+            assert not device._device._handle, "the device is still open"
+
+    with TcpDevice(lambda connection: connection.recv(1)) as silent:
+        shortest = asyncio.run(wait_after_a_cancelled_read(silent.uri))
+    assert shortest < 0.15, f"a read with 10 ms took {shortest * 1000:.0f} ms"
+        asyncio.run(cancel_the_closing(silent.uri))
+
     async def the_rest() -> None:
         async with pl.open_async(PRINTER) as printer:
             await printer.write(b"@ID?\r\n@ID?\r\n")

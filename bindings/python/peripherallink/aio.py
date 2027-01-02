@@ -98,14 +98,14 @@ class AsyncDevice:
             baud_rate, data_bits=data_bits, parity=parity, stop_bits=stop_bits, flow_control=flow_control))
 
     async def close(self) -> None:
-        """Closes the device. A read that still waits ends with an `Error`, and a write goes on to its end first."""
+        """Closes the device, also if this is cancelled. A read that still waits ends with an `Error`, and a write goes on to its end first."""
         if self._closed:
             return
         self._closed, self._wanted_until = True, 0.0
         self._unread.clear()
         self._datagrams.clear()
         try:
-            await asyncio.get_running_loop().run_in_executor(self._writer, self._device.close)
+            await asyncio.shield(asyncio.get_running_loop().run_in_executor(self._writer, self._device.close))
         finally:
             self._reader.shutdown(wait=False)
             self._writer.shutdown(wait=False)
@@ -134,7 +134,8 @@ class AsyncDevice:
                 self._coming = asyncio.get_running_loop().run_in_executor(self._reader, self._wait_for_the_device)
                 self._coming.add_done_callback(self._has_come)
             try:
-                await asyncio.wait({self._coming})
+                # After a cancelled read, the thread can still wait for longer than this one has time.
+                await asyncio.wait({self._coming}, timeout=until - time.monotonic())
             except asyncio.CancelledError:
                 self._wanted_until = 0.0  # the thread waits a little longer, and what comes until then is for the next read
                 raise
