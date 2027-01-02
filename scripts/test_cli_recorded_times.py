@@ -26,8 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from test_cli_any_order import new_client, write_messages
+from test_cli_growing import ok_json
 from test_cli_record_proxy import Channel, Cli, Device, open_channel, port_args
-from test_cli_rules import ok_json
 from test_cli_serve import FaultClient, LoopServer
 
 TRANSPORTS = ("tcp", "udp") if os.name == "nt" else ("tcp", "udp", "pty")
