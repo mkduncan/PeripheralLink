@@ -564,7 +564,7 @@ def inside(args: argparse.Namespace) -> None:
               check_reads_to_an_end, check_writes_while_it_reads, check_serial_ports, check_signals_are_no_failure, check_datagrams]
     if args.plugin:
         checks.append(lambda pl: check_plugin(pl, args.plugin))
-    checks += [check_recorded_devices, check_learn_show_and_forbid]
+    checks += [check_recorded_devices, check_learn_show_and_forbid, check_programs_on_a_device]
     if args.heavy:
         checks += [check_long_reply, check_nothing_leaks]
     checks.append(check_long_recordings)  # the last one: what it leaves free would hide what the one before looks for
@@ -617,6 +617,14 @@ def check_long_recordings(pl) -> None:
                 assert long.ask({"port": int(port)}, request, len(reply)) == reply
             print(f"  a recording of {size} bytes in one direction: read, with {peak / file.stat().st_size:.1f} times its size in memory", flush=True)
             file.unlink()
+
+
+def check_programs_on_a_device(pl) -> None:
+    """What the lab runs on a pair of COM ports and on a USB device, here on stand-ins for them."""
+    import peripherallink.testing
+
+    script = Path(__file__).resolve().parent / "test_on_a_device.py"
+    print(run([sys.executable, str(script), str(peripherallink.testing._PL_CLI)], Path.cwd(), dict(os.environ)), end="", flush=True)
 
 
 def check_recorded_devices(pl) -> None:

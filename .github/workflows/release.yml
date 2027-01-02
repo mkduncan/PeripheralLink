@@ -172,11 +172,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           if command -v g++-13 >/dev/null 2>&1; then
-            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv
+            bash PeripheralLink/scripts/apt_install.sh ninja-build python3-venv
           else
-            timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-upgrade ninja-build python3-venv g++-12 gcc-12
+            bash PeripheralLink/scripts/apt_install.sh ninja-build python3-venv g++-12 gcc-12
           fi
           python3 -m venv /tmp/pl-venv
           /tmp/pl-venv/bin/pip install --quiet 'jsonschema>=4.18'

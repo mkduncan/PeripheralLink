@@ -261,11 +261,54 @@ static bool parse_u32_hex_or_dec(const char* s, uint32_t& out) {
     return true;
 }
 
+/*
+ * The options that belong to some commands only. With another one they would do nothing, and nobody would be told. An option
+ * that is not in here goes with every command.
+ */
+constexpr std::pair<std::string_view, std::string_view> kOnlyWith[] = {
+    {"--probe --probe-port --probe-max-hosts --probe-timeout", "discover"},
+    {"--peer --batch-hex --pace-us --no-reply --idempotent", "send"},
+    {"--reply-length --reply-until --reply-frame --reply-length-at", "send, receive"},
+    {"--hex", "send, receive, terminal"},
+    {"--out-jsonl", "receive"},
+    {"--line-end --echo --time --record", "terminal"},
+    {"--commands --proxy", "record"},
+    {"--idle-timeout-ms", "receive, record"},
+    {"--tcp --udp --pty", "record, serve"},
+    {"--keep-credentials", "terminal, record, serve"},
+    {"--count", "receive, serve"},
+    {"--loop --until-stdin-ends --any-order --ask --accept-other-device --recorded-times --speed --fault", "serve"},
+    {"--probability-ppm --delay-ms --limit-bytes --max-activations", "serve, fault inject"},
+    {"--fault-file --target-device --target-transport --rule-id --uri --command --action --action-arg", "fault inject"},
+    {"--device", "fault list, fault inject, fault clear"},
+    {"--name --serial --firmware --set --paper-out --cover-open", "virtual create"},
+    {"--offset --entry --exchange --direction", "recording allow, recording forbid"},
+    {"--length --min-length --max-length --after --match --kind --case --values --value --values-hex --value-hex --algorithm --encoding "
+     "--cover-offset --cover-length --poly --init --xor-out --ref-in --ref-out --from-request --fill-time --count-from --learn --output",
+     "recording allow"},
+    {"--accept-edited-bytes", "recording seal"},
+    {"--suggest", "recording diff"},
+    {"--virtual-state", "inspect, connect, send, receive, monitor, terminal, download, provision, record, replay, serve, virtual, "
+                        "fault list, fault inject, fault clear"},
+    {"--fault-state", "inspect, connect, send, receive, monitor, terminal, download, provision, record, replay, serve, verify, benchmark, "
+                      "scenario, fault list, fault inject, fault clear"},
+};
+
+/* The commands that have this option, or nothing if all do. */
+static std::string_view commands_with(std::string_view option) {
+    for (const auto& [options, commands] : kOnlyWith) {
+        if ((" " + std::string(options) + " ").find(" " + std::string(option) + " ") != std::string::npos) return commands;
+    }
+    return {};
+}
+
 CliOptions parse_args(int argc, char** argv) {
     CliOptions opt;
+    std::vector<std::string_view> given; // options, not what they take
     bool options_end = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view a(argv[i]);
+        if (!options_end && a.starts_with("--")) given.push_back(a);
         if (options_end) { opt.positional.emplace_back(a); }
         else if (a == "--") { options_end = true; }
         else if (a == "--json") { opt.json_output = true; }
@@ -611,17 +654,17 @@ CliOptions parse_args(int argc, char** argv) {
             break;
         } else { opt.positional.emplace_back(a); }
     }
-    /* Without this, such an option would do nothing with another command, and nobody would be told. */
-    static constexpr std::pair<std::string_view, std::string_view> kOnlyWith[] = {
-        {"--hex", "send receive terminal"}, {"--reply-length", "send receive"}, {"--reply-until", "send receive"},
-        {"--reply-frame", "send receive"}, {"--reply-length-at", "send receive"}, {"--recorded-times", "serve"},
-        {"--speed", "serve"}, {"--record", "terminal"}, {"--line-end", "terminal"}, {"--echo", "terminal"}, {"--time", "terminal"}};
-    for (int i = 1; i < argc && !opt.parse_error && !opt.positional.empty() && argv[i] != std::string_view("--"); ++i) {
-        for (const auto& [option, commands] : kOnlyWith) {
-            if (argv[i] != option || (" " + std::string(commands) + " ").find(" " + opt.positional.front() + " ") != std::string::npos) continue;
-            opt.parse_error = true;
-            opt.parse_error_msg = std::string(option) + " is not an option of pl-cli " + opt.positional.front() + ", but of: " + std::string(commands);
-        }
+    if (opt.parse_error || opt.positional.empty() || opt.positional.front() == "help" || opt.positional.front().starts_with("-")) return opt;
+    const std::string& command = opt.positional.front();
+    const std::string with_sub = opt.positional.size() > 1 ? command + " " + opt.positional[1] : command;
+    for (const std::string_view option : given) {
+        const std::string_view commands = commands_with(option);
+        const std::string list = ", " + std::string(commands) + ",";
+        if (commands.empty() || list.find(", " + command + ",") != std::string::npos || list.find(", " + with_sub + ",") != std::string::npos) continue;
+        opt.parse_error = true;
+        const bool has_subs = list.find(", " + command + " ") != std::string::npos;
+        opt.parse_error_msg = std::string(option) + " is not an option of pl-cli " + (has_subs ? with_sub : command) + ", but of: " + std::string(commands);
+        break;
     }
     return opt;
 }
