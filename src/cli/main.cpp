@@ -4319,6 +4319,10 @@ int main(int argc, char** argv) {
             emit_serve_result(err, "ERROR: " + error);
             return 3;
         }
+        // The exchanges have the bytes now. Only --ask needs them once more, to write the recording anew.
+        for (auto& e : loaded->entries) {
+            if (opt.ask_device.empty()) std::vector<uint8_t>{}.swap(e.payload);
+        }
 
         // 2. Validate transport arguments BEFORE opening any port or PTY.
         BindAddress bind;
@@ -4619,6 +4623,10 @@ int main(int argc, char** argv) {
         };
         if (opt.any_order) {
             book.emplace(exchanges, use_udp);
+            for (auto& ex : exchanges) { // the book has their bytes
+                std::vector<uint8_t>{}.swap(ex.request);
+                std::vector<std::vector<uint8_t>>{}.swap(ex.replies);
+            }
             asked_by_anybody.resize(book->requests().size());
             if (const auto two = book->ambiguous()) {
                 const auto shown = [&](const RecordedAnswer& a) {

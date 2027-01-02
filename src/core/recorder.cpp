@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <system_error>
 
+#ifdef __APPLE__
+  #include <malloc/malloc.h>
+#endif
+
 #include "pl/diagnostics.hpp"
 #include "pl/recording_limits.hpp"
 #include "replace_file.hpp"
@@ -1750,7 +1754,13 @@ Result<VerifiedSession> TrafficRecorder::import_verified_jsonl(std::string_view 
     std::array<char, 65536> piece;
     while (f.read(piece.data(), static_cast<std::streamsize>(piece.size())) || f.gcount() > 0) text.append(piece.data(), static_cast<size_t>(f.gcount()));
     if (f.bad()) return std::unexpected(Error::make(ErrorCode::Io, "Failed reading " + path, "recorder", "import_verified_jsonl"));
-    return import_verified_jsonl_text(text);
+    auto session = import_verified_jsonl_text(text);
+#ifdef __APPLE__
+    // macOS keeps freed memory for a request of about the same size. Of a long message, that is twice the size of the file.
+    std::string{}.swap(text);
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
+    return session;
 } catch (const std::bad_alloc&) {
     return std::unexpected(Error::make(ErrorCode::ResourceLimit, "There is not enough memory to read the recording", "recorder", "import_verified_jsonl"));
 } catch (const std::length_error&) {
