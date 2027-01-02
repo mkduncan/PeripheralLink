@@ -365,6 +365,32 @@ int main(int argc, char** argv) {
                     }
                     std::cout << "WINUSB_WRITE_WHILE_READING_MS=" << slowest_write_ms << "\n" << std::flush;
                     CHECK(slowest_write_ms < 50);
+
+                    /* 10. A write that the device has no room for ends with its time, and the next one goes through once there is room */
+                    std::vector<std::byte> block(4096, std::byte{0x5A}), back(4096);
+                    size_t taken = 0;
+                    pl::Result<size_t> full = size_t{0};
+                    double waited_ms = 0;
+                    while (taken < 1024u * 1024u) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        full = strm->write(block, pl::Deadline::from_ms(500));
+                        waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        if (!full) break;
+                        taken += *full;
+                    }
+                    std::cout << "WINUSB_WRITE_WITHOUT_ROOM_MS=" << waited_ms << " taken=" << taken << "\n" << std::flush;
+                    CHECK(!full && full.error().code == pl::ErrorCode::Timeout);
+                    CHECK(waited_ms >= 450 && waited_ms < 1500);
+                    size_t came = 0;
+                    while (came < taken) {
+                        const auto n = strm->read(back, pl::Deadline::from_ms(1000));
+                        if (!n) break;
+                        came += *n;
+                    }
+                    CHECK(came == taken);
+                    const auto again = strm->write(std::span(block).first(64), pl::Deadline::from_ms(2000));
+                    const auto read_again = strm->read(back, pl::Deadline::from_ms(2000));
+                    CHECK(again && *again == 64 && read_again && *read_again == 64);
                 } else {
                     CHECK(false);
                 }
