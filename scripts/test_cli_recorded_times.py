@@ -222,12 +222,17 @@ def entries_of(rec: Path) -> list[dict]:
     return [json.loads(line) for line in rec.read_text(encoding="utf-8").splitlines()[1:-1]]
 
 
-def record_a_list(cli_exe: str, tmp: Path, transport: str, writer: str) -> Path:
-    """A device that looks up each line of its reply, as one of the two commands has seen it."""
+def record_a_list(cli_exe: str, tmp: Path, transport: str, writer: str) -> tuple[Path, list[float]]:
+    """A device that looks up each line of its reply, as one of the two commands has seen it. And when it has sent them, in milliseconds after
+    the request: on a busy machine it sleeps for longer than it wants to."""
+    sent: list[float] = []
+
     def looks_up(channel: Channel) -> None:
         while channel.recv(100):
+            asked = time.perf_counter()
             for number, piece in enumerate(PIECES):
                 time.sleep(PAUSE_S if number else 0)
+                sent.append((time.perf_counter() - asked) * 1000)
                 channel.send(piece)
 
     rec = tmp / f"list-{writer}-{transport}.jsonl"
@@ -246,7 +251,7 @@ def record_a_list(cli_exe: str, tmp: Path, transport: str, writer: str) -> Path:
             assert rc == 0, done
     finally:
         device.close()
-    return rec
+    return rec, sent
 
 
 def wanted_times(rec: Path) -> list[float]:
@@ -259,10 +264,11 @@ def wanted_times(rec: Path) -> list[float]:
 
 def test_pauses_within_a_reply(cli_exe: str, tmp: Path, transport: str) -> None:
     for writer in ("terminal", "proxy"):
-        rec = record_a_list(cli_exe, tmp, transport, writer)
+        rec, sent = record_a_list(cli_exe, tmp, transport, writer)
         wanted = wanted_times(rec)
-        for number, ms in enumerate(wanted):
-            check_time(ms, number * PAUSE_S * 1000, (writer, wanted), late_ms=250)
+        assert len(sent) == len(PIECES) and sent[2] >= 2 * PAUSE_S * 1000 - EARLY_MS, sent
+        for ms, sent_ms in zip(wanted, sent):
+            check_time(ms, sent_ms, (writer, wanted, sent), late_ms=250)
         for options, factor in ((["--recorded-times"], 1.0), (["--recorded-times", "--speed", "2"], 0.5)):
             with Cli(cli_exe, "serve", str(rec), *port_args(transport), *options) as server:
                 client = FaultClient(server.ready)
@@ -332,7 +338,7 @@ def test_pauses_and_rules(cli_exe: str, tmp: Path) -> None:
 
 
 def test_an_older_release(cli_exe: str, old_cli: str, tmp: Path) -> None:
-    rec = record_a_list(cli_exe, tmp, "tcp", "proxy")
+    rec, _ = record_a_list(cli_exe, tmp, "tcp", "proxy")
     assert len(wanted_times(rec)) == 3
     for options in ([], ["--any-order"]):
         with Cli(old_cli, "serve", str(rec), "--tcp", "127.0.0.1:0", *options) as server:
