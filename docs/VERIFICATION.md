@@ -1,4 +1,4 @@
-# Verification Ledger - `PeripheralLink` (`v0.15.0`)
+# Verification Ledger - `PeripheralLink` (`v0.16.0`)
 
 Every test, build, sanitizer, schema, coverage, oracle, and hygiene run cited for `PeripheralLink` is recorded below from clean, committed trees using standard free GitHub-hosted runners and local host verification.
 

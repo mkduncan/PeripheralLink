@@ -2,7 +2,7 @@
 
 All notable changes to `PeripheralLink` are documented in this file.
 
-## [Unreleased]
+## [0.16.0] - 2027-01-02
 
 ### Added
 - **Pauses within a reply (`include/pl/recorder.hpp`, `src/cli/piece_times.hpp`, `src/cli/main.cpp`, `scripts/test_cli_recorded_times.py`):** `record --proxy`, `terminal --record` and `serve --ask` write down when each piece of a reply came, and `serve --recorded-times` sends the pieces with these pauses. `recording show` prints them, and so does `show()` in Python. A reply without a pause of 10 ms has no such list, and its recording stays as it was. 0.15.0 and older read a recording with the list as before, unless it has rules: then they refuse it with `Unknown field 'pieces' in entry with rules`.
