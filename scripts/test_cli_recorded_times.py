@@ -345,9 +345,9 @@ def test_an_older_release(cli_exe: str, old_cli: str, tmp: Path) -> None:
     add_rules(cli_exe, rec)
     for command in (["serve", str(rec), "--tcp", "127.0.0.1:0"], ["recording", "show", str(rec)]):
         r = subprocess.run([old_cli, "--json", *command], text=True, capture_output=True, timeout=30)
-        said = json.loads(r.stdout.splitlines()[0])
+        said = json.loads(r.stdout)
         assert r.returncode != 0 and "Unknown field 'pieces'" in said["error"], (command, r.returncode, said)
-    version = ok_json(old_cli, "doctor").get("version")
+    version = ok_json(old_cli, "doctor")["sdk_version"]
     print(f"[test_cli_recorded_times] PAUSES_IN_AN_OLDER_RELEASE_OK version={version} without_rules=read_as_before with_rules=refused error={said['error']!r}")
 
 
